@@ -122,7 +122,7 @@ impl Diagnostics<'_> {
         let revision = maps.evaluator().revision(seat);
         let mut owner = frame.owners[index];
         let cancelled = ControlLoss::from_edge(edge).is_some();
-        let blocked = maps.blocked(seat, &ActionContext::gameplay());
+        let blocked = maps.blocked_str(seat, ActionContext::GAMEPLAY_NAME);
         let status = if cancelled {
             owner = Owner::System;
             Status::Cancelled
@@ -540,7 +540,7 @@ pub(crate) fn summarize(
     }
     if maps
         .navigation_map(seat)
-        .is_context_enabled(&ActionContext::navigation())
+        .is_context_enabled_str(NAVIGATION_CONTEXT)
         && !s
             .contexts
             .iter()

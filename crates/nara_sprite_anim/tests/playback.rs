@@ -364,3 +364,465 @@ fn fixed_sampling_breaks_equal_identity_ties_in_local_entity_order() {
         &[authored[0], authored[1], runtime]
     );
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+fn steady_idle_animators_skip_resampling_and_resume_immediately_on_mutation() {
+    use nara_asset::Assets;
+    use nara_core::Vec2;
+    use nara_scene::EntityIdentity;
+
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+        .unwrap();
+
+    let region_a = TextureRegion::new(Vec2::ZERO, Vec2::splat(0.5));
+    let region_b = TextureRegion::new(Vec2::splat(0.5), Vec2::splat(0.5));
+    let region_c = TextureRegion::new(Vec2::new(0.25, 0.25), Vec2::splat(0.5));
+    let frame_a = Frame::new(region_a, Duration::from_millis(10)).unwrap();
+    let frame_b = Frame::new(region_b, Duration::from_millis(10)).unwrap();
+    let frame_c = Frame::new(region_c, Duration::from_millis(10)).unwrap();
+    let once_clip = Clip::new(PlaybackMode::Once, [frame_a.clone(), frame_b]).unwrap();
+    let alt_clip = Clip::new(PlaybackMode::Once, [frame_c]).unwrap();
+    let loop_clip = Clip::new(PlaybackMode::Loop, [frame_a]).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let handle = nara_asset::add_asset(
+        world,
+        SpriteAnimationSet::new([
+            ("once".into(), once_clip),
+            ("alt".into(), alt_clip),
+            ("loop".into(), loop_clip),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut paused_anim = SpriteAnimator::new(handle, "once");
+    paused_anim.pause();
+    let paused = world.spawn(paused_anim).id();
+    let completed = world.spawn(SpriteAnimator::new(handle, "once")).id();
+
+    // Tick 1: paused gets initial projection (frame 0) and once completes to frame 1.
+    app.update_with_delta(Duration::from_millis(25)).unwrap();
+    assert!(
+        app.world()
+            .get::<SpriteAnimator>(completed)
+            .unwrap()
+            .is_completed()
+    );
+    assert_eq!(
+        app.world().get::<SpriteFrameState>(paused).unwrap().region,
+        Some(region_a)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed)
+            .unwrap()
+            .region,
+        Some(region_b)
+    );
+
+    // Tick 2+: both animators are steady Paused / Completed -> SampledSpriteFrames stays empty!
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty(),
+        "steady paused/completed animators should not populate SampledSpriteFrames"
+    );
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty()
+    );
+
+    // Calling .play("alt") on paused immediately resamples in TaskUpdate and advances in Update.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpriteAnimator>(paused)
+        .unwrap()
+        .play("alt");
+    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    assert_eq!(
+        app.world().get::<SpriteFrameState>(paused).unwrap().region,
+        Some(region_c)
+    );
+    assert_eq!(
+        app.world().resource::<SampledSpriteFrames>().entities(),
+        &[paused]
+    );
+
+    // Calling .restart() on completed immediately resamples back to frame 0 (region_a).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpriteAnimator>(completed)
+        .unwrap()
+        .restart();
+    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed)
+            .unwrap()
+            .region,
+        Some(region_a)
+    );
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .contains(&completed)
+    );
+
+    // Let both complete and reach steady state again.
+    app.update_with_delta(Duration::from_millis(25)).unwrap();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .get::<SpriteAnimator>(paused)
+            .unwrap()
+            .is_completed()
+    );
+    assert!(
+        app.world()
+            .get::<SpriteAnimator>(completed)
+            .unwrap()
+            .is_completed()
+    );
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty()
+    );
+
+    // Mutating Assets<SpriteAnimationSet> forces a full resample even for idle animators.
+    let updated_region = TextureRegion::new(Vec2::new(0.1, 0.2), Vec2::new(0.3, 0.4));
+    let updated_frame = Frame::new(updated_region, Duration::from_millis(10)).unwrap();
+    let updated_set = SpriteAnimationSet::new([
+        (
+            "once".into(),
+            Clip::new(PlaybackMode::Once, [updated_frame.clone()]).unwrap(),
+        ),
+        (
+            "alt".into(),
+            Clip::new(PlaybackMode::Once, [updated_frame.clone()]).unwrap(),
+        ),
+        (
+            "loop".into(),
+            Clip::new(PlaybackMode::Loop, [updated_frame]).unwrap(),
+        ),
+    ])
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<SpriteAnimationSet>>()
+        .insert(handle, updated_set);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world().get::<SpriteFrameState>(paused).unwrap().region,
+        Some(updated_region)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed)
+            .unwrap()
+            .region,
+        Some(updated_region)
+    );
+
+    // Next untouched tick returns to empty SampledSpriteFrames.
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty()
+    );
+
+    // Tie-breaking preservation on Fixed clock with mixed idle + active animators.
+    let world = app.world_mut().unwrap();
+    let identity = EntityIdentity("41000000-0000-4000-8000-000000000002".parse().unwrap());
+    let mut fixed_idle =
+        SpriteAnimator::new(handle, "loop").with_clock(SpriteAnimationClock::Fixed);
+    fixed_idle.pause();
+    let idle_e = world.spawn((fixed_idle, identity)).id();
+    let active_runtime = world
+        .spawn(SpriteAnimator::new(handle, "loop").with_clock(SpriteAnimationClock::Fixed))
+        .id();
+    let mut active_authored = [
+        world
+            .spawn((
+                SpriteAnimator::new(handle, "loop").with_clock(SpriteAnimationClock::Fixed),
+                identity,
+            ))
+            .id(),
+        world
+            .spawn((
+                SpriteAnimator::new(handle, "loop").with_clock(SpriteAnimationClock::Fixed),
+                identity,
+            ))
+            .id(),
+    ];
+    active_authored.sort_unstable();
+    // Tick 1 projects idle_e too; Tick 2 skips idle_e and preserves exact tie-breaking for active.
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .contains(&idle_e)
+    );
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        app.world().resource::<SampledSpriteFrames>().entities(),
+        &[active_authored[0], active_authored[1], active_runtime]
+    );
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn o20_9fix_idle_animators_reconcile_after_disabled_hot_reload_rollback_and_frame_overwrite() {
+    use nara_asset::Assets;
+    use nara_core::Vec2;
+    use nara_ecs::Disabled;
+
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+        .unwrap();
+
+    let region_v1_a = TextureRegion::new(Vec2::ZERO, Vec2::splat(0.25));
+    let region_v1_b = TextureRegion::new(Vec2::splat(0.25), Vec2::splat(0.25));
+    let region_v2_a = TextureRegion::new(Vec2::splat(0.5), Vec2::splat(0.25));
+    let region_v2_b = TextureRegion::new(Vec2::splat(0.75), Vec2::splat(0.25));
+
+    let make_set = |ra: TextureRegion, rb: TextureRegion| {
+        let fa = Frame::new(ra, Duration::from_millis(10)).unwrap();
+        let fb = Frame::new(rb, Duration::from_millis(10)).unwrap();
+        SpriteAnimationSet::new([(
+            "once".into(),
+            Clip::new(PlaybackMode::Once, [fa, fb]).unwrap(),
+        )])
+        .unwrap()
+    };
+
+    let world = app.world_mut().unwrap();
+    let handle = nara_asset::add_asset(world, make_set(region_v1_a, region_v1_b)).unwrap();
+
+    let mut paused_virt = SpriteAnimator::new(handle, "once");
+    paused_virt.pause();
+    let paused_virt_e = world.spawn(paused_virt).id();
+    let completed_virt_e = world.spawn(SpriteAnimator::new(handle, "once")).id();
+
+    let mut paused_fixed =
+        SpriteAnimator::new(handle, "once").with_clock(SpriteAnimationClock::Fixed);
+    paused_fixed.pause();
+    let paused_fixed_e = world.spawn(paused_fixed).id();
+    let completed_fixed_e = world
+        .spawn(SpriteAnimator::new(handle, "once").with_clock(SpriteAnimationClock::Fixed))
+        .id();
+
+    // Tick 1: project paused animators to v1 frame 0 and complete Once animators to v1 frame 1.
+    app.step_fixed(Duration::from_millis(25)).unwrap();
+    app.update_with_delta(Duration::from_millis(25)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v1_a)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v1_b)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v1_a)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v1_b)
+    );
+    assert!(
+        app.world()
+            .get::<SpriteAnimator>(completed_virt_e)
+            .unwrap()
+            .is_completed()
+    );
+    assert!(
+        app.world()
+            .get::<SpriteAnimator>(completed_fixed_e)
+            .unwrap()
+            .is_completed()
+    );
+
+    // Capture FixedCheckpoint while fixed animators hold v1 frames.
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+
+    // (a) Disable virtual paused + completed animators across hot-reload, let assets.is_changed()
+    // clear over two updates, then re-enable: both must reconcile to v2!
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(paused_virt_e).insert(Disabled);
+        world.entity_mut(completed_virt_e).insert(Disabled);
+        world
+            .resource_mut::<Assets<SpriteAnimationSet>>()
+            .insert(handle, make_set(region_v2_a, region_v2_b));
+    }
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    // Active fixed animators already updated to v2; disabled virtual animators still hold v1.
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_a)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_b)
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v1_a)
+    );
+
+    // Re-enable virtual animators after assets.is_changed() is already false.
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(paused_virt_e).remove::<Disabled>();
+        world.entity_mut(completed_virt_e).remove::<Disabled>();
+    }
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v2_a),
+        "re-enabled paused animator must reconcile to hot-reloaded v2 asset"
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v2_b),
+        "re-enabled completed animator must reconcile to hot-reloaded v2 asset"
+    );
+    // Steady state immediately returns to zero churn.
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty()
+    );
+
+    // (b) Restore FixedCheckpoint captured on v1 while live asset is v2 (and assets.is_changed()
+    // is false): restored fixed animators must reconcile to v2 on both TaskUpdate and step_fixed!
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v1_a)
+    );
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_a),
+        "paused fixed animator must reconcile to v2 after checkpoint restore"
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_b),
+        "completed fixed animator must reconcile to v2 after checkpoint restore"
+    );
+
+    // Also verify direct `step_fixed` reconciliation right after checkpoint restore (without TaskUpdate).
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v1_a)
+    );
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_a),
+        "step_fixed must reconcile paused fixed animator to v2 after checkpoint restore"
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(completed_fixed_e)
+            .unwrap()
+            .region,
+        Some(region_v2_b),
+        "step_fixed must reconcile completed fixed animator to v2 after checkpoint restore"
+    );
+
+    // (c) External `entity.insert(SpriteFrameState::default())` overwrite while paused must
+    // self-heal cleanly without breaking steady-state zero-churn.
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty()
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(paused_virt_e)
+        .insert(SpriteFrameState::default());
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<SpriteFrameState>(paused_virt_e)
+            .unwrap()
+            .region,
+        Some(region_v2_a),
+        "external SpriteFrameState overwrite while paused must self-heal"
+    );
+    // Next untouched tick returns to zero churn!
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(
+        app.world()
+            .resource::<SampledSpriteFrames>()
+            .entities()
+            .is_empty(),
+        "steady state after self-heal must stay zero-churn"
+    );
+}

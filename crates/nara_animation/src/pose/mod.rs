@@ -94,6 +94,7 @@ impl Plugin for PosePostProcessPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        topology::observe(app.world_mut()?);
         register_schemas(app)
     }
 }
@@ -119,10 +120,10 @@ fn install(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<PoseState>() {
         return Ok(());
     }
-    topology::observe(app.world_mut()?);
     // Model hydration runs in TaskUpdate, fixed animation in FixedUpdate, and virtual animation
     // in Update. PostUpdate therefore sees their completed poses before Extract and Render.
-    app.init_resource::<PoseState>()?
+    app.init_resource::<topology::StructureChanged>()?
+        .init_resource::<PoseState>()?
         .add_systems(
             CoreStage::PreUpdate,
             (
@@ -353,6 +354,12 @@ impl PoseState {
         self.bends.clear();
         self.node_constraint_rests.clear();
         self.hit_reactions.clear();
+        self.operations.clear();
+        self.evaluated_statuses.clear();
+        self.early_sockets.clear();
+        if let Some(mut dirty) = world.get_resource_mut::<topology::StructureChanged>() {
+            dirty.mark_dirty();
+        }
         self.socket_poses.reset(world);
         while let Some(&entity) = self.hidden_sockets.keys().next() {
             socket::update_visibility(world, &mut self.hidden_sockets, entity, false);
@@ -521,7 +528,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
     use order::Operation;
 
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        let operations = std::mem::take(&mut state.operations);
+        let mut operations = std::mem::take(&mut state.operations);
         let mut early_sockets = std::mem::take(&mut state.early_sockets);
         early_sockets.clear();
         if operations
@@ -545,7 +552,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
         }
         state.evaluated_statuses.clear();
         let result = (|| {
-            for prepared in &operations {
+            for prepared in &mut operations {
                 let entity = prepared.entity;
                 if matches!(prepared.operation, Operation::Socket(_))
                     && !early_sockets.contains(&entity)
@@ -556,9 +563,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                 let missing = |target| world.get::<GlobalTransform>(target).is_none();
                 let unresolved = if ready {
                     match &prepared.operation {
-                        Operation::LookAt(s) => s
-                            .target_entity
-                            .is_some_and(|t| t.resolve(world, entity).is_none_or(missing)),
+                        Operation::LookAt(target) => target.is_some_and(missing),
                         Operation::TwoBone(s) => s.target_entity.is_some_and(missing),
                         Operation::Fabrik(s) => s.target_entity.is_some_and(missing),
                         _ => false,
@@ -571,9 +576,9 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                         .evaluated_statuses
                         .insert(entity, PoseConstraintStatus::UnresolvedTarget);
                 }
-                match &prepared.operation {
-                    Operation::LookAt(solver) if ready => {
-                        look_at::solve(world, &mut state, entity, solver)?
+                match &mut prepared.operation {
+                    Operation::LookAt(target) if ready => {
+                        look_at::solve(world, &mut state, entity, *target)?
                     }
                     Operation::LookAt(_) => {
                         if let Some(reference) = state.look_at.get_mut(&entity) {
@@ -737,8 +742,8 @@ fn joint(world: &World, entity: Entity) -> Option<(Transform, Affine3A)> {
         .then_some((local, global))
 }
 
-fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
-    for parent in hierarchy_path(world, entity)?.into_iter().skip(1) {
+fn parent_affine_in_slice(world: &World, parents: &[Entity]) -> Option<Affine3A> {
+    for &parent in parents {
         if let Some(global) = world.get::<GlobalTransform>(parent) {
             return Some(global.affine());
         }
@@ -747,6 +752,11 @@ fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
         }
     }
     Some(Affine3A::IDENTITY)
+}
+
+fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
+    let path = hierarchy_path(world, entity)?;
+    parent_affine_in_slice(world, &path[1..])
 }
 
 fn set_rotation(world: &mut World, entity: Entity, rotation: Quat) {

@@ -63,6 +63,14 @@ impl ViewGpu {
             }
         }
     }
+    pub(super) fn prune_retired_bindings(&mut self) {
+        self.resolve_groups.prune_retired();
+        if let Some(probes) = &mut self.probes {
+            for groups in &mut probes.update_groups {
+                groups.prune_retired();
+            }
+        }
+    }
 }
 impl ProbeUpdateGpu {
     pub(super) fn new(
@@ -230,12 +238,15 @@ type GroupKey = [(wgpu::TextureView, Option<GpuAllocationId>); 7];
 struct Groups(nara_render_core::gpu::ResidencyBindGroupCache<GroupKey>);
 impl Default for Groups {
     fn default() -> Self {
-        Self(nara_render_core::gpu::ResidencyBindGroupCache::new(8, 3))
+        Self(nara_render_core::gpu::ResidencyBindGroupCache::rotating(12))
     }
 }
 impl Groups {
     fn prune(&mut self) {
         self.0.begin_frame();
+    }
+    fn prune_retired(&mut self) {
+        self.0.prune_retired();
     }
     fn get(
         &mut self,

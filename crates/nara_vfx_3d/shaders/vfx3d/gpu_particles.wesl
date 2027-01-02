@@ -121,7 +121,9 @@ fn cs_begin() {
     // Fresh storage inherits committed consumption. Resizes copy the exact GPU cursor
     // before this pass and supply a zero CPU baseline.
     if !initialized && args.emitted == 0u { args.emitted = p.counts.z; }
-    args.ordinary_births = min(p.counts.y - args.emitted, p.counts.x);
+    let delta = p.counts.y - args.emitted;
+    let births = select(0u, delta, delta <= 0x7fffffffu);
+    args.ordinary_births = min(births, p.counts.x);
     args.total_spawn_request = args.ordinary_births;
     outgoing.capacity = p.stream.w;
     outgoing.stream_generation = p.stream.x;
@@ -164,21 +166,56 @@ fn send_event(particle: Particle, trigger: u32, contact: Contact) -> f32 {
     return cooldown;
 }
 
+const PREFIX_GROUP_SIZE: u32 = 256u;
+var<workgroup> prefix_scan: array<u32, PREFIX_GROUP_SIZE>;
+var<workgroup> prefix_carry: u32;
+var<workgroup> event_base: u32;
+
 // Exclusive per-emitter expansion uses the tail of the rank allocation. Binary
 // search at birth keeps the work bounded even for very large spawn counts.
 fn event_count() -> u32 {
     return select(0u, min(incoming.count, incoming.capacity), incoming.stream_generation == p.stream.x);
 }
-@compute @workgroup_size(1)
-fn cs_expand_events() {
-    if args.run == 0u { return; }
-    var total = args.ordinary_births;
-    for (var i = 0u; i < event_count(); i++) {
-        let e = incoming.events[i];
-        if e.info.x == p.stream.z { total += min(e.info.y, p.counts.x - total); }
-        ranks[p.counts.x + p.control.z + i] = total;
+@compute @workgroup_size(PREFIX_GROUP_SIZE)
+fn cs_expand_events(@builtin(local_invocation_index) lane: u32) {
+    if lane == 0u {
+        prefix_carry = select(0u, event_count(), args.run != 0u);
+        event_base = args.ordinary_births;
     }
-    args.total_spawn_request = total;
+    let count = workgroupUniformLoad(&prefix_carry);
+    if count == 0u { return; }
+    var total = min(event_base, p.counts.x);
+    for (var base = 0u; base < count; base += PREFIX_GROUP_SIZE) {
+        let i = base + lane;
+        let rem = p.counts.x - total;
+        var spawn = 0u;
+        if i < count {
+            let e = incoming.events[i];
+            if e.info.x == p.stream.z {
+                spawn = min(e.info.y, rem);
+            }
+        }
+        prefix_scan[lane] = spawn;
+        for (var stride = 1u; stride < PREFIX_GROUP_SIZE; stride <<= 1u) {
+            workgroupBarrier();
+            var add = 0u;
+            if lane >= stride { add = prefix_scan[lane - stride]; }
+            workgroupBarrier();
+            let current = prefix_scan[lane];
+            prefix_scan[lane] = current + min(add, rem - current);
+        }
+        workgroupBarrier();
+        let inclusive = prefix_scan[lane];
+        let tile_total = prefix_scan[PREFIX_GROUP_SIZE - 1u];
+        if i < count {
+            ranks[p.counts.x + p.control.z + i] = total + inclusive;
+        }
+        total += tile_total;
+        workgroupBarrier();
+    }
+    if lane == 0u {
+        args.total_spawn_request = total;
+    }
 }
 fn event_for(rank: u32) -> Event {
     var lo = 0u;
@@ -213,19 +250,38 @@ fn rank_slot(slot: u32, lane: u32, group: u32, counted: u32) {
     if lane == PARTICLE_GROUP_SIZE - 1u { ranks[p.counts.x + group] = inclusive; }
 }
 
-@compute @workgroup_size(1)
-fn cs_prefix_dead() {
-    if args.run == 0u || args.total_spawn_request == 0u { return; }
-    _ = prefix_groups(p.control.z);
+@compute @workgroup_size(PREFIX_GROUP_SIZE)
+fn cs_prefix_dead(@builtin(local_invocation_index) lane: u32) {
+    if lane == 0u { prefix_carry = u32(args.run != 0u && args.total_spawn_request != 0u); }
+    if workgroupUniformLoad(&prefix_carry) == 0u { return; }
+    _ = prefix_groups(p.control.z, lane);
 }
 
-fn prefix_groups(groups: u32) -> u32 {
+fn prefix_groups(groups: u32, lane: u32) -> u32 {
     var offset = 0u;
-    for (var group = 0u; group < groups; group += 1u) {
+    for (var base = 0u; base < groups; base += PREFIX_GROUP_SIZE) {
+        let group = base + lane;
         let index = p.counts.x + group;
-        let count = ranks[index];
-        ranks[index] = offset;
-        offset += count;
+        var count = 0u;
+        if group < groups {
+            count = ranks[index];
+        }
+        prefix_scan[lane] = count;
+        for (var stride = 1u; stride < PREFIX_GROUP_SIZE; stride <<= 1u) {
+            workgroupBarrier();
+            var add = 0u;
+            if lane >= stride { add = prefix_scan[lane - stride]; }
+            workgroupBarrier();
+            prefix_scan[lane] += add;
+        }
+        workgroupBarrier();
+        let inclusive = prefix_scan[lane];
+        let tile_total = prefix_scan[PREFIX_GROUP_SIZE - 1u];
+        if group < groups {
+            ranks[index] = offset + inclusive - count;
+        }
+        offset += tile_total;
+        workgroupBarrier();
     }
     return offset;
 }
@@ -705,10 +761,12 @@ fn cs_rank_alive(@builtin(global_invocation_id) id: vec3u, @builtin(local_invoca
     rank_slot(id.x, lane, group.x, live);
 }
 
-@compute @workgroup_size(1)
-fn cs_prefix_alive() {
-    if args.run == 0u { return; }
-    args.instance_count = prefix_groups(p.control.z);
+@compute @workgroup_size(PREFIX_GROUP_SIZE)
+fn cs_prefix_alive(@builtin(local_invocation_index) lane: u32) {
+    if lane == 0u { prefix_carry = args.run; }
+    if workgroupUniformLoad(&prefix_carry) == 0u { return; }
+    let total = prefix_groups(p.control.z, lane);
+    if lane == 0u { args.instance_count = total; }
 }
 
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
@@ -834,11 +892,13 @@ fn cs_trail_rank(@builtin(global_invocation_id) id: vec3u, @builtin(local_invoca
     rank_slot(id.x, lane, group.x, count);
 }
 
-@compute @workgroup_size(1)
-fn cs_trail_prefix() {
-    let total = prefix_groups(p.trail_counts.z);
-    trail_args.vertices = 6u;
-    atomicStore(&trail_args.instances, min(total, arrayLength(&segments)));
+@compute @workgroup_size(PREFIX_GROUP_SIZE)
+fn cs_trail_prefix(@builtin(local_invocation_index) lane: u32) {
+    let total = prefix_groups(p.trail_counts.z, lane);
+    if lane == 0u {
+        trail_args.vertices = 6u;
+        atomicStore(&trail_args.instances, min(total, arrayLength(&segments)));
+    }
 }
 
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)

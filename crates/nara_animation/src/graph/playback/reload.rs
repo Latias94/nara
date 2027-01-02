@@ -141,8 +141,8 @@ fn migrate(
     }
 }
 
-#[derive(Clone, PartialEq)]
-pub(super) struct Snapshot(BTreeMap<usize, CommittedField>);
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Snapshot(Vec<(usize, CommittedField)>);
 
 #[derive(Clone, PartialEq)]
 struct CommittedField {
@@ -151,69 +151,81 @@ struct CommittedField {
 }
 
 impl Snapshot {
+    fn get(&self, index: usize) -> Option<&CommittedField> {
+        self.0
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .ok()
+            .map(|pos| &self.0[pos].1)
+    }
+
     pub(super) fn rebase(&mut self, index: usize, shift: &dyn Fn(&mut Value)) {
-        if let Some(field) = self.0.get_mut(&index) {
-            shift(&mut field.value);
+        if let Ok(pos) = self.0.binary_search_by_key(&index, |&(i, _)| i) {
+            shift(&mut self.0[pos].1.value);
         }
     }
 
     pub(super) const fn new() -> Self {
-        Self(BTreeMap::new())
+        Self(Vec::new())
     }
 
     pub(super) fn samples(&self) -> impl Iterator<Item = (usize, &Value)> {
-        self.0.iter().map(|(&i, f)| (i, &f.value))
+        self.0.iter().map(|(i, f)| (*i, &f.value))
     }
-    pub(super) fn capture(
+
+    pub(super) fn capture_into(
         &self,
         world: &World,
         fields: BindingFields<'_>,
         samples: &[(usize, Value)],
         display_only: bool,
         delta: Duration,
-    ) -> Self {
+        dst: &mut Self,
+    ) {
         let fields = fields.with_world(world, None);
-        Self(
-            samples
-                .iter()
-                .map(|(index, sample)| {
-                    let field = fields.field(*index);
-                    let value = if display_only
-                        || matches!(field.native_rest, Some(NativeRest::Rotation(_)))
-                    {
-                        sample.clone()
+        dst.0.clear();
+        dst.0.reserve(samples.len());
+        for (index, sample) in samples {
+            let field = fields.field(*index);
+            let value =
+                if display_only || matches!(field.native_rest, Some(NativeRest::Rotation(_))) {
+                    sample.clone()
+                } else {
+                    read(world, field, sample).unwrap_or_else(|_| sample.clone())
+                };
+            let velocity = self
+                .previous(fields, *index, &value, || Some(value.clone()))
+                .and_then(|previous| {
+                    if delta.is_zero() {
+                        Some(previous.velocity)
                     } else {
-                        read(world, field, sample).unwrap_or_else(|_| sample.clone())
-                    };
-                    let velocity = self
-                        .previous(fields, *index, &value, || Some(value.clone()))
-                        .and_then(|previous| {
-                            if delta.is_zero() {
-                                Some(previous.velocity)
-                            } else {
-                                difference(&previous.value, &value)
-                                    .map(|diff| diff.map(|channel| channel / delta.as_secs_f64()))
-                            }
-                        })
-                        .unwrap_or_default();
-                    (*index, CommittedField { value, velocity })
+                        difference(&previous.value, &value)
+                            .map(|diff| diff.map(|channel| channel / delta.as_secs_f64()))
+                    }
                 })
-                .collect(),
-        )
+                .unwrap_or_default();
+            dst.0.push((*index, CommittedField { value, velocity }));
+        }
+        dst.0.sort_unstable_by_key(|&(index, _)| index);
+        debug_assert!(dst.0.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     pub(super) fn remap(&mut self, indices: &[Option<usize>]) {
-        remap(&mut self.0, indices);
+        self.0.retain_mut(|(index, _)| {
+            let Some(retained) = indices[*index] else {
+                return false;
+            };
+            *index = retained;
+            true
+        });
+        self.0.sort_unstable_by_key(|&(index, _)| index);
     }
 
     pub(super) fn contains(&self, index: usize) -> bool {
-        self.0.contains_key(&index)
+        self.0.binary_search_by_key(&index, |&(i, _)| i).is_ok()
     }
 
     pub(super) fn field(&self, index: usize) -> Option<(&Value, [f64; 4])> {
-        self.0
-            .get(&index)
-            .map(|entry| (&entry.value, entry.velocity))
+        self.get(index).map(|entry| (&entry.value, entry.velocity))
     }
 
     fn previous(
@@ -223,7 +235,7 @@ impl Snapshot {
         shape: &Value,
         live: impl FnOnce() -> Option<Value>,
     ) -> Option<CommittedField> {
-        if let Some(previous) = self.0.get(&index)
+        if let Some(previous) = self.get(index)
             && discriminant(&previous.value) == discriminant(shape)
         {
             return Some(previous.clone());
@@ -237,7 +249,7 @@ impl Snapshot {
         match field.vector_path()? {
             VectorPath::Axis(axis) => {
                 let parent = fields.find(field, &field.path.segments()[..1])?;
-                let previous = self.0.get(&parent)?;
+                let previous = self.get(parent)?;
                 if matches!(previous.value, Value::Quat(_)) {
                     return None;
                 }
@@ -253,7 +265,7 @@ impl Snapshot {
                 let mut velocity = [0.0; 4];
                 let mut found = false;
                 for (axis, index) in fields.vector_axes(field).into_iter().enumerate() {
-                    if let Some(previous) = index.and_then(|index| self.0.get(&index))
+                    if let Some(previous) = index.and_then(|index| self.get(index))
                         && merge_vector_channel(&mut value, &previous.value, axis).is_some()
                     {
                         velocity[axis] = previous.velocity[0];
@@ -370,7 +382,7 @@ impl DeadBlend {
     ) -> Result<Option<Self>, AnimationGraphError> {
         let fields = fields.with_world(world, None);
         let mut settle = BTreeMap::new();
-        for (&index, old) in &previous.0 {
+        for &(index, ref old) in &previous.0 {
             if pose.covers(index, fields) {
                 continue;
             }

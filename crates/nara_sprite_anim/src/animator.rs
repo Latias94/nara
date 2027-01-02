@@ -4,9 +4,10 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
-use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, Assets, Handle};
+use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, AssetSlotRevision, Assets, Handle};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Mut, Query, Res, ResMut, SystemSet,
+    Changed, Component, DetectChanges, DetectChangesMut, Disabled, Entity, IntoScheduleConfigs,
+    Mut, Or, ParamSet, Query, RemovedComponents, Res, ResMut, SystemSet,
     bevy_ecs::message::{Message, Messages},
 };
 use nara_scene::spatial::SpatialFixedSet;
@@ -131,6 +132,8 @@ pub struct SpriteAnimator {
     fractional_nanos: f64,
     state: PlaybackState,
     clock: SpriteAnimationClock,
+    needs_projection: bool,
+    sampled_revision: Option<AssetSlotRevision>,
     #[cfg(feature = "scene")]
     origin: AnimatorOrigin,
 }
@@ -147,6 +150,8 @@ impl SpriteAnimator {
             fractional_nanos: 0.0,
             state: PlaybackState::Playing,
             clock: SpriteAnimationClock::Virtual,
+            needs_projection: true,
+            sampled_revision: None,
             #[cfg(feature = "scene")]
             origin: AnimatorOrigin::Procedural,
         }
@@ -258,6 +263,8 @@ impl SpriteAnimator {
             self.set = set;
             self.clip.clear();
             self.clip.push_str(clip);
+            self.needs_projection = true;
+            self.sampled_revision = None;
             self.restart();
         } else if self.clip != clip {
             self.play(clip);
@@ -428,7 +435,7 @@ impl Plugin for SpriteAnimationPlugin {
     }
 }
 
-fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) {
+fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) -> bool {
     let state = match (animator.state, available) {
         (PlaybackState::Playing, false) => PlaybackState::WaitingForClip,
         (PlaybackState::WaitingForClip, true) => PlaybackState::Playing,
@@ -436,6 +443,9 @@ fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) {
     };
     if animator.state != state {
         animator.state = state;
+        true
+    } else {
+        false
     }
 }
 
@@ -450,7 +460,19 @@ type AnimatedFrames<'w, 's> = Query<
     ),
 >;
 
-fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usize)>) {
+type ChangedAnimatedFrames<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut SpriteAnimator,
+        &'static mut SpriteFrameState,
+        Option<&'static nara_scene::EntityIdentity>,
+    ),
+    Or<(Changed<SpriteAnimator>, Changed<SpriteFrameState>)>,
+>;
+
+fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usize)>) -> bool {
     let frame = sample.map(|(clip, index)| &clip.frames()[index]);
     let region = frame.map(super::Frame::region);
     let layout = frame.and_then(super::Frame::layout);
@@ -466,25 +488,51 @@ fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usiz
             layout: layout.cloned(),
             frame_index,
         };
+        true
+    } else {
+        false
     }
 }
 
 fn resample_animations(
     assets: Res<Assets<SpriteAnimationSet>>,
-    mut animators: AnimatedFrames,
+    mut removed_disabled: RemovedComponents<Disabled>,
+    mut animators: ParamSet<(AnimatedFrames, ChangedAnimatedFrames)>,
     mut sampled: ResMut<SampledSpriteFrames>,
 ) {
     sampled.entities.clear();
-    for (entity, mut animator, state, _) in &mut animators {
+    let mut resample = |entity: Entity,
+                        mut animator: Mut<'_, SpriteAnimator>,
+                        state: Mut<'_, SpriteFrameState>| {
         // A resident set can remove a clip. An evicted set can still be reloading.
         let Some(set) = assets.get(animator.set) else {
-            continue;
+            return;
         };
+        let current_revision = assets.slot_revision(animator.set);
+        let revision_changed = animator.sampled_revision != Some(current_revision);
+        let needs_projection = animator.needs_projection || state.is_added();
+        if animator.needs_projection || revision_changed {
+            let raw = animator.bypass_change_detection();
+            raw.needs_projection = false;
+            raw.sampled_revision = Some(current_revision);
+        }
         let clip = set.get(&animator.clip);
-        sync_clip_state(&mut animator, clip.is_some());
+        let state_changed = sync_clip_state(&mut animator, clip.is_some());
         let frame = clip.map(|clip| (clip, clip.sample(animator.elapsed()).index));
-        apply_frame(state, frame);
-        sampled.entities.push(entity);
+        let frame_changed = apply_frame(state, frame);
+        if frame_changed || state_changed || needs_projection {
+            sampled.entities.push(entity);
+        }
+    };
+    let any_reenabled = removed_disabled.read().count() > 0;
+    if assets.is_changed() || any_reenabled {
+        for (entity, animator, state, _) in &mut animators.p0() {
+            resample(entity, animator, state);
+        }
+    } else {
+        for (entity, animator, state, _) in &mut animators.p1() {
+            resample(entity, animator, state);
+        }
     }
 }
 
@@ -568,8 +616,21 @@ fn advance_animations(
         remaining: MAX_STEP_MARKERS,
         truncated: 0,
     };
-    let resident = frames.iter().filter(|(_, animator, _, _)| {
-        animator.clock == clock && assets.get(animator.set).is_some()
+    let resident = frames.iter_mut().filter(|(_, animator, state, _)| {
+        if animator.clock != clock || assets.get(animator.set).is_none() {
+            return false;
+        }
+        let idle = matches!(
+            animator.state,
+            PlaybackState::Paused | PlaybackState::Completed
+        );
+        let revision_changed =
+            animator.sampled_revision != Some(assets.slot_revision(animator.set));
+        !idle
+            || animator.needs_projection
+            || revision_changed
+            || animator.is_changed()
+            || state.is_changed()
     });
     if clock == SpriteAnimationClock::Fixed {
         // Read identity once per animator. Local entity order breaks ties for repeated UUIDs.
@@ -589,15 +650,29 @@ fn advance_animations(
             .extend(resident.map(|(entity, _, _, _)| entity));
         sampled.entities.sort_unstable();
     }
-    for &entity in &sampled.entities {
+    let mut write = 0;
+    for read in 0..sampled.entities.len() {
+        let entity = sampled.entities[read];
         let Ok((_, mut animator, state, _)) = frames.get_mut(entity) else {
             continue;
         };
         let Some(set) = assets.get(animator.set) else {
             continue;
         };
+        let current_revision = assets.slot_revision(animator.set);
+        let revision_changed = animator.sampled_revision != Some(current_revision);
+        let needs_projection = animator.needs_projection || state.is_added();
+        if animator.needs_projection || revision_changed {
+            let raw = animator.bypass_change_detection();
+            raw.needs_projection = false;
+            raw.sampled_revision = Some(current_revision);
+        }
         let entry = set.entry(&animator.clip);
-        sync_clip_state(&mut animator, entry.is_some());
+        let clip_state_changed = sync_clip_state(&mut animator, entry.is_some());
+        let was_idle = matches!(
+            animator.state,
+            PlaybackState::Paused | PlaybackState::Completed
+        );
         let frame = entry.map(|entry| {
             let clip = &entry.1;
             let sample = if animator.is_playing() {
@@ -607,8 +682,13 @@ fn advance_animations(
             };
             (clip, sample.index)
         });
-        apply_frame(state, frame);
+        let frame_changed = apply_frame(state, frame);
+        if !was_idle || frame_changed || clip_state_changed || needs_projection {
+            sampled.entities[write] = entity;
+            write += 1;
+        }
     }
+    sampled.entities.truncate(write);
     (budget.truncated > 0).then_some(SpriteMarkerOverflow {
         truncated_animators: budget.truncated,
     })
@@ -714,6 +794,9 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
                         && let Ok(mut row) = w.get_entity_mut(e)
                     {
                         row.insert(saved.clone());
+                        if let Some(mut animator) = row.get_mut::<SpriteAnimator>() {
+                            animator.sampled_revision = None;
+                        }
                     }
                 }
             }

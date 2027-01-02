@@ -24,6 +24,7 @@ impl AnimationGraphPlayer {
             notify_windows: HashMap::new(),
             active_notify_windows: BTreeMap::new(),
             sync_group_bindings: BTreeMap::new(),
+            sync_bindings_rev: 0,
             sync_groups: BTreeMap::new(),
             single_cut_transitions: false,
             #[cfg(feature = "skeletal-3d")]
@@ -350,6 +351,7 @@ impl AnimationGraphPlayer {
         }
         self.sync_group_bindings
             .insert(key, SyncGroupBinding::new(group, role));
+        self.sync_bindings_rev = self.sync_bindings_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -365,7 +367,9 @@ impl AnimationGraphPlayer {
     /// Removes a runtime sync-group binding added via [`Self::bind_sync_group`].
     pub fn clear_sync_group(&mut self, state_path: &[&str]) {
         let key: Vec<String> = state_path.iter().map(|s| (*s).to_owned()).collect();
-        self.sync_group_bindings.remove(&key);
+        if self.sync_group_bindings.remove(&key).is_some() {
+            self.sync_bindings_rev = self.sync_bindings_rev.wrapping_add(1);
+        }
     }
 
     /// Returns the last committed normalized phase in `[0.0, 1.0)` for `group`.

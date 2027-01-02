@@ -444,3 +444,118 @@ fn billboards_keep_camera_roll_through_both_poles_and_handle_invalid_directions(
         }
     }
 }
+
+#[test]
+fn frame_layout_pivot_drives_foot_y_flip_trim_invariance_and_sort_parity() {
+    let custom_pivot_frame =
+        |offset: [u32; 2], trimmed: [u32; 2], pivot: Option<[f32; 2]>| SpriteFrameState {
+            region: Some(TextureRegion::FULL),
+            layout: Some(Arc::new(FrameLayout {
+                source_size: [16, 16],
+                sprite_source_offset: offset,
+                trimmed_size: trimmed,
+                pivot,
+                sockets: Default::default(),
+            })),
+            frame_index: 0,
+        };
+
+    // Custom layout pivot at bottom-center [8, 16] must override Sprite3d::pivot = center [0, 0].
+    let anchored_feet = sprite()
+        .with_facing_mode(Sprite3dFacingMode::Fixed)
+        .with_size(Vec2::new(2., 4.))
+        .with_pivot(Vec2::ZERO)
+        .with_sort_mode(Sprite3dSortMode::FootY { bias: 0. });
+    let static_feet = sprite()
+        .with_facing_mode(Sprite3dFacingMode::Fixed)
+        .with_size(Vec2::new(2., 4.))
+        .with_pivot(Vec2::new(0., -0.5))
+        .with_sort_mode(Sprite3dSortMode::FootY { bias: 0. });
+
+    let frame_a = custom_pivot_frame([2, 2], [8, 10], Some([8., 16.]));
+    let frame_b = custom_pivot_frame([5, 6], [4, 6], Some([8., 16.]));
+    let global = GlobalTransform::from(Transform::from_xyz(0., 3., 0.));
+
+    // 1. Custom pivot matches static bottom-anchored sprite and is invariant to per-frame trim.
+    let card_a = anchored_feet.resolve_card(&global, None, Vec3::Z, None, Some(&frame_a));
+    let card_b = anchored_feet.resolve_card(&global, None, Vec3::Z, None, Some(&frame_b));
+    let card_static = static_feet.resolve_card(&global, None, Vec3::Z, None, None);
+    assert_eq!(card_a.foot_y, 3.);
+    assert_eq!(card_b.foot_y, card_a.foot_y);
+    assert_eq!(card_a.foot_y, card_static.foot_y);
+
+    // 2. flip_y = true (explicit) matches flipped untrimmed canvas bottom edge.
+    let card_flip_y = anchored_feet.clone().with_flip_y(true).resolve_card(
+        &global,
+        None,
+        Vec3::Z,
+        None,
+        Some(&frame_a),
+    );
+    assert_eq!(card_flip_y.foot_y, -1.);
+
+    // 3. Fixed + scale.y = -1.0 matches static bottom-anchored sprite under the same scale.
+    let mirrored_local = Transform::from_xyz(0., 3., 0.).with_scale(Vec3::new(1., -1., 1.));
+    let mirrored_global = GlobalTransform::from(mirrored_local);
+    let card_mirrored = anchored_feet.resolve_card(
+        &mirrored_global,
+        Some(&mirrored_local),
+        Vec3::Z,
+        None,
+        Some(&frame_a),
+    );
+    let static_mirrored =
+        static_feet.resolve_card(&mirrored_global, Some(&mirrored_local), Vec3::Z, None, None);
+    assert_eq!(card_mirrored.foot_y, -1.);
+    assert_eq!(card_mirrored.foot_y, static_mirrored.foot_y);
+
+    // 4. Layout with custom offset pivot [8, 12] (0.25 from bottom -> foot_y = anchor.y - 1.0)
+    // and layout with pivot = None (falls back to Sprite3d::pivot) match static equivalents.
+    let offset_frame = custom_pivot_frame([0, 4], [10, 8], Some([8., 12.]));
+    let card_offset = anchored_feet.resolve_card(&global, None, Vec3::Z, None, Some(&offset_frame));
+    let static_offset = static_feet
+        .clone()
+        .with_pivot(Vec2::new(0., -0.25))
+        .resolve_card(&global, None, Vec3::Z, None, None);
+    assert_eq!(card_offset.foot_y, 2.);
+    assert_eq!(card_offset.foot_y, static_offset.foot_y);
+
+    let no_pivot_frame = custom_pivot_frame([2, 2], [8, 10], None);
+    let card_fallback =
+        anchored_feet.resolve_card(&global, None, Vec3::Z, None, Some(&no_pivot_frame));
+    let static_center = anchored_feet.resolve_card(&global, None, Vec3::Z, None, None);
+    assert_eq!(card_fallback.foot_y, 1.);
+    assert_eq!(card_fallback.foot_y, static_center.foot_y);
+
+    // 5. Sprite3dSortMode::FootY draw/pick sort_key parity against a static Sprite3d.
+    let pick_anim = card_a
+        .pick_quad(
+            nara_ecs::Entity::PLACEHOLDER,
+            &anchored_feet,
+            anchored_feet.render_layers,
+            None,
+        )
+        .unwrap();
+    let pick_static = card_static
+        .pick_quad(
+            nara_ecs::Entity::PLACEHOLDER,
+            &static_feet,
+            static_feet.render_layers,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pick_anim.sort_key, pick_static.sort_key);
+
+    // Character with higher feet sorts behind (smaller sort_key) than one with lower feet.
+    let lower_global = GlobalTransform::from(Transform::from_xyz(0., 2.5, 0.));
+    let pick_lower = anchored_feet
+        .resolve_card(&lower_global, None, Vec3::Z, None, Some(&frame_b))
+        .pick_quad(
+            nara_ecs::Entity::PLACEHOLDER,
+            &anchored_feet,
+            anchored_feet.render_layers,
+            None,
+        )
+        .unwrap();
+    assert!(pick_lower.sort_key > pick_anim.sort_key);
+}

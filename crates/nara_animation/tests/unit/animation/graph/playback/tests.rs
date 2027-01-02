@@ -365,3 +365,355 @@ fn graph_inertializer_recenters_origin_across_thousands_of_rebases() {
         "y cut after 5,000 rebases spiked: {t:?}"
     );
 }
+
+#[cfg(feature = "skeletal-3d")]
+#[test]
+fn o20_9a3_crossfade_skeletal_skips_spring_allocation_while_serving_presented_locals() {
+    use crate::graph::{
+        AnimationGraph, AnimationState, ClipNode, StateMachineNode, TransitionBlendMode,
+    };
+    use nara_asset::add_asset;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip_a = add_asset(
+        world,
+        crate::build_uncompressed_skeletal_clip(
+            &[
+                vec![Transform::from_xyz(1.0, 0.0, 0.0)],
+                vec![Transform::from_xyz(2.0, 0.0, 0.0)],
+            ],
+            10,
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let clip_b = add_asset(
+        world,
+        crate::build_uncompressed_skeletal_clip(
+            &[
+                vec![Transform::from_xyz(6.0, 0.0, 0.0)],
+                vec![Transform::from_xyz(6.0, 0.0, 0.0)],
+            ],
+            10,
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let graph_handle = add_asset(
+        world,
+        AnimationGraph::new_skeletal(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                states: vec![
+                    AnimationState::new("a", ClipNode::skeletal(clip_a).into()),
+                    AnimationState::new("b", ClipNode::skeletal(clip_b).into()),
+                ],
+                aliases: Vec::new(),
+                transitions: Vec::new(),
+            }),
+            [],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Default CrossFade mode: skeletal spring MUST stay unallocated while presented_locals() works.
+    let owner = world.spawn(AnimationGraphPlayer::new(graph_handle)).id();
+    for _ in 0..4 {
+        app.step_fixed(ms(25)).unwrap();
+        let p = player(&app, owner);
+        assert!(
+            !p.presentation.inertializer.has_skeletal_spring(),
+            "CrossFade mode should not allocate skeletal Spring"
+        );
+        let locals = p
+            .presented_locals()
+            .expect("presented_locals should be populated in CrossFade mode");
+        assert_eq!(locals.len(), 1);
+        assert!(locals[0].translation.x >= 1.0 && locals[0].translation.x <= 2.0);
+    }
+
+    // Triggering an explicit inertialize cut lazily allocates the spring, decays smoothly,
+    // and frees the spring again once settled back in CrossFade mode.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .inertialize_state("root", "b", 0.02)
+        .unwrap();
+    app.step_fixed(ms(25)).unwrap();
+    let p = player(&app, owner);
+    assert!(p.presentation.inertializer.has_skeletal_spring());
+    let mid_x = p.presented_locals().unwrap()[0].translation.x;
+    assert!(
+        mid_x < 5.9,
+        "cut should smoothly decay toward 6.0, got {mid_x}"
+    );
+
+    for _ in 0..40 {
+        app.step_fixed(ms(25)).unwrap();
+    }
+    let p = player(&app, owner);
+    assert!(
+        !p.presentation.inertializer.has_skeletal_spring(),
+        "settled CrossFade player should drop lazy skeletal Spring"
+    );
+    assert!((p.presented_locals().unwrap()[0].translation.x - 6.0).abs() < 1e-3);
+
+    // Enabling Inertialize blend mode keeps the tracking spring allocated across steady frames.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize { halflife_secs: 0.1 })
+        .unwrap();
+    app.step_fixed(ms(25)).unwrap();
+    assert!(
+        player(&app, owner)
+            .presentation
+            .inertializer
+            .has_skeletal_spring()
+    );
+}
+
+#[test]
+fn o20_9a5_sync_group_steady_state_uses_single_pass_and_multi_pass_on_follower_exit() {
+    use crate::graph::{
+        AnimationGraph, AnimationState, ClipNode, StateMachineNode, StateTransition, SyncGroupRole,
+        TransitionSource,
+    };
+    use crate::{PropertyAnimationClip, PropertyPlaybackMode};
+    use nara_asset::add_asset;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let loop_clip = |world: &mut nara_ecs::World, ms_dur: u64, x: f32| {
+        let clip = PropertyAnimationClip::new(
+            ms(ms_dur),
+            PropertyPlaybackMode::Loop,
+            vec![translation(None, [(0, Vec3::X * x)])],
+            Vec::new(),
+        )
+        .unwrap();
+        ClipNode::new(add_asset(world, clip).unwrap()).into()
+    };
+
+    // 1. Multi-state exit_time sync group ("a" 1s Auto -> "b" 4s Leader @ 0.5 -> "c" 2s Auto @ 0.125):
+    //    - On the 1200ms multi-transition tick, follower/leader exit_time planning converges across
+    //      multiple passes (`last_sync_plan_passes >= 2`) to exact cycle 0.725.
+    //    - Once settled in steady state "c" (no transitions), subsequent ticks drop to 1 pass!
+    let states = vec![
+        AnimationState::new("a", loop_clip(world, 1000, 1.0)),
+        AnimationState::new("b", loop_clip(world, 4000, 2.0)),
+        AnimationState::new("c", loop_clip(world, 2000, 3.0)),
+    ];
+    let transitions = vec![
+        StateTransition {
+            from: TransitionSource::State(0),
+            to: 1,
+            conditions: Vec::new(),
+            exit_time: Some(0.5),
+            crossfade: std::time::Duration::ZERO,
+        },
+        StateTransition {
+            from: TransitionSource::State(1),
+            to: 2,
+            conditions: Vec::new(),
+            exit_time: Some(0.125),
+            crossfade: std::time::Duration::ZERO,
+        },
+    ];
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states,
+        aliases: Vec::new(),
+        transitions,
+    });
+    let graph_asset = AnimationGraph::new(machine, [])
+        .unwrap()
+        .with_state_sync_group(&[], "a", "loco", SyncGroupRole::Auto)
+        .unwrap()
+        .with_state_sync_group(&[], "b", "loco", SyncGroupRole::Leader)
+        .unwrap()
+        .with_state_sync_group(&[], "c", "loco", SyncGroupRole::Auto)
+        .unwrap();
+    let handle = add_asset(world, graph_asset).unwrap();
+    let owner = world
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .id();
+
+    // Multi-transition tick: requires >= 2 planning passes and converges to 0.725 cycles in state "c".
+    app.step_fixed(ms(1200)).unwrap();
+    let p = player(&app, owner);
+    assert!(p.error().is_none(), "{:?}", p.error());
+    assert_eq!(p.current_state(), Some("c"));
+    assert!((p.sync_group_cycles("loco").unwrap() - 0.725).abs() < 1e-9);
+    assert!(
+        p.presentation.last_sync_plan_passes >= 2,
+        "exit_time leader/follower transition should use multi-pass convergence, got {}",
+        p.presentation.last_sync_plan_passes
+    );
+
+    // Steady-state ticks in "c": must finish in exactly 1 planning pass.
+    for tick in 1..=4 {
+        app.step_fixed(ms(200)).unwrap();
+        let p = player(&app, owner);
+        assert_eq!(
+            p.presentation.last_sync_plan_passes, 1,
+            "steady-state sync group tick {tick} must take 1 planning pass"
+        );
+        let expected = 0.725 + 0.1 * tick as f64;
+        assert!((p.sync_group_cycles("loco").unwrap() - expected).abs() < 1e-9);
+    }
+
+    // 2. Runtime bind_sync_group / clear_sync_group invalidates cached slot_sync_groups cleanly.
+    let world = app.world_mut().unwrap();
+    let dyn_graph = AnimationGraph::new(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![AnimationState::new("walk", loop_clip(world, 200, 1.0))],
+            aliases: Vec::new(),
+            transitions: Vec::new(),
+        }),
+        [],
+    )
+    .unwrap();
+    let dyn_handle = add_asset(world, dyn_graph).unwrap();
+    let dyn_owner = world
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(dyn_handle)))
+        .id();
+
+    app.step_fixed(ms(40)).unwrap();
+    assert!(player(&app, dyn_owner).sync_group_cycles("dyn").is_none());
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(dyn_owner)
+        .unwrap()
+        .bind_sync_group(&["walk"], "dyn", SyncGroupRole::Leader)
+        .unwrap();
+    app.step_fixed(ms(40)).unwrap();
+    assert_eq!(
+        player(&app, dyn_owner).presentation.last_sync_plan_passes,
+        1
+    );
+    assert!(
+        (player(&app, dyn_owner).sync_group_cycles("dyn").unwrap() - 0.2).abs() < 1e-9,
+        "runtime bind_sync_group must refresh cached slot_sync_groups"
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(dyn_owner)
+        .unwrap()
+        .clear_sync_group(&["walk"]);
+    app.step_fixed(ms(40)).unwrap();
+    assert_eq!(
+        player(&app, dyn_owner).presentation.last_sync_plan_passes,
+        0
+    );
+}
+
+#[test]
+fn o20_9fix_property_spring_releases_after_settling_in_crossfade_mode() {
+    use crate::graph::{
+        AnimationGraph, AnimationState, ClipNode, StateMachineNode, TransitionBlendMode,
+    };
+    use crate::{PropertyAnimationClip, PropertyPlaybackMode};
+    use nara_asset::add_asset;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip_a = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            ms(100),
+            PropertyPlaybackMode::Loop,
+            vec![translation(
+                None,
+                [(0, Vec3::X * 1.0), (100, Vec3::X * 1.0)],
+            )],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let clip_b = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            ms(100),
+            PropertyPlaybackMode::Loop,
+            vec![translation(
+                None,
+                [(0, Vec3::X * 6.0), (100, Vec3::X * 6.0)],
+            )],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let graph = add_asset(
+        world,
+        AnimationGraph::new(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                states: vec![
+                    AnimationState::new("a", ClipNode::new(clip_a).into()),
+                    AnimationState::new("b", ClipNode::new(clip_b).into()),
+                ],
+                aliases: Vec::new(),
+                transitions: Vec::new(),
+            }),
+            [],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Default CrossFade mode: property spring stays unallocated before any cut.
+    let mut initial_player = AnimationGraphPlayer::new(graph);
+    initial_player.clock = crate::SimClock::Virtual;
+    let owner = world.spawn((Transform::IDENTITY, initial_player)).id();
+    for _ in 0..3 {
+        app.update_with_delta(ms(25)).unwrap();
+        assert!(
+            !player(&app, owner).presentation.inertializer.has_property(),
+            "CrossFade mode should not allocate PropertySpring without a cut"
+        );
+    }
+
+    // Explicit one-shot inertialize allocates PropertySpring, decays, and drops it once settled.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .inertialize_state("root", "b", 0.05)
+        .unwrap();
+    app.update_with_delta(ms(25)).unwrap();
+    assert!(player(&app, owner).presentation.inertializer.has_property());
+    let mid_x = app.world().get::<Transform>(owner).unwrap().translation.x;
+    assert!(mid_x < 5.9, "cut should decay toward 6.0, got {mid_x}");
+
+    for _ in 0..60 {
+        app.update_with_delta(ms(25)).unwrap();
+    }
+    assert!(
+        !player(&app, owner).presentation.inertializer.has_property(),
+        "settled CrossFade player must release PropertySpring"
+    );
+    let settled_x = app.world().get::<Transform>(owner).unwrap().translation.x;
+    assert!((settled_x - 6.0).abs() < 1e-3, "got {settled_x}");
+
+    // Inertialize blend mode keeps PropertySpring allocated across steady ticks.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize { halflife_secs: 0.1 })
+        .unwrap();
+    app.update_with_delta(ms(25)).unwrap();
+    assert!(player(&app, owner).presentation.inertializer.has_property());
+}

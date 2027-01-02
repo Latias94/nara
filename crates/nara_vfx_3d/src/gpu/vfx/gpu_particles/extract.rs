@@ -29,24 +29,25 @@ fn eligible_pose(
 pub(in crate::gpu::vfx) fn reactive_views(
     world: &World,
     frames: &[&RenderFramePacket],
+    query: &mut CachedQuery<EmitterQuery>,
+    sources: &mut Vec<(Entity, RenderLayers)>,
     views: &mut std::collections::HashSet<RenderViewId>,
 ) {
-    let Some(mut query) = world.try_query::<EmitterQuery>() else {
-        return;
-    };
-    let sources: Vec<_> = query
-        .iter(world)
-        .filter_map(|(e, settings, _, playback, transform)| {
-            if !e
-                .get::<crate::VfxLighting3d>()
-                .is_some_and(|style| style.reactive)
-            {
-                return None;
-            }
-            eligible_pose(world, e, settings, playback, transform)?;
-            Some((e.id(), e.get::<RenderLayers>().copied().unwrap_or_default()))
-        })
-        .collect();
+    sources.clear();
+    sources.extend(
+        query
+            .iter(world)
+            .filter_map(|(e, settings, _, playback, transform)| {
+                if !e
+                    .get::<crate::VfxLighting3d>()
+                    .is_some_and(|style| style.reactive)
+                {
+                    return None;
+                }
+                eligible_pose(world, e, settings, playback, transform)?;
+                Some((e.id(), e.get::<RenderLayers>().copied().unwrap_or_default()))
+            }),
+    );
     if sources.is_empty() {
         return;
     }
@@ -110,9 +111,9 @@ impl GpuParticles {
             .unwrap_or_default();
         self.capture_layers(world, frames);
         self.device.draws.clear();
+        self.device.resolved_meshes.clear();
         self.masks.clear();
         self.degraded.clear();
-        self.mesh_fallback.clear();
         self.cursors.prune();
         self.emitters.clear();
         self.live_streams.clear();

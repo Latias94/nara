@@ -55,8 +55,15 @@ fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
             mode,
             volume: DdgiVolume3d::default(),
             visibility: ViewVisibility::default(),
-            environment: Environment::default(),
+            camera_map: false,
         };
+        assert_eq!(
+            settings.needs_environment_when_active(),
+            matches!(
+                mode,
+                GiDebugViewMode::SourceAttribution | GiDebugViewMode::FallbackOnly
+            )
+        );
         let active = settings.resolve_settings(true);
         assert_eq!(active[3], index as f32);
         assert_eq!(active[2], settings.volume.intensity);
@@ -231,9 +238,17 @@ fn low_tier_fill_respects_visible_authored_lightmap_bindings() {
     let mut world = nara_ecs::World::new();
     let camera = world.spawn_empty().id();
     let receiver = world.spawn(Lightmap3dSource::default()).id();
-    let fill = |world: &nara_ecs::World| {
-        super::Environment::capture(world, camera, &RenderLayers::DEFAULT.into())
-            .pack(nara_core::Vec3::ZERO, [0.; 3], nara_core::Vec3::ZERO)
+    let mut extracted = ExtractedEnvironment::default();
+    let mut fill = |world: &nara_ecs::World| {
+        extracted.capture(world, true);
+        extracted
+            .pack(
+                camera_has_environment(world, camera),
+                &RenderLayers::DEFAULT.into(),
+                nara_core::Vec3::ZERO,
+                [0.; 3],
+                nara_core::Vec3::ZERO,
+            )
             .info[2]
     };
     assert!(fill(&world) > 0.);
@@ -547,4 +562,312 @@ fn ambient_diagnostics_yield_to_probes_only_on_the_same_submission() {
     };
     status.publish(next_stamp, true, disabled);
     assert_eq!(status.backend(), Some(disabled));
+}
+
+#[test]
+fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
+    use nara_render_core::gpu::{GpuAllocation, ResidencyBindGroupCache};
+
+    let main_image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let main_target = RenderTarget::Image(main_image.image());
+    let rtt_image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let rtt_target = RenderTarget::Image(rtt_image.image());
+    let viewport = ViewportRect::from_extent(rtt_image.extent()).unwrap();
+    let mapping = CameraProjection::default()
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let main_view = RenderViewId::try_acquire().unwrap();
+    let rtt_view = RenderViewId::try_acquire().unwrap();
+    let stamp = RenderPresentationStamp {
+        source_generation: source,
+        frame_index: 1,
+        submission_id: None,
+    };
+
+    let mut views = ViewResourceMap::<ViewKey, ResidencyBindGroupCache<u32, u32>>::default();
+    for key in [(main_target, main_view), (rtt_target, rtt_view)] {
+        views.prepare(
+            key,
+            stamp,
+            |_| false,
+            || ResidencyBindGroupCache::rotating(12),
+        );
+        views.finish(key, stamp, true);
+    }
+
+    let live = GpuAllocation::default();
+    let mut retired = Some(GpuAllocation::default());
+    let retired_id = retired.as_ref().unwrap().id();
+    let mut rtt_builds = 0u32;
+    for slot in 0..6 {
+        let cache = views.get_mut(&(rtt_target, rtt_view)).unwrap();
+        cache.get(slot, &[live.id()], || {
+            rtt_builds += 1;
+            slot
+        });
+    }
+    views
+        .get_mut(&(rtt_target, rtt_view))
+        .unwrap()
+        .get(99, &[retired_id], || 99);
+    assert_eq!(rtt_builds, 6);
+    assert_eq!(views.get(&(rtt_target, rtt_view)).unwrap().len(), 7);
+    assert!(
+        views
+            .get(&(rtt_target, rtt_view))
+            .unwrap()
+            .binds(retired_id)
+    );
+
+    // 20 unrelated main-window submissions must not burn the idle RTT target's TTL.
+    let mut main_views = ExtractedViews::default();
+    main_views.push(ExtractedView::from_camera(
+        main_view,
+        Entity::PLACEHOLDER,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        main_target,
+        viewport,
+        mapping,
+        0,
+        Some(Color::BLACK),
+    ));
+    let main_frame =
+        nara_render_core::build_image_render_frame_packet(source, 2, &main_views, main_image)
+            .unwrap()
+            .unwrap();
+
+    let mut main_builds = 0u32;
+    for step in 0..20u32 {
+        if step == 5 {
+            // Dropping a retired allocation must evict from the idle retained RTT on the
+            // very next unrelated submission, without waiting for the RTT to render again.
+            retired.take();
+        }
+        prune_targets(
+            &mut views,
+            ViewTarget::Temporal,
+            &[&main_frame],
+            |cache| cache.begin_frame(),
+            |cache| cache.prune_retired(),
+        );
+        if step == 5 {
+            let rtt_cache = views.get(&(rtt_target, rtt_view)).unwrap();
+            assert!(!rtt_cache.binds(retired_id));
+            assert_eq!(rtt_cache.len(), 6);
+        }
+        let slot = step % 6;
+        views
+            .get_mut(&(main_target, main_view))
+            .unwrap()
+            .get(slot, &[live.id()], || {
+                main_builds += 1;
+                slot
+            });
+    }
+    // Rotating(12) absorbs a 6-slot working set with zero rebuilds after warm-up.
+    assert_eq!(main_builds, 6);
+
+    // All 6 live RTT entries survived >12 unrelated submissions with zero TTL eviction.
+    let rtt_cache = views.get_mut(&(rtt_target, rtt_view)).unwrap();
+    for slot in 0..6 {
+        assert_eq!(
+            rtt_cache.get(slot, &[live.id()], || panic!("idle RTT cache evicted")),
+            slot
+        );
+    }
+    assert!(!rtt_cache.binds(retired_id));
+    assert_eq!(rtt_cache.len(), 6);
+}
+
+#[test]
+fn reset_lighting_short_circuits_scene_history_and_interior_proxies_preserve_visibility() {
+    assert!(!should_read_scene_history(
+        true,
+        GiDebugViewMode::Off,
+        Some(GiDebugViewMode::Off)
+    ));
+    assert!(should_read_scene_history(
+        false,
+        GiDebugViewMode::Off,
+        Some(GiDebugViewMode::Off)
+    ));
+    assert!(!should_read_scene_history(
+        false,
+        GiDebugViewMode::SourceAttribution,
+        Some(GiDebugViewMode::SourceAttribution)
+    ));
+    assert!(!should_read_scene_history(
+        false,
+        GiDebugViewMode::Off,
+        Some(GiDebugViewMode::FallbackOnly)
+    ));
+
+    // Mirror closest_hit: separate interior radiance ordering from Chebyshev visibility distance.
+    let evaluate_proxy = |enter: f32,
+                          leave: f32,
+                          range: f32,
+                          geom_hit: Option<f32>,
+                          max_distance: f32|
+     -> (bool, f32) {
+        let geom_vis = geom_hit.unwrap_or(max_distance).min(max_distance);
+        let mut closest_order = geom_hit.unwrap_or(-1.0);
+        let mut closest_vis = geom_vis;
+        let mut proxy_hit = false;
+        if leave > 0.0 {
+            let interior = enter <= 0.0;
+            let t_order = if interior {
+                leave.min(0.01f32.min(range))
+            } else {
+                enter
+            };
+            if t_order > 0.0
+                && t_order <= range
+                && t_order <= max_distance
+                && (closest_order < 0.0 || t_order < closest_order)
+            {
+                closest_order = t_order;
+                closest_vis = if interior {
+                    leave.min(geom_vis)
+                } else {
+                    t_order
+                };
+                proxy_hit = true;
+            }
+        }
+        let _ = closest_order;
+        (proxy_hit, (closest_vis / max_distance).clamp(0.001, 1.0))
+    };
+
+    // Interior hit with no surrounding geometry: proxy wins radiance, visibility uses exit (not 0.01).
+    let (hit, vis) = evaluate_proxy(-2.0, 4.0, 10.0, None, 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.4);
+    assert!(vis > 0.01 / 10.0);
+
+    // Interior hit with a real wall at 1.5 m: proxy wins radiance, wall still occludes at 1.5 m.
+    let (hit, vis) = evaluate_proxy(-2.0, 4.0, 10.0, Some(1.5), 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.15);
+
+    // Interior proxy with tiny range (< 0.01) still registers when probe is inside.
+    let (hit, vis) = evaluate_proxy(-1.0, 2.0, 0.004, None, 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.2);
+
+    // Interior proxy with zero range is rejected.
+    let (hit, vis) = evaluate_proxy(-1.0, 2.0, 0.0, None, 10.0);
+    assert!(!hit);
+    assert_eq!(vis, 1.0);
+
+    // Exterior proxy records its entry surface for both ordering and visibility.
+    let (hit, vis) = evaluate_proxy(1.5, 3.5, 10.0, Some(5.0), 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.15);
+
+    // Proxy wholly behind probe misses cleanly.
+    let (hit, vis) = evaluate_proxy(-3.0, -0.5, 10.0, None, 10.0);
+    assert!(!hit);
+    assert_eq!(vis, 1.0);
+
+    for source in [
+        shader::DDGI_UPDATE(),
+        #[cfg(not(target_family = "wasm"))]
+        shader::DDGI_UPDATE_RT(),
+    ] {
+        assert!(source.contains("min(span.y, min(0.01, proxy.parameters.w))"));
+        assert!(source.contains("select(t_order, min(span.y, geom_vis), interior)"));
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+}
+
+#[test]
+fn diffuse_probes_extract_resets_cached_environment_queries_across_worlds() {
+    let mut feature = DiffuseProbes::default();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let mapping = CameraProjection::default()
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 0..2u64 {
+        let mut world = World::new();
+        let cam = world
+            .spawn((Camera::pbr_3d(), DdgiVolume3d::default()))
+            .id();
+        world.spawn(crate::AmbientCubeGrid3d {
+            min: Vec3::ZERO,
+            max: Vec3::splat(4.0),
+            ..Default::default()
+        });
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            cam,
+            nara_render_core::RenderLayerMask::DEFAULT,
+            RenderTarget::Image(image.image()),
+            viewport,
+            mapping,
+            0,
+            Some(Color::BLACK),
+        ));
+        let packet =
+            nara_render_core::build_image_render_frame_packet(source, index, &views, image)
+                .unwrap()
+                .unwrap();
+        feature.extract(&world, &[&packet]);
+        assert!(feature.is_active_for_view(&packet.views()[0]));
+    }
+}
+
+#[test]
+fn interleaved_3d_probe_phase_separates_all_six_face_neighbors() {
+    let phase = |x: u32, y: u32, z: u32| (x + 2 * y + 3 * z) & 3;
+    let counts = nara_core::UVec3::new(16, 8, 16);
+    let mut histogram = [0usize; 4];
+    for z in 0..counts.z {
+        for y in 0..counts.y {
+            for x in 0..counts.x {
+                let p = phase(x, y, z);
+                histogram[p as usize] += 1;
+                if x + 1 < counts.x {
+                    assert_ne!(p, phase(x + 1, y, z));
+                }
+                if y + 1 < counts.y {
+                    assert_ne!(p, phase(x, y + 1, z));
+                }
+                if z + 1 < counts.z {
+                    assert_ne!(p, phase(x, y, z + 1));
+                }
+            }
+        }
+    }
+    assert_eq!(histogram, [512; 4]);
+    let source = shader::DDGI_UPDATE();
+    assert!(source.contains("(slot.x + 2u * slot.y + 3u * slot.z) & 3u"));
+    let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
 }

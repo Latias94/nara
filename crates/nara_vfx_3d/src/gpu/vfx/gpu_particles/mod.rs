@@ -146,7 +146,7 @@ mod extract;
 mod prepare;
 mod pso;
 pub(super) use extract::reactive_views;
-type EmitterQuery = (
+pub(super) type EmitterQuery = (
     EntityRef<'static>,
     &'static GpuParticleEmitter3d,
     &'static GpuParticleSpawnClock,
@@ -173,7 +173,6 @@ pub(crate) struct GpuParticles {
     masks: MaskPackets,
     cursors: EmissionCursors,
     degraded: std::collections::HashSet<Entity>,
-    mesh_fallback: std::collections::HashSet<Entity>,
     meshes: AssetSnapshots<MeshAsset>,
     images: AssetSnapshots<ImageAsset>,
     device: ParticleDeviceState,
@@ -184,6 +183,7 @@ struct ParticleDeviceState {
     gpu: Option<DeviceParticles>,
     draws: Vec<Draw>,
     dispatches: Vec<SimulationDispatch>,
+    resolved_meshes: HashMap<Entity, ResolvedMesh>,
 }
 
 struct Emitter {
@@ -262,9 +262,7 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
-        if !submitted {
-            self.finish_recording(None, false);
-        }
+        self.finish_submission(submitted);
     }
 
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
@@ -322,6 +320,7 @@ impl RenderFeature3d for GpuParticles {
         self.device.draws.clear();
         self.masks.clear();
         self.device.dispatches.clear();
+        self.device.resolved_meshes.clear();
         if let Some(gpu) = self.device.gpu.take()
             && let Some(epoch) = gpu.device_state.epoch
         {

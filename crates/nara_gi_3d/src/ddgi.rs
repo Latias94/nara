@@ -34,7 +34,7 @@ pub use tracing::{DdgiRuntimeStatus, DdgiTracingBackend};
 #[cfg(test)]
 #[path = "../tests/unit/ddgi_views.rs"]
 mod view_tests;
-use environment::{Coverage, Environment};
+use environment::{Coverage, ExtractedEnvironment, camera_has_environment};
 use influences::{ExtractedInfluences, Influences};
 use lattice::{FORMAT, LatticeUniform, Layout, State};
 use resources::{TextureBinding, ViewGpu};
@@ -87,6 +87,7 @@ pub(super) struct DiffuseProbes {
     scene: Option<ActiveRtScene>,
     anchor: nara_render_3d::RtSceneAnchor,
     status: Option<DdgiRuntimeStatus>,
+    environment: ExtractedEnvironment,
     influences: ExtractedInfluences,
     committed: ViewResourceMap<ViewKey, Committed>,
     gpu: Option<ResolveGpu>,
@@ -106,12 +107,19 @@ struct ViewSettings {
     volume: DdgiVolume3d,
     visibility: ViewVisibility,
     mode: GiDebugViewMode,
-    environment: Environment,
+    camera_map: bool,
 }
 
 impl ViewSettings {
     fn probes_active(&self) -> bool {
         self.volume.enabled && self.volume.intensity > 0.0
+    }
+
+    fn needs_environment_when_active(&self) -> bool {
+        matches!(
+            self.mode,
+            GiDebugViewMode::SourceAttribution | GiDebugViewMode::FallbackOnly
+        )
     }
 
     fn resolve_settings(&self, active: bool) -> [f32; 4] {
@@ -180,6 +188,7 @@ impl DiffuseProbes {
             .replace(world.id())
             .is_some_and(|id| id != world.id())
         {
+            self.environment = ExtractedEnvironment::default();
             self.committed.clear();
             self.gpu_views.clear();
             if let Some(tracing) = self.gpu.as_mut().and_then(|gpu| gpu.probes.as_mut()) {
@@ -241,16 +250,13 @@ impl RenderFeature3d for DiffuseProbes {
                         ViewSettings {
                             volume,
                             mode,
-                            environment: Environment::capture(
-                                world,
-                                view.camera_entity,
-                                &visibility,
-                            ),
+                            camera_map: camera_has_environment(world, view.camera_entity),
                             visibility,
                         },
                     ))
                 }),
         );
+        self.environment.capture(world, !self.settings.is_empty());
         let active = self.settings.values().any(ViewSettings::probes_active);
         self.anchor = nara_render_3d::RtSceneAnchor::capture(world);
         self.scene = if active {
@@ -277,11 +283,15 @@ impl RenderFeature3d for DiffuseProbes {
             ViewTarget::Temporal,
             frames,
             complete,
-            |view| {
-                view.prune_bindings();
-                world.get_entity(view.camera).is_ok()
-            },
+            |view| world.get_entity(view.camera).is_ok(),
             retained,
+        );
+        prune_targets(
+            &mut self.gpu_views,
+            ViewTarget::Temporal,
+            frames,
+            ViewGpu::prune_bindings,
+            ViewGpu::prune_retired_bindings,
         );
         self.committed.begin_retaining(
             ViewTarget::Temporal,
@@ -337,11 +347,15 @@ impl RenderFeature3d for DiffuseProbes {
         } else {
             view.temporal.world_origin_offset
         };
-        let coverage = settings.environment.pack(
-            view.raster_origin(),
-            view.temporal.world_origin_offset,
-            view.lighting.ambient_color.to_vec3(),
-        );
+        let pack_environment = || {
+            self.environment.pack(
+                settings.camera_map,
+                &settings.visibility,
+                view.raster_origin(),
+                view.temporal.world_origin_offset,
+                view.lighting.ambient_color.to_vec3(),
+            )
+        };
         let key = (view.temporal.target, view.view.id);
         if self.gpu.is_none() {
             nara_render_core::gpu::PipelineTarget::admit_compute(
@@ -420,11 +434,6 @@ impl RenderFeature3d for DiffuseProbes {
         resources.fallback = None;
         pipelines.neutral.0.get(gpu.epoch)?;
         let neutral = (&pipelines.neutral.1, Some(pipelines.neutral.0.id()));
-        let fallback = (
-            [LatticeUniform::zeroed(); 2],
-            settings.resolve_settings(false),
-            coverage,
-        );
         if !settings.probes_active() || !pipelines.update_admitted {
             resources.fallback = Some(if settings.probes_active() {
                 "probe updates exceed the device contract"
@@ -439,7 +448,11 @@ impl RenderFeature3d for DiffuseProbes {
                 &view,
                 output,
                 &[neutral; 4],
-                fallback,
+                (
+                    [LatticeUniform::zeroed(); 2],
+                    settings.resolve_settings(false),
+                    pack_environment(),
+                ),
             );
         }
         let (previous, current) = match gpu.prepare_history_group(view.view.id, requests) {
@@ -459,7 +472,11 @@ impl RenderFeature3d for DiffuseProbes {
                     &view,
                     output,
                     &[neutral; 4],
-                    fallback,
+                    (
+                        [LatticeUniform::zeroed(); 2],
+                        settings.resolve_settings(false),
+                        pack_environment(),
+                    ),
                 );
             }
             Err(error) => return Err(error),
@@ -511,11 +528,12 @@ impl RenderFeature3d for DiffuseProbes {
             .get(&key)
             .filter(|sample| sample.hardware() == hardware)
             .map(|sample| sample.mode);
-        let history = if mode != GiDebugViewMode::Off || previous_mode != Some(mode) {
-            Ok(None)
-        } else {
-            scene_history(gpu, &view)
-        };
+        let history =
+            if !should_read_scene_history(view.temporal.reset_lighting, mode, previous_mode) {
+                Ok(None)
+            } else {
+                scene_history(gpu, &view)
+            };
         let scene_history = match history {
             Ok(history) => history,
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
@@ -605,6 +623,11 @@ impl RenderFeature3d for DiffuseProbes {
         for (slot, ..) in requests {
             gpu.mark_history_written(view.view.id, slot);
         }
+        let coverage = if settings.needs_environment_when_active() {
+            pack_environment()
+        } else {
+            Coverage::zeroed()
+        };
         resolve(
             gpu,
             pipelines,
@@ -705,16 +728,42 @@ fn textures(volume: DdgiVolume3d) -> [(&'static str, PooledTextureDescriptor); 4
 
 type SceneHistory = [(wgpu::TextureView, Option<GpuAllocationId>); 2];
 
+fn should_read_scene_history(
+    reset_lighting: bool,
+    mode: GiDebugViewMode,
+    previous_mode: Option<GiDebugViewMode>,
+) -> bool {
+    !reset_lighting && mode == GiDebugViewMode::Off && previous_mode == Some(mode)
+}
+
+pub(crate) fn prune_targets<T>(
+    views: &mut ViewResourceMap<(RenderTarget, RenderViewId), T>,
+    scope: ViewTarget,
+    frames: &[&RenderFramePacket],
+    mut prune_active: impl FnMut(&mut T),
+    mut prune_idle: impl FnMut(&mut T),
+) {
+    if views.is_empty() {
+        return;
+    }
+    views.retain(|&(target, _), view| {
+        if frames.iter().any(|frame| scope.of(frame) == target) {
+            prune_active(view);
+        } else {
+            prune_idle(view);
+        }
+        true
+    });
+}
+
 fn scene_history(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     view: &RenderFeature3dView<'_>,
 ) -> Result<Option<SceneHistory>, WgpuRenderError> {
+    debug_assert!(!view.temporal.reset_lighting);
     let requests = Render3dShared::opaque_history_descriptors(view.attachment_extent)
         .map(|(slot, descriptor)| (slot, descriptor, false));
     let [radiance, depth] = gpu.prepare_history_group(view.view.id, requests)?;
-    if view.temporal.reset_lighting {
-        return Ok(None);
-    }
     Ok(radiance.prev.zip(depth.prev).map(|(color, z)| {
         [
             (color.clone(), radiance.prev_residency),

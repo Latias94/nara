@@ -35,10 +35,6 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
                 sharpen_strength: 0.0,
                 ..Default::default()
             },
-            TemporalJitter3d {
-                enabled: false,
-                ..Default::default()
-            },
             PainterlySettings3d {
                 enabled: false,
                 ..Default::default()
@@ -336,8 +332,12 @@ fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
 #[ignore = "requires a native Vulkan adapter"]
 fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let (mut runner, image, camera) = ochre_workshop();
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    // Converge TAA across enough Halton jitter cycles to reach steady state (0.90^104 < 2e-5)
+    // so raw, painted, and inked compare identical temporal reconstruction at the same phase.
+    let phase_count = nara_render_core::temporal_phase_count(CAPTURE.width, CAPTURE.width);
+    let warmup = phase_count - 1;
+    for _ in 0..phase_count * 12 + warmup {
+        frame(&mut runner);
     }
     let (output, raw) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -357,8 +357,8 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
         settings.enabled = true;
         settings.brush_radius = 5.0;
     });
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    for _ in 0..warmup {
+        frame(&mut runner);
     }
     let (output, painted) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -367,7 +367,10 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let mut changed = 0;
     let mut highlights = 0;
     for (before, after) in rgba(&raw).iter().zip(rgba(&painted)) {
-        if before[0] >= 240 && before[1] >= 220 && before[2] < 220 {
+        // Select true HDR lantern core pixels (linear luma well above the default 1.25
+        // highlight_threshold), excluding 1-px TAA-antialiased trim-bar edge pixels that sit
+        // inside the [0.75 * threshold, threshold] smoothstep ramp.
+        if before[0] >= 248 && before[1] >= 225 && before[2] < 220 {
             highlights += 1;
             assert!(
                 difference(before, after) <= 5,
@@ -388,8 +391,8 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
             .unwrap()
             .enabled = true
     });
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    for _ in 0..warmup {
+        frame(&mut runner);
     }
     let (output, inked) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -414,6 +417,9 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
             .unwrap()
             .depth_weight = 0.0
     });
+    for _ in 0..warmup {
+        frame(&mut runner);
+    }
     let (_, crease_only) = screenshot(&mut runner, image);
     let mut sky_pixels = 0;
     let mut creases = 0;
@@ -740,7 +746,6 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             },
             TemporalJitter3d {
                 enabled: true,
-                sample_count: 3,
                 ..Default::default()
             },
             PainterlySettings3d {
@@ -776,8 +781,9 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             .get(view)
             .unwrap()
     };
+    let phase_count = nara_render_core::temporal_phase_count(extent.width, extent.width);
     let mut sample = frame(&mut runner);
-    for _ in 0..3 {
+    for _ in 0..phase_count {
         if jitter(&runner, &sample).sample_index == 1 {
             break;
         }
@@ -790,7 +796,7 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
     let offset = jitter(&runner, &output).current_pixels;
     assert!(offset.x > 0.0 && offset.x < 0.5, "{offset:?}");
     let next_cycle = |runner: &mut OffscreenRunner| {
-        for _ in 0..2 {
+        for _ in 0..phase_count - 1 {
             frame(runner);
         }
         let (output, pixels) = screenshot(runner, target);

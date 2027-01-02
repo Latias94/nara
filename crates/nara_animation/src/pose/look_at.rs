@@ -119,12 +119,15 @@ pub(super) fn solve(
     world: &mut World,
     state: &mut PoseState,
     entity: Entity,
-    solver: &LookAtIk3d,
+    target_entity: Option<Entity>,
 ) -> Result<(), BevyError> {
+    let Some(&solver) = world.get::<LookAtIk3d>(entity) else {
+        return Ok(());
+    };
     let Some(reference) = state.look_at.get_mut(&entity) else {
         return Ok(());
     };
-    let Some((base, rotation)) = solve_one(world, entity, solver, reference) else {
+    let Some((base, rotation)) = solve_one(world, entity, &solver, target_entity, reference) else {
         reference.reset_damping();
         return Ok(());
     };
@@ -140,10 +143,11 @@ fn solve_one(
     world: &World,
     entity: Entity,
     solver: &LookAtIk3d,
+    target_entity: Option<Entity>,
     reference: &mut ReferencePose,
 ) -> Option<(Quat, Quat)> {
     let (local, _) = joint(world, entity)?;
-    let parent = parent_affine(world, entity)?;
+    let parent = parent_affine_in_slice(world, &reference.path[1..])?;
     if !socket::invertible(parent)
         || !solver.max_yaw_rad.is_finite()
         || !solver.max_pitch_rad.is_finite()
@@ -155,9 +159,8 @@ fn solve_one(
     }
     let path = &mut reference.point_path;
     let origin = socket::precise_point(world, entity, Vec3::ZERO, path)?;
-    let target_pt = match solver.target_entity {
+    let target_pt = match target_entity {
         Some(target) => {
-            let target = target.resolve(world, entity)?;
             world.get::<GlobalTransform>(target)?;
             socket::precise_point(world, target, solver.target_offset, path)?
         }

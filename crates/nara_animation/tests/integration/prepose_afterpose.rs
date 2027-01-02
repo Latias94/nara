@@ -5198,3 +5198,898 @@ fn readonly_buffer_palette_matches_afterpose_bits_in_reordered_palette() {
     ));
     assert_eq!(scratch, cached.models_if_synced().unwrap());
 }
+
+#[test]
+fn o20_9a1_uro_pre_cut_flush_preserves_outgoing_velocity_and_absolute_origins() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+
+    // 4 m/s property clip starting at x = 100.0 over 1.0s (100.0 -> 104.0).
+    let moving = add_asset(
+        world,
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Once,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(104.0, 0.0, 0.0),
+        ),
+    )
+    .unwrap();
+    // Last displayed x at tick 5 is 100.5 (5 * 25ms * 4 m/s = 0.5m).
+    // Cutting to a stationary clip at hold_x = 100.5 after 1 skipped tick isolates outgoing
+    // velocity preservation: zero-wiped velocity stays flat at 100.5, while 4 m/s overshoots smoothly.
+    let hold_x = 100.5_f32;
+    let hold_a = add_asset(
+        world,
+        linear_vec3_clip(
+            Duration::from_secs(2),
+            PropertyPlaybackMode::Loop,
+            Vec3::new(hold_x, 0.0, 0.0),
+            Vec3::new(hold_x, 0.0, 0.0),
+        ),
+    )
+    .unwrap();
+    let hold_b = add_asset(
+        world,
+        linear_vec3_clip(
+            Duration::from_secs(2),
+            PropertyPlaybackMode::Loop,
+            Vec3::new(hold_x, 0.0, 0.0),
+            Vec3::new(hold_x, 0.0, 0.0),
+        ),
+    )
+    .unwrap();
+
+    let graph = add_asset(
+        world,
+        AnimationGraph::new(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                states: vec![
+                    AnimationState::new("move", ClipNode::new(moving).into()),
+                    AnimationState::new("hold_a", ClipNode::new(hold_a).into()),
+                    AnimationState::new("hold_b", ClipNode::new(hold_b).into()),
+                ],
+                aliases: Vec::new(),
+                transitions: Vec::new(),
+            }),
+            [],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut player = AnimationGraphPlayer::new(graph);
+    player.clock = SimClock::Virtual;
+    player
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize {
+            halflife_secs: 0.15,
+        })
+        .unwrap();
+    let entity = world
+        .spawn((Transform::from_xyz(100.0, 0.0, 0.0), player))
+        .id();
+
+    // 5 evaluated ticks at 4 m/s (t = 25ms..125ms, uro_tick 0..5).
+    for _ in 0..5 {
+        app.update_with_delta(STEP).unwrap();
+    }
+    assert!((app.world().get::<Transform>(entity).unwrap().translation.x - 100.5).abs() < 1e-4);
+
+    // Enable every(4): tick 6 (uro_tick = 5, 5 % 4 == 1) is skipped.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::every(4));
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .uro_skipped_pose_evals(),
+        1
+    );
+
+    // Cut to stationary clip at current x = 100.7 on tick 7.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .inertialize_state("root", "hold_a", 0.15)
+        .unwrap();
+    app.update_with_delta(STEP).unwrap();
+
+    // Switch back to EVERY_TICK and verify smooth forward overshoot (4 m/s velocity preserved,
+    // not wiped to zero by an inactive pre-cut flush) without any ~100/dt explosion.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+    let mut peak_overshoot = 0.0_f32;
+    for _ in 0..16 {
+        let x = app.world().get::<Transform>(entity).unwrap().translation.x;
+        peak_overshoot = peak_overshoot.max(x - hold_x);
+        assert!(
+            x < hold_x + 1.0 && x >= hold_x - 1e-3,
+            "unexpected overshoot/explosion on first cut: x={x}"
+        );
+        app.update_with_delta(STEP).unwrap();
+    }
+    assert!(
+        peak_overshoot > 0.08 && peak_overshoot < 0.5,
+        "expected smooth forward overshoot from 4 m/s outgoing velocity, got {peak_overshoot}"
+    );
+
+    // Exercise active-spring skipped tick + pre-cut flush at x = 100.7 (origins = 100.0):
+    // must keep prev_output in absolute coordinates so no ~100/dt phantom velocity fires.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::every(4));
+    while app
+        .world()
+        .get::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .uro_tick()
+        .is_multiple_of(4)
+    {
+        app.update_with_delta(STEP).unwrap();
+    }
+    let before_skip = app
+        .world()
+        .get::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .uro_skipped_pose_evals();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .uro_skipped_pose_evals(),
+        before_skip + 1
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .inertialize_state("root", "hold_b", 0.15)
+        .unwrap();
+    app.update_with_delta(STEP).unwrap();
+
+    // Let settle completely, then perform another cut to hold_a: must remain tight at hold_x
+    // with zero ~100/dt velocity explosion!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+    for _ in 0..80 {
+        let x = app.world().get::<Transform>(entity).unwrap().translation.x;
+        assert!(
+            (x - hold_x).abs() < 1.0,
+            "phantom ~100/dt velocity explosion after active URO cut: x={x}"
+        );
+        app.update_with_delta(STEP).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .is_inertializing()
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .inertialize_state("root", "hold_a", 0.15)
+        .unwrap();
+    for _ in 0..10 {
+        app.update_with_delta(STEP).unwrap();
+        let x = app.world().get::<Transform>(entity).unwrap().translation.x;
+        assert!(
+            (x - hold_x).abs() < 1e-2,
+            "second cut after settling must stay at {hold_x}, got {x}"
+        );
+    }
+}
+
+#[test]
+fn o20_9a1_active_spring_uro_skip_tracks_true_velocity_not_inflated() {
+    let run_scenario = |use_uro: bool| -> f32 {
+        let mut app = build_app();
+        let world = app.world_mut().unwrap();
+        // Clip A: 4 m/s starting at x = 0.0 -> 4.0 over 1.0s.
+        let clip_a = add_asset(
+            world,
+            linear_vec3_clip(
+                Duration::from_secs(1),
+                PropertyPlaybackMode::Once,
+                Vec3::ZERO,
+                Vec3::new(4.0, 0.0, 0.0),
+            ),
+        )
+        .unwrap();
+        // Clip A2: 4 m/s starting at x = 0.3 -> 4.3 over 1.0s (offset jump activates spring).
+        let clip_a2 = add_asset(
+            world,
+            linear_vec3_clip(
+                Duration::from_secs(1),
+                PropertyPlaybackMode::Once,
+                Vec3::new(0.3, 0.0, 0.0),
+                Vec3::new(4.3, 0.0, 0.0),
+            ),
+        )
+        .unwrap();
+        // At tick 9 (5 ticks on clip_a2 = 0.125s), x = 0.3 + 4.0 * 0.125 = 0.8.
+        let hold_x = 0.8_f32;
+        let hold = add_asset(
+            world,
+            linear_vec3_clip(
+                Duration::from_secs(2),
+                PropertyPlaybackMode::Loop,
+                Vec3::new(hold_x, 0.0, 0.0),
+                Vec3::new(hold_x, 0.0, 0.0),
+            ),
+        )
+        .unwrap();
+
+        let graph = add_asset(
+            world,
+            AnimationGraph::new(
+                AnimationNode::StateMachine(StateMachineNode {
+                    initial: 0,
+                    states: vec![
+                        AnimationState::new("a", ClipNode::new(clip_a).into()),
+                        AnimationState::new("a2", ClipNode::new(clip_a2).into()),
+                        AnimationState::new("hold", ClipNode::new(hold).into()),
+                    ],
+                    aliases: Vec::new(),
+                    transitions: Vec::new(),
+                }),
+                [],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut player = AnimationGraphPlayer::new(graph);
+        player.clock = SimClock::Virtual;
+        player
+            .set_transition_blend_mode(TransitionBlendMode::Inertialize {
+                halflife_secs: 0.15,
+            })
+            .unwrap();
+        let entity = world.spawn((Transform::IDENTITY, player)).id();
+
+        // 4 ticks on clip_a (uro_tick 0..4).
+        for _ in 0..4 {
+            app.update_with_delta(STEP).unwrap();
+        }
+        // Tick 5 (uro_tick = 4): cut to clip_a2 with short halflife so the spring is active
+        // entering the every(4) window and settles onto tick 9 (uro_tick = 8).
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .inertialize_state("root", "a2", 0.008)
+            .unwrap();
+        app.update_with_delta(STEP).unwrap();
+        assert!(
+            app.world()
+                .get::<AnimationGraphPlayer>(entity)
+                .unwrap()
+                .is_inertializing()
+        );
+
+        if use_uro {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<AnimationGraphPlayer>(entity)
+                .unwrap()
+                .set_update_cadence(AnimationUpdateCadence::every(4));
+        }
+
+        // Ticks 6, 7, 8 (uro_tick 5, 6, 7 -> 3 skipped ticks under every(4)) + tick 9 (uro_tick 8, evaluated).
+        for _ in 0..4 {
+            app.update_with_delta(STEP).unwrap();
+        }
+        if use_uro {
+            assert_eq!(
+                app.world()
+                    .get::<AnimationGraphPlayer>(entity)
+                    .unwrap()
+                    .uro_skipped_pose_evals(),
+                3
+            );
+            app.world_mut()
+                .unwrap()
+                .get_mut::<AnimationGraphPlayer>(entity)
+                .unwrap()
+                .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+        }
+
+        // Cut to stationary hold clip at x = 0.9 and measure peak overshoot.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .inertialize_state("root", "hold", 0.15)
+            .unwrap();
+        let mut peak = 0.0_f32;
+        for _ in 0..20 {
+            app.update_with_delta(STEP).unwrap();
+            let x = app.world().get::<Transform>(entity).unwrap().translation.x;
+            peak = peak.max(x - hold_x);
+        }
+        peak
+    };
+
+    let ref_overshoot = run_scenario(false);
+    let uro_overshoot = run_scenario(true);
+    assert!(
+        ref_overshoot > 0.08 && ref_overshoot < 0.5,
+        "unexpected reference 1x overshoot: {ref_overshoot}"
+    );
+    assert!(
+        (uro_overshoot - ref_overshoot).abs() < 0.06,
+        "URO active-spring overshoot ({uro_overshoot}) must match 1x reference ({ref_overshoot}), not 4x inflated"
+    );
+}
+
+#[test]
+fn o20_9a1_property_pose_entity_set_change_preserves_active_decay_and_velocity() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+
+    let id1: EntityUuid = "00000000-0000-4000-8000-000000000901".parse().unwrap();
+    let id2: EntityUuid = "00000000-0000-4000-8000-000000000902".parse().unwrap();
+    let id3: EntityUuid = "00000000-0000-4000-8000-000000000903".parse().unwrap();
+    let e1 = world.spawn(Transform::IDENTITY).id();
+    let e2 = world.spawn(Transform::IDENTITY).id();
+    let e3 = world.spawn(Transform::IDENTITY).id();
+
+    let track_x = |target: Option<EntityUuid>, start: f32, end: f32, dur: Duration| {
+        PropertyTrack::new(
+            target,
+            ComponentTypeId::new(Transform::COMPONENT_ID),
+            "translation".parse().unwrap(),
+            vec![
+                PropertyKeyframe::new(
+                    Duration::ZERO,
+                    KeyframeValue::Vec3(Vec3::new(start, 0.0, 0.0)),
+                    Easing::Linear,
+                ),
+                PropertyKeyframe::new(
+                    dur,
+                    KeyframeValue::Vec3(Vec3::new(end, 0.0, 0.0)),
+                    Easing::Linear,
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    let dur = Duration::from_secs(1);
+    // State 0: [E1] at x = 0.0
+    let s0 = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            dur,
+            PropertyPlaybackMode::Loop,
+            vec![track_x(Some(id1), 0.0, 0.0, dur)],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // State 1: [E1] jumps to x = 10.0 (slow inertialize decay from 0 -> 10)
+    let s1 = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            dur,
+            PropertyPlaybackMode::Loop,
+            vec![track_x(Some(id1), 10.0, 10.0, dur)],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // State 2: [E1, E3] where E1 moves at 4 m/s starting from x = 10.0, E3 at x = 5.0
+    let s2 = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            dur,
+            PropertyPlaybackMode::Loop,
+            vec![
+                track_x(Some(id1), 10.0, 14.0, dur),
+                track_x(Some(id3), 5.0, 5.0, dur),
+            ],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // State 3: [E1, E2] stationary at x = 10.6 (used for C1 velocity preservation across cut [E1,E3]->[E1,E2])
+    let s3 = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            dur,
+            PropertyPlaybackMode::Loop,
+            vec![
+                track_x(Some(id1), 10.6, 10.6, dur),
+                track_x(Some(id2), 2.0, 2.0, dur),
+            ],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Overlay layer driving [E2] when "add_e2" > 0
+    let overlay_e2 = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            dur,
+            PropertyPlaybackMode::Loop,
+            vec![track_x(Some(id2), 3.0, 3.0, dur)],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("s0", ClipNode::new(s0).into()),
+            AnimationState::new("s1", ClipNode::new(s1).into()),
+            AnimationState::new("s2", ClipNode::new(s2).into()),
+            AnimationState::new("s3", ClipNode::new(s3).into()),
+        ],
+        aliases: Vec::new(),
+        transitions: Vec::new(),
+    });
+    let root = AnimationNode::AddLayer(AddLayerNode {
+        base: Box::new(machine),
+        layer: Box::new(ClipNode::new(overlay_e2).into()),
+        mask: None,
+        mode: LayerMode::Override,
+        weight: LayerWeight::Parameter("add_e2".into()),
+    });
+    let graph = add_asset(
+        world,
+        AnimationGraph::new(root, [AnimParameter::new("add_e2", AnimParam::Float(0.0))]).unwrap(),
+    )
+    .unwrap();
+
+    let mut player = AnimationGraphPlayer::new(graph);
+    player.clock = SimClock::Virtual;
+    player
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize { halflife_secs: 0.2 })
+        .unwrap();
+    let owner = world
+        .spawn((
+            player,
+            AnimationTargetEntities::new([(id1, e1), (id2, e2), (id3, e3)].into()),
+        ))
+        .id();
+
+    // Part A: [E1] at 0 -> cut to s1 (target 10.0) -> on tick 2 add [E2] without a cut.
+    // E1 must NOT snap to 10.0; it must continue decaying smoothly from tick 1's position.
+    app.update_with_delta(STEP).unwrap();
+    assert!((app.world().get::<Transform>(e1).unwrap().translation.x).abs() < 1e-4);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .inertialize_state("root", "s1", 0.2)
+        .unwrap();
+    app.update_with_delta(STEP).unwrap();
+    let e1_tick1 = app.world().get::<Transform>(e1).unwrap().translation.x;
+    assert!(
+        e1_tick1 < 4.0,
+        "after 1 tick of 0.2s halflife cut 0->10, E1 should be mid-decay, got {e1_tick1}"
+    );
+
+    // Enable overlay layer adding E2 (entity set changes [E1] -> [E1, E2] with cut_halflife == None).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_parameter("add_e2", AnimParam::Float(1.0))
+        .unwrap();
+    app.update_with_delta(STEP).unwrap();
+    let e1_tick2 = app.world().get::<Transform>(e1).unwrap().translation.x;
+    assert!(
+        e1_tick2 > e1_tick1 && e1_tick2 < 6.0,
+        "adding E2 mid-decay must NOT snap E1 to 10.0 (tick1={e1_tick1}, tick2={e1_tick2})"
+    );
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(owner)
+            .unwrap()
+            .is_inertializing()
+    );
+
+    // Part B: let s1 settle at x = 10.0, enter s2 ([E1, E3], E1 moving at 4 m/s from 10.0 -> 10.6),
+    // then cut to s3 ([E1, E2] stationary at current x = 10.6): E1 changes entity-set membership
+    // alongside E3->E2 AND must preserve its 4 m/s C1 outgoing velocity (smooth forward overshoot).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_parameter("add_e2", AnimParam::Float(0.0))
+        .unwrap();
+    for _ in 0..160 {
+        app.update_with_delta(STEP).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<AnimationGraphPlayer>(owner)
+            .unwrap()
+            .is_inertializing()
+    );
+    assert!((app.world().get::<Transform>(e1).unwrap().translation.x - 10.0).abs() < 1e-2);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .travel_state("root", "s2")
+        .unwrap();
+    // Advance 6 ticks (0.150s -> E1 moves 10.0 -> 10.6 at 4 m/s in [E1, E3]).
+    for _ in 0..6 {
+        app.update_with_delta(STEP).unwrap();
+    }
+    let e1_before_cut = app.world().get::<Transform>(e1).unwrap().translation.x;
+    assert!((e1_before_cut - 10.6).abs() < 0.05, "got {e1_before_cut}");
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .inertialize_state("root", "s3", 0.15)
+        .unwrap();
+    let mut peak_overshoot = 0.0_f32;
+    for _ in 0..16 {
+        app.update_with_delta(STEP).unwrap();
+        let x = app.world().get::<Transform>(e1).unwrap().translation.x;
+        peak_overshoot = peak_overshoot.max(x - 10.6);
+    }
+    assert!(
+        peak_overshoot > 0.08 && peak_overshoot < 0.5,
+        "cut [E1, E3] -> [E1, E2] must preserve E1's 4 m/s C1 outgoing velocity, got overshoot {peak_overshoot}"
+    );
+}
+
+#[test]
+fn o20_9a3_static_completed_skeletal_clip_does_not_bump_skin_pose_buffer_change_tick() {
+    use nara_ecs::DetectChanges;
+
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+
+    // 2-frame non-looping clip at 40 Hz (duration = 25ms): finishes on tick 1.
+    let frames = vec![
+        vec![prepose::Transform::new(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ONE,
+        )],
+        vec![prepose::Transform::new(
+            Vec3::new(1.0, 2.0, 0.0),
+            Quat::from_rotation_y(0.5),
+            Vec3::ONE,
+        )],
+    ];
+    let clip = add_asset(
+        world,
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&frames, 40, false, None, None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    let graph = add_asset(
+        world,
+        AnimationGraph::new_skeletal(ClipNode::skeletal(clip).into(), []).unwrap(),
+    )
+    .unwrap();
+    let skeleton =
+        Arc::new(SkeletonAsset::new(vec![joint("root", None, Transform::IDENTITY)]).unwrap());
+    let root_joint = world.spawn(Transform::IDENTITY).id();
+    let skin = MeshSkin3d::new(skeleton, vec![root_joint]).unwrap();
+    let buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+
+    let entity = world
+        .spawn((
+            Transform::IDENTITY,
+            skin,
+            buffer,
+            AnimationGraphPlayer::new(graph),
+        ))
+        .id();
+
+    // Tick 1 reaches end of Once clip and writes final pose into SkinPoseBuffer3d.
+    app.step_fixed_simulation(STEP).unwrap();
+    let settled_tick = app
+        .world()
+        .entity(entity)
+        .get_ref::<SkinPoseBuffer3d>()
+        .unwrap()
+        .last_changed();
+    assert!(
+        (app.world()
+            .get::<SkinPoseBuffer3d>(entity)
+            .unwrap()
+            .pose()
+            .locals()[0]
+            .translation
+            - Vec3::new(1.0, 2.0, 0.0))
+        .length()
+            < 1e-4
+    );
+
+    // Stepping additional ticks on the completed Once clip must NOT bump SkinPoseBuffer3d change tick!
+    for _ in 0..5 {
+        app.step_fixed_simulation(STEP).unwrap();
+        let tick = app
+            .world()
+            .entity(entity)
+            .get_ref::<SkinPoseBuffer3d>()
+            .unwrap()
+            .last_changed();
+        assert_eq!(
+            tick, settled_tick,
+            "completed Once clip must not spuriously mark Changed<SkinPoseBuffer3d>"
+        );
+    }
+}
+
+#[test]
+fn o20_9fix_property_spring_entity_set_rebuild_after_uro_skip_does_not_inflate_velocity() {
+    let dt = Duration::from_millis(10); // 0.01s
+    let id1: EntityUuid = "00000000-0000-4000-8000-000000000911".parse().unwrap();
+    let id2: EntityUuid = "00000000-0000-4000-8000-000000000912".parse().unwrap();
+
+    let track_x = |target: Option<EntityUuid>, start: f32, end: f32, dur: Duration| {
+        PropertyTrack::new(
+            target,
+            ComponentTypeId::new(Transform::COMPONENT_ID),
+            "translation".parse().unwrap(),
+            vec![
+                PropertyKeyframe::new(
+                    Duration::ZERO,
+                    KeyframeValue::Vec3(Vec3::new(start, 0.0, 0.0)),
+                    Easing::Linear,
+                ),
+                PropertyKeyframe::new(
+                    dur,
+                    KeyframeValue::Vec3(Vec3::new(end, 0.0, 0.0)),
+                    Easing::Linear,
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    let build_scenario =
+        |halflife_secs: f32, use_uro_and_entity_change: bool| -> (App, Entity, Entity) {
+            let mut app = build_app();
+            let world = app.world_mut().unwrap();
+            let e1 = world.spawn(Transform::IDENTITY).id();
+            let e2 = world.spawn(Transform::IDENTITY).id();
+            let dur = Duration::from_secs(2);
+            // Clip A: stationary at x = 0.0.
+            let clip_a = add_asset(
+                world,
+                PropertyAnimationClip::new(
+                    dur,
+                    PropertyPlaybackMode::Loop,
+                    vec![track_x(Some(id1), 0.0, 0.0, dur)],
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            // Clip B: starts at x = 0.5 and moves at +10 m/s (0.5 -> 20.5 over 2.0s).
+            let clip_b = add_asset(
+                world,
+                PropertyAnimationClip::new(
+                    dur,
+                    PropertyPlaybackMode::Once,
+                    vec![track_x(Some(id1), 0.5, 20.5, dur)],
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            // Clip Hold: stationary at x = 1.6 (Clip B at t = 0.11s -> 0.5 + 10 * 0.11 = 1.6).
+            let clip_hold = add_asset(
+                world,
+                PropertyAnimationClip::new(
+                    dur,
+                    PropertyPlaybackMode::Loop,
+                    vec![track_x(Some(id1), 1.6, 1.6, dur)],
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            // Overlay clip driving E2 to trigger [E1] -> [E1, E2] entity-set rebuild.
+            let overlay_e2 = add_asset(
+                world,
+                PropertyAnimationClip::new(
+                    dur,
+                    PropertyPlaybackMode::Loop,
+                    vec![track_x(Some(id2), 2.0, 2.0, dur)],
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let machine = AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                states: vec![
+                    AnimationState::new("a", ClipNode::new(clip_a).into()),
+                    AnimationState::new("b", ClipNode::new(clip_b).into()),
+                    AnimationState::new("hold", ClipNode::new(clip_hold).into()),
+                ],
+                aliases: Vec::new(),
+                transitions: Vec::new(),
+            });
+            let root = AnimationNode::AddLayer(AddLayerNode {
+                base: Box::new(machine),
+                layer: Box::new(ClipNode::new(overlay_e2).into()),
+                mask: None,
+                mode: LayerMode::Override,
+                weight: LayerWeight::Parameter("add_e2".into()),
+            });
+            let graph = add_asset(
+                world,
+                AnimationGraph::new(root, [AnimParameter::new("add_e2", AnimParam::Float(0.0))])
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let mut player = AnimationGraphPlayer::new(graph);
+            player.clock = SimClock::Virtual;
+            player
+                .set_transition_blend_mode(TransitionBlendMode::Inertialize { halflife_secs })
+                .unwrap();
+            let owner = world
+                .spawn((
+                    player,
+                    AnimationTargetEntities::new([(id1, e1), (id2, e2)].into()),
+                ))
+                .id();
+
+            // Warm up on Clip A for 10 ticks (uro_tick = 10) so the cut tick evaluates at
+            // uro_tick = 10 (leaving uro_tick = 11), and `every(10)` then skips uro_tick 11..=19
+            // (9 skipped ticks = 0.09s) before evaluating uro_tick = 20!
+            for _ in 0..10 {
+                app.update_with_delta(dt).unwrap();
+            }
+            // Cut to Clip B (active property spring begins at t = 0.01s on Clip B).
+            app.world_mut()
+                .unwrap()
+                .get_mut::<AnimationGraphPlayer>(owner)
+                .unwrap()
+                .inertialize_state("root", "b", halflife_secs)
+                .unwrap();
+            app.update_with_delta(dt).unwrap();
+            assert!(
+                app.world()
+                    .get::<AnimationGraphPlayer>(owner)
+                    .unwrap()
+                    .is_inertializing()
+            );
+            assert_eq!(
+                app.world()
+                    .get::<AnimationGraphPlayer>(owner)
+                    .unwrap()
+                    .uro_tick(),
+                11
+            );
+
+            if use_uro_and_entity_change {
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<AnimationGraphPlayer>(owner)
+                    .unwrap()
+                    .set_update_cadence(AnimationUpdateCadence::every(10));
+            }
+            // 9 skipped ticks under every(10) (uro_tick 11..=19 -> 0.09s elapsed on Clip B).
+            for _ in 0..9 {
+                app.update_with_delta(dt).unwrap();
+            }
+            if use_uro_and_entity_change {
+                assert_eq!(
+                    app.world()
+                        .get::<AnimationGraphPlayer>(owner)
+                        .unwrap()
+                        .uro_skipped_pose_evals(),
+                    9
+                );
+                // Trigger entity-set change [E1] -> [E1, E2] right on the resumed tick (t = 0.11s).
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<AnimationGraphPlayer>(owner)
+                    .unwrap()
+                    .set_parameter("add_e2", AnimParam::Float(1.0))
+                    .unwrap();
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<AnimationGraphPlayer>(owner)
+                    .unwrap()
+                    .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+            }
+            // Evaluated resumed tick (dt = 0.01s, total gap = 0.10s -> Clip B moved +1.0m at +10 m/s).
+            app.update_with_delta(dt).unwrap();
+            (app, owner, e1)
+        };
+
+    // Case A: spring remains ACTIVE across the 9 URO skipped ticks (`halflife = 0.2s`).
+    // Without the fix, dividing the 0.10s (+1.0m) gap by dt=0.01s injects a -100 m/s velocity
+    // impulse that shoots E1 wildly negative!
+    let (mut ref_app, _, ref_e1) = build_scenario(0.2, false);
+    let (mut uro_app, _, uro_e1) = build_scenario(0.2, true);
+    for tick in 0..25 {
+        let ref_x = ref_app
+            .world()
+            .get::<Transform>(ref_e1)
+            .unwrap()
+            .translation
+            .x;
+        let uro_x = uro_app
+            .world()
+            .get::<Transform>(uro_e1)
+            .unwrap()
+            .translation
+            .x;
+        assert!(
+            uro_x > 0.0 && (uro_x - ref_x).abs() < 0.35,
+            "tick {tick}: active-spring URO + entity-set rebuild spiked! uro_x={uro_x}, ref_x={ref_x}"
+        );
+        ref_app.update_with_delta(dt).unwrap();
+        uro_app.update_with_delta(dt).unwrap();
+    }
+
+    // Case B: spring SETTLES TO INACTIVE during the 9 URO skipped ticks (`halflife = 0.004s`).
+    // Immediately cutting to stationary Clip Hold at x = 1.6 tests the captured outgoing velocity:
+    // +10 m/s overshoots gently (~0.35m), whereas a +100 m/s spike overshoots by >3.0m!
+    let measure_settled_cut_overshoot = |use_uro: bool| -> f32 {
+        let (mut app, owner, e1) = build_scenario(0.004, use_uro);
+        assert!(
+            !app.world()
+                .get::<AnimationGraphPlayer>(owner)
+                .unwrap()
+                .is_inertializing(),
+            "short-halflife spring should have settled during the 9 skipped ticks"
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(owner)
+            .unwrap()
+            .inertialize_state("root", "hold", 0.1)
+            .unwrap();
+        let mut peak = 0.0_f32;
+        for _ in 0..30 {
+            app.update_with_delta(dt).unwrap();
+            let x = app.world().get::<Transform>(e1).unwrap().translation.x;
+            peak = peak.max(x - 1.6);
+        }
+        peak
+    };
+    let ref_peak = measure_settled_cut_overshoot(false);
+    let uro_peak = measure_settled_cut_overshoot(true);
+    assert!(
+        ref_peak > 0.1 && ref_peak < 1.0,
+        "unexpected reference 10 m/s overshoot: {ref_peak}"
+    );
+    assert!(
+        (uro_peak - ref_peak).abs() < 0.15,
+        "settled-during-flush URO + entity-set rebuild inflated velocity! uro_peak={uro_peak}, ref_peak={ref_peak}"
+    );
+}

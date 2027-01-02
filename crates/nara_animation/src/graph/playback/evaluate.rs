@@ -58,7 +58,7 @@ pub(super) struct SyncStep {
 }
 
 #[derive(Clone, Copy)]
-struct Participant {
+pub(super) struct Participant {
     span: Span,
     period: Duration,
     priority: u8,
@@ -86,15 +86,82 @@ pub(super) struct SyncGroupPlan {
     touched_until: Option<Duration>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SyncGroupPlanSet(Vec<(String, SyncGroupPlan)>);
+
+impl SyncGroupPlanSet {
+    pub(super) fn clear_into(&mut self, pool: &mut Vec<(String, SyncGroupPlan)>) {
+        for (group, mut plan) in self.0.drain(..) {
+            plan.intervals.clear();
+            plan.touched_until = None;
+            pool.push((group, plan));
+        }
+    }
+
+    pub(super) fn clone_from_reusing(
+        &mut self,
+        src: &Self,
+        pool: &mut Vec<(String, SyncGroupPlan)>,
+    ) {
+        self.clear_into(pool);
+        for (group, plan) in &src.0 {
+            let (mut key, mut dst) = pool.pop().unwrap_or_default();
+            key.clear();
+            key.push_str(group);
+            dst.intervals.clone_from(&plan.intervals);
+            dst.touched_until = plan.touched_until;
+            self.0.push((key, dst));
+        }
+    }
+
+    pub(super) fn get(&self, group: &str) -> Option<&SyncGroupPlan> {
+        self.0
+            .binary_search_by(|(name, _)| name.as_str().cmp(group))
+            .ok()
+            .map(|idx| &self.0[idx].1)
+    }
+
+    pub(super) fn get_mut(&mut self, group: &str) -> Option<&mut SyncGroupPlan> {
+        self.0
+            .binary_search_by(|(name, _)| name.as_str().cmp(group))
+            .ok()
+            .map(|idx| &mut self.0[idx].1)
+    }
+
+    pub(super) fn contains_key(&self, group: &str) -> bool {
+        self.0
+            .binary_search_by(|(name, _)| name.as_str().cmp(group))
+            .is_ok()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &SyncGroupPlan)> {
+        self.0.iter().map(|(name, plan)| (name.as_str(), plan))
+    }
+
+    fn push_sorted(&mut self, group: String, plan: SyncGroupPlan) {
+        debug_assert!(
+            self.0
+                .last()
+                .is_none_or(|(prev, _)| prev.as_str() < group.as_str())
+        );
+        self.0.push((group, plan));
+    }
+}
+
 impl SyncGroupPlan {
-    fn elect(participants: &[Participant], mut cycles: f64, mut prior: Duration) -> Self {
-        let mut boundaries: Vec<_> = participants
-            .iter()
-            .flat_map(|p| [p.span.start, p.span.end])
-            .collect();
+    fn elect_into(
+        participants: &[Participant],
+        mut cycles: f64,
+        mut prior: Duration,
+        boundaries: &mut Vec<Duration>,
+        plan: &mut Self,
+    ) {
+        boundaries.clear();
+        boundaries.extend(participants.iter().flat_map(|p| [p.span.start, p.span.end]));
         boundaries.sort_unstable();
         boundaries.dedup();
-        let mut plan = Self::default();
+        plan.intervals.clear();
+        plan.touched_until = None;
         for (i, &start) in boundaries.iter().enumerate() {
             let end = boundaries.get(i + 1).copied().unwrap_or(start);
             let leader = participants
@@ -133,7 +200,6 @@ impl SyncGroupPlan {
             prior = period;
             plan.intervals.push(interval);
         }
-        plan
     }
     fn at(&self, time: Duration) -> Option<&ClockInterval> {
         let count = self.intervals.partition_point(|i| i.start <= time);
@@ -312,17 +378,20 @@ pub(super) struct Evaluation<'a, 's> {
         &'a std::collections::HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
     notify_windows: &'a super::NotifyWindows,
     bindings: &'a Bindings,
+    cached_slot_sync_groups: Option<&'a std::collections::BTreeMap<usize, SyncGroupBinding>>,
     scratch: &'s mut TickScratch,
     marker_budget: MarkerBudget,
     marker_order: usize,
     transitions_left: usize,
     planning: bool,
+    consulted_sync_plan_or_transitioned: bool,
     #[cfg(feature = "skeletal-3d")]
     additive_depth: usize,
-    participants: std::collections::BTreeMap<String, Vec<Participant>>,
+    participants: Vec<(String, Vec<Participant>)>,
 }
 
 impl<'a, 's> Evaluation<'a, 's> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         world: &'a World,
         entity: Entity,
@@ -330,6 +399,7 @@ impl<'a, 's> Evaluation<'a, 's> {
         asset: &'a ResolvedGraph,
         root: Option<RootMotionContext>,
         skip_pose_eval: bool,
+        cached_slot_sync_groups: Option<&'a std::collections::BTreeMap<usize, SyncGroupBinding>>,
         scratch: &'s mut TickScratch,
     ) -> Self {
         #[cfg(feature = "skeletal-3d")]
@@ -353,15 +423,17 @@ impl<'a, 's> Evaluation<'a, 's> {
             marker_overlays: &player.marker_overlays,
             notify_windows: &player.notify_windows,
             bindings: &player.bindings,
+            cached_slot_sync_groups,
             scratch,
             // The bounded queue enforces the emission limit in chronological order.
             marker_budget: MarkerBudget::new(usize::MAX, MARKER_SCANS_PER_TICK),
             marker_order: 0,
             transitions_left: TRANSITIONS_PER_TICK,
             planning: false,
+            consulted_sync_plan_or_transitioned: false,
             #[cfg(feature = "skeletal-3d")]
             additive_depth: 0,
-            participants: Default::default(),
+            participants: Vec::new(),
         }
     }
 
@@ -386,9 +458,13 @@ impl<'a, 's> Evaluation<'a, 's> {
         Ok(pose)
     }
 
+    fn slot_sync_overrides(&self) -> &std::collections::BTreeMap<usize, SyncGroupBinding> {
+        self.cached_slot_sync_groups
+            .unwrap_or(&self.scratch.slot_sync_groups)
+    }
+
     pub(super) fn slot_sync_group(&self, slot: usize) -> Option<&SyncGroupBinding> {
-        self.scratch
-            .slot_sync_groups
+        self.slot_sync_overrides()
             .get(&slot)
             .or_else(|| self.data.sync_groups.get(&slot))
     }
@@ -396,76 +472,124 @@ impl<'a, 's> Evaluation<'a, 's> {
     // Run the very same machine transition and fade traversal on isolated clocks.
     // Clip leaves only contribute intervals and influences, never samples or events.
     fn prepare_sync_groups(&mut self, delta: Duration) -> Result<(), EvalError> {
-        if self.scratch.slot_sync_groups.is_empty() && self.data.sync_groups.is_empty() {
+        if self.slot_sync_overrides().is_empty() && self.data.sync_groups.is_empty() {
             return Ok(());
         }
         for &slot in self
-            .scratch
-            .slot_sync_groups
+            .slot_sync_overrides()
             .keys()
             .chain(self.data.sync_groups.keys())
         {
             self.data.validate_group_slot(slot)?;
         }
+        self.participants = std::mem::take(&mut self.scratch.sync_participants);
         // Re-evaluate scratch-only previews when a simultaneous participant changes
-        // an exit gate. Stop only when the active intervals reproduce themselves.
-        for _ in 0..=TRANSITIONS_PER_TICK {
-            let mut plan = self.scratch.sync_scratch.take().unwrap_or_default();
-            NodeState::copy_clocks(&mut plan.nodes, &self.scratch.nodes);
-            plan.parameters.clone_from(&self.scratch.parameters);
-            plan.consumed.clone_from(&self.scratch.consumed);
-            plan.visited_machines
-                .clone_from(&self.scratch.visited_machines);
-            plan.navigation.clone_from(&self.scratch.navigation);
-            plan.slot_sync_groups
-                .clone_from(&self.scratch.slot_sync_groups);
-            plan.sync_groups.clone_from(&self.scratch.sync_groups);
-            plan.clock = self.clock;
-            plan.machine_triggers.clear();
-            plan.resolved_requests.clear();
-            plan.state_event_order = 0;
-            plan.state_events.clear();
-            plan.inertialize_cut = None;
-            plan.sync_group_plans
-                .clone_from(&self.scratch.sync_group_plans);
-            self.participants.clear();
-            plan.influences.clear();
-            plan.masks.clear();
-            plan.motions.clear();
-            std::mem::swap(&mut *plan, self.scratch);
-            self.planning = true;
-            let result = self.visit(
-                self.data.root(),
-                Span {
-                    start: Duration::ZERO,
-                    end: delta,
-                },
-            );
-            self.planning = false;
-            self.transitions_left = TRANSITIONS_PER_TICK;
-            std::mem::swap(&mut *plan, self.scratch);
-            let result = result.map(|pose| plan.poses.recycle(pose));
-            self.scratch.sync_scratch = Some(plan);
-            result?;
-            let mut next = std::collections::BTreeMap::new();
-            for (group, participants) in &self.participants {
-                let prior = self
-                    .scratch
-                    .sync_groups
-                    .get(group)
-                    .copied()
-                    .unwrap_or_default();
-                next.insert(
-                    group.clone(),
-                    SyncGroupPlan::elect(participants, prior.cycles, prior.leader_period),
+        // an exit gate. Steady-state graphs with no transitions or synced exit-time checks
+        // converge in a single planning pass.
+        let result = (|| {
+            for pass in 0..=TRANSITIONS_PER_TICK {
+                #[cfg(test)]
+                {
+                    self.scratch.sync_plan_passes += 1;
+                }
+                let mut plan = self.scratch.sync_scratch.take().unwrap_or_default();
+                NodeState::copy_clocks(&mut plan.nodes, &self.scratch.nodes);
+                plan.parameters.clone_from(&self.scratch.parameters);
+                plan.consumed.clone_from(&self.scratch.consumed);
+                plan.visited_machines
+                    .clone_from(&self.scratch.visited_machines);
+                plan.navigation.clone_from(&self.scratch.navigation);
+                if self.cached_slot_sync_groups.is_none() {
+                    plan.slot_sync_groups
+                        .clone_from(&self.scratch.slot_sync_groups);
+                }
+                plan.sync_groups.clone_from(&self.scratch.sync_groups);
+                plan.clock = self.clock;
+                plan.machine_triggers.clear();
+                plan.resolved_requests.clear();
+                plan.state_event_order = 0;
+                plan.state_events.clear();
+                plan.inertialize_cut = None;
+                if pass == 0 {
+                    plan.sync_group_plans.clear_into(&mut plan.sync_plan_pool);
+                } else {
+                    plan.sync_group_plans.clone_from_reusing(
+                        &self.scratch.sync_group_plans,
+                        &mut plan.sync_plan_pool,
+                    );
+                }
+                for (_, list) in &mut self.participants {
+                    list.clear();
+                }
+                plan.influences.clear();
+                plan.masks.clear();
+                plan.motions.clear();
+                std::mem::swap(&mut *plan, self.scratch);
+                self.planning = true;
+                self.consulted_sync_plan_or_transitioned = false;
+                let result = self.visit(
+                    self.data.root(),
+                    Span {
+                        start: Duration::ZERO,
+                        end: delta,
+                    },
                 );
+                self.planning = false;
+                self.transitions_left = TRANSITIONS_PER_TICK;
+                std::mem::swap(&mut *plan, self.scratch);
+                let result = result.map(|pose| plan.poses.recycle(pose));
+                self.scratch.sync_scratch = Some(plan);
+                result?;
+
+                let scratch = &mut *self.scratch;
+                scratch
+                    .next_sync_group_plans
+                    .clear_into(&mut scratch.sync_plan_pool);
+                for (group, participants) in &self.participants {
+                    if participants.is_empty() {
+                        continue;
+                    }
+                    let prior = scratch.sync_groups.get(group).copied().unwrap_or_default();
+                    let (mut key, mut elected) = scratch.sync_plan_pool.pop().unwrap_or_default();
+                    key.clear();
+                    key.push_str(group);
+                    SyncGroupPlan::elect_into(
+                        participants,
+                        prior.cycles,
+                        prior.leader_period,
+                        &mut scratch.sync_boundaries,
+                        &mut elected,
+                    );
+                    scratch.next_sync_group_plans.push_sorted(key, elected);
+                }
+                if pass == 0 && !self.consulted_sync_plan_or_transitioned {
+                    std::mem::swap(
+                        &mut scratch.sync_group_plans,
+                        &mut scratch.next_sync_group_plans,
+                    );
+                    scratch
+                        .next_sync_group_plans
+                        .clear_into(&mut scratch.sync_plan_pool);
+                    return Ok(());
+                }
+                if scratch.next_sync_group_plans == scratch.sync_group_plans {
+                    scratch
+                        .next_sync_group_plans
+                        .clear_into(&mut scratch.sync_plan_pool);
+                    return Ok(());
+                }
+                std::mem::swap(
+                    &mut scratch.sync_group_plans,
+                    &mut scratch.next_sync_group_plans,
+                );
+                scratch
+                    .next_sync_group_plans
+                    .clear_into(&mut scratch.sync_plan_pool);
             }
-            if next == self.scratch.sync_group_plans {
-                return Ok(());
-            }
-            self.scratch.sync_group_plans = next;
-        }
-        Err(AnimationGraphError::TransitionLimit.into())
+            Err(AnimationGraphError::TransitionLimit.into())
+        })();
+        self.scratch.sync_participants = std::mem::take(&mut self.participants);
+        result
     }
 
     fn plan_participant(&mut self, slot: usize, span: Span) -> Result<(), EvalError> {
@@ -490,16 +614,22 @@ impl<'a, 's> Evaluation<'a, 's> {
         if weight <= 0.0 {
             return Ok(());
         }
-        self.participants
-            .entry(binding.group)
-            .or_default()
-            .push(Participant {
-                span,
-                period,
-                priority,
-                weight,
-                slot,
-            });
+        let participant = Participant {
+            span,
+            period,
+            priority,
+            weight,
+            slot,
+        };
+        match self
+            .participants
+            .binary_search_by(|(group, _)| group.as_str().cmp(binding.group.as_str()))
+        {
+            Ok(idx) => self.participants[idx].1.push(participant),
+            Err(idx) => self
+                .participants
+                .insert(idx, (binding.group, vec![participant])),
+        }
         Ok(())
     }
 
@@ -532,16 +662,26 @@ impl<'a, 's> Evaluation<'a, 's> {
     }
 
     fn commit_sync_groups(&mut self) {
-        for (group, plan) in &self.scratch.sync_group_plans {
+        for (group, plan) in self.scratch.sync_group_plans.iter() {
             let Some(end) = plan.touched_until else {
                 continue;
             };
             let Some(last) = plan.at(end) else { continue };
             let cycles = last.cycles(end).max(0.0);
-            let entry = self.scratch.sync_groups.entry(group.clone()).or_default();
-            entry.cycles = cycles;
-            entry.phase = cycles.rem_euclid(1.0);
-            entry.leader_period = last.period;
+            if let Some(entry) = self.scratch.sync_groups.get_mut(group) {
+                entry.cycles = cycles;
+                entry.phase = cycles.rem_euclid(1.0);
+                entry.leader_period = last.period;
+            } else {
+                self.scratch.sync_groups.insert(
+                    group.to_owned(),
+                    super::SyncGroupState {
+                        cycles,
+                        phase: cycles.rem_euclid(1.0),
+                        leader_period: last.period,
+                    },
+                );
+            }
         }
     }
 
@@ -594,8 +734,12 @@ impl<'a, 's> Evaluation<'a, 's> {
             let mut motion = None;
             let mut phase_cycles = 0.0;
             loop {
-                let end =
-                    self.scratch.sync_group_plans[&binding.group].segment_end(start, span.end);
+                let end = self
+                    .scratch
+                    .sync_group_plans
+                    .get(&binding.group)
+                    .expect("checked sync group plan")
+                    .segment_end(start, span.end);
                 let mut pose = self.visit_node(slot, Span { start, end })?;
                 motion = self.scratch.motions.join(motion, pose.motion)?;
                 phase_cycles += pose.phase_cycles;

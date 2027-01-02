@@ -190,22 +190,26 @@ fn expanded_bytes(layout: &[(usize, usize)]) -> usize {
     // Dimensions are capped at 16K by PixelFormat::layout, even on wasm32.
     layout.iter().map(|(w, h)| w * h).sum()
 }
+pub(crate) fn validate_frame_geometry(
+    coded_size: [u32; 2],
+    visible_rect: VisibleRect,
+    display_size: [u32; 2],
+) -> Result<(), VideoError> {
+    let v = visible_rect;
+    if v.width == 0
+        || v.height == 0
+        || v.x.checked_add(v.width).is_none_or(|x| x > coded_size[0])
+        || v.y.checked_add(v.height).is_none_or(|y| y > coded_size[1])
+        || display_size.contains(&0)
+    {
+        return Err(VideoError::InvalidFrame);
+    }
+    Ok(())
+}
 impl<L> DecodedVideoFrame<L> {
     pub fn validate(&self) -> Result<usize, VideoError> {
         let layout = self.pixel_format.layout(self.coded_size)?;
-        let v = self.visible_rect;
-        if v.width == 0
-            || v.height == 0
-            || v.x
-                .checked_add(v.width)
-                .is_none_or(|x| x > self.coded_size[0])
-            || v.y
-                .checked_add(v.height)
-                .is_none_or(|y| y > self.coded_size[1])
-            || self.display_size.contains(&0)
-        {
-            return Err(VideoError::InvalidFrame);
-        }
+        validate_frame_geometry(self.coded_size, self.visible_rect, self.display_size)?;
         if let FrameStorage::Cpu(p) = &self.storage {
             if p.0.len() != layout.len() {
                 return Err(VideoError::InvalidFrame);

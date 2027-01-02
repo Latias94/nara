@@ -87,7 +87,9 @@ impl PoolLifetime {
     }
 }
 
-/// Queue ownership follows the target which first encoded the family this frame.
+/// Shared double-buffered event stream across a particle family.
+/// The first target to clear in a submission owns `owner`; sibling targets in the same
+/// submission may also step and append events before `finish_submission` advances parity once.
 pub(super) struct EventQueue {
     pub(super) lifetime: PoolLifetime,
     pub(super) previous: Option<Box<EventQueue>>,
@@ -96,15 +98,18 @@ pub(super) struct EventQueue {
     pub(super) generation: u32,
     pub(super) step: u32,
     pub(super) owner: Option<RenderTarget>,
+    pub(super) reset_by: Option<RenderTarget>,
+    pub(super) stepped_targets: Vec<RenderTarget>,
     pub(super) reset: bool,
     pub(super) stepped: bool,
     pub(super) capacity: u32,
 }
 impl EventQueue {
-    pub(super) fn writable_by(&self, target: RenderTarget) -> bool {
+    pub(super) fn resizable_by(&self, target: RenderTarget) -> bool {
         self.owner
             .or(self.lifetime.created_for)
             .is_none_or(|owner| owner == target)
+            && self.stepped_targets.iter().all(|&t| t == target)
     }
     pub(super) fn buffer_bytes(capacity: u32) -> u64 {
         16 + u64::from(capacity.max(1)) * 64
@@ -150,14 +155,66 @@ impl EventQueue {
             generation: 1,
             step: 0,
             owner: None,
+            reset_by: None,
+            stepped_targets: Vec::new(),
             reset: false,
             stepped: false,
             capacity,
         }
     }
-    pub(super) fn settle(&mut self, target: Option<RenderTarget>, submitted: bool) -> bool {
-        self.finish(target, submitted);
-        self.lifetime.settle(target, submitted)
+    pub(super) fn settle_target(&mut self, target: RenderTarget, submitted: bool) -> bool {
+        if !submitted {
+            if self.lifetime.created_for == Some(target)
+                && let Some(old) = self.previous.take()
+            {
+                *self = *old;
+                return true;
+            }
+            if self.owner == Some(target) {
+                self.owner = None;
+            }
+            if self.reset_by == Some(target) {
+                self.reset = false;
+                self.reset_by = None;
+            }
+            self.stepped_targets.retain(|&t| t != target);
+            self.stepped = !self.stepped_targets.is_empty();
+            return self.lifetime.settle(Some(target), false);
+        }
+        if self.lifetime.created_for == Some(target) {
+            self.previous = None;
+        }
+        self.lifetime.settle(Some(target), true)
+    }
+    pub(super) fn finish_submission(&mut self, submitted: bool) -> bool {
+        if !submitted {
+            if let Some(old) = self.previous.take() {
+                *self = *old;
+                return true;
+            }
+            self.owner = None;
+            self.reset = false;
+            self.reset_by = None;
+            self.stepped = false;
+            self.stepped_targets.clear();
+            return self.lifetime.settle(None, false);
+        }
+        self.previous = None;
+        let commit = SimulationCommit::from_actions(self.reset, self.stepped);
+        if commit.reset() {
+            self.generation = self.stream(0)[0];
+            self.step = 0;
+        }
+        if commit.stepped() {
+            self.step = self.step.wrapping_add(1);
+            self.parity ^= 1;
+        }
+        self.owner = None;
+        self.reset = false;
+        self.reset_by = None;
+        self.stepped = false;
+        self.stepped_targets.clear();
+        self.lifetime.settle(None, true)
     }
     pub(super) fn stage(
         &mut self,
@@ -169,12 +226,10 @@ impl EventQueue {
         if !step && !reset {
             return;
         }
-        if !self.writable_by(target) {
-            return;
-        }
         if self.owner.is_none() {
             self.owner = Some(target);
             self.reset = reset;
+            self.reset_by = reset.then_some(target);
             if reset {
                 for queue in &self.buffers {
                     ctx.encoder().clear_buffer(queue, 0, None);
@@ -183,6 +238,16 @@ impl EventQueue {
                 ctx.encoder()
                     .clear_buffer(&self.buffers[1 - self.parity], 0, Some(16));
             }
+        } else if reset && !self.reset {
+            // Defend against a late reset after an earlier target already staged this queue.
+            self.reset = true;
+            self.reset_by = Some(target);
+            for queue in &self.buffers {
+                ctx.encoder().clear_buffer(queue, 0, None);
+            }
+        }
+        if step && !self.stepped_targets.contains(&target) {
+            self.stepped_targets.push(target);
         }
         self.stepped |= step;
     }
@@ -198,36 +263,11 @@ impl EventQueue {
             self.capacity,
         ]
     }
-    pub(super) fn finish(&mut self, target: Option<RenderTarget>, submitted: bool) {
-        // A replacement can be aborted before its first simulation claims the queue.
-        let owner = self.owner.or(self.lifetime.created_for);
-        if owner.is_none() || target.is_some() && target != owner {
-            return;
-        }
-        if let Some(old) = self.previous.take()
-            && !submitted
-        {
-            *self = *old;
-            return;
-        }
-        if submitted {
-            let commit = SimulationCommit::from_actions(self.reset, self.stepped);
-            if commit.reset() {
-                self.generation = self.stream(0)[0];
-                self.step = 0;
-            }
-            if commit.stepped() {
-                self.step = self.step.wrapping_add(1);
-                self.parity ^= 1;
-            }
-        }
-        self.owner = None;
-        self.reset = false;
-        self.stepped = false;
-    }
 }
 pub(super) struct EmitterGpu {
     pub(super) pending_total: u32,
+    pub(super) committed_total: Option<u32>,
+    pub(super) rewind_reset: bool,
     pub(super) last_primitive_count: Option<u32>,
     pub(super) lifetime: PoolLifetime,
     pub(super) clock: SimulationClock,
@@ -355,6 +395,8 @@ impl EmitterGpu {
             identity,
             clock: SimulationClock::default(),
             pending_total: 0,
+            committed_total: None,
+            rewind_reset: false,
             last_primitive_count: None,
             previous: None,
             lifetime: PoolLifetime::default(),
@@ -390,6 +432,10 @@ impl EmissionCursors {
             .filter(|(id, _)| id.as_ptr() == Arc::as_ptr(generation))
             .map_or(0, |(_, total)| *total)
     }
+    pub(super) fn set(&mut self, world: WorldId, entity: Entity, generation: &Arc<()>, total: u32) {
+        self.0
+            .insert((world, entity), (Arc::downgrade(generation), total));
+    }
     pub(super) fn commit(
         &mut self,
         world: WorldId,
@@ -399,8 +445,7 @@ impl EmissionCursors {
         action: SimulationCommit,
     ) {
         if action.stepped() {
-            self.0
-                .insert((world, entity), (Arc::downgrade(generation), total));
+            self.set(world, entity, generation, total);
         } else if action.reset() {
             self.0.remove(&(world, entity));
         }
@@ -412,6 +457,15 @@ impl EmissionCursors {
 }
 
 impl EmitterGpu {
+    pub(super) fn needs_rewind_reset(&self, clock: &GpuParticleSpawnClock) -> bool {
+        self.clock
+            .committed
+            .is_some_and(|(_, elapsed)| clock.elapsed_seconds < elapsed)
+            || self
+                .committed_total
+                .is_some_and(|total| clock.total.wrapping_sub(total) > u32::MAX / 2)
+    }
+
     pub(super) fn stage_storage<'a>(
         entry: std::collections::hash_map::Entry<'a, Entity, Self>,
         context: &mut RenderFeature3dPrepare<'_, '_>,
@@ -432,41 +486,56 @@ impl EmitterGpu {
             }
         };
         if state.capacity != capacity {
-            let previous = (Arc::ptr_eq(&state.identity, &emitter.identity)
-                && state.pending_reset.is_none())
-            .then(|| {
-                state.previous_indirect.clone().or_else(|| {
-                    state
-                        .clock
-                        .committed
-                        .is_some()
-                        .then(|| state.storage.indirect.clone())
+            let same_identity = Arc::ptr_eq(&state.identity, &emitter.identity);
+            let rewind = same_identity && state.needs_rewind_reset(&emitter.clock);
+            let previous = (same_identity && state.pending_reset.is_none() && !rewind)
+                .then(|| {
+                    state.previous_indirect.clone().or_else(|| {
+                        state
+                            .clock
+                            .committed
+                            .is_some()
+                            .then(|| state.storage.indirect.clone())
+                    })
                 })
-            })
-            .flatten();
+                .flatten();
+            let preserved_total = (same_identity && !rewind)
+                .then_some(state.committed_total)
+                .flatten();
             let new = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity), budget)?;
             let old = std::mem::replace(state, new);
             state.previous = Some((target, Box::new(old)));
             state.previous_indirect = previous;
-        } else if !Arc::ptr_eq(&state.identity, &emitter.identity)
-            && !state
-                .pending_reset
-                .as_ref()
-                .is_some_and(|(_, id)| Arc::ptr_eq(id, &emitter.identity))
-        {
-            // Restart in-place without reallocating GPU storage or view bindings.
-            // Keep indirect[0..4] (primitive_count written via queue.write_buffer) intact
-            // while clearing live counts, initialization state, and all particle slots.
-            context
-                .encoder()
-                .clear_buffer(&state.storage.particles, 0, None);
-            context
-                .encoder()
-                .clear_buffer(&state.storage.indirect, size_of::<u32>() as u64, None);
-            if let Some(t) = &state.trail {
-                t.clear(context.encoder());
+            state.committed_total = preserved_total;
+            if rewind {
+                state.rewind_reset = true;
+                state.pending_reset = Some((target, Arc::clone(&emitter.identity)));
             }
-            state.pending_reset = Some((target, Arc::clone(&emitter.identity)));
+        } else {
+            let identity_changed = !Arc::ptr_eq(&state.identity, &emitter.identity)
+                && !state
+                    .pending_reset
+                    .as_ref()
+                    .is_some_and(|(_, id)| Arc::ptr_eq(id, &emitter.identity));
+            let rewind = state.pending_reset.is_none() && state.needs_rewind_reset(&emitter.clock);
+            if identity_changed || rewind {
+                // Restart in-place without reallocating GPU storage or view bindings.
+                // Keep indirect[0..4] (primitive_count written via queue.write_buffer) intact
+                // while clearing live counts, initialization state, and all particle slots.
+                context
+                    .encoder()
+                    .clear_buffer(&state.storage.particles, 0, None);
+                context.encoder().clear_buffer(
+                    &state.storage.indirect,
+                    size_of::<u32>() as u64,
+                    None,
+                );
+                if let Some(t) = &state.trail {
+                    t.clear(context.encoder());
+                }
+                state.rewind_reset = rewind && !identity_changed;
+                state.pending_reset = Some((target, Arc::clone(&emitter.identity)));
+            }
         }
         if state.trail.as_ref().map(|t| t.size) != trail_size {
             let next = trail_size
@@ -516,17 +585,31 @@ impl EventQueue {
         for buffer in &queue.buffers {
             buffer.retain(context);
         }
-        if queue.writable_by(context.frame_packet().temporal_target()) {
+        if queue.resizable_by(context.frame_packet().temporal_target()) {
             queue.lifetime.retire_for = None;
         }
         Ok(queue)
     }
 }
 impl GpuParticles {
+    pub(super) fn finish_submission(&mut self, submitted: bool) {
+        if !submitted {
+            self.finish_recording(None, false);
+            return;
+        }
+        self.device.draws.clear();
+        self.device.dispatches.clear();
+        self.device.resolved_meshes.clear();
+        if let Some(gpu) = &mut self.device.gpu {
+            gpu.events.retain(|_, queue| queue.finish_submission(true));
+        }
+    }
+
     pub(super) fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         if target.is_none() && !submitted {
             self.device.draws.clear();
             self.device.dispatches.clear();
+            self.device.resolved_meshes.clear();
             self.masks.clear();
         }
         let matches = |candidate| target.is_none_or(|target| candidate == target);
@@ -534,8 +617,10 @@ impl GpuParticles {
             if !submitted {
                 gpu.scratch.remaining_base = None;
             }
-            gpu.events
-                .retain(|_, queue| queue.settle(target, submitted));
+            gpu.events.retain(|_, queue| match target {
+                Some(target) => queue.settle_target(target, submitted),
+                None => queue.finish_submission(submitted),
+            });
             for (entity, view, stamp, _) in
                 gpu.pending_views.extract_if(.., |entry| matches(entry.3))
             {
@@ -565,21 +650,44 @@ impl GpuParticles {
                     .pending_reset
                     .as_ref()
                     .is_some_and(|(target, _)| matches(*target));
-                if reset
-                    && let Some((_, identity)) = state.pending_reset.take()
-                    && submitted
-                {
-                    state.identity = identity;
+                let was_rewind = reset && state.rewind_reset;
+                if reset {
+                    state.rewind_reset = false;
+                    if let Some((_, identity)) = state.pending_reset.take()
+                        && submitted
+                    {
+                        state.identity = identity;
+                    }
                 }
                 let commit = state.clock.finish(target, submitted, reset);
-                if let Some(world) = self.world {
-                    self.cursors.commit(
-                        world,
-                        entity,
-                        &state.identity,
-                        state.pending_total,
-                        commit,
-                    );
+                if commit.stepped() {
+                    state.committed_total = Some(state.pending_total);
+                    if let Some(world) = self.world {
+                        self.cursors.commit(
+                            world,
+                            entity,
+                            &state.identity,
+                            state.pending_total,
+                            commit,
+                        );
+                    }
+                } else if was_rewind && commit == SimulationCommit::ResetOnly {
+                    state.committed_total = Some(state.pending_total);
+                    if let Some(world) = self.world {
+                        self.cursors
+                            .set(world, entity, &state.identity, state.pending_total);
+                    }
+                } else if commit.reset() {
+                    state.committed_total = None;
+                    if let Some(world) = self.world {
+                        self.cursors.commit(
+                            world,
+                            entity,
+                            &state.identity,
+                            state.pending_total,
+                            commit,
+                        );
+                    }
                 }
                 if commit.stepped() || commit.reset() {
                     state.previous_indirect = None;

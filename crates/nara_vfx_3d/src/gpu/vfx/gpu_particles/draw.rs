@@ -97,7 +97,38 @@ pub(super) struct DrawMesh {
     pub(super) indices: GpuMeshIndexBuffer,
 }
 
+#[derive(Clone)]
+pub(super) enum ResolvedMesh {
+    Mesh {
+        draw: DrawMesh,
+        compact_key: Option<usize>,
+    },
+    Billboard,
+    Empty,
+}
+
 impl DrawMesh {
+    pub(super) fn resolve(
+        context: &mut RenderFeature3dPrepare<'_, '_>,
+        mesh: &Arc<MeshAsset>,
+        cache: &mut HashMap<usize, CompactIndices>,
+        budget: &GpuByteBudget,
+        capture: u64,
+        required: u64,
+    ) -> Result<ResolvedMesh, WgpuRenderError> {
+        let selected = mesh
+            .draw_index_ranges()
+            .map(|range| range.len())
+            .sum::<usize>();
+        if selected == 0 {
+            return Ok(ResolvedMesh::Empty);
+        }
+        match Self::prepare(context, mesh, selected, cache, budget, capture, required)? {
+            Some((draw, compact_key)) => Ok(ResolvedMesh::Mesh { draw, compact_key }),
+            None => Ok(ResolvedMesh::Billboard),
+        }
+    }
+
     pub(super) fn prepare(
         context: &mut RenderFeature3dPrepare<'_, '_>,
         mesh: &Arc<MeshAsset>,
@@ -106,14 +137,16 @@ impl DrawMesh {
         budget: &GpuByteBudget,
         capture: u64,
         required: u64,
-    ) -> Result<Option<Self>, WgpuRenderError> {
+    ) -> Result<Option<(Self, Option<usize>)>, WgpuRenderError> {
         use std::collections::hash_map::Entry;
         let buffers = context.mesh_buffers(mesh)?;
         let mut indices = buffers.indices.ok_or(WgpuRenderError::InvalidTarget(
             "GPU particles require mesh indices",
         ))?;
+        let mut compact_key = None;
         if selected != indices.count as usize {
-            let copy = match cache.entry(mesh.geometry_identity().as_ptr() as usize) {
+            let key = mesh.geometry_identity().as_ptr() as usize;
+            let copy = match cache.entry(key) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
                     match CompactIndices::upload(context, mesh, selected, budget, capture, required)
@@ -127,11 +160,15 @@ impl DrawMesh {
             copy.used = capture;
             context.uploads().retain_charge(&copy.allocation);
             indices = copy.indices.clone();
+            compact_key = Some(key);
         }
-        Ok(Some(Self {
-            vertices: buffers.vertex_buffer,
-            indices,
-        }))
+        Ok(Some((
+            Self {
+                vertices: buffers.vertex_buffer,
+                indices,
+            },
+            compact_key,
+        )))
     }
 }
 

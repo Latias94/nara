@@ -48,7 +48,8 @@ impl DeviceParticles {
     ) -> Result<(), WgpuRenderError> {
         let size = PARTICLE_WORKGROUPS[i];
         let shared = match COMPUTE[i] {
-            "cs_rank_dead" => size[0] * 4 + 16,
+            "cs_rank_dead" | "cs_expand_events" | "cs_prefix_dead" | "cs_prefix_alive"
+            | "cs_trail_prefix" => size[0] * 4 + 16,
             "cs_rank_alive" | "cs_trail_rank" => size[0] * 4,
             _ => 0,
         };

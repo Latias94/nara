@@ -166,15 +166,14 @@ impl RenderFeature3d for ContactShadows {
         self.bind_world(world);
         let targets = world.get_resource::<nara_render_core::RenderImageTargets>();
         let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
-        self.views.begin_retaining(
+        self.views
+            .begin_retaining(ViewTarget::Output, frames, complete, |_| true, retained);
+        crate::ddgi::prune_targets(
+            &mut self.views,
             ViewTarget::Output,
             frames,
-            complete,
-            |v| {
-                v.groups.begin_frame();
-                true
-            },
-            retained,
+            |view| view.groups.begin_frame(),
+            |view| view.groups.prune_retired(),
         );
     }
 
@@ -310,7 +309,7 @@ impl RenderFeature3d for ContactShadows {
                         None,
                     )?,
                     backend,
-                    groups: ResidencyBindGroupCache::new(8, 3),
+                    groups: ResidencyBindGroupCache::rotating(12),
                 })
             },
         )?;
@@ -507,7 +506,7 @@ fn retained_contact_shadows_survive_only_until_release() {
                     None,
                 )
                 .unwrap(),
-            groups: ResidencyBindGroupCache::new(8, 3),
+            groups: ResidencyBindGroupCache::rotating(12),
         },
     );
     shadows.views.finish(key, stamp, true);

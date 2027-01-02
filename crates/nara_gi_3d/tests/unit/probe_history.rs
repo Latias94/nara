@@ -219,12 +219,16 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
                     for x in 0..size.width {
                         let index = (y * size.width + x) as usize;
                         let slot_x = x / stride;
-                        let probe = (y / stride) * counts.x + slot_x;
+                        let tile_y = y / stride;
+                        let slot_y = tile_y % counts.y;
+                        let slot_z = tile_y / counts.y;
+                        let probe = tile_y * counts.x + slot_x;
+                        let phase = (slot_x + 2 * slot_y + 3 * slot_z) & 3;
                         let actual = data[x as usize];
                         // Coverage uses both alpha channels. An unseeded texel makes its
                         // probe contribute nothing, even on a later lit resolve.
                         assert_eq!(actual[3], 0x3c00, "map={map}, probe={probe}, frame={frame}");
-                        if (entered & (1 << slot_x)) != 0 || probe % 4 == ((frame + 1) % 4) as u32 {
+                        if (entered & (1 << slot_x)) != 0 || phase == ((frame + 1) % 4) as u32 {
                             if map == 0 {
                                 assert_eq!(actual, [0, 0, 0, 0x3c00]);
                             } else {

@@ -58,6 +58,8 @@ impl PipelineKey {
     pub(super) fn mask(self) -> Self {
         Self {
             format: wgpu::TextureFormat::R8Unorm,
+            // ReactiveMask renders against resolved 1x depth even when the scene pass uses MSAA.
+            samples: 1,
             lit: false,
             mask: true,
             blend: VfxBlendMode::Alpha,
@@ -163,11 +165,7 @@ impl Pipelines {
                         } else {
                             "vs_vfx_quad"
                         },
-                        if msaa {
-                            "fs_vfx_mask_msaa"
-                        } else {
-                            "fs_vfx_mask"
-                        },
+                        "fs_vfx_mask",
                     )
                 } else if key.lit {
                     (
@@ -261,6 +259,10 @@ impl Pipelines {
             &self.single
         }
     }
+    pub(super) fn single_view_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.single.view
+    }
+
     pub(super) fn view_group(
         &self,
         device: &wgpu::Device,
@@ -268,16 +270,7 @@ impl Pipelines {
         depth: &wgpu::TextureView,
         atmosphere: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        bind_group(
-            device,
-            "nara_3d_vfx_view",
-            &self.variant(depth).view,
-            &[
-                buffer_binding(0, buffer, 0, uniform_size()),
-                texture_binding(1, depth),
-                nara_render_3d::view_fog::froxel_lut_entry(21, atmosphere),
-            ],
-        )
+        view_group_with_layout(device, &self.variant(depth).view, buffer, depth, atmosphere)
     }
 
     pub(super) fn lit_group(
@@ -314,6 +307,25 @@ impl Pipelines {
             &[texture_binding(0, texture), sampler_binding(1, sampler)],
         )
     }
+}
+
+pub(super) fn view_group_with_layout(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    depth: &wgpu::TextureView,
+    atmosphere: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "nara_3d_vfx_view",
+        layout,
+        &[
+            buffer_binding(0, buffer, 0, uniform_size()),
+            texture_binding(1, depth),
+            nara_render_3d::view_fog::froxel_lut_entry(21, atmosphere),
+        ],
+    )
 }
 
 pub(super) fn view_layout(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {

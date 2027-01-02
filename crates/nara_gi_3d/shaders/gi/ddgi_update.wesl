@@ -137,15 +137,15 @@ fn dirty_override(origin: vec3f, base: f32) -> vec2f {
     return result;
 }
 
-fn box_hit(origin: vec3f, direction: vec3f, limit: f32) -> f32 {
-    var enter = -limit;
-    var leave = 2.0 * limit;
+fn box_hit(origin: vec3f, direction: vec3f, max_distance: f32) -> vec2f {
+    var enter = -max_distance;
+    var leave = max_distance;
     for (var axis = 0u; axis < 3u; axis += 1u) {
         let o = origin[axis];
         let d = direction[axis];
         if d == 0.0 {
             if abs(o) > 1.0 {
-                return -1.0;
+                return vec2f(-1.0);
             }
         } else {
             let a = (-1.0 - o) / d;
@@ -154,48 +154,61 @@ fn box_hit(origin: vec3f, direction: vec3f, limit: f32) -> f32 {
             leave = min(leave, max(a, b));
         }
     }
-    if leave < enter {
-        return -1.0;
+    if leave < enter || leave <= 0.0 {
+        return vec2f(-1.0);
     }
-    return select(leave, enter, enter > 0.0);
+    return vec2f(enter, leave);
 }
 
-fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
+fn sphere_hit(origin: vec3f, direction: vec3f) -> vec2f {
     let speed = length(direction);
     if speed <= 0.0 {
-        return -1.0;
+        return vec2f(-1.0);
     }
     let axis = direction / speed;
     let nearest = -dot(origin, axis);
     let cross_ray = origin + nearest * axis;
     let discriminant = 1.0 - dot(cross_ray, cross_ray);
     if discriminant < 0.0 {
-        return -1.0;
+        return vec2f(-1.0);
     }
     let offset = sqrt(discriminant);
-    let enter = nearest - offset;
-    return select(nearest + offset, enter, enter > 0.0) / speed;
+    let enter = (nearest - offset) / speed;
+    let leave = (nearest + offset) / speed;
+    if leave <= 0.0 {
+        return vec2f(-1.0);
+    }
+    return vec2f(enter, leave);
 }
 
 fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
     let max_distance = view.lattice.blending.y;
     let valid_hit = finite(hit.w) && hit.w >= 0.0;
-    var closest = select(-1.0, hit.w, valid_hit);
+    let geom_vis = min(select(max_distance, hit.w, valid_hit), max_distance);
+    var closest_order = select(-1.0, hit.w, valid_hit);
+    var closest_vis = geom_vis;
     var radiance = select(vec3f(0.0), hit.rgb, valid_hit);
     var proxy_hit = false;
     for (var i = 0u; i < influences.counts.y; i += 1u) {
         let proxy = influences.proxies[i];
         let p = to_unit_shape(proxy, origin - proxy.center_box.xyz);
         let d = to_unit_shape(proxy, direction);
-        let limit = min(select(max_distance, closest, closest >= 0.0), proxy.parameters.w);
-        var distance: f32;
+        var span: vec2f;
         if proxy.center_box.w == 0.0 {
-            distance = sphere_hit(p, d);
+            span = sphere_hit(p, d);
         } else {
-            distance = box_hit(p, d, limit);
+            span = box_hit(p, d, max_distance);
         }
-        if distance > 0.0 && distance <= proxy.parameters.w && distance <= max_distance && (closest < 0.0 || distance < closest) {
-            closest = distance;
+        if span.y <= 0.0 {
+            continue;
+        }
+        let interior = span.x <= 0.0;
+        let t_order = select(span.x, min(span.y, min(0.01, proxy.parameters.w)), interior);
+        if t_order > 0.0 && t_order <= proxy.parameters.w && t_order <= max_distance && (closest_order < 0.0 || t_order < closest_order) {
+            closest_order = t_order;
+            // Interior proxies win radiance ordering without collapsing Chebyshev
+            // visibility moments to a 1 cm shell around the probe.
+            closest_vis = select(t_order, min(span.y, geom_vis), interior);
             radiance = proxy.parameters.rgb;
             proxy_hit = true;
         }
@@ -203,7 +216,7 @@ fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
     // Compare proxy intersections against the actual hit before shortening its
     // visibility distance. Negative normalized distances tag backfaces for classification.
     if valid_hit && hit.x < 0.0 && !proxy_hit {
-        return vec4f(0.0, 0.0, 0.0, -clamp(0.2 * closest / max_distance, 0.001, 1.0));
+        return vec4f(0.0, 0.0, 0.0, -clamp(0.2 * closest_order / max_distance, 0.001, 1.0));
     }
     // In attribution modes the irradiance atlas carries cosine-weighted source
     // fractions. Preserve real hit distances for the normal visibility tests.
@@ -211,7 +224,7 @@ fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
         radiance = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), valid_hit);
         radiance = select(radiance, vec3f(1.0, 0.0, 0.0), proxy_hit);
     }
-    let fraction = select(max_distance, closest, closest >= 0.0) / max_distance;
+    let fraction = closest_vis / max_distance;
     return vec4f(radiance_rgb(radiance), clamp(select(1.0, fraction, finite(fraction)), 0.001, 1.0));
 }
 
@@ -335,7 +348,8 @@ fn begin_probe(slot: vec3u, lane: u32) -> ProbeRay {
     workgroupBarrier();
     let dirty = probe_dirty;
     // A new toroidal slot must be valid before the resolve can interpolate across it.
-    let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
+    let phase = (slot.x + 2u * slot.y + 3u * slot.z) & 3u;
+    let refresh = !retained || dirty.y != 0.0 || phase == lattice.oct_phase_valid.z;
     var direction = vec3f(0.0);
     if refresh {
         // Newly entered slots and camera cuts have a reproducible first sample.

@@ -13,12 +13,13 @@ use nara_input::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use winit::{
-    application::ApplicationHandler,
-    event::{DeviceEvent as WinitDeviceEvent, DeviceId as WinitDeviceId},
+    application::ApplicationHandler, event::DeviceEvent as WinitDeviceEvent,
     window::WindowId as WinitWindowId,
 };
 use winit::{
-    event::{ElementState, RawKeyEvent, WindowEvent as WinitWindowEvent},
+    event::{
+        DeviceId as WinitDeviceId, ElementState, RawKeyEvent, WindowEvent as WinitWindowEvent,
+    },
     event_loop::ActiveEventLoop,
 };
 
@@ -38,7 +39,34 @@ use super::{
 #[cfg(not(target_arch = "wasm32"))]
 use super::{WinitUserEvent, event_loop::apply_event_loop_directive, window_mode};
 
+pub(super) enum KeyEventDisposition {
+    Suppressed,
+    Deliver { paired_key: Option<KeyCode> },
+}
+
 impl WinitApp {
+    pub(super) fn platform_window_has_focus(&self, id: WindowId) -> Option<bool> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.platform_windows
+                .contains_key(&id)
+                .then(|| {
+                    self.web_canvas
+                        .as_ref()
+                        .and_then(super::web::WebCanvas::is_focused)
+                })
+                .flatten()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(test)]
+            if let Some(&focused) = self.test_platform_focus.get(&id) {
+                return Some(focused);
+            }
+            self.platform_windows.get(&id).map(|w| w.has_focus())
+        }
+    }
+
     pub(super) fn submit_input(
         &mut self,
         window_id: WindowId,
@@ -122,12 +150,17 @@ impl WinitApp {
         }
         if resumed {
             let focus: Vec<_> = self
-                .platform_windows
-                .iter()
-                .filter_map(|(&id, w)| {
-                    self.input_windows
-                        .contains_key(&id)
-                        .then_some((id, w.has_focus()))
+                .input_windows
+                .keys()
+                .copied()
+                .filter_map(|id| {
+                    let focused = self.platform_window_has_focus(id)?;
+                    let needs_reconcile = self.is_window_focused(id) != focused
+                        || self
+                            .input_windows
+                            .get(&id)
+                            .is_some_and(|input| input.published_focused != Some(focused));
+                    needs_reconcile.then_some((id, focused))
                 })
                 .collect();
             for (id, focused) in focus {
@@ -314,6 +347,46 @@ impl WinitApp {
             .map(|accepted| accepted.is_some())
     }
 
+    pub(super) fn apply_window_keyboard_event(
+        &mut self,
+        window_id: WindowId,
+        device_id: Option<WinitDeviceId>,
+        event: RawKeyEvent,
+        repeat: bool,
+        is_synthetic: bool,
+        alt_graph: bool,
+    ) -> Result<KeyEventDisposition, AppRunError> {
+        if !self.shutdown.is_started()
+            && event.physical_key
+                == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
+            && event.state == ElementState::Pressed
+            && !is_synthetic
+            && !repeat
+            && self.accepts_focused_input(window_id)
+        {
+            self.release_pointer_capture(window_id)?;
+        }
+        if !self.shutdown.is_started()
+            && !is_synthetic
+            && !(repeat && event.state == ElementState::Pressed)
+            && self.accepts_focused_input(window_id)
+            && let Some(key) = convert_physical_key(event.physical_key)
+            && !self
+                .window_input_state(window_id)
+                .key_transition(device_id, key, event.state)
+        {
+            return Ok(KeyEventDisposition::Suppressed);
+        }
+        let paired_key = self.apply_keyboard_event_with_origin(
+            window_id,
+            event,
+            repeat,
+            is_synthetic,
+            alt_graph,
+        )?;
+        Ok(KeyEventDisposition::Deliver { paired_key })
+    }
+
     pub(super) fn apply_keyboard_event_with_origin(
         &mut self,
         window_id: WindowId,
@@ -379,9 +452,9 @@ impl WinitApp {
                 crate::InputRevocation::new(crate::InputRevocationReason::WindowBlur, false),
             )?;
         }
-        self.window_input_state(window_id)
-            .lifecycle
-            .set_focused(focused);
+        let input = self.window_input_state(window_id);
+        input.lifecycle.set_focused(focused);
+        input.published_focused = Some(focused);
         if !focused || !self.window_close_pending(window_id) {
             self.submit_input(
                 window_id,

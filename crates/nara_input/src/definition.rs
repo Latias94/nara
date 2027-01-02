@@ -199,10 +199,15 @@ impl ActionMapDefinition {
 
     #[must_use]
     pub fn binding_slot(&self, id: &BindingId) -> Option<usize> {
-        self.data
-            .slots
-            .iter()
-            .position(|slot| slot.id.as_ref() == Some(id))
+        self.binding_slot_str(id.as_str())
+    }
+
+    pub(crate) fn binding_slot_str(&self, id: &str) -> Option<usize> {
+        self.data.slots.iter().position(|slot| {
+            slot.id
+                .as_ref()
+                .is_some_and(|slot_id| slot_id.as_str() == id)
+        })
     }
 
     #[must_use]
@@ -237,10 +242,14 @@ impl ActionMapDefinition {
     }
 
     pub(crate) fn context_index(&self, context: &ActionContext) -> Option<usize> {
+        self.context_index_str(context.as_str())
+    }
+
+    pub(crate) fn context_index_str(&self, context: &str) -> Option<usize> {
         self.data
             .contexts
             .iter()
-            .position(|entry| &entry.context == context)
+            .position(|entry| entry.context.as_str() == context)
     }
 
     pub(crate) fn binding_context_index(&self, index: usize) -> Option<usize> {

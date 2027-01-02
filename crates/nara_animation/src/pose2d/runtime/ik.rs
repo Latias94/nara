@@ -167,6 +167,7 @@ pub(super) fn solve(
     multi: &mut QueryState<(Entity, &FabrikIk2d)>,
     mut owners: nara_ecs::Local<Vec<Owner>>,
     mut path: nara_ecs::Local<Vec<Entity>>,
+    mut chain: nara_ecs::Local<Chain>,
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     owners.clear();
@@ -195,16 +196,18 @@ pub(super) fn solve(
         for (_, (_, owner), is_multi) in owners.drain(..) {
             if is_multi {
                 if let Some(s) = world.get::<FabrikIk2d>(owner)
-                    && let Some(chain) = Chain::resolve(world, owner, &s.joints, 0.)
-                    && let Some(target) = chain.target(world, owner, s.target)
+                    && chain.resolve_into(world, owner, &s.joints, 0.).is_some()
+                    && let Some(target) = chain.target_into(world, owner, s.target, &mut path)
                     && let Some(angles) =
                         fabrik(&chain, target, s, &mut [0.; super::chain::MAX_JOINTS])
                 {
                     cache.apply(world, &chain, angles, s.weight);
                 }
             } else if let Some(s) = world.get::<TwoBoneIk2d>(owner)
-                && let Some(chain) = Chain::resolve(world, owner, &[s.root, s.mid, s.tip], 0.)
-                && let Some(target) = chain.target(world, owner, s.target)
+                && chain
+                    .resolve_into(world, owner, &[s.root, s.mid, s.tip], 0.)
+                    .is_some()
+                && let Some(target) = chain.target_into(world, owner, s.target, &mut path)
                 && let Some(angles) = two_bone(&chain, target, s)
             {
                 cache.apply(world, &chain, &angles, s.weight);

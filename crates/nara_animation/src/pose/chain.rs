@@ -1,7 +1,7 @@
 use super::{PoseConstraintStatus, joint, socket};
 use crate::skeletal_clip::nara_to_afterpose_transform;
 use afterpose::{BoneId, CoordSystem, Pose, Skeleton, SkeletonBuilder};
-use nara_core::Vec3;
+use nara_core::{Affine3A, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::entity::EntityHashSet};
 use nara_scene::spatial::{ChildOf, Transform};
 
@@ -117,26 +117,74 @@ impl ResolvedChain {
     }
 }
 
-/// Builds a tiny single-chain `afterpose::Skeleton` and `Pose` rooted at `root`'s parent
+/// Reusable compiled single-chain `afterpose::Skeleton` and `Pose` rooted at `root`'s parent
 /// frame (with `root`'s local translation zeroed so `root` sits at the local origin).
-pub(super) fn build_chain_skeleton(
-    world: &World,
-    entities: &[Entity],
-) -> Option<(Skeleton, Pose, Vec<BoneId>)> {
-    let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
-    for (idx, &entity) in entities.iter().enumerate() {
-        let mut local = *world.get::<Transform>(entity)?;
-        if !local.rotation.is_finite() || !local.affine().is_finite() {
-            return None;
+pub(super) struct CachedChainPose {
+    pub(super) skeleton: Skeleton,
+    pub(super) pose: Pose,
+    pub(super) ids: Vec<BoneId>,
+    new_to_old: Vec<usize>,
+    pub(super) path_scratch: Vec<Entity>,
+}
+
+impl CachedChainPose {
+    /// Lazily compiles the chain skeleton on first use and refreshes locals in-place via
+    /// `Pose::reset_from_fn` on subsequent frames with zero allocations.
+    pub(super) fn sync_from_world<'a>(
+        slot: &'a mut Option<Box<Self>>,
+        world: &World,
+        entities: &[Entity],
+        root: Affine3A,
+    ) -> Option<&'a mut Self> {
+        for &entity in entities {
+            let local = *world.get::<Transform>(entity)?;
+            if !local.rotation.is_finite() || !local.affine().is_finite() {
+                return None;
+            }
         }
-        if idx == 0 {
-            local.translation = Vec3::ZERO;
+        let needs_build = slot
+            .as_ref()
+            .is_none_or(|cached| cached.ids.len() != entities.len());
+        if needs_build {
+            let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+            for (idx, &entity) in entities.iter().enumerate() {
+                let mut local = *world.get::<Transform>(entity)?;
+                if idx == 0 {
+                    local.translation = Vec3::ZERO;
+                }
+                let parent = idx.checked_sub(1).map(|p| p as u16);
+                builder.add_bone(parent, nara_to_afterpose_transform(local));
+            }
+            let (skeleton, remap) = builder.build().ok()?;
+            let mut pose = Pose::from_rest(&skeleton);
+            if root != Affine3A::IDENTITY {
+                pose.set_root(root);
+            }
+            let ids = (0..entities.len()).map(|i| remap.old_to_new[i]).collect();
+            let new_to_old = (0..entities.len())
+                .map(|i| remap.new_to_old[i] as usize)
+                .collect();
+            *slot = Some(Box::new(Self {
+                skeleton,
+                pose,
+                ids,
+                new_to_old,
+                path_scratch: Vec::new(),
+            }));
+            return slot.as_deref_mut();
         }
-        let parent = idx.checked_sub(1).map(|p| p as u16);
-        builder.add_bone(parent, nara_to_afterpose_transform(local));
+        let cached = slot.as_deref_mut()?;
+        let new_to_old = &cached.new_to_old;
+        cached.pose.reset_from_fn(root, |bone| {
+            let idx = new_to_old[bone.index()];
+            let mut local = *world
+                .get::<Transform>(entities[idx])
+                .expect("validated chain transform");
+            if idx == 0 {
+                local.translation = Vec3::ZERO;
+            }
+            nara_to_afterpose_transform(local)
+        });
+        Some(cached)
     }
-    let (skeleton, remap) = builder.build().ok()?;
-    let pose = Pose::from_rest(&skeleton);
-    let ids = (0..entities.len()).map(|i| remap.old_to_new[i]).collect();
-    Some((skeleton, pose, ids))
 }
