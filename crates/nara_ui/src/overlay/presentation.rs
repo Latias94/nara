@@ -6,6 +6,29 @@ use super::*;
 use crate::{ProjectedWorldHud, UiPresentation};
 
 impl FretOverlay {
+    #[cfg(test)]
+    pub(crate) fn record_pending_screen(
+        &mut self,
+        id: UiId,
+        window: WindowId,
+        stamp: RenderPresentationStamp,
+        layout_revision: u64,
+    ) {
+        self.pending
+            .entry((window, stamp))
+            .or_default()
+            .push(RecordedSurface {
+                binding_generation: 0,
+                layout_revision,
+                id,
+                target: RenderTarget::Window(window),
+                stamp,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            });
+    }
+
     fn publish(&mut self, frame: &RenderFramePacket) {
         let target = frame.presentation_target();
         let stamp = frame.presentation_stamp();
@@ -229,13 +252,31 @@ impl RenderPresentationHook for FretOverlay {
             .find(|(w, _)| w.id == window.id)
             .map(|(_, c)| *c)
             .unwrap_or_default();
-        let ime = window_ime(
-            &mut surfaces,
-            window.id,
-            Some(stamp),
-            window.resolution.scale_factor as f32,
-            current,
-        );
+        let ime = if window_is_focused(world, window.id) {
+            let menus = world.get_resource::<crate::navigation::MenuScopes>();
+            let single = world
+                .get_resource::<crate::UiInputSeat>()
+                .map_or(nara_input::InputSeatId::PRIMARY, |seat| seat.0);
+            let multiple = world.get_resource::<crate::UiInputSeats>();
+            window_ime(
+                &mut surfaces,
+                window.id,
+                Some(stamp),
+                window.resolution.scale_factor as f32,
+                current,
+                menus,
+                (single, multiple),
+            )
+        } else {
+            for surface in surfaces
+                .values_mut()
+                .filter(|s| s.ime_client.is_some_and(|(_, _, id)| id == current))
+            {
+                surface.ime_client = None;
+                surface.document.inner.observation.ime = Default::default();
+            }
+            None
+        };
         set_ime(world, window.id, ime.unwrap_or_default());
         // The screen hook runs first. The world hook settles the cursor once its views are published.
         let has_pointer_surface = surfaces.values().any(|surface| match surface.mode {
@@ -376,9 +417,36 @@ impl RenderPresentationHook for FretOverlay {
             hud.clear_presentations();
         }
         for window in std::mem::take(&mut self.windows) {
-            if matches!(self.kind, OverlayKind::World) {
-                for surface in self.surfaces.borrow_mut().values_mut() {
-                    surface.retire_world_window(window);
+            let current = world
+                .query::<(&Window, &WindowImeClient)>()
+                .iter(world)
+                .find(|(w, _)| w.id == window)
+                .map(|(_, c)| *c)
+                .unwrap_or_default();
+            let mut cleared_window_ime = false;
+            {
+                let mut surfaces = self.surfaces.borrow_mut();
+                for surface in surfaces.values_mut().filter(|s| self.kind.owns(s.mode)) {
+                    let owns_current = current != WindowImeClient::default()
+                        && surface.ime_client.is_some_and(|(_, _, c)| c == current);
+                    let associated = owns_current
+                        || surface.screen_owner == Some(window)
+                        || surface
+                            .route_owner
+                            .is_some_and(|(owner, _)| owner == window)
+                        || surface.presented.is_some_and(|p| p.window == window)
+                        || surface.world_presented.contains_key(&window)
+                        || surface
+                            .world_focus
+                            .is_some_and(|(owner, _)| owner == window);
+                    if associated {
+                        cleared_window_ime |= owns_current;
+                        surface.ime_client = None;
+                        surface.document.inner.observation.ime = Default::default();
+                    }
+                    if matches!(self.kind, OverlayKind::World) {
+                        surface.retire_world_window(window);
+                    }
                 }
             }
             self.on_surface_invalidated(world, window);
@@ -388,6 +456,8 @@ impl RenderPresentationHook for FretOverlay {
                         surface.screen_owner = None;
                     }
                 }
+                set_ime(world, window, Default::default());
+            } else if cleared_window_ime {
                 set_ime(world, window, Default::default());
             }
         }

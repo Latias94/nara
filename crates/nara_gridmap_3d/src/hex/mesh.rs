@@ -517,3 +517,61 @@ pub(crate) fn bake_prepared(
     }
     out.finish(s.token, origin)
 }
+
+pub(crate) fn bake_walkable(
+    s: SnapshotView<'_>,
+    base: Cell,
+) -> Result<WalkableSurfaceProduct, Error> {
+    let mut walk = WeldedSurface::default();
+    let mut vertices = Vec::with_capacity(6);
+    for z in 0..16 {
+        for x in 0..16 {
+            for y in 0..16 {
+                let local = Cell::new(x, y, z);
+                let Some(piece) = Piece::lookup(s, local) else {
+                    continue;
+                };
+                let e = piece.entry;
+                if !e.walkable_nav || e.occlusion.is_open(piece.local) {
+                    continue;
+                }
+                let p = base
+                    .checked_add(local.array())
+                    .ok_or(Error::CoordinateOverflow)?;
+                let shape = e.visual.block().map_or(Solid, |v| v.0);
+                let cell_origin = s
+                    .topology
+                    .local_origin(local, s.cell_size)
+                    .ok_or(Error::InvalidCellSize)?;
+                for facet in
+                    envelope::walkable_facets(s.topology, piece.anchor.value.orientation, shape, p)?
+                {
+                    if visibility(s, local, piece, &facet, None).1 {
+                        continue;
+                    }
+                    vertices.clear();
+                    for point in facet.points {
+                        let v = Vec3::from_array(
+                            project(cell_origin, point, s.cell_size).map(|x| x as f32),
+                        );
+                        if !v.is_finite() {
+                            return Err(Error::InvalidGeometry(piece.anchor.coord));
+                        }
+                        vertices.push(v);
+                    }
+                    let origin = vertices[0].as_dvec3();
+                    let edge = vertices[1].as_dvec3() - origin;
+                    let normal = edge
+                        .cross(vertices[2].as_dvec3() - origin)
+                        .try_normalize()
+                        .ok_or(Error::InvalidGeometry(piece.anchor.coord))?
+                        .as_vec3();
+                    if normal.y > 0. {
+                        walk.push(&vertices);
+                    }
+                }
+            }
+        }
+    }
+    Ok(walk.into_walkable())
+}

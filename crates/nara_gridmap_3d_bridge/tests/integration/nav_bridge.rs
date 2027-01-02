@@ -747,6 +747,58 @@ fn disabled_map_can_shrink_and_return_after_another_owner_claims_its_tile() {
 }
 
 #[test]
+fn nav_tiles_succeed_when_render_only_load_exceeds_full_bake_budget() {
+    for topology in [GridTopology::Cube, GridTopology::HexPointyPrism] {
+        let mut pal = GridCellPalette::for_topology(topology);
+        pal.insert(GridPaletteEntry::new(
+            PaletteId::new(1).unwrap(),
+            "floor",
+            GridBlockShape::Solid,
+        ))
+        .unwrap();
+        let mut decor = GridPaletteEntry::new(
+            PaletteId::new(2).unwrap(),
+            "heavy_decor",
+            GridBlockShape::Stairs { steps: 255 },
+        );
+        decor.walkable_nav = false;
+        decor.solid_collider = false;
+        pal.insert(decor).unwrap();
+
+        let mut map = GridMap3d::new(Vec3::splat(2.), topology, pal).unwrap();
+        let mut patch = GridMap3dPatch::new();
+        for p in (0..CHUNK_VOLUME)
+            .map(|i| GridChunkCoord::default().cell(i).unwrap())
+            .filter(|p| (p.x + p.y + p.z) % 2 == 0)
+            .take(1000)
+        {
+            patch
+                .set_cell(&map, p, GridCellValue::new(PaletteId::new(2).unwrap()))
+                .unwrap();
+        }
+        patch
+            .set_cell(
+                &map,
+                P::new(1, 0, 2),
+                GridCellValue::new(PaletteId::new(1).unwrap()),
+            )
+            .unwrap();
+        patch.apply(&mut map).unwrap();
+
+        let snap = map.snapshot(GridChunkCoord::default()).unwrap();
+        assert!(matches!(
+            bake_chunk(&snap),
+            Err(GridMap3dError::BakeBudgetExceeded(_))
+        ));
+
+        let mut grid = config().create_grid().unwrap();
+        let mut state = GridMapTacticalState::default();
+        publish(&mut state, &mut map, &mut grid, config());
+        assert!(grid.tile_count() >= 1, "{topology:?}");
+    }
+}
+
+#[test]
 fn transient_links_survive_rejected_terrain_and_nav_configuration_changes() {
     let mut map = river();
     let mut state = GridMapTacticalState::default();

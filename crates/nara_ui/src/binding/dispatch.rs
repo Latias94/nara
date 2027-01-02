@@ -87,33 +87,66 @@ pub(super) fn retire_edit(
 
 impl Bindings {
     pub(super) fn prune(&mut self, host: &Ui, overlays: &Query<&UiOverlay, Allow<Disabled>>) {
-        let mounted = |ui| host.surface_mode(ui).is_some();
-        let owned: std::collections::HashSet<_> = overlays.iter().map(UiOverlay::id).collect();
-        let live = |ui| mounted(ui) || owned.contains(&ui);
-        self.hud.retain(|&ui, _| live(ui));
-        self.documents.retain(|&ui, _| live(ui));
-        self.projected.retain(|_, projections| {
-            projections.retain(|projection| live(projection.ui));
-            !projections.is_empty()
-        });
-        self.retired.retain(|(key, _)| mounted(key.ui));
-        self.sessions.retain(|key, session| {
-            let Some(document) = host.document(key.ui) else {
-                return false;
-            };
-            let Some(baseline) = session.baseline() else {
-                return false;
-            };
-            let live = baseline
-                .generation
-                .is_none_or(|generation| host.binding_generation(key.ui) == generation)
-                && baseline.occupant.is_live_in(document.tree())
-                && document.data().origin(key.path).is_some();
-            if !live && let Some(tx) = session.active_tx() {
-                retire_edit(&mut self.retired, *key, tx);
+        if self.hud.is_empty()
+            && self.documents.is_empty()
+            && self.projected.is_empty()
+            && self.retired.is_empty()
+            && self.sessions.is_empty()
+        {
+            return;
+        }
+        {
+            let surfaces = host.surfaces.borrow();
+            let mut owned_populated = false;
+            let owned = &mut self.owned_scratch;
+            {
+                let mut is_live = |ui: UiId| {
+                    if surfaces.contains_key(&ui) {
+                        return true;
+                    }
+                    if !owned_populated {
+                        owned.clear();
+                        owned.extend(overlays.iter().map(UiOverlay::id));
+                        owned_populated = true;
+                    }
+                    owned.contains(&ui)
+                };
+                self.hud.retain(|&ui, _| is_live(ui));
+                self.documents.retain(|&ui, _| is_live(ui));
+                self.projected.retain(|_, projections| {
+                    projections.retain(|projection| is_live(projection.ui));
+                    !projections.is_empty()
+                });
             }
-            live
-        });
+            if owned_populated {
+                let count = owned.len();
+                owned.clear();
+                if owned.capacity() > 64 && owned.capacity() > count.saturating_mul(4) {
+                    owned.shrink_to(count.max(32));
+                }
+            }
+            self.retired
+                .retain(|(key, _)| surfaces.contains_key(&key.ui));
+        }
+        if !self.sessions.is_empty() {
+            self.sessions.retain(|key, session| {
+                let Some(document) = host.document(key.ui) else {
+                    return false;
+                };
+                let Some(baseline) = session.baseline() else {
+                    return false;
+                };
+                let live = baseline
+                    .generation
+                    .is_none_or(|generation| host.binding_generation(key.ui) == generation)
+                    && baseline.occupant.is_live_in(document.tree())
+                    && document.data().origin(key.path).is_some();
+                if !live && let Some(tx) = session.active_tx() {
+                    retire_edit(&mut self.retired, *key, tx);
+                }
+                live
+            });
+        }
     }
 }
 

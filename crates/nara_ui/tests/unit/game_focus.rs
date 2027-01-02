@@ -638,6 +638,75 @@ fn focus_explanation_survives_stale_pointer_hits_and_menu_round_trip() {
     );
 }
 
+#[test]
+fn causal_publish_tracks_ime_composition_without_prepare() {
+    use fret_core::{FocusMode, InputEvent, Utf16Range};
+
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    install(&mut app).unwrap();
+    let mut ui = Ui::default();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    let node = doc.tree().find_by_key(doc.root(), "panel").unwrap();
+    doc.focus_tree()
+        .node_mut(node)
+        .unwrap()
+        .edit_style(|s| s.focus_mode = FocusMode::All)
+        .unwrap();
+    doc.focus_tree()
+        .set_text_input(node, Some(Default::default()));
+    doc.prepare(
+        fret_core::layout::ViewportMetrics::new([120., 80.]),
+        1.0,
+        0.0,
+    )
+    .unwrap();
+    let root = doc.root();
+    assert!(doc.focus_tree().set_focus_in(root, node));
+    doc.focus_tree().set_text_editing(node, true);
+    let id = ui.mount_overlay(doc);
+    app.world_mut().unwrap().insert_non_send(ui);
+
+    let publish = |app: &mut App| {
+        app.world_mut()
+            .unwrap()
+            .run_system_cached(crate::causality::publish)
+            .unwrap();
+        app.world().resource::<crate::UiCausalState>().snapshot()
+    };
+
+    let initial = publish(&mut app);
+    assert!(!initial.ime.composing);
+
+    // Start IME preedit without an intervening prepare pass.
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .document_mut(id)
+        .unwrap()
+        .dispatch(InputEvent::ImePreedit {
+            text: "ni".into(),
+            selection_utf16: Some(Utf16Range::new(0, 2)),
+        });
+    let composing = publish(&mut app);
+    assert!(composing.ime.composing);
+    assert!(!format!("{composing:?}").contains("\"ni\""));
+
+    // End IME preedit without an intervening prepare pass.
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .document_mut(id)
+        .unwrap()
+        .dispatch(InputEvent::ImePreedit {
+            text: "".into(),
+            selection_utf16: None,
+        });
+    let cleared = publish(&mut app);
+    assert!(!cleared.ime.composing);
+}
+
 #[cfg(all(feature = "fret-authoring", any(unix, windows)))]
 #[test]
 fn app_kit_item_keys_resolve_only_for_unambiguous_initial_focus()

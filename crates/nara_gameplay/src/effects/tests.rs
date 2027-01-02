@@ -759,3 +759,266 @@ fn saturated_modifiers_survive_equal_replacement_and_external_stack_edits() {
         assert_eq!(result.1.len(), 1);
     }
 }
+
+#[test]
+fn same_tick_spawn_supports_modify_instant_effect_ability_cost_hit_and_respawn() {
+    let mut catalog = sample_catalog_asset();
+    let value = |n| GameplayValue::from_int_checked(n).unwrap();
+    catalog.spec.abilities[0].costs = vec![AttributeDelta {
+        attribute_id: "health".into(),
+        amount: value(25),
+    }];
+    let mut state = sample_gameplay_state();
+    let existing = *state.actors.keys().next().unwrap();
+    let make_actor = |byte: u8, incarnation: u32| ActorKey {
+        entity: GameplayEntityKey::Authored(EntityUuid::try_from_bytes([byte; 16]).unwrap()),
+        incarnation,
+    };
+    let mod_actor = make_actor(10, 1);
+    let instant_actor = make_actor(11, 1);
+    let ability_actor = make_actor(12, 1);
+    let hit_actor = make_actor(13, 1);
+
+    let WindowKind::Hitbox(hitbox) = &catalog.abilities[0].windows[0].kind else {
+        panic!("sample strike ability must define a hitbox window");
+    };
+    let hit_contact = HitContactProjection {
+        key: HitKey {
+            attack: AttackId {
+                source: AttackSource::External,
+                actor: existing,
+                activation_serial: 1,
+            },
+            group: hitbox.group,
+            pulse: 0,
+            target: hit_actor,
+        },
+        damage: DamageSpec {
+            stagger: TickSpan(0),
+            target_hitstop: TickSpan(0),
+            ..hitbox.damage.clone()
+        },
+    };
+
+    let output = step_tick(
+        &catalog,
+        &mut state,
+        &GameplayTickInput {
+            sim_tick: SimTick(0),
+            commands: vec![
+                GameplayCommand::Spawn(mod_actor),
+                GameplayCommand::Modify {
+                    actor: mod_actor,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-15),
+                    },
+                },
+                GameplayCommand::Spawn(instant_actor),
+                GameplayCommand::Modify {
+                    actor: instant_actor,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-20),
+                    },
+                },
+                GameplayCommand::ApplyEffect {
+                    source: instant_actor,
+                    target: instant_actor,
+                    effect_id: "heal".into(),
+                },
+                GameplayCommand::Spawn(ability_actor),
+                GameplayCommand::Transition(TransitionRequest {
+                    actor: ability_actor,
+                    ability_id: "strike".into(),
+                    input_token: None,
+                }),
+                GameplayCommand::Spawn(hit_actor),
+                // Same-tick despawn + respawn + modify on the same ActorKey.
+                GameplayCommand::Despawn(existing),
+                GameplayCommand::Spawn(existing),
+                GameplayCommand::Modify {
+                    actor: existing,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-30),
+                    },
+                },
+            ],
+            combat: CombatFrame {
+                contacts: vec![hit_contact],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for (actor, expected_health) in [
+        (mod_actor, 85),
+        (instant_actor, 85),
+        (ability_actor, 75),
+        (hit_actor, 90),
+        (existing, 70),
+    ] {
+        let entry = &state.actors[&actor];
+        assert!(attributes::index_matches(entry, &catalog));
+        assert_eq!(
+            entry.attributes.base[&"health".into()],
+            value(expected_health)
+        );
+        assert_eq!(
+            entry.attributes.current[&"health".into()],
+            value(expected_health)
+        );
+    }
+    assert!(state.actors[&ability_actor].combat.active_attack.is_some());
+    assert!(output.events.iter().any(|event| matches!(
+        event,
+        GameplayEvent::Transition {
+            actor,
+            outcome: TransitionOutcome::Started(_),
+        } if *actor == ability_actor
+    )));
+    assert_eq!(output.hits.hits.len(), 1);
+    assert_eq!(output.hits.hits[0].key.target, hit_actor);
+}
+
+#[test]
+fn same_tick_spawn_and_modify_matches_rollback_checkpoint_and_portable_roundtrip() {
+    let catalog = sample_catalog_asset();
+    let value = |n| GameplayValue::from_int_checked(n).unwrap();
+    let mut state = GameplayState::new(catalog.binding());
+    let spawned = ActorKey {
+        entity: GameplayEntityKey::Authored(EntityUuid::try_from_bytes([42; 16]).unwrap()),
+        incarnation: 1,
+    };
+    let idle_spawned = ActorKey {
+        entity: GameplayEntityKey::Authored(EntityUuid::try_from_bytes([43; 16]).unwrap()),
+        incarnation: 1,
+    };
+
+    step_tick(
+        &catalog,
+        &mut state,
+        &GameplayTickInput {
+            sim_tick: SimTick(0),
+            commands: vec![
+                GameplayCommand::Spawn(spawned),
+                GameplayCommand::Modify {
+                    actor: spawned,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-25),
+                    },
+                },
+                GameplayCommand::ApplyEffect {
+                    source: spawned,
+                    target: spawned,
+                    effect_id: "heal".into(),
+                },
+                GameplayCommand::Spawn(idle_spawned),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for key in [spawned, idle_spawned] {
+        assert!(state.actors[&key].attributes.aggregator.is_some());
+        assert!(attributes::index_matches(&state.actors[&key], &catalog));
+    }
+    assert_eq!(
+        state.actors[&spawned].attributes.current[&"health".into()],
+        value(80)
+    );
+
+    #[cfg(feature = "rollback")]
+    {
+        let checkpoint = capture_checkpoint(&state, &catalog).unwrap();
+        for key in [spawned, idle_spawned] {
+            assert!(
+                checkpoint.state.actors[&key]
+                    .attributes
+                    .aggregator
+                    .is_none()
+            );
+        }
+        assert_eq!(checkpoint.state, state);
+
+        let bytes = export_portable(&state, &catalog).unwrap();
+        let mut portable = import_portable(&bytes, &catalog).unwrap();
+        assert_eq!(portable, state);
+        for key in [spawned, idle_spawned] {
+            assert!(portable.actors[&key].attributes.aggregator.is_some());
+            assert!(attributes::index_matches(&portable.actors[&key], &catalog));
+        }
+
+        let snap = capture_snapshot(&state, &catalog).unwrap();
+        let restored_snap = restore_snapshot(&snap, &catalog).unwrap();
+        for key in [spawned, idle_spawned] {
+            assert!(attributes::index_matches(
+                &restored_snap.actors[&key],
+                &catalog
+            ));
+        }
+
+        let mut app = nara_app::App::new();
+        app.insert_resource(GameplayRuntime::new(catalog.clone()))
+            .unwrap()
+            .insert_resource(state.clone())
+            .unwrap()
+            .add_plugin(GameplayPlugin)
+            .unwrap();
+        let saved = app.capture_fixed_timeline().unwrap();
+        // Fast-path restore when live matches saved keeps live indices intact.
+        app.restore_fixed_timeline(&saved).unwrap();
+        for key in [spawned, idle_spawned] {
+            assert!(attributes::index_matches(
+                &app.world().resource::<GameplayState>().actors[&key],
+                &catalog
+            ));
+        }
+        // Diverged restore rebuilds indices cleanly.
+        app.insert_resource(GameplayState::new(catalog.binding()))
+            .unwrap();
+        app.restore_fixed_timeline(&saved).unwrap();
+        let mut restored_app = app.world().resource::<GameplayState>().clone();
+        assert_eq!(restored_app, state);
+        for key in [spawned, idle_spawned] {
+            assert!(attributes::index_matches(
+                &restored_app.actors[&key],
+                &catalog
+            ));
+        }
+
+        let next_tick = GameplayTickInput {
+            sim_tick: SimTick(1),
+            commands: vec![
+                GameplayCommand::Modify {
+                    actor: spawned,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-10),
+                    },
+                },
+                GameplayCommand::Modify {
+                    actor: idle_spawned,
+                    delta: AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-5),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let expected_out = step_tick(&catalog, &mut state, &next_tick).unwrap();
+        for branch in [&mut portable, &mut restored_app] {
+            assert_eq!(
+                step_tick(&catalog, branch, &next_tick).unwrap(),
+                expected_out
+            );
+            assert_eq!(*branch, state);
+        }
+    }
+}

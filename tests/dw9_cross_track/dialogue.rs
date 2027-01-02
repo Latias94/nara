@@ -2,6 +2,7 @@ use nara_content::loc::{LocEntry, LocaleId, Localization, LocalizationCatalog};
 use nara_core::source::AssetProductRef;
 use nara_narrative::*;
 use nara_ui::{
+    DialoguePresentation,
     core::text::{RevealLimit, VisibleCharsMode},
     *,
 };

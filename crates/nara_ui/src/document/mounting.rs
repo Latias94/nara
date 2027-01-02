@@ -376,6 +376,7 @@ impl UiDocument {
                 draw_fingerprint: draw_list.fingerprint(),
                 draw_list,
                 scratch_draw_list: DrawList::new(),
+                scratch_synced: true,
                 prepared: None,
                 clock: fret_core::FrameClockSample {
                     frame_epoch: 0,

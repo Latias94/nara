@@ -405,22 +405,13 @@ impl Ui {
         s.surface_id = Some(id.raw());
         let focused = tree.focused_for_seat(seat);
         s.focus.node_id = focused.map(|n| tree.semantics_id(n));
-        s.presentation = doc.inner.observation.presentation;
         if let Some(frame) = surface.presented {
             s.window = frame.window.get();
-            s.presentation.frame_index = frame.frame_index;
         }
         if s.window == 0 {
             s.window = WindowId::PRIMARY.get();
         }
-        if s.presentation.frame_index == 0 && surface.presented.is_none() {
-            s.presentation.layout_revision = doc.layout_revision();
-            s.presentation.geometry_valid =
-                doc.prepared_revision() != 0 && tree.has_settled_surface_layout(doc.root());
-        } else {
-            s.presentation.geometry_valid &=
-                s.presentation.layout_revision == doc.layout_revision();
-        }
+        s.presentation = presentation_snapshot(surface);
         s.ime = doc.inner.observation.ime;
         if let Some(node) = tree.ime_target_for_seat(doc.root(), seat) {
             s.ime.composing = tree.marked_range_utf16(node).is_some();
@@ -495,6 +486,22 @@ impl Ui {
     }
 }
 
+fn presentation_snapshot(surface: &crate::surface::Surface) -> UiPresentationSnapshot {
+    let doc = &surface.document;
+    let mut current = doc.inner.observation.presentation;
+    if let Some(frame) = surface.presented {
+        current.frame_index = frame.frame_index;
+    }
+    if current.frame_index == 0 && surface.presented.is_none() {
+        current.layout_revision = doc.layout_revision();
+        current.geometry_valid =
+            doc.prepared_revision() != 0 && doc.tree().has_settled_surface_layout(doc.root());
+    } else {
+        current.geometry_valid &= current.layout_revision == doc.layout_revision();
+    }
+    current
+}
+
 /// Publish a bounded, text-free copy for ECS readers after menu cleanup. Direct
 /// access through Ui also observes changes made after the last scheduled frame.
 pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiCausalState>) {
@@ -509,24 +516,41 @@ pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiC
         .filter(|(_, s)| !s.is_internal_world_hud())
     {
         let doc = &surface.document;
+        let tree = doc.tree();
         let obs = &doc.inner.observation;
+        let focused = tree.focused_for_seat(seat);
+        let ime_target = tree.ime_target_for_seat(doc.root(), seat);
+        let marked = ime_target.and_then(|node| tree.marked_range_utf16(node));
         (
             id.raw(),
             doc.contract_revision(),
             doc.layout_revision(),
             doc.prepared_revision() != 0,
-            doc.tree().len(),
+            tree.has_settled_surface_layout(doc.root()),
+            tree.len(),
             surface.world.visible,
             obs.diagnostic_revision,
             obs.ime,
-            obs.presentation.layout_revision,
-            obs.presentation.geometry_valid,
         )
             .hash(&mut version);
-        doc.tree().focused_for_seat(seat).hash(&mut version);
+        (
+            obs.presentation.layout_revision,
+            obs.presentation.geometry_valid,
+            obs.presentation.geometry_revision,
+            obs.presentation.surface_generation,
+            obs.presentation.gpu_epoch,
+        )
+            .hash(&mut version);
+        focused
+            .map(|node| (node, tree.semantics_id(node)))
+            .hash(&mut version);
+        (ime_target, marked.map(|range| (range.start, range.end))).hash(&mut version);
         obs.hit.as_ref().map(|hit| hit.sequence).hash(&mut version);
         surface.presented.map(|p| p.window.get()).hash(&mut version);
-        for (_, frame) in doc.inner.collections.frames.values() {
+        for &(owner, frame) in doc.inner.collections.frames.values() {
+            if tree.kind(owner).is_none() {
+                continue;
+            }
             (
                 frame.total,
                 frame.visible,
@@ -542,11 +566,8 @@ pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiC
         // Presentation advances even while the tree, bindings and focus are unchanged.
         if let Some(id) = state.snapshot.surface_id
             && let Some(surface) = ui.surfaces.borrow().get(&UiId(id))
-            && let Some(frame) = surface.presented
         {
-            let mut current = surface.document.inner.observation.presentation;
-            current.frame_index = frame.frame_index;
-            current.geometry_valid &= current.layout_revision == surface.document.layout_revision();
+            let current = presentation_snapshot(surface);
             if state.snapshot.presentation != current {
                 state.snapshot.presentation = current;
             }

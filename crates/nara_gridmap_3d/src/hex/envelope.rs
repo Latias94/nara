@@ -55,6 +55,25 @@ pub(crate) fn facets(
     shape: GridBlockShape,
     p: Cell,
 ) -> Result<Vec<Facet>, Error> {
+    build_facets(t, r, shape, p, false)
+}
+
+pub(crate) fn walkable_facets(
+    t: GridTopology,
+    r: GridOrientation,
+    shape: GridBlockShape,
+    p: Cell,
+) -> Result<Vec<Facet>, Error> {
+    build_facets(t, r, shape, p, true)
+}
+
+fn build_facets(
+    t: GridTopology,
+    r: GridOrientation,
+    shape: GridBlockShape,
+    p: Cell,
+    walkable_only: bool,
+) -> Result<Vec<Facet>, Error> {
     if !shape.representable(t) {
         return Err(Error::InvalidGeometry(p));
     }
@@ -67,6 +86,9 @@ pub(crate) fn facets(
     let side0 = r
         .rotate_hex_face(t, HexFace::Side0)
         .ok_or(Error::InvalidOrientation)? as usize;
+    if walkable_only && !up {
+        return Ok(Vec::new());
+    }
     let side = |i: usize| (side0 + if reverse { 6 - i } else { i }) % 6;
     let vertex = |i: usize| corners[(side(i) + usize::from(reverse)) % 6];
     let mut out = Vec::new();
@@ -104,11 +126,13 @@ pub(crate) fn facets(
         Slope | CornerInner | CornerOuter => return Err(Error::InvalidGeometry(p)),
     };
     let at = |[x, _, z]: Point, y| [x, y, z];
-    emit(
-        NegY,
-        bottom == 0.,
-        (0..6).rev().map(|i| at(vertex(i), bottom)).collect(),
-    );
+    if !walkable_only {
+        emit(
+            NegY,
+            bottom == 0.,
+            (0..6).rev().map(|i| at(vertex(i), bottom)).collect(),
+        );
+    }
     let wall = |a, b, lo, hi| vec![at(a, lo), at(b, lo), at(b, hi), at(a, hi)];
     if steps == 1 {
         emit(
@@ -116,12 +140,14 @@ pub(crate) fn facets(
             top == 1.,
             (0..6).map(|i| at(vertex(i), top)).collect(),
         );
-        for (i, &face) in HexFace::ALL[..6].iter().enumerate() {
-            emit(
-                face,
-                true,
-                wall(vertex(i), vertex((i + 1) % 6), bottom, top),
-            );
+        if !walkable_only {
+            for (i, &face) in HexFace::ALL[..6].iter().enumerate() {
+                emit(
+                    face,
+                    true,
+                    wall(vertex(i), vertex((i + 1) % 6), bottom, top),
+                );
+            }
         }
         return Ok(out);
     }
@@ -151,7 +177,7 @@ pub(crate) fn facets(
             let j = (i + 1) % 6;
             let (a, b) = (depth[i], depth[j]);
             if a == b {
-                if a == lo || a == hi {
+                if !walkable_only && (a == lo || a == hi) {
                     emit(face, true, wall(vertex(i), vertex(j), 0., hi));
                 }
                 continue;
@@ -161,12 +187,14 @@ pub(crate) fn facets(
                 continue;
             }
             let (from, to) = (segment(i, start), segment(i, end));
-            emit(face, true, wall(from, to, 0., hi));
-            if start == lo {
-                cut[1] = Some(from);
-            }
-            if end == lo {
-                cut[0] = Some(to);
+            if !walkable_only {
+                emit(face, true, wall(from, to, 0., hi));
+                if start == lo {
+                    cut[1] = Some(from);
+                }
+                if end == lo {
+                    cut[0] = Some(to);
+                }
             }
             for v in [from, to] {
                 if tread.last() != Some(&v) {
@@ -182,7 +210,8 @@ pub(crate) fn facets(
             k + 1 == steps,
             tread.into_iter().map(|v| at(v, hi)).collect(),
         );
-        if k > 0
+        if !walkable_only
+            && k > 0
             && let [Some(a), Some(b)] = cut
         {
             emit(HexFace::Side2, false, wall(a, b, lo, hi));

@@ -885,3 +885,204 @@ fn active_kits_inherit_reflection_through_custom_disabled_ancestors() {
         None
     );
 }
+
+#[test]
+fn kit_region_flush_skips_unchanged_ao_revision_bump_and_updates_changed_instances() {
+    let mut app = app();
+    let mut grid = map();
+    let mesh_b = AssetProductRef::from_bytes([19; 32]).unwrap();
+    let mut kit_b = GridPaletteEntry::new(id(5), "kit_b", GridBlockShape::Solid);
+    kit_b.visual = VisualRepr::KitMesh {
+        mesh: mesh_b,
+        pivot_offset: Vec3::ZERO,
+        visual_bounds_overshoot: Vec3::ZERO,
+        double_sided: false,
+    };
+    kit_b.cast_shadow = false;
+    grid.insert_palette_entry(kit_b).unwrap();
+
+    // Two kits of mesh A in chunk (0,0,0) and one kit of mesh B in chunk (1,0,0),
+    // all sharing the same 4x4x4 region [0,0,0].
+    let place = |m: &mut GridMap3d, p: P, pal: u16| {
+        GridMap3dPatch::new()
+            .set_cell(m, p, GridCellValue::new(id(pal)))
+            .unwrap()
+            .apply(m)
+            .unwrap();
+    };
+    place(&mut grid, P::new(2, 0, 2), 3);
+    place(&mut grid, P::new(10, 0, 2), 3);
+    place(&mut grid, P::new(20, 0, 2), 5);
+
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            grid,
+            GridMapRenderConfig {
+                region_chunks: 4,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let w = frame(&mut app);
+
+    let find_mesh_entity = |w: &mut World, target: AssetProductRef| -> Entity {
+        w.query::<(Entity, &MultiMesh3d)>()
+            .iter(w)
+            .find(|(_, m)| m.mesh.product_ref() == Some(target))
+            .map(|(e, _)| e)
+            .unwrap()
+    };
+    let mesh_a = AssetProductRef::from_bytes([7; 32]).unwrap();
+    let proxy_a = find_mesh_entity(w, mesh_a);
+    let proxy_b = find_mesh_entity(w, mesh_b);
+    let rev_a0 = w.get::<MultiMesh3d>(proxy_a).unwrap().instances.revision();
+    let rev_b0 = w.get::<MultiMesh3d>(proxy_b).unwrap().instances.revision();
+    assert_eq!(
+        w.get::<GridKitPickMap>(proxy_a).unwrap().instances_revision,
+        rev_a0
+    );
+    assert_eq!(
+        w.get::<GridKitPickMap>(proxy_b).unwrap().instances_revision,
+        rev_b0
+    );
+
+    // Edit 1: block in chunk (0,0,0) NOT adjacent to any kit. Neither kit revision increments.
+    place(
+        &mut w.get_mut::<GridMap3d>(owner).unwrap(),
+        P::new(6, 0, 8),
+        1,
+    );
+    let w = frame(&mut app);
+    assert_eq!(
+        w.get::<MultiMesh3d>(proxy_a).unwrap().instances.revision(),
+        rev_a0
+    );
+    assert_eq!(
+        w.get::<MultiMesh3d>(proxy_b).unwrap().instances.revision(),
+        rev_b0
+    );
+
+    // Edit 2: block adjacent to kit B in chunk (1,0,0) forces region [0,0,0] flush.
+    // Kit B's AO changes and bumps its revision, while Kit A (same region, AO unchanged)
+    // must NOT bump its instances revision or invalidate its pick map revision.
+    place(
+        &mut w.get_mut::<GridMap3d>(owner).unwrap(),
+        P::new(21, 0, 2),
+        1,
+    );
+    let w = frame(&mut app);
+    let rev_a1 = w.get::<MultiMesh3d>(proxy_a).unwrap().instances.revision();
+    let rev_b1 = w.get::<MultiMesh3d>(proxy_b).unwrap().instances.revision();
+    assert_eq!(rev_a1, rev_a0);
+    assert_eq!(
+        w.get::<GridKitPickMap>(proxy_a).unwrap().instances_revision,
+        rev_a0
+    );
+    assert_ne!(rev_b1, rev_b0);
+    assert_eq!(
+        w.get::<GridKitPickMap>(proxy_b).unwrap().instances_revision,
+        rev_b1
+    );
+    let ao_b = w.get::<MultiMesh3d>(proxy_b).unwrap().instances.as_slice()[0]
+        .custom
+        .x;
+    assert!((ao_b - 0.9).abs() < 1e-6, "ao_b={ao_b}");
+
+    // Edit 3: block adjacent to the first kit A instance at (2, 0, 2).
+    // Kit A revision increments, that instance's AO updates to 0.9, and the distant
+    // second kit A instance at (10, 0, 2) keeps AO = 1.0.
+    place(
+        &mut w.get_mut::<GridMap3d>(owner).unwrap(),
+        P::new(3, 0, 2),
+        1,
+    );
+    let w = frame(&mut app);
+    let rev_a2 = w.get::<MultiMesh3d>(proxy_a).unwrap().instances.revision();
+    assert_ne!(rev_a2, rev_a1);
+    let picks_a = w.get::<GridKitPickMap>(proxy_a).unwrap();
+    assert_eq!(picks_a.instances_revision, rev_a2);
+    let records_a = w.get::<MultiMesh3d>(proxy_a).unwrap().instances.as_slice();
+    assert_eq!(records_a.len(), 2);
+    for (idx, record) in records_a.iter().enumerate() {
+        let anchor = picks_a.resolve(proxy_a, rev_a2, idx as u32).unwrap();
+        if anchor == P::new(2, 0, 2) {
+            assert!((record.custom.x - 0.9).abs() < 1e-6);
+        } else {
+            assert_eq!(anchor, P::new(10, 0, 2));
+            assert_eq!(record.custom.x, 1.0);
+        }
+    }
+}
+
+#[test]
+fn hoisted_slot_vertex_ao_gates_multiple_dirty_chunks_in_one_frame() {
+    let mut app = app();
+    let mut grid = map();
+    let cooked_no_ao = AssetProductRef::from_bytes([12; 32]).unwrap();
+    let cooked_with_ao = AssetProductRef::from_bytes([13; 32]).unwrap();
+    grid.bind_material(GridMaterialBinding {
+        slot: GridMaterialSlotId(1),
+        material: Some(cooked_no_ao),
+        cast_shadow: true,
+        vertex_alpha_as_ao: false,
+    })
+    .unwrap();
+    grid.bind_material(GridMaterialBinding {
+        slot: GridMaterialSlotId(2),
+        material: Some(cooked_with_ao),
+        cast_shadow: true,
+        vertex_alpha_as_ao: true,
+    })
+    .unwrap();
+    // Place shadowed corners in three separate chunks baked in one frame.
+    let mut patch = GridMap3dPatch::new();
+    for cx in 0..3 {
+        let bx = cx * 16;
+        patch
+            .set_cell(&grid, P::new(bx + 1, 0, 1), GridCellValue::new(id(1)))
+            .unwrap();
+        patch
+            .set_cell(&grid, P::new(bx + 2, 1, 1), GridCellValue::new(id(1)))
+            .unwrap();
+        patch
+            .set_cell(&grid, P::new(bx + 6, 0, 1), GridCellValue::new(id(2)))
+            .unwrap();
+        patch
+            .set_cell(&grid, P::new(bx + 7, 1, 1), GridCellValue::new(id(2)))
+            .unwrap();
+    }
+    patch.apply(&mut grid).unwrap();
+    app.world_mut().unwrap().spawn((
+        grid,
+        GridMapRenderConfig {
+            max_chunks_per_frame: 8,
+            enable_vertex_ao: true,
+            ..Default::default()
+        },
+    ));
+    let w = frame(&mut app);
+    let mut no_ao_chunks = 0usize;
+    let mut with_ao_chunks = 0usize;
+    for (mesh, mat) in w.query::<(&Mesh3d, &StandardMaterial)>().iter(w) {
+        let asset = mesh.0.inline_asset().unwrap();
+        let colors = asset.attributes().colors.as_ref().unwrap();
+        let darkened = colors.iter().any(|c| c.w < 1.0);
+        if mat.0.product_ref() == Some(cooked_no_ao) {
+            assert!(
+                !darkened,
+                "cooked slot without vertex_alpha_as_ao must stay unity alpha"
+            );
+            no_ao_chunks += 1;
+        } else if mat.0.product_ref() == Some(cooked_with_ao) {
+            assert!(
+                darkened,
+                "cooked slot with vertex_alpha_as_ao must darken occluded vertices"
+            );
+            with_ao_chunks += 1;
+        }
+    }
+    assert_eq!(no_ao_chunks, 3);
+    assert_eq!(with_ao_chunks, 3);
+}

@@ -177,26 +177,51 @@ impl BakeOptions {
 
 const BAKE_BYTES: u64 = 256 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum EstimateScope<'a> {
+    Full(&'a BakeOptions),
+    WalkableOnly,
+}
+
 // At most 4096 envelopes of 1024 faces. Accumulate in u64 even on Wasm.
-fn estimated_bytes(s: SnapshotView<'_>, options: &BakeOptions) -> u64 {
+fn estimated_bytes(s: SnapshotView<'_>, scope: EstimateScope<'_>) -> u64 {
     // Bound uncullable envelopes. Allow for Vec growth, both grouped and flattened
     // indices, and a distinct B-tree entry (key, index and node slack) per weld.
     const WELD: usize = 4 * size_of::<([u32; 3], u32)>();
     let hex = s.topology.is_hex();
     let corners = if hex { 6 } else { 4 };
     let indices = (corners - 2) * size_of::<[u32; 3]>();
-    let attributes =
-        size_of::<(Vec3, Vec3, Vec4, Vec2)>() + usize::from(options.vertex_ao) * size_of::<Vec4>();
-    let draw = 2 * (corners * attributes + 2 * indices);
     let surface = 2 * (corners * size_of::<Vec3>() + indices);
     let welded = surface + corners * WELD;
     let mut cost = 0u64;
+    let options = match scope {
+        EstimateScope::Full(options) => Some(options),
+        EstimateScope::WalkableOnly => None,
+    };
+    let draw = options.map_or(0, |opts| {
+        let attributes =
+            size_of::<(Vec3, Vec3, Vec4, Vec2)>() + usize::from(opts.vertex_ao) * size_of::<Vec4>();
+        2 * (corners * attributes + 2 * indices)
+    });
     for (p, cell) in s.interior() {
         let ResolvedCell::Occupied { anchor, local } = cell else {
             continue;
         };
         let e = s.palette().get(anchor.value.palette_id).unwrap();
         let block = e.visual.block();
+        let Some(options) = options else {
+            if !e.walkable_nav || e.occlusion.is_open(local) || (block.is_none() && !hex) {
+                continue;
+            }
+            let shape = block.map_or(GridBlockShape::Solid, |b| b.0);
+            let tops = match shape {
+                GridBlockShape::Stairs { steps } => usize::from(steps),
+                GridBlockShape::CornerInner | GridBlockShape::CornerOuter => 2,
+                _ => 1,
+            };
+            cost += (welded * tops) as u64;
+            continue;
+        };
         let emit_render = options
             .floor_slice
             .is_none_or(|slice| slice.admits_cell(p.y, anchor, e));
@@ -239,6 +264,24 @@ fn estimated_bytes(s: SnapshotView<'_>, options: &BakeOptions) -> u64 {
     }
     cost
 }
+fn prepare_bake_frame(
+    s: &ResolvedChunkSnapshot,
+) -> Result<(GridCellCoord, [f64; 3], Vec3), GridMap3dError> {
+    let base = s
+        .token
+        .chunk
+        .origin()
+        .ok_or(GridMap3dError::CoordinateOverflow)?;
+    let absolute = s
+        .topology
+        .local_origin(base, s.cell_size)
+        .ok_or(GridMap3dError::InvalidCellSize)?;
+    let origin = Vec3::from_array(absolute.map(|x| x as f32));
+    if !origin.is_finite() {
+        return Err(GridMap3dError::InvalidGeometry(base));
+    }
+    Ok((base, absolute, origin))
+}
 fn facing_mask(s: SnapshotView<'_>, q: [i32; 3], world: CubeFace) -> (FaceOcclusionMask, bool) {
     let Some(ResolvedCell::Occupied { anchor, local }) = s.cell(q) else {
         return (FaceOcclusionMask::EMPTY, false);
@@ -268,6 +311,84 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
     bake_chunk_with_options(s, BakeOptions::default())
 }
 
+/// Extract only the welded walkable surface for Cube or Hex chunks, skipping vertex AO,
+/// render streams, kit instances, collision geometry, and navigation source geometry.
+///
+/// # Validation Contract
+///
+/// Validates chunk metadata, walkable-surface memory budgets, and the emitted walkable polygons
+/// only. Intentionally omits render-only streams, side-face degeneration checks, and
+/// collider-thickness ([`MIN_SOLID_THICKNESS_3D`]) checks—matching Cube [`bake_chunk`], which
+/// delegates collider thickness validation to collision synthesis
+/// ([`synthesize_chunk_collision`]).
+pub fn bake_walkable_surface(
+    s: &ResolvedChunkSnapshot,
+) -> Result<WalkableSurfaceProduct, GridMap3dError> {
+    let (base, _, _) = prepare_bake_frame(s)?;
+    let full = SnapshotView::full(s, base.y);
+    if estimated_bytes(full, EstimateScope::WalkableOnly) > BAKE_BYTES {
+        return Err(GridMap3dError::BakeBudgetExceeded(s.token.chunk));
+    }
+    if s.topology.is_hex() {
+        return crate::hex::bake_walkable(full, base);
+    }
+    bake_walkable_cube(full)
+}
+
+fn bake_walkable_cube(s: SnapshotView<'_>) -> Result<WalkableSurfaceProduct, GridMap3dError> {
+    let mut walk = WeldedSurface::default();
+    for (p, cell) in s.interior() {
+        let ResolvedCell::Occupied { anchor, local } = cell else {
+            continue;
+        };
+        let e = s.palette().get(anchor.value.palette_id).unwrap();
+        let Some((shape, _, _)) = e.visual.block() else {
+            continue;
+        };
+        if !e.walkable_nav || e.occlusion.is_open(local) {
+            continue;
+        }
+        let r = anchor.value.orientation;
+        let pos = Vec3::from_array(p.local().map(|v| v as f32));
+        for polygon in unit_walkable_geometry_at(shape, p)? {
+            let f = polygon.face;
+            let world = r.rotate_cube_face(f);
+            if polygon.boundary {
+                let outside = std::array::from_fn(|i| p.local()[i] + world.offset()[i]);
+                let (other, solid) = facing_mask(s, outside, world);
+                let blocked = solid
+                    && e.occlusion
+                        .cube_face(local, shape, f)
+                        .rotate_cube(f, r)
+                        .culled_by(other);
+                if blocked {
+                    continue;
+                }
+            }
+            let mut points = [Vec3::ZERO; 4];
+            let poly = &mut points[..polygon.vertices.len()];
+            for (v, &unit) in poly.iter_mut().zip(&polygon.vertices) {
+                *v = (pos + r.transform_unit_point(unit)) * s.cell_size;
+                if !v.is_finite() {
+                    return Err(GridMap3dError::InvalidGeometry(p));
+                }
+            }
+            if r.is_reflected() {
+                poly[1..].reverse();
+            }
+            let edge = poly[1].as_dvec3() - poly[0].as_dvec3();
+            let cross = edge.cross(poly[2].as_dvec3() - poly[0].as_dvec3());
+            cross
+                .try_normalize()
+                .ok_or(GridMap3dError::InvalidGeometry(p))?;
+            if cross.y > 0. {
+                walk.push(poly);
+            }
+        }
+    }
+    Ok(walk.into_walkable())
+}
+
 /// Skip collision, navigation and surface welding for presentation-only builds.
 pub fn bake_render_chunk(
     s: &ResolvedChunkSnapshot,
@@ -292,22 +413,10 @@ pub fn bake_chunk_with_options(
     options: impl std::borrow::Borrow<BakeOptions>,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
     let options = options.borrow();
-    let base = s
-        .token
-        .chunk
-        .origin()
-        .ok_or(GridMap3dError::CoordinateOverflow)?;
-    let absolute = s
-        .topology
-        .local_origin(base, s.cell_size)
-        .ok_or(GridMap3dError::InvalidCellSize)?;
-    let origin = Vec3::from_array(absolute.map(|x| x as f32));
-    if !origin.is_finite() {
-        return Err(GridMap3dError::InvalidGeometry(base));
-    }
+    let (base, absolute, origin) = prepare_bake_frame(s)?;
     let full = SnapshotView::full(s, base.y);
     // Price visible draws and complete simulation together before either pass.
-    if estimated_bytes(full, options) > BAKE_BYTES {
+    if estimated_bytes(full, EstimateScope::Full(options)) > BAKE_BYTES {
         return Err(GridMap3dError::BakeBudgetExceeded(s.token.chunk));
     }
     if let Some(slice) = options.floor_slice {
