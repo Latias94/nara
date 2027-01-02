@@ -252,13 +252,9 @@ fn capture_occluder_into(
             });
         }
         let start = arena.len();
+        let (start_u32, len_u32) = PendingVertices::arena_range(start, vertices.len())?;
         arena.extend(vertices.iter().copied().map(transform_point));
         let Some((min, max)) = contour_bounds(&arena[start..]) else {
-            arena.truncate(start);
-            return None;
-        };
-        let (Ok(start_u32), Ok(len_u32)) = (u32::try_from(start), u32::try_from(vertices.len()))
-        else {
             arena.truncate(start);
             return None;
         };
@@ -401,9 +397,18 @@ enum PendingVertices {
 }
 
 impl PendingVertices {
+    fn arena_range(start: usize, len: usize) -> Option<(u32, u32)> {
+        if len == 0 {
+            return None;
+        }
+        let start = u32::try_from(start).ok()?;
+        let len = u32::try_from(len).ok()?;
+        start.checked_add(len)?;
+        Some((start, len))
+    }
+
     fn push_arena(arena: &mut Vec<Vec2>, points: &[Vec2]) -> Option<Self> {
-        let start = u32::try_from(arena.len()).ok()?;
-        let len = u32::try_from(points.len()).ok()?;
+        let (start, len) = Self::arena_range(arena.len(), points.len())?;
         arena.extend_from_slice(points);
         Some(Self::Arena { start, len })
     }
@@ -569,7 +574,7 @@ impl ExtractedLightOccluder2d {
     }
 
     #[cfg(test)]
-    pub(super) fn arena_arc(&self) -> Option<&Arc<[Vec2]>> {
+    pub(crate) fn arena_arc(&self) -> Option<&Arc<[Vec2]>> {
         match &self.vertices {
             OccluderVertices::Arena { vertices, .. } => Some(vertices),
             OccluderVertices::Rect | OccluderVertices::Quad(_) => None,

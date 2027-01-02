@@ -235,6 +235,23 @@ impl CookiePlan {
             applied: self.tiles.len(),
         }
     }
+
+    pub(super) fn clear_tiles(&mut self) {
+        self.size = [0, 0];
+        self.tiles.clear();
+        self.regions.clear();
+        self.submitted = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.tiles.capacity(), self.regions.capacity())
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiles_ptr(&self) -> usize {
+        self.tiles.as_ptr() as usize
+    }
 }
 
 fn fitted_extent(extent: [u32; 2], padded_limit: u32) -> Option<[u32; 2]> {

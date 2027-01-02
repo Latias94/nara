@@ -321,6 +321,12 @@ pub(super) struct ViewData {
 }
 
 impl ViewData {
+    pub(super) fn clear_retained_handles(&mut self) {
+        self.gi = None;
+        self.casters.clear();
+        self.cookies.clear_tiles();
+    }
+
     fn ready_lights(&self, atlas: &CookieAtlas) -> Cow<'_, [GpuLight]> {
         if atlas.complete(&self.cookies) {
             return Cow::Borrowed(&self.lights);

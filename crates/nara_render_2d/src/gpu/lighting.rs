@@ -389,12 +389,14 @@ impl LightPass2d {
         });
         let capture = &mut captures[slot];
         let cookie_budget = self.staging_data.cookies.budget();
-        capture.update(
+        let update_result = capture.update(
             context,
             self.frame,
             &mut self.staging_data,
             &mut self.cookies,
-        )?;
+        );
+        self.staging_data.clear_retained_handles();
+        update_result?;
         let shadow = grid.map(|grid| (grid, capture.shadow(context, grid, shadow_views)));
         let pipelines = self
             .pipelines

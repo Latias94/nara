@@ -777,3 +777,90 @@ fn rollback_to_clear_tick_evicts_stale_high_frequency_occlusion_cache() {
     assert_eq!(factor(&app, emitter), 0.0);
     assert_eq!(playback(&app, emitter).1, 20_000.0);
 }
+
+#[test]
+fn rollback_evicts_post_checkpoint_gameplay_sfx_and_preserves_untouched_realtime_cache() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world);
+    world.spawn((AudioListener3d, Transform::IDENTITY));
+    world.spawn((
+        AudioAcousticMaterial3d::GLASS,
+        Transform::from_xyz(0.0, 0.0, 3.0),
+        Collider3d::Cuboid {
+            half_extents: Vec3::new(2.0, 2.0, 0.2),
+        },
+    ));
+    let realtime = world
+        .spawn((
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_clock_mode(AudioClockMode::Realtime),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d {
+                smoothing_speed: 0.0,
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 0.0, 6.0),
+        ))
+        .id();
+    let wall = world
+        .spawn((
+            AudioAcousticMaterial3d::GLASS,
+            Transform::from_xyz(8.0, 0.0, -3.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(2.0, 2.0, 0.2),
+            },
+        ))
+        .id();
+
+    app.step_fixed(STEP).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let high_factor = 1.0 - AudioAcousticMaterial3d::GLASS.high_frequency_transmission();
+    let expected_high_cutoff =
+        20_000.0_f64 * (1_000.0_f64 / 20_000.0_f64).powf(f64::from(high_factor));
+    assert!((f64::from(playback(&app, realtime).1) - expected_high_cutoff).abs() < 0.05);
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+
+    // Move the glass wall in front of a newly spawned non-looping spatial gameplay SFX so
+    // AcousticCache::high records a post-checkpoint entry for a non-virtualizing gameplay player.
+    let post_sfx = {
+        let world = app.world_mut().unwrap();
+        world.get_mut::<Transform>(wall).unwrap().translation.x = 0.0;
+        world
+            .spawn((
+                AudioPlayer::new(clip),
+                SpatialAudio3d::default(),
+                AudioOcclusion3d {
+                    smoothing_speed: 0.0,
+                    ..Default::default()
+                },
+                Transform::from_xyz(0.0, 0.0, -6.0),
+            ))
+            .id()
+    };
+    app.step_fixed(STEP).unwrap();
+    assert!((f64::from(playback(&app, post_sfx).1) - expected_high_cutoff).abs() < 0.05);
+
+    // Roll back, re-enable occlusion on the surviving post-checkpoint SFX with zero ray budget:
+    // its stale high-frequency cache entry must be gone, while the untouched Realtime emitter keeps its own.
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(post_sfx).insert((
+            SpatialAudio3d::default(),
+            AudioOcclusion3d {
+                smoothing_speed: 0.0,
+                ..Default::default()
+            },
+        ));
+        let mut budget = world.resource_mut::<AudioAcousticBudget>();
+        budget.gameplay_rays_per_tick = 0;
+        budget.realtime_rays_per_frame = 0;
+    }
+    app.step_fixed(STEP).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(factor(&app, post_sfx), 0.0);
+    assert_eq!(playback(&app, post_sfx).1, 20_000.0);
+    assert!((f64::from(playback(&app, realtime).1) - expected_high_cutoff).abs() < 0.05);
+}

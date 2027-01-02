@@ -216,7 +216,9 @@ impl FixedCheckpoint for AudioPlayer {
             .flat_map(|a| a.entities())
             .map(|row| (row.id(), Inputs::capture(world, row.id())))
             .collect();
-        let fixed = owners.to_vec();
+        let mut fixed = owners.to_vec();
+        fixed.sort_unstable();
+        fixed.dedup();
         // App restores local controls after plugin finalization. Policy and
         // host deltas belong to the current display frame.
         let settings = world.resource::<RuntimeTimeSettings>();
@@ -227,11 +229,12 @@ impl FixedCheckpoint for AudioPlayer {
             .iter()
             .filter_map(|&e| Some((e, *world.get::<AudioAcousticMaterial3d>(e)?)))
             .collect();
-        let probes: Vec<_> = acoustic
+        let mut probes: Vec<_> = acoustic
             .iter()
             .copied()
             .filter(|&e| fixed_probe(world, e))
             .collect();
+        probes.sort_unstable();
         let active_listeners = listeners(world);
         let history = world.resource::<DopplerHistory>().gameplay.clone();
         let doppler = *world.resource::<AudioDopplerSettings>();
@@ -252,22 +255,33 @@ impl FixedCheckpoint for AudioPlayer {
                 if *world.resource::<AudioDopplerSettings>() != doppler {
                     world.insert_resource(doppler);
                 }
+                let extra_sorted = extra.is_sorted();
+                let in_extra = |e: Entity| {
+                    if extra_sorted {
+                        extra.binary_search(&e).is_ok()
+                    } else {
+                        extra.contains(&e)
+                    }
+                };
+                let keep = |world: &World, e: Entity| {
+                    fixed.binary_search(&e).is_err()
+                        && !in_extra(e)
+                        && probes.binary_search(&e).is_err()
+                        && world.get::<SpatialAudio3d>(e).is_some()
+                        && world.get::<AudioOcclusion3d>(e).is_some()
+                        && world
+                            .get::<AudioPlayer>(e)
+                            .is_some_and(|p| p.clock_mode == AudioClockMode::Realtime)
+                };
                 if world
                     .get_resource::<crate::acoustics::AcousticCache>()
-                    .is_some_and(|cache| {
-                        fixed
-                            .iter()
-                            .chain(extra)
-                            .chain(&probes)
-                            .chain(&acoustic)
-                            .any(|e| cache.high.contains_key(e))
-                    })
-                    && let Some(mut cache) =
-                        world.get_resource_mut::<crate::acoustics::AcousticCache>()
+                    .is_some_and(|cache| cache.high.keys().any(|&e| !keep(world, e)))
                 {
-                    for &e in fixed.iter().chain(extra).chain(&probes).chain(&acoustic) {
-                        cache.high.remove(&e);
-                    }
+                    world.resource_scope(
+                        |world, mut cache: nara_ecs::Mut<crate::acoustics::AcousticCache>| {
+                            cache.high.retain(|&e, _| keep(world, e));
+                        },
+                    );
                 }
                 let paused = {
                     let settings = world.resource::<RuntimeTimeSettings>();
@@ -310,9 +324,15 @@ impl FixedCheckpoint for AudioPlayer {
             for e in touched {
                 if let Ok(mut row) = world.get_entity_mut(e) {
                     let input = saved.get(&e).unwrap_or(&absent);
-                    let tracked =
-                        fixed.binary_search(&e).is_ok() || extra.binary_search(&e).is_ok();
-                    if !tracked && (probes.contains(&e) || row.contains::<AudioOcclusion3d>()) {
+                    let tracked = fixed.binary_search(&e).is_ok()
+                        || if extra.is_sorted() {
+                            extra.binary_search(&e).is_ok()
+                        } else {
+                            extra.contains(&e)
+                        };
+                    if !tracked
+                        && (probes.binary_search(&e).is_ok() || row.contains::<AudioOcclusion3d>())
+                    {
                         restore(&mut row, phase, &input.probe);
                         restore(&mut row, phase, &input.occlusion);
                         restore(&mut row, phase, &input.spatial3);
