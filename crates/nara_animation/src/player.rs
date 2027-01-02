@@ -337,6 +337,8 @@ impl Plugin for AnimationPlugin {
                 .after(RebasePoseTargets)
                 .in_set(nara_scene::spatial::OriginRebaseHandlerSet::Animation),
         )?;
+        app.register_resource_checkpoint::<crate::TimeScaleBank>()?;
+        app.register_fixed_checkpoint::<crate::TimeScaleChannel>()?;
         app.register_fixed_checkpoint::<AnimationPlayer>()?;
         app.register_fixed_checkpoint::<crate::graph::AnimationGraphPlayer>()?;
         PropertyAnimationLoader::register(app)?;
@@ -596,7 +598,7 @@ pub(super) fn advance_players<const FIXED: bool>(
             continue;
         };
         let clock = player.clock;
-        let scaled_delta = scaled_delta(delta, player.speed);
+        let scaled_delta = crate::time_scale::playback_delta(world, entity, delta, player.speed);
         let assets = world.resource::<Assets<PropertyAnimationClip>>();
         let Some(step) = player.playback.step(assets, scaled_delta) else {
             continue;

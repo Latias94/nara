@@ -15,7 +15,7 @@ use std::f32::consts::PI;
 const MAX_CHAIN_HOPS: usize = 1024;
 // Exact `Duration::from_secs_f64(1.0 / 120.0).as_secs_f32()` so a single 120 Hz frame
 // always executes one full substep without falling 1 ULP short of the accumulator step.
-const FIXED_DT: f32 = 0.008_333_333;
+pub(super) const FIXED_DT: f32 = 0.008_333_333;
 const MAX_SUBSTEPS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +91,7 @@ pub(super) struct PreparedRig<'a> {
     pub(super) parent_a: Affine3A,
     pub(super) position: [f64; 3],
     pub(super) absolute_position: [f64; 3],
+    pub(super) origin_exempt: bool,
     pub(super) max_chain_reach: f64,
 }
 
@@ -416,6 +417,7 @@ pub(super) fn prepare<'a>(
         parent_a,
         position,
         absolute_position,
+        origin_exempt,
         max_chain_reach,
     })
 }

@@ -46,9 +46,11 @@ pub(crate) fn advance<const FIXED: bool>(
         }
 
         let mut motion = RootMotionDelta::IDENTITY;
+        // Overflow holds the graph clock but must still publish identity root motion.
         if world
             .get::<AnimationGraphPlayer>(entity)
             .is_some_and(|player| player.playing)
+            && let Some(delta) = crate::time_scale::playback_delta(world, entity, delta, 1.0)
         {
             match prepare_tick(world, entity, scratch, delta) {
                 Ok(tick) => motion = commit(world, entity, tick, scratch),
