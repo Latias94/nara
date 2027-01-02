@@ -214,9 +214,10 @@ pub(super) fn solve(
         let tip_skel_idx = *cache.joint_indices.last().unwrap();
 
         // Check whether the cached skeleton can be reused directly. `afterpose::ik::apply_fabrik`
-        // reads `skeleton.rest_local(bone).rotation` for cone swing limits, so rebuild the
-        // lightweight chain skeleton only when bone count changes or a cone-limited joint's
-        // incoming base rotation differs from the cached rest rotation.
+        // reads `skeleton.rest_local(bone).rotation` for cone swing limits, collinear `seed_bend`
+        // bend axes, and per-joint direction reprojection, so rebuild the lightweight chain
+        // skeleton whenever bone count changes or any active rotating joint's incoming base
+        // rotation differs from the cached rest rotation.
         let needs_full_rebuild = cache
             .compiled
             .as_ref()
@@ -259,11 +260,12 @@ pub(super) fn solve(
                     .iter()
                     .enumerate()
                     .any(|(i, &skel_idx)| {
+                        let locked = matches!(
+                            live.swing_limits.get(i).copied().flatten(),
+                            Some(angle) if angle.is_finite() && angle <= 0.0
+                        );
                         skel_idx < tip_skel_idx
-                            && matches!(
-                                live.swing_limits.get(i).copied().flatten(),
-                                Some(angle) if !angle.is_finite() || angle > 0.0
-                            )
+                            && !locked
                             && compiled
                                 .skeleton
                                 .rest_local(compiled.ids[skel_idx])

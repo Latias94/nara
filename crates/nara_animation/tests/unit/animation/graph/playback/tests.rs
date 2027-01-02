@@ -616,3 +616,104 @@ fn o20_9a5_sync_group_steady_state_uses_single_pass_and_multi_pass_on_follower_e
         0
     );
 }
+
+#[test]
+fn o20_9fix_property_spring_releases_after_settling_in_crossfade_mode() {
+    use crate::graph::{
+        AnimationGraph, AnimationState, ClipNode, StateMachineNode, TransitionBlendMode,
+    };
+    use crate::{PropertyAnimationClip, PropertyPlaybackMode};
+    use nara_asset::add_asset;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip_a = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            ms(100),
+            PropertyPlaybackMode::Loop,
+            vec![translation(
+                None,
+                [(0, Vec3::X * 1.0), (100, Vec3::X * 1.0)],
+            )],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let clip_b = add_asset(
+        world,
+        PropertyAnimationClip::new(
+            ms(100),
+            PropertyPlaybackMode::Loop,
+            vec![translation(
+                None,
+                [(0, Vec3::X * 6.0), (100, Vec3::X * 6.0)],
+            )],
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let graph = add_asset(
+        world,
+        AnimationGraph::new(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                states: vec![
+                    AnimationState::new("a", ClipNode::new(clip_a).into()),
+                    AnimationState::new("b", ClipNode::new(clip_b).into()),
+                ],
+                aliases: Vec::new(),
+                transitions: Vec::new(),
+            }),
+            [],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Default CrossFade mode: property spring stays unallocated before any cut.
+    let mut initial_player = AnimationGraphPlayer::new(graph);
+    initial_player.clock = crate::SimClock::Virtual;
+    let owner = world.spawn((Transform::IDENTITY, initial_player)).id();
+    for _ in 0..3 {
+        app.update_with_delta(ms(25)).unwrap();
+        assert!(
+            !player(&app, owner).presentation.inertializer.has_property(),
+            "CrossFade mode should not allocate PropertySpring without a cut"
+        );
+    }
+
+    // Explicit one-shot inertialize allocates PropertySpring, decays, and drops it once settled.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .inertialize_state("root", "b", 0.05)
+        .unwrap();
+    app.update_with_delta(ms(25)).unwrap();
+    assert!(player(&app, owner).presentation.inertializer.has_property());
+    let mid_x = app.world().get::<Transform>(owner).unwrap().translation.x;
+    assert!(mid_x < 5.9, "cut should decay toward 6.0, got {mid_x}");
+
+    for _ in 0..60 {
+        app.update_with_delta(ms(25)).unwrap();
+    }
+    assert!(
+        !player(&app, owner).presentation.inertializer.has_property(),
+        "settled CrossFade player must release PropertySpring"
+    );
+    let settled_x = app.world().get::<Transform>(owner).unwrap().translation.x;
+    assert!((settled_x - 6.0).abs() < 1e-3, "got {settled_x}");
+
+    // Inertialize blend mode keeps PropertySpring allocated across steady ticks.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize { halflife_secs: 0.1 })
+        .unwrap();
+    app.update_with_delta(ms(25)).unwrap();
+    assert!(player(&app, owner).presentation.inertializer.has_property());
+}

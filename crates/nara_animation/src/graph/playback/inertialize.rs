@@ -94,6 +94,67 @@ fn add_origins(transforms: &mut [afterpose::Transform], origins: &[[f64; 3]]) {
     }
 }
 
+fn compute_velocity(
+    prev: afterpose::Transform,
+    curr: afterpose::Transform,
+    dt: f32,
+) -> afterpose::JointVelocity {
+    if !(dt.is_finite() && dt > 1e-6) {
+        return afterpose::JointVelocity::default();
+    }
+    let inv_dt = 1.0 / f64::from(dt);
+    let linear = Vec3::new(
+        ((f64::from(curr.translation.x) - f64::from(prev.translation.x)) * inv_dt) as f32,
+        ((f64::from(curr.translation.y) - f64::from(prev.translation.y)) * inv_dt) as f32,
+        ((f64::from(curr.translation.z) - f64::from(prev.translation.z)) * inv_dt) as f32,
+    );
+    let mut delta_q = curr.rotation * prev.rotation.conjugate();
+    if delta_q.w < 0.0 {
+        delta_q = -delta_q;
+    }
+    let (axis, angle) = delta_q.normalize().to_axis_angle();
+    let angular = axis * (angle / dt);
+    afterpose::JointVelocity {
+        linear: if linear.is_finite() {
+            linear
+        } else {
+            Vec3::ZERO
+        },
+        angular: if angular.is_finite() {
+            angular
+        } else {
+            Vec3::ZERO
+        },
+    }
+}
+
+fn lerp_transform(
+    prev: afterpose::Transform,
+    curr: afterpose::Transform,
+    alpha: f64,
+) -> afterpose::Transform {
+    let lerp_vec3 = |a: Vec3, b: Vec3| {
+        Vec3::new(
+            (f64::from(a.x) + (f64::from(b.x) - f64::from(a.x)) * alpha) as f32,
+            (f64::from(a.y) + (f64::from(b.y) - f64::from(a.y)) * alpha) as f32,
+            (f64::from(a.z) + (f64::from(b.z) - f64::from(a.z)) * alpha) as f32,
+        )
+    };
+    let translation = lerp_vec3(prev.translation, curr.translation);
+    let scale = lerp_vec3(prev.scale, curr.scale);
+    let rotation =
+        normalized(prev.rotation.slerp(curr.rotation, alpha as f32)).unwrap_or(curr.rotation);
+    afterpose::Transform::new(
+        if translation.is_finite() {
+            translation
+        } else {
+            curr.translation
+        },
+        rotation,
+        if scale.is_finite() { scale } else { curr.scale },
+    )
+}
+
 fn update_velocities(
     velocities: &mut [afterpose::JointVelocity],
     prev: &[afterpose::Transform],
@@ -228,7 +289,7 @@ impl<T> Spring<T> {
         }
     }
 
-    fn flush_skipped(&mut self) {
+    fn flush_skipped(&mut self, in_velocities: Option<&[afterpose::JointVelocity]>) -> f32 {
         let elapsed = std::mem::take(&mut self.unfastforwarded_dt);
         let fast_forwarded = std::mem::take(&mut self.fast_forwarded_dt);
         self.has_skipped = false;
@@ -236,7 +297,7 @@ impl<T> Spring<T> {
         self.last_output.copy_from_slice(&self.last_input);
         subtract_origins(&mut self.last_output, &self.origins);
         self.state
-            .update_locals(&self.config, &mut self.last_output, None, elapsed);
+            .update_locals(&self.config, &mut self.last_output, in_velocities, elapsed);
         add_origins(&mut self.last_output, &self.origins);
         let flush_dt = (elapsed + fast_forwarded).min(f32::MAX);
         update_velocities(
@@ -245,6 +306,7 @@ impl<T> Spring<T> {
             &self.last_output,
             flush_dt,
         );
+        flush_dt
     }
 
     fn skip(&mut self, dt: f32) {
@@ -262,6 +324,16 @@ impl<T> Spring<T> {
     }
 
     fn advance(&mut self, locals: &mut [afterpose::Transform], dt: f32, cut: Option<f32>) -> bool {
+        self.advance_with_velocities(locals, None, dt, cut)
+    }
+
+    fn advance_with_velocities(
+        &mut self,
+        locals: &mut [afterpose::Transform],
+        in_velocities: Option<&[afterpose::JointVelocity]>,
+        dt: f32,
+        cut: Option<f32>,
+    ) -> bool {
         let was_active = self.state.is_active();
         if !was_active && self.rebased {
             // Recenter before evaluating a cut or tracking step so any accumulated
@@ -302,14 +374,23 @@ impl<T> Spring<T> {
             self.state
                 .trigger_transition(&self.config, locals, None, None);
         }
-        self.state.update_locals(&self.config, locals, None, step);
+        self.state
+            .update_locals(&self.config, locals, in_velocities, step);
         add_origins(locals, &self.origins);
         let vel_dt = if cut.is_some() {
             step
         } else {
             (step + fast_forwarded_dt).min(f32::MAX)
         };
-        update_velocities(&mut self.last_velocities, &self.prev_output, locals, vel_dt);
+        if let Some(vels) = in_velocities
+            && !was_active
+            && !self.state.is_active()
+            && cut.is_none()
+        {
+            self.last_velocities.copy_from_slice(vels);
+        } else {
+            update_velocities(&mut self.last_velocities, &self.prev_output, locals, vel_dt);
+        }
         self.last_output.copy_from_slice(locals);
         if !self.state.is_active() {
             recenter_inactive_fields(
@@ -595,15 +676,58 @@ pub(super) fn apply_property_spring(
             .iter()
             .eq(ordered.iter().map(|(entity, _)| entity))
     });
+    let mut advance_velocities: Option<Vec<afterpose::JointVelocity>> = None;
     if need_rebuild {
         let Some(skeleton) = flat_skeleton(ordered.len()) else {
             return false;
         };
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let mut flushed_dt = 0.0_f32;
+        let mut continuing_analytic_vels: Option<Vec<afterpose::JointVelocity>> = None;
         if let Some(old) = property.as_mut()
             && old.state.is_active()
             && (old.has_skipped || old.unfastforwarded_dt > 0.0)
         {
-            old.flush_skipped();
+            if cut_halflife.is_none() {
+                let pending_flush_dt =
+                    (old.unfastforwarded_dt + old.fast_forwarded_dt).min(f32::MAX);
+                let total_dt = (pending_flush_dt + dt).min(f32::MAX);
+                if pending_flush_dt > 0.0 && total_dt > 0.0 {
+                    let alpha = (f64::from(pending_flush_dt) / f64::from(total_dt)).clamp(0.0, 1.0);
+                    let mut dst_by_entity = EntityHashMap::default();
+                    dst_by_entity.reserve(ordered.len());
+                    for (new_idx, &(entity, _)) in ordered.iter().enumerate() {
+                        dst_by_entity.insert(entity, new_idx);
+                    }
+                    let mut old_vels =
+                        vec![afterpose::JointVelocity::default(); old.entities.len()];
+                    let mut new_vels = vec![afterpose::JointVelocity::default(); ordered.len()];
+                    let mut any_continuing = false;
+                    for (old_idx, &entity) in old.entities.iter().enumerate() {
+                        if let Some(&new_idx) = dst_by_entity.get(&entity) {
+                            let prior_in = old.last_input[old_idx];
+                            let dst = dst_locals[new_idx];
+                            let vel = compute_velocity(prior_in, dst, total_dt);
+                            old_vels[old_idx] = vel;
+                            new_vels[new_idx] = vel;
+                            old.last_input[old_idx] = lerp_transform(prior_in, dst, alpha);
+                            any_continuing = true;
+                        }
+                    }
+                    flushed_dt = old.flush_skipped(any_continuing.then_some(old_vels.as_slice()));
+                    if any_continuing {
+                        continuing_analytic_vels = Some(new_vels);
+                    }
+                } else {
+                    flushed_dt = old.flush_skipped(None);
+                }
+            } else {
+                flushed_dt = old.flush_skipped(None);
+            }
         }
         let old_was_active = property.as_ref().is_some_and(|p| p.state.is_active());
         let old_halflife = property.as_ref().map(|p| p.config.default_halflife);
@@ -688,7 +812,16 @@ pub(super) fn apply_property_spring(
             .collect();
         spring.last_velocities.clone_from(&seed_vels);
         if !old_was_active && cut_halflife.is_none() {
-            spring.unfastforwarded_dt = old_unfastforwarded;
+            if let Some(mut vels) = continuing_analytic_vels.take() {
+                for (i, prior_in) in continuing_inputs.iter().enumerate() {
+                    if prior_in.is_none() {
+                        vels[i] = compute_velocity(spring.last_output[i], dst_locals[i], dt);
+                    }
+                }
+                advance_velocities = Some(vels);
+            } else {
+                spring.unfastforwarded_dt = (old_unfastforwarded + flushed_dt).min(f32::MAX);
+            }
         }
         if has_seed {
             let mut relative = spring.last_output.clone();
@@ -715,15 +848,24 @@ pub(super) fn apply_property_spring(
                 }
             }
             subtract_origins(&mut prior_inputs_rel, &spring.origins);
-            spring
-                .state
-                .trigger_transition(&spring.config, &prior_inputs_rel, None, Some(&mask));
+            spring.state.trigger_transition(
+                &spring.config,
+                &prior_inputs_rel,
+                continuing_analytic_vels.as_deref(),
+                Some(&mask),
+            );
+            advance_velocities = continuing_analytic_vels;
         }
         drop(previous);
         *property = Some(spring);
     }
     if let Some(prop) = property.as_mut() {
-        if prop.advance(dst_locals, dt_secs, cut_halflife) {
+        if prop.advance_with_velocities(
+            dst_locals,
+            advance_velocities.as_deref(),
+            dt_secs,
+            cut_halflife,
+        ) {
             for ((_, slots), output) in ordered.iter().zip(dst_locals) {
                 for (axis, slot) in slots.translation_axes.into_iter().enumerate() {
                     if let Some(sample) = slot.and_then(|idx| pose.fields.get_mut(&idx)) {
@@ -741,7 +883,12 @@ pub(super) fn apply_property_spring(
                 }
             }
         }
-        return prop.state.is_active();
+        let active = prop.state.is_active();
+        if !keep_tracking && !active {
+            *property = None;
+            return false;
+        }
+        return active;
     }
     false
 }

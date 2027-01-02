@@ -283,30 +283,35 @@ impl AnimationRetargetMap {
         let active_translation = translation_pair
             .filter(|&(_, root)| mapped.iter().any(|&(_, _, target)| target == root));
 
-        // Collect strictly required active joint paths (mapped joints + their ancestors, plus
-        // hip measurement paths ONLY when no explicit height override was provided).
+        // Collect strictly required runtime joint paths (active mapped joints + their ancestors).
         let mut src_required = vec![false; src_joints.len()];
         let mut tgt_required = vec![false; tgt_joints.len()];
         for &(_, s, t) in &mapped {
             mark_ancestors(src_joints, s, &mut src_required);
             mark_ancestors(tgt_joints, t, &mut tgt_required);
         }
+
+        // Bind-only hip-height measurement paths validate rest skeletons when no explicit height
+        // override is provided, without leaking masked-out hips into runtime `src_required` /
+        // `tgt_required`.
+        let mut src_bind_required = src_required.clone();
+        let mut tgt_bind_required = tgt_required.clone();
         if let Some((src_root, tgt_root)) = active_translation {
             let (src_hips, tgt_hips) = hips.unwrap_or((src_root, tgt_root));
             if source_override.is_none() {
-                mark_ancestors(src_joints, src_hips, &mut src_required);
+                mark_ancestors(src_joints, src_hips, &mut src_bind_required);
             }
             if target_override.is_none() {
-                mark_ancestors(tgt_joints, tgt_hips, &mut tgt_required);
+                mark_ancestors(tgt_joints, tgt_hips, &mut tgt_bind_required);
             }
         }
 
         // Build validated `afterpose::Skeleton`s (substituting IDENTITY for unreferenced inactive
         // joints so unmasked invalid/sheared joints never fail binding).
         let (src_skeleton, src_remap) =
-            build_afterpose_skeleton(src_joints, &src_required, "source")?;
+            build_afterpose_skeleton(src_joints, &src_bind_required, "source")?;
         let (tgt_skeleton, tgt_remap) =
-            build_afterpose_skeleton(tgt_joints, &tgt_required, "target")?;
+            build_afterpose_skeleton(tgt_joints, &tgt_bind_required, "target")?;
 
         // Compute root-motion height ratio & parent-basis transform using the validated skeletons.
         let root_motion = active_translation
@@ -921,17 +926,41 @@ impl BoundBone {
         // Pull back desired model orientation through target parent affine + static relay in
         // bind-scale sign space first so twist attenuation compares against `tgt_bind_rot` without
         // a 180-degree sign-flip offset, then apply runtime scale-sign adjustment.
-        let tgt_relay_parent_mat =
-            Mat3::from(tgt_parent_affine.matrix3) * Mat3::from(target_frame.affine.matrix3);
-        let tgt_parent_d = tgt_relay_parent_mat.as_dmat3();
+        let tgt_parent_d = Mat3::from(tgt_parent_affine.matrix3).as_dmat3()
+            * Mat3::from(target_frame.affine.matrix3).as_dmat3();
         if !tgt_parent_d.is_finite() || tgt_parent_d.determinant() == 0.0 {
             return None;
         }
-        let inv_parent = tgt_parent_d.inverse().as_mat3();
-        let mut basis = inv_parent * Mat3::from_quat(desired_model_rot);
-        basis.x_axis *= self.tgt_bind_scale.x.signum();
-        basis.y_axis *= self.tgt_bind_scale.y.signum();
-        basis.z_axis *= self.tgt_bind_scale.z.signum();
+        let inv_parent_d = tgt_parent_d.inverse();
+        if !inv_parent_d.is_finite() || !inv_parent_d.as_mat3().is_finite() {
+            return None;
+        }
+        let basis_d = inv_parent_d * Mat3::from_quat(desired_model_rot).as_dmat3();
+        if !basis_d.is_finite() {
+            return None;
+        }
+        let eps_sq = f64::from(afterpose::math::EPS_SQ);
+        let [mut c0, mut c1, mut c2] = [basis_d.x_axis, basis_d.y_axis, basis_d.z_axis];
+        for c in [&mut c0, &mut c1, &mut c2] {
+            let len_sq = c.length_squared();
+            if !len_sq.is_finite() || len_sq <= eps_sq {
+                return None;
+            }
+            *c /= len_sq.sqrt();
+        }
+        // Reject coplanar / collapsed columns so `extract_rotation_or_identity` cannot silently
+        // fall back to `Quat::IDENTITY`.
+        let c1_orth = c1 - c0 * c1.dot(c0);
+        if !c1_orth.is_finite() || c1_orth.length_squared() <= eps_sq {
+            return None;
+        }
+        c0 *= f64::from(self.tgt_bind_scale.x.signum());
+        c1 *= f64::from(self.tgt_bind_scale.y.signum());
+        c2 *= f64::from(self.tgt_bind_scale.z.signum());
+        let basis = Mat3::from_cols(c0.as_vec3(), c1.as_vec3(), c2.as_vec3());
+        if !basis.is_finite() {
+            return None;
+        }
         let mut rotation = extract_rotation_or_identity(basis.into());
         if let Some(twist) = self.twist.filter(|t| t.weight < 1.0) {
             rotation = apply_bind_twist(self.tgt_bind_rot, rotation, twist);

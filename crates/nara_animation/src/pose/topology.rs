@@ -1,6 +1,7 @@
 use nara_ecs::{
     Allow, Changed, Disabled, Entity, Local, Or, Query, Res, ResMut, Resource, World,
     bevy_ecs::{
+        component::ComponentId,
         entity::{EntityHashMap, EntityHashSet},
         entity_disabling::DefaultQueryFilters,
         lifecycle::{AddEvent, RemoveEvent, RemovedComponents},
@@ -17,11 +18,29 @@ use crate::{
     MotionWarp3d, NodeConstraint3d, PoseEntity3d, TwoBoneIk3d,
 };
 
-#[derive(Resource, Default)]
-pub(super) struct StructureChanged(bool);
+#[derive(Resource)]
+pub(super) struct StructureChanged {
+    dirty: bool,
+    observed: Vec<ComponentId>,
+}
+
+impl Default for StructureChanged {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            observed: Vec::new(),
+        }
+    }
+}
+
+impl StructureChanged {
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+}
 
 pub(super) fn observe(world: &mut World) {
-    world.insert_resource(StructureChanged(true));
+    world.init_resource::<StructureChanged>();
     let mut components = vec![
         world.register_component::<ChildOf>(),
         world.register_component::<Transform>(),
@@ -45,12 +64,21 @@ pub(super) fn observe(world: &mut World) {
     );
     components.sort_unstable();
     components.dedup();
+    {
+        let mut state = world.resource_mut::<StructureChanged>();
+        state.dirty = true;
+        components.retain(|id| !state.observed.contains(id));
+        if components.is_empty() {
+            return;
+        }
+        state.observed.extend(components.iter().copied());
+    }
     world.spawn(
-        Observer::new(|_: On<AddEvent>, mut dirty: ResMut<StructureChanged>| dirty.0 = true)
+        Observer::new(|_: On<AddEvent>, mut dirty: ResMut<StructureChanged>| dirty.dirty = true)
             .with_components(components.iter().copied()),
     );
     world.spawn(
-        Observer::new(|_: On<RemoveEvent>, mut dirty: ResMut<StructureChanged>| dirty.0 = true)
+        Observer::new(|_: On<RemoveEvent>, mut dirty: ResMut<StructureChanged>| dirty.dirty = true)
             .with_components(components),
     );
 }
@@ -411,7 +439,7 @@ pub(super) fn changed(
     // ScenePlugin also borrows the manager mutably to drain empty queues.
     let revision = manager.as_deref().map(SceneManager::revision);
     let scene_changed = std::mem::replace(&mut *last_revision, revision) != revision;
-    std::mem::take(&mut structure.0)
+    std::mem::take(&mut structure.dirty)
         || !inputs.is_empty()
         || scene_changed
         || local_changed

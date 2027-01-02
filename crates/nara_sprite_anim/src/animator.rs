@@ -4,10 +4,10 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
-use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, Assets, Handle};
+use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, AssetSlotRevision, Assets, Handle};
 use nara_ecs::{
-    Added, Changed, Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Mut,
-    Or, ParamSet, Query, Res, ResMut, SystemSet,
+    Changed, Component, DetectChanges, DetectChangesMut, Disabled, Entity, IntoScheduleConfigs,
+    Mut, Or, ParamSet, Query, RemovedComponents, Res, ResMut, SystemSet,
     bevy_ecs::message::{Message, Messages},
 };
 use nara_scene::spatial::SpatialFixedSet;
@@ -133,6 +133,7 @@ pub struct SpriteAnimator {
     state: PlaybackState,
     clock: SpriteAnimationClock,
     needs_projection: bool,
+    sampled_revision: Option<AssetSlotRevision>,
     #[cfg(feature = "scene")]
     origin: AnimatorOrigin,
 }
@@ -150,6 +151,7 @@ impl SpriteAnimator {
             state: PlaybackState::Playing,
             clock: SpriteAnimationClock::Virtual,
             needs_projection: true,
+            sampled_revision: None,
             #[cfg(feature = "scene")]
             origin: AnimatorOrigin::Procedural,
         }
@@ -262,6 +264,7 @@ impl SpriteAnimator {
             self.clip.clear();
             self.clip.push_str(clip);
             self.needs_projection = true;
+            self.sampled_revision = None;
             self.restart();
         } else if self.clip != clip {
             self.play(clip);
@@ -466,7 +469,7 @@ type ChangedAnimatedFrames<'w, 's> = Query<
         &'static mut SpriteFrameState,
         Option<&'static nara_scene::EntityIdentity>,
     ),
-    Or<(Changed<SpriteAnimator>, Added<SpriteFrameState>)>,
+    Or<(Changed<SpriteAnimator>, Changed<SpriteFrameState>)>,
 >;
 
 fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usize)>) -> bool {
@@ -493,6 +496,7 @@ fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usiz
 
 fn resample_animations(
     assets: Res<Assets<SpriteAnimationSet>>,
+    mut removed_disabled: RemovedComponents<Disabled>,
     mut animators: ParamSet<(AnimatedFrames, ChangedAnimatedFrames)>,
     mut sampled: ResMut<SampledSpriteFrames>,
 ) {
@@ -504,9 +508,13 @@ fn resample_animations(
         let Some(set) = assets.get(animator.set) else {
             return;
         };
+        let current_revision = assets.slot_revision(animator.set);
+        let revision_changed = animator.sampled_revision != Some(current_revision);
         let needs_projection = animator.needs_projection || state.is_added();
-        if animator.needs_projection {
-            animator.bypass_change_detection().needs_projection = false;
+        if animator.needs_projection || revision_changed {
+            let raw = animator.bypass_change_detection();
+            raw.needs_projection = false;
+            raw.sampled_revision = Some(current_revision);
         }
         let clip = set.get(&animator.clip);
         let state_changed = sync_clip_state(&mut animator, clip.is_some());
@@ -516,7 +524,8 @@ fn resample_animations(
             sampled.entities.push(entity);
         }
     };
-    if assets.is_changed() {
+    let any_reenabled = removed_disabled.read().count() > 0;
+    if assets.is_changed() || any_reenabled {
         for (entity, animator, state, _) in &mut animators.p0() {
             resample(entity, animator, state);
         }
@@ -547,7 +556,6 @@ fn advance_virtual(
         SpriteAnimationClock::Virtual,
         time.delta,
         &assets,
-        assets.is_changed(),
         frames,
         &mut sampled,
         &mut |event| {
@@ -571,7 +579,6 @@ fn advance_fixed(
         SpriteAnimationClock::Fixed,
         time.delta(),
         &assets,
-        assets.is_changed(),
         frames,
         &mut sampled,
         &mut |event| {
@@ -600,7 +607,6 @@ fn advance_animations(
     clock: SpriteAnimationClock,
     delta: Duration,
     assets: &Assets<SpriteAnimationSet>,
-    assets_changed: bool,
     mut frames: AnimatedFrames,
     sampled: &mut SampledSpriteFrames,
     events: &mut impl FnMut(SpriteAnimationEvent),
@@ -618,11 +624,13 @@ fn advance_animations(
             animator.state,
             PlaybackState::Paused | PlaybackState::Completed
         );
+        let revision_changed =
+            animator.sampled_revision != Some(assets.slot_revision(animator.set));
         !idle
             || animator.needs_projection
-            || assets_changed
+            || revision_changed
             || animator.is_changed()
-            || state.is_added()
+            || state.is_changed()
     });
     if clock == SpriteAnimationClock::Fixed {
         // Read identity once per animator. Local entity order breaks ties for repeated UUIDs.
@@ -651,9 +659,13 @@ fn advance_animations(
         let Some(set) = assets.get(animator.set) else {
             continue;
         };
+        let current_revision = assets.slot_revision(animator.set);
+        let revision_changed = animator.sampled_revision != Some(current_revision);
         let needs_projection = animator.needs_projection || state.is_added();
-        if animator.needs_projection {
-            animator.bypass_change_detection().needs_projection = false;
+        if animator.needs_projection || revision_changed {
+            let raw = animator.bypass_change_detection();
+            raw.needs_projection = false;
+            raw.sampled_revision = Some(current_revision);
         }
         let entry = set.entry(&animator.clip);
         let clip_state_changed = sync_clip_state(&mut animator, entry.is_some());
@@ -782,6 +794,9 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
                         && let Ok(mut row) = w.get_entity_mut(e)
                     {
                         row.insert(saved.clone());
+                        if let Some(mut animator) = row.get_mut::<SpriteAnimator>() {
+                            animator.sampled_revision = None;
+                        }
                     }
                 }
             }

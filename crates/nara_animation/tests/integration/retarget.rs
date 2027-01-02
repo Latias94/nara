@@ -1524,3 +1524,158 @@ fn o20_9a7_batch_and_live_retarget_match_under_mirrored_scaled_parent_and_negati
         );
     }
 }
+
+#[test]
+fn o20_9fix_degenerate_parent_scale_fails_closed_instead_of_identity() {
+    use nara_animation::retarget3d::RetargetFrame;
+
+    let src_skel = skeleton(vec![
+        joint("parent", None, Transform::IDENTITY),
+        joint("child", Some(0), Transform::from_xyz(0.0, 1.0, 0.0)),
+    ]);
+    let tgt_skel = skeleton(vec![
+        joint("parent", None, Transform::IDENTITY),
+        joint("child", Some(0), Transform::from_xyz(0.0, 1.0, 0.0)),
+    ]);
+    let map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::named("child", "child")],
+        ..Default::default()
+    };
+    let bound = map.bind(&src_skel, &tgt_skel).unwrap();
+
+    for (parent_scale, src_rot) in [
+        (Vec3::new(1e-39, 1.0, 1.0), Quat::from_rotation_z(0.6)),
+        (Vec3::new(1e-39, 1.0, 1.0), Quat::from_rotation_x(0.6)),
+        (Vec3::new(1e-10, 1.0, 1.0), Quat::from_rotation_z(0.6)),
+    ] {
+        let initial_child =
+            Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(0.4));
+        let source_pose = [
+            Transform::IDENTITY,
+            Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(src_rot),
+        ];
+        let mut target_pose = [Transform::from_scale(parent_scale), initial_child];
+        let err = bound.retarget_pose(&source_pose, &mut target_pose);
+        assert!(
+            matches!(err, Err(AnimationRetargetError::InvalidPose(1))),
+            "degenerate parent scale {parent_scale:?} must fail closed with InvalidPose, got {err:?} (child rot={:?})",
+            target_pose[1].rotation
+        );
+        assert_eq!(
+            target_pose[1], initial_child,
+            "failed retarget_pose must leave target pose intact rather than writing Quat::IDENTITY"
+        );
+
+        let degenerate_frame = RetargetFrame::IDENTITY
+            .with_parent(Transform::from_scale(parent_scale))
+            .unwrap();
+        assert!(
+            bound.bones()[0]
+                .retarget_local(
+                    source_pose[1],
+                    RetargetFrame::IDENTITY,
+                    initial_child,
+                    degenerate_frame,
+                )
+                .is_none(),
+            "retarget_local must return None for degenerate target_frame scale {parent_scale:?}"
+        );
+    }
+}
+
+#[test]
+fn o20_9fix_masked_hip_height_path_does_not_leak_into_runtime_reads() {
+    // Independent roots: Hips (height 2.0 vs 4.0 -> 2x ratio) and WeaponRoot (masked allowlist).
+    let src_skel = skeleton(vec![
+        joint("Hips", None, Transform::from_xyz(0.0, 2.0, 0.0)),
+        joint("WeaponRoot", None, Transform::IDENTITY),
+    ]);
+    let tgt_skel = skeleton(vec![
+        joint("Hips", None, Transform::from_xyz(0.0, 4.0, 0.0)),
+        joint("WeaponRoot", None, Transform::IDENTITY),
+    ]);
+    let weapon_map = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::humanoid(HumanoidBone::Hips, "Hips", "Hips"),
+            BoneRetargetRule::named("WeaponRoot", "WeaponRoot"),
+        ],
+        mask: Some(vec!["WeaponRoot".into()]),
+        root_motion: RetargetRootMotion::Joint {
+            target: "WeaponRoot".into(),
+            source_hip_height: None,
+            target_hip_height: None,
+        },
+    };
+    let bound = weapon_map.bind(&src_skel, &tgt_skel).unwrap();
+
+    // 1. Batch `retarget_pose`: non-finite masked-out Hips must NOT fail runtime retargeting!
+    let poison = Transform::from_xyz(f32::NAN, f32::INFINITY, 0.0);
+    let anim_weapon =
+        Transform::from_xyz(1.0, 0.5, -0.25).with_rotation(Quat::from_rotation_y(0.7));
+    let src_pose = [poison, anim_weapon];
+    let mut tgt_pose = [poison, Transform::IDENTITY];
+    bound.retarget_pose(&src_pose, &mut tgt_pose).unwrap();
+    assert_vec(tgt_pose[1].translation, anim_weapon.translation * 2.0);
+    assert_rotation(tgt_pose[1].rotation, anim_weapon.rotation);
+    assert!(tgt_pose[0].translation.x.is_nan());
+
+    // 2. Live ECS: another driver writing `source.Hips` must NOT cause a false read-write conflict
+    // with `weapon_map` (which only reads/writes `WeaponRoot`), AND missing/non-finite `Hips`
+    // must NOT prevent `weapon_map` from retargeting `WeaponRoot`.
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+
+    let (third_src, third_hips) = spawn_skin(world, "Hips", Transform::from_xyz(0.0, 2.0, 0.0));
+    world.get_mut::<Transform>(third_hips).unwrap().rotation = Quat::from_rotation_x(0.4);
+
+    let src_hips = world.spawn(Transform::from_xyz(0.0, 2.0, 0.0)).id();
+    let src_weapon = world.spawn(anim_weapon).id();
+    let src_rig = world
+        .spawn((
+            MeshSkin3d::new(Arc::clone(&src_skel), vec![src_hips, src_weapon]).unwrap(),
+            // Driver A writes `src_hips` from `third_src`.
+            AnimationRetargetMap {
+                rules: vec![BoneRetargetRule::named("Hips", "Hips")],
+                root_motion: RetargetRootMotion::Disabled,
+                ..Default::default()
+            },
+            AnimationRetarget3d::new(third_src),
+        ))
+        .id();
+
+    let tgt_hips = world.spawn(Transform::from_xyz(0.0, 4.0, 0.0)).id();
+    let tgt_weapon = world.spawn(Transform::IDENTITY).id();
+    world.spawn((
+        MeshSkin3d::new(Arc::clone(&tgt_skel), vec![tgt_hips, tgt_weapon]).unwrap(),
+        // Driver B reads `src_rig` with `mask = Some(["WeaponRoot"])` (Hips is bind-only!).
+        weapon_map,
+        AnimationRetarget3d::new(src_rig),
+    ));
+
+    app.update_with_delta(STEP).unwrap();
+    assert_rotation(
+        app.world().get::<Transform>(src_hips).unwrap().rotation,
+        Quat::from_rotation_x(0.4),
+    );
+    let out_weapon = *app.world().get::<Transform>(tgt_weapon).unwrap();
+    assert_vec(out_weapon.translation, anim_weapon.translation * 2.0);
+    assert_rotation(out_weapon.rotation, anim_weapon.rotation);
+
+    // Removing `Transform` from `src_hips` and poisoning `tgt_hips` must still let `WeaponRoot`
+    // retarget cleanly on the next frame!
+    let next_weapon =
+        Transform::from_xyz(-0.5, 1.0, 2.0).with_rotation(Quat::from_rotation_z(-0.5));
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(src_rig).remove::<AnimationRetarget3d>();
+        world.entity_mut(src_hips).remove::<Transform>();
+        *world.get_mut::<Transform>(tgt_hips).unwrap() = poison;
+        *world.get_mut::<Transform>(src_weapon).unwrap() = next_weapon;
+    }
+    app.update_with_delta(STEP).unwrap();
+    let out_weapon2 = *app.world().get::<Transform>(tgt_weapon).unwrap();
+    assert_vec(out_weapon2.translation, next_weapon.translation * 2.0);
+    assert_rotation(out_weapon2.rotation, next_weapon.rotation);
+}
