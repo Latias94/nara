@@ -8,6 +8,7 @@ use crate::gpu::instances::{DrawAppearance, DrawData, InstanceTable};
 /// Geometry and appearance always grow and retire together, indexed by the same dense slot.
 #[derive(Clone, PartialEq)]
 pub(in crate::gpu) struct InstanceStreams {
+    pub(super) probe_residency: Option<nara_render_core::gpu::GpuAllocationId>,
     pub(super) draws: wgpu::Buffer,
     pub(super) appearances: wgpu::Buffer,
 }
@@ -56,6 +57,7 @@ impl InstanceBuffer {
                 )
             };
             InstanceStreams {
+                probe_residency: None,
                 draws: storage(LABEL, STRIDE, wgpu::BufferUsages::empty()),
                 appearances: storage(
                     "3D instance appearances",

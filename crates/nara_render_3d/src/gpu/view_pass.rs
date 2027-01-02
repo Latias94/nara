@@ -111,10 +111,8 @@ impl Gpu3dPass {
                 pool: &mut self.driven.pool,
                 frame: self.frame,
             });
-            capture
-                .scene
-                .bindless
-                .plan(&self.scene.instances.materials, self.view_support.bindless);
+            self.scene
+                .plan_bindless(&mut capture.scene, self.view_support.bindless);
             capture.draws.prepare(
                 &self.scene.view(&capture.scene),
                 frame,
@@ -476,7 +474,7 @@ impl RenderViewPass for Gpu3dPass {
         self.lightmap_views.get_mut().clear();
         let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
-        self.target_captures.clear();
+        self.target_captures.clear_retaining(world.id(), retained);
         let previous_world = self.scene.instances.world();
         if !has_views || previous_world.is_some_and(|previous| previous != world.id()) {
             self.light_clusters.clear_gpu();
@@ -496,7 +494,7 @@ impl RenderViewPass for Gpu3dPass {
             self.driven.pool = MeshPool::default();
             self.scene.reset(instances);
 
-            self.target_captures = FrameTargets::default();
+            // A batch with no active views may still have retained image fields.
             self.upload_bytes = Vec::new();
 
             if let Some(gpu) = &mut self.gpu {
@@ -522,7 +520,7 @@ impl RenderViewPass for Gpu3dPass {
             self.gpu.as_mut().map(|gpu| &mut gpu.ibl),
             &mut self.lod_views.probes,
         );
-        self.scene.instances.begin_extraction();
+        self.scene.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
         let budget = RenderMemoryBudget::effective(world);
         self.driven.set_pool_budget(budget.mesh_pool_max_bytes);
@@ -541,7 +539,7 @@ impl RenderViewPass for Gpu3dPass {
             self.reset_update_metrics();
             self.target_captures.clear();
             self.lod_views.capture(world, frames, false);
-            self.scene.instances.begin_extraction();
+            self.scene.begin_extraction();
         }
         for feature in self.submission_features_mut() {
             if inspected {
@@ -666,6 +664,10 @@ impl RenderViewPass for Gpu3dPass {
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         self.driven.discard(frame);
         self.finish_target(frame, false, submitted);
+        if !submitted {
+            self.target_captures
+                .discard_shared_if_owner((frame.target().logical_id(), frame.presentation_stamp()));
+        }
         self.target_captures.discard(frame.target());
         if submitted {
             self.csm.retire_target(frame.temporal_target(), None);
@@ -735,6 +737,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn plan_submission(&self, graph: &mut SubmissionGraph<'_>) -> GpuResult {
+        self.target_captures.retain_fields(graph);
         schedule::plan_pre_visibility(graph, &self.pre_visibility)
     }
 
@@ -879,6 +882,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        self.scene.begin_extraction();
         self.view_skips.get_mut().clear();
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();

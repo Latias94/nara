@@ -34,6 +34,14 @@ pub(in crate::gpu) struct BindlessPlan {
 }
 
 impl BindlessPlan {
+    // Resolution may reject slots per target. Keep the planning scratch in the world cache.
+    pub(in crate::gpu) fn copy_admission_from(&mut self, plan: &Self) {
+        self.admitted.clone_from(&plan.admitted);
+        self.samplers.clone_from(&plan.samplers);
+        self.stats = plan.stats;
+        self.rebatch = false;
+    }
+
     /// Returns the replacement capacity for a changed payload, or None to reuse the buffer.
     pub(in crate::gpu) fn slot_allocation(
         required_slots: u64,

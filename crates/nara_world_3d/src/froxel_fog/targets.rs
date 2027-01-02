@@ -109,7 +109,8 @@ impl FogTargets {
             history_write: 0,
             inject: Groups::new(2, 3),
             light: Groups::new(8, 3),
-            integrate: Groups::new(8, 3),
+            // History alternates independently of the pooled inputs on retained views.
+            integrate: Groups::rotating(8),
             apply: Groups::new(8, 3),
             composite: None,
             last_sample: None,

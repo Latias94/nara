@@ -73,6 +73,7 @@ Usage:
                  [--dyn-res] [--target-fps N] [--ab-disable LIST] [--json-report FILE]
   ghibli_seasons --help
 
+--reflection-every-frame disables the two-frame reflection cadence for A/B runs.
 --bench reports offscreen GPU-equivalent throughput from median GPU timestamps.
 --bench and --verify accept --json-report FILE and repeatable --ab-disable LIST.
   Choose clouds,water,reflection,shadows,tree-shadows,post. Use reflection to keep
@@ -118,6 +119,7 @@ pub struct ShowcaseQuality {
     pub skip_froxel_fog: bool,
     pub skip_particles: bool,
     pub skip_reflection: bool,
+    pub reflection_every_frame: bool,
 }
 
 impl Default for ShowcaseQuality {
@@ -145,6 +147,7 @@ impl Default for ShowcaseQuality {
             skip_froxel_fog: false,
             skip_particles: false,
             skip_reflection: false,
+            reflection_every_frame: false,
         }
     }
 }
@@ -251,6 +254,9 @@ pub fn setup_world(
                 Vec3::Y,
                 reflection_extent,
             )?;
+            if !quality.reflection_every_frame {
+                reflection_rig.set_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(2));
+            }
             terrain_river::spawn_terrain_and_river(world, Some(&mut reflection_rig), &climate)?;
             if quality.dyn_res {
                 world
@@ -295,14 +301,25 @@ fn install_systems(app: &mut App, interactive: bool) -> DemoResult<()> {
                 hud::apply_controls,
                 render_shortcuts,
                 tick_showcase_world,
+                publish_season_cut,
                 hud::refresh_readout,
             )
                 .chain(),
         )?;
     } else {
-        app.add_systems(Update, tick_showcase_world)?;
+        app.add_systems(Update, (tick_showcase_world, publish_season_cut).chain())?;
     }
     Ok(())
+}
+
+fn publish_season_cut(world: &mut World) {
+    if world.resource::<ShowcaseRevisions>().pending_season_cut {
+        world.resource_mut::<ShowcaseRevisions>().pending_season_cut = false;
+        let camera = world.resource::<cameras::ShowcaseCameraRig>().camera_entity;
+        world
+            .entity_mut(camera)
+            .insert(CameraLightingCut3d::default());
+    }
 }
 
 fn render_shortcuts(
@@ -368,6 +385,7 @@ struct RevisionKey {
 #[derive(Resource)]
 pub(crate) struct ShowcaseRevisions {
     key: RevisionKey,
+    pending_season_cut: bool,
     pub(crate) climate: SeasonClimate,
 }
 
@@ -391,6 +409,9 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
     };
     let previous = world.get_resource::<ShowcaseRevisions>();
     let time_changed = previous.is_some_and(|old| old.key.time != next.time);
+    let season_cut = snap
+        || previous
+            .is_some_and(|old| seasons::ring_delta(old.key.season, next.season).abs() > 0.25);
     let weather = time_changed || previous.is_none_or(|old| old.key.season != next.season);
     let climate_changed = weather || previous.is_none_or(|old| old.key.surface != next.surface);
     let snow_changed = previous.is_none_or(|old| old.key.surface[0] != next.surface[0]);
@@ -409,7 +430,7 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
             history.advance_with(climate.to_environment_frame(), f64::from(dt_seconds));
         }
     }
-    if time_changed {
+    if time_changed || snap {
         let camera = world.resource::<cameras::ShowcaseCameraRig>().camera_entity;
         world
             .entity_mut(camera)
@@ -418,6 +439,8 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
     if revision_changed {
         world.insert_resource(ShowcaseRevisions {
             key: next,
+            // Publish controller jumps after simulation and before reflection extraction.
+            pending_season_cut: season_cut && !snap && !time_changed,
             climate: climate.clone(),
         });
     }
@@ -523,6 +546,7 @@ fn main() -> DemoResult<()> {
             "--time",
             "--shot",
             "--raw-pbr",
+            "--reflection-every-frame",
             "--quality",
             "--dyn-res",
             "--target-fps",
@@ -553,6 +577,7 @@ fn main() -> DemoResult<()> {
                 };
             }
             "--raw-pbr" => raw_pbr = true,
+            "--reflection-every-frame" => quality.reflection_every_frame = true,
             "--quality" => quality.tier = args.text(flag)?.parse()?,
             "--dyn-res" | "--target-fps" => quality.parse_resolution_flag(flag, args)?,
             "--lite" => quality.tier = RenderQualityTier::Medium,
@@ -627,6 +652,46 @@ fn interactive(
 mod resolution_tests {
     use super::*;
 
+    #[test]
+    fn season_jumps_publish_one_lighting_cut_before_extraction() -> DemoResult<()> {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::offscreen())?;
+        let quality = ShowcaseQuality::default();
+        let camera = setup_world(
+            &mut app,
+            RenderTarget::PrimaryWindow,
+            quality.reflection_extent(),
+            SeasonController::at(0., TimeOfDay::Noon),
+            quality,
+            false,
+        )?;
+        let world = app.world_mut()?;
+        world.resource_mut::<SeasonController>().paused = true;
+        let mut update = nara::ecs::Schedule::default();
+        update.add_systems((tick_showcase_world, publish_season_cut).chain());
+        let cut = |world: &World| *world.get::<CameraLightingCut3d>(camera).unwrap();
+        for (season, changed) in [
+            (0.25, false),
+            (0.51, true),
+            (0.51, false),
+            (0., true),
+            (3.99, false),
+            (0.01, false),
+            (3.99, false),
+        ] {
+            let before = cut(world);
+            world
+                .resource_mut::<SeasonController>()
+                .snap_to(season, TimeOfDay::Noon);
+            update.run(world);
+            assert_eq!(cut(world) != before, changed);
+        }
+        let before = cut(world);
+        sync_world_now(world);
+        assert_ne!(cut(world), before);
+        Ok(())
+    }
+
     fn parse(words: &[&str]) -> DemoResult<ShowcaseQuality> {
         let mut quality = ShowcaseQuality::default();
         showcase_cli::parse_args(
@@ -700,7 +765,7 @@ web_entry::web_entry!(interactive(
 #[test]
 fn ghibli_seasons_schedules_have_no_ambiguities() {
     let mut app = App::new();
-    install_systems(&mut app, true, true).unwrap();
+    install_systems(&mut app, true).unwrap();
     for stage in [Update, FixedUpdate] {
         let report = app.inspect_schedule(stage).unwrap();
         assert_eq!(
