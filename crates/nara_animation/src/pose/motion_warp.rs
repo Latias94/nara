@@ -1,4 +1,4 @@
-use super::chain::{MAX_NODES, ResolvedChain, build_chain_skeleton};
+use super::chain::{CachedChainPose, MAX_NODES, ResolvedChain};
 use super::*;
 use afterpose::{
     BoneId, CoordSystem, Radians, Transform as AfterTransform,
@@ -7,16 +7,18 @@ use afterpose::{
     },
 };
 
+#[derive(Default)]
+struct OrientationWarpCache {
+    chain_pose: Option<Box<CachedChainPose>>,
+    spine_bones: Vec<BoneId>,
+    base_rots: Vec<Quat>,
+}
+
 pub(super) struct ResolvedMotionWarp {
     pub(super) owner: Entity,
     chain: Option<ResolvedChain>,
-    pub(super) forward_ws: Vec3,
-    pub(super) velocity_ws: Vec3,
-    pub(super) max_yaw_rad: f32,
-    pub(super) orientation_alpha: f32,
     root_path: Vec<Entity>,
-    pub(super) root_config: afterpose::warping::MotionWarpConfig,
-    pub(super) current_time: f32,
+    cache: Option<Box<OrientationWarpCache>>,
 }
 
 impl ResolvedMotionWarp {
@@ -73,13 +75,8 @@ impl ResolvedMotionWarp {
             Self {
                 owner,
                 chain,
-                forward_ws: warp.forward_ws,
-                velocity_ws: warp.velocity_ws,
-                max_yaw_rad: warp.max_yaw_rad,
-                orientation_alpha: warp.orientation_alpha,
                 root_path,
-                root_config: warp.to_afterpose_root_config(),
-                current_time: warp.current_time,
+                cache: None,
             },
             depth,
             inputs,
@@ -90,8 +87,22 @@ impl ResolvedMotionWarp {
 pub(super) fn solve(
     world: &mut World,
     state: &mut PoseState,
-    warp: &ResolvedMotionWarp,
+    warp: &mut ResolvedMotionWarp,
 ) -> Result<(), BevyError> {
+    let (root_config, current_time, forward_ws, velocity_ws, max_yaw_rad, orientation_alpha) = {
+        let Some(live) = world.get::<MotionWarp3d>(warp.owner) else {
+            return Ok(());
+        };
+        (
+            live.to_afterpose_root_config(),
+            live.current_time,
+            live.forward_ws,
+            live.velocity_ws,
+            live.max_yaw_rad,
+            live.orientation_alpha,
+        )
+    };
+
     // 1. Traversal root warp (operates in world space, pulls back through parent inverse,
     //    and records both base translation & rotation in PoseState so paused / URO /
     //    post-window frames never double-accumulate).
@@ -106,16 +117,16 @@ pub(super) fn solve(
             && parent.matrix3.determinant() != 0.0
             && let Some(warped_ws) = warp_root_transform(
                 CoordSystem::RH_Y_UP,
-                &warp.root_config,
-                warp.current_time,
+                &root_config,
+                current_time,
                 authored_ws,
             )
         {
             // Match the solver's smoothstep, retaining the world correction in f64
             // through the inverse parent transform and local addition.
-            let config = &warp.root_config;
+            let config = &root_config;
             let window = config.window;
-            let t = ((f64::from(warp.current_time) - f64::from(window.start))
+            let t = ((f64::from(current_time) - f64::from(window.start))
                 / (f64::from(window.end) - f64::from(window.start)))
             .clamp(0.0, 1.0);
             let phase = t * t * (3.0 - 2.0 * t);
@@ -162,33 +173,49 @@ pub(super) fn solve(
         let chain_entities = &chain.nodes;
         let pelvis = chain_entities[0];
         let spine_indices = &chain.indices[1..];
-        let Some(parent) = parent_affine(world, pelvis) else {
+        let Some(parent) = parent_affine_in_slice(world, chain.parents()) else {
             return Ok(());
         };
-        let Some((skeleton, mut pose, ids)) = build_chain_skeleton(world, chain_entities) else {
+        let cache = warp
+            .cache
+            .get_or_insert_with(|| Box::new(OrientationWarpCache::default()));
+        let was_built = cache.chain_pose.is_some();
+        let Some(cached) =
+            CachedChainPose::sync_from_world(&mut cache.chain_pose, world, chain_entities, parent)
+        else {
             return Ok(());
         };
-        pose.set_root(parent);
-        pose.refresh_all(&skeleton);
+        let skeleton = &cached.skeleton;
+        let pose = &mut cached.pose;
+        let ids = &cached.ids;
+        pose.refresh_all(skeleton);
 
-        let spine_bones: Vec<BoneId> = spine_indices.iter().map(|&i| ids[i]).collect();
-        let base_rots: Vec<Quat> = ids.iter().map(|&b| pose.local(b).rotation).collect();
+        if !was_built || cache.spine_bones.len() != spine_indices.len() {
+            cache.spine_bones.clear();
+            cache
+                .spine_bones
+                .extend(spine_indices.iter().map(|&i| ids[i]));
+        }
+        cache.base_rots.clear();
+        cache
+            .base_rots
+            .extend(ids.iter().map(|&b| pose.local(b).rotation));
         let cfg = OrientationWarpConfig {
             pelvis: ids[0],
-            spine: &spine_bones,
-            max_yaw: Radians::from_radians(warp.max_yaw_rad),
+            spine: &cache.spine_bones,
+            max_yaw: Radians::from_radians(max_yaw_rad),
         };
         let input = OrientationWarpInput {
-            forward_ws: warp.forward_ws,
-            velocity_ws: warp.velocity_ws,
-            alpha: warp.orientation_alpha,
+            forward_ws,
+            velocity_ws,
+            alpha: orientation_alpha,
         };
-        let applied = solve_orientation_warp(&skeleton, &mut pose, &cfg, &input);
+        let applied = solve_orientation_warp(skeleton, pose, &cfg, &input);
         if applied.get().abs() > 0.0 {
             let mut changed = false;
             for idx in std::iter::once(0).chain(spine_indices.iter().copied()) {
                 let entity = chain_entities[idx];
-                let base = base_rots[idx];
+                let base = cache.base_rots[idx];
                 let rot = pose.local(ids[idx]).rotation.normalize();
                 if rot.is_finite() {
                     state.remember_rotation(entity, base, rot);

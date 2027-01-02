@@ -1406,3 +1406,121 @@ fn live_root_motion_inverts_a_rotated_scaled_target_relay_once() {
     let local = app.world().get::<Transform>(hips).unwrap();
     assert_vec(relay.affine().transform_point3(local.translation), delta);
 }
+
+#[test]
+fn o20_9a7_batch_and_live_retarget_match_under_mirrored_scaled_parent_and_negative_scale_twist() {
+    use nara_core::Mat3;
+
+    let src_parent_bind = Transform::from_rotation(Quat::from_rotation_x(0.25));
+    let src_child_bind =
+        Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(-0.3));
+    let tgt_parent_bind = Transform::from_rotation(Quat::from_rotation_z(0.2));
+    let tgt_child_bind =
+        Transform::from_xyz(0.0, 1.5, 0.0).with_rotation(Quat::from_rotation_x(0.35));
+
+    let src_skel = skeleton(vec![
+        joint("parent", None, src_parent_bind),
+        joint("child", Some(0), src_child_bind),
+    ]);
+    let tgt_skel = skeleton(vec![
+        joint("parent", None, tgt_parent_bind),
+        joint("child", Some(0), tgt_child_bind),
+    ]);
+
+    let map = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::named("parent", "parent"),
+            BoneRetargetRule::named("child", "child").with_twist(RetargetTwist {
+                axis: Vec3::Y,
+                weight: 0.5,
+            }),
+        ],
+        ..Default::default()
+    };
+    let bound = map.bind(&src_skel, &tgt_skel).unwrap();
+    let mut session = bound.session().unwrap();
+
+    // 1. Negative joint scale (1, -1, 1) relative to positive bind scale (1, 1, 1) with
+    // RetargetTwist { weight: 0.5 } must NOT introduce a 90-degree sign-flip twist at rest!
+    let neg_child_scale = Vec3::new(1.0, -1.0, 1.0);
+    let rest_src = [src_parent_bind, src_child_bind];
+    let mut rest_tgt = [tgt_parent_bind, tgt_child_bind.with_scale(neg_child_scale)];
+    bound.retarget_pose(&rest_src, &mut rest_tgt).unwrap();
+    let expected_linear = Mat3::from_quat(tgt_child_bind.rotation);
+    let actual_linear =
+        Mat3::from_quat(rest_tgt[1].rotation) * Mat3::from_diagonal(neg_child_scale);
+    // X and Y columns match bind axes (reflection assigned to X in Gram-Schmidt, wait: det=-1 -> X flipped, Y & Z preserved!).
+    assert_vec(actual_linear.y_axis, expected_linear.y_axis);
+    assert_vec(actual_linear.z_axis, expected_linear.z_axis);
+
+    // 2. Full parity between BoundAnimationRetargetMap::retarget_pose, RetargetSession::retarget_pose,
+    // and live ECS AnimationRetarget3d under mirrored non-uniform target parent scale + negative
+    // target child scale + RetargetTwist { weight: 0.5 }.
+    let mirrored_parent_scale = Vec3::new(-2.0, 1.5, 1.0);
+    let anim_src = [
+        src_parent_bind
+            .with_rotation((src_parent_bind.rotation * Quat::from_rotation_y(0.45)).normalize()),
+        src_child_bind.with_rotation(
+            (src_child_bind.rotation * Quat::from_rotation_x(0.5) * Quat::from_rotation_y(-0.8))
+                .normalize(),
+        ),
+    ];
+    let initial_tgt = [
+        tgt_parent_bind.with_scale(mirrored_parent_scale),
+        tgt_child_bind.with_scale(neg_child_scale),
+    ];
+
+    let mut batch_pose = initial_tgt;
+    bound.retarget_pose(&anim_src, &mut batch_pose).unwrap();
+
+    let mut session_pose = initial_tgt;
+    session.retarget_pose(&anim_src, &mut session_pose).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let s_parent = world.spawn(anim_src[0]).id();
+    let s_child = world.spawn((anim_src[1], ChildOf(s_parent))).id();
+    let source = world
+        .spawn(MeshSkin3d::new(src_skel, vec![s_parent, s_child]).unwrap())
+        .id();
+
+    let t_parent = world.spawn(initial_tgt[0]).id();
+    let t_child = world.spawn((initial_tgt[1], ChildOf(t_parent))).id();
+    let target = world
+        .spawn((
+            MeshSkin3d::new(tgt_skel, vec![t_parent, t_child]).unwrap(),
+            map,
+            AnimationRetarget3d::new(source),
+        ))
+        .id();
+    let _ = target;
+
+    app.update_with_delta(STEP).unwrap();
+    let live_parent = *app.world().get::<Transform>(t_parent).unwrap();
+    let live_child = *app.world().get::<Transform>(t_child).unwrap();
+
+    for (idx, (batch, sess, live)) in [
+        (batch_pose[0], session_pose[0], live_parent),
+        (batch_pose[1], session_pose[1], live_child),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(batch.scale, live.scale, "joint {idx} scale mismatch");
+        assert_eq!(sess.scale, live.scale, "joint {idx} session scale mismatch");
+        assert_rotation(batch.rotation, live.rotation);
+        assert_rotation(sess.rotation, live.rotation);
+        assert_eq!(
+            batch.rotation.to_array().map(f32::to_bits),
+            live.rotation.to_array().map(f32::to_bits),
+            "joint {idx} batch vs live rotation must match bit-for-bit"
+        );
+        assert_eq!(
+            sess.rotation.to_array().map(f32::to_bits),
+            live.rotation.to_array().map(f32::to_bits),
+            "joint {idx} session vs live rotation must match bit-for-bit"
+        );
+    }
+}

@@ -67,6 +67,9 @@ impl<'a> Evaluation<'a, '_> {
             let Some((delay, to, mut crossfade, inertialize_halflife, conditions)) = next else {
                 break;
             };
+            if self.planning {
+                self.consulted_sync_plan_or_transitioned = true;
+            }
             let cut_halflife = inertialize_halflife.or_else(|| match self.transition_blend_mode {
                 TransitionBlendMode::Inertialize { halflife_secs } if !crossfade.is_zero() => {
                     Some(halflife_secs)
@@ -304,6 +307,12 @@ impl<'a> Evaluation<'a, '_> {
                     .all(|condition| self.matches(slot, condition))
             {
                 continue;
+            }
+            if self.planning
+                && rule.exit_time.is_some_and(|time| time > 0.0)
+                && self.slot_sync_group(state_node).is_some()
+            {
+                self.consulted_sync_plan_or_transitioned = true;
             }
             let delay = match rule.exit_time {
                 Some(time) if time > 0.0 && phase_clock && f64::from(time) <= state.cycles => {

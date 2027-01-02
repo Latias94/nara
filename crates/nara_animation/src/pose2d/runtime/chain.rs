@@ -51,26 +51,28 @@ fn compose(world: &World, path: &[Entity]) -> Affine2 {
         .fold(Affine2::IDENTITY, |a, &e| a * local(world, e))
 }
 
-pub(super) fn current(world: &World, entity: Entity) -> Option<Affine2> {
-    let mut path = Vec::new();
+pub(super) fn current_into(
+    world: &World,
+    entity: Entity,
+    path: &mut Vec<Entity>,
+) -> Option<Affine2> {
     world.get::<Transform>(entity)?;
-    if !hierarchy_into(world, entity, &mut path) {
+    if !hierarchy_into(world, entity, path) {
         return None;
     }
     path.reverse();
-    let a = compose(world, &path);
+    let a = compose(world, path);
     a.is_finite().then_some(a)
+}
+
+pub(super) fn current(world: &World, entity: Entity) -> Option<Affine2> {
+    let mut path = Vec::new();
+    current_into(world, entity, &mut path)
 }
 
 pub(super) const MAX_JOINTS: usize = 64;
 
 impl Chain {
-    pub fn resolve(world: &World, owner: Entity, refs: &[PoseEntity2d], tail: f32) -> Option<Self> {
-        let mut chain = Self::default();
-        chain.resolve_into(world, owner, refs, tail)?;
-        Some(chain)
-    }
-
     pub fn resolve_into(
         &mut self,
         world: &World,
@@ -147,10 +149,18 @@ impl Chain {
         Some(())
     }
 
-    pub fn target(&self, world: &World, owner: Entity, target: IkTarget2d) -> Option<Vec2> {
+    pub fn target_into(
+        &self,
+        world: &World,
+        owner: Entity,
+        target: IkTarget2d,
+        path: &mut Vec<Entity>,
+    ) -> Option<Vec2> {
         let point = match target {
             IkTarget2d::WorldPosition(p) => p,
-            IkTarget2d::Entity(r) => current(world, r.resolve(world, owner)?)?.translation,
+            IkTarget2d::Entity(r) => {
+                current_into(world, r.resolve(world, owner)?, path)?.translation
+            }
         };
         let relative = self
             .parent

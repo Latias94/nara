@@ -8,8 +8,6 @@ use afterpose::{
 pub(super) struct ResolvedNodeConstraint {
     pub(super) source: Entity,
     pub(super) destination: Entity,
-    pub(super) kind: crate::NodeConstraintKind3d,
-    pub(super) weight: f32,
 }
 
 impl ResolvedNodeConstraint {
@@ -52,8 +50,6 @@ impl ResolvedNodeConstraint {
             Self {
                 source,
                 destination,
-                kind: constraint.kind,
-                weight: constraint.weight.clamp(0.0, 1.0),
             },
             depth,
             inputs,
@@ -91,25 +87,30 @@ impl NodeConstraintRest {
 
     fn evaluate(
         &mut self,
-        constraint: &ResolvedNodeConstraint,
+        kind: crate::NodeConstraintKind3d,
+        weight: f32,
         src: AfterTransform,
         dst: AfterTransform,
     ) -> Option<Quat> {
         // Changing weight or kind recompiles the plan without recapturing animated rest rotations.
-        if self.plan.as_ref().is_none_or(|(kind, weight, _)| {
-            *kind != constraint.kind || *weight != constraint.weight
-        }) {
+        if self
+            .plan
+            .as_ref()
+            .is_none_or(|(cached_kind, cached_weight, _)| {
+                *cached_kind != kind || *cached_weight != weight
+            })
+        {
             let plan = NodeConstraintPlan::build(
                 &self.skeleton,
                 &[NodeConstraint {
                     source: self.source,
                     destination: self.destination,
-                    kind: constraint.kind.to_afterpose(),
-                    weight: constraint.weight,
+                    kind: kind.to_afterpose(),
+                    weight,
                 }],
             )
             .ok()?;
-            self.plan = Some((constraint.kind, constraint.weight, plan));
+            self.plan = Some((kind, weight, plan));
         }
         self.pose.set_local(&self.skeleton, self.source, src);
         self.pose.set_local(&self.skeleton, self.destination, dst);
@@ -176,6 +177,13 @@ pub(super) fn solve(
     owner: Entity,
     constraint: &ResolvedNodeConstraint,
 ) -> Result<(), BevyError> {
+    let Some(&live) = world.get::<NodeConstraint3d>(owner) else {
+        return Ok(());
+    };
+    if !live.weight.is_finite() {
+        return Ok(());
+    }
+    let weight = live.weight.clamp(0.0, 1.0);
     let Some((src_local, _)) = joint(world, constraint.source) else {
         return Ok(());
     };
@@ -197,7 +205,8 @@ pub(super) fn solve(
     let src_pos_rel = src_rel_f64.as_vec3();
 
     let Some(solved) = rest.evaluate(
-        constraint,
+        live.kind,
+        weight,
         AfterTransform::new(src_pos_rel, src_local.orientation(), Vec3::ONE),
         nara_to_afterpose_transform(dst_local),
     ) else {

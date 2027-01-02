@@ -92,7 +92,7 @@ impl AnimationGraphPlayer {
 fn commit(
     world: &mut World,
     entity: Entity,
-    tick: PreparedTick,
+    mut tick: PreparedTick,
     scratch: &mut TickScratch,
 ) -> RootMotionDelta {
     let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
@@ -126,24 +126,73 @@ fn commit(
             return RootMotionDelta::IDENTITY;
         }
         #[cfg(feature = "skeletal-3d")]
-        if let Some(skeletal) = &tick.skeletal_pose {
-            commit_skeletal_pose(world, entity, &skeletal.locals, scratch);
+        if tick.skipped_pose_eval {
+            if let Some(skeletal) = &tick.skeletal_pose {
+                commit_skeletal_pose(world, entity, &skeletal.locals, scratch);
+            }
+        } else if let Some(skeletal) = &mut tick.skeletal_pose {
+            if clock == SimClock::Fixed {
+                commit_skeletal_pose(world, entity, &skeletal.locals, scratch);
+                if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
+                    let keep_tracking = matches!(
+                        player.transition_blend_mode(),
+                        TransitionBlendMode::Inertialize { .. }
+                    );
+                    scratch.display_locals.clone_from(&skeletal.locals);
+                    player
+                        .bypass_change_detection()
+                        .presentation
+                        .inertializer
+                        .apply_skeletal(
+                            &mut scratch.display_locals,
+                            tick.delta.as_secs_f32(),
+                            keep_tracking,
+                            tick.cut_halflife,
+                        );
+                }
+            } else {
+                if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
+                    let keep_tracking = matches!(
+                        player.transition_blend_mode(),
+                        TransitionBlendMode::Inertialize { .. }
+                    );
+                    player
+                        .bypass_change_detection()
+                        .presentation
+                        .inertializer
+                        .apply_skeletal(
+                            &mut skeletal.locals,
+                            tick.delta.as_secs_f32(),
+                            keep_tracking,
+                            tick.cut_halflife,
+                        );
+                }
+                commit_skeletal_pose(world, entity, &skeletal.locals, scratch);
+            }
+        } else if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
+            player
+                .bypass_change_detection()
+                .presentation
+                .inertializer
+                .clear_skeletal();
         }
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
             return RootMotionDelta::IDENTITY;
         };
-        let snapshot = if tick.skipped_pose_eval {
-            None
+        let captured_snapshot = if tick.skipped_pose_eval {
+            false
         } else {
-            Some(player.presentation.snapshot.capture(
+            player.presentation.snapshot.capture_into(
                 world,
                 player.bindings.with_pending(&scratch.pending_bindings),
                 &scratch.samples,
                 clock == SimClock::Fixed,
                 tick.effective_delta,
-            ))
+                &mut scratch.snapshot,
+            );
+            true
         };
-        Some(snapshot)
+        Some(captured_snapshot)
     };
     let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
         return RootMotionDelta::IDENTITY;
@@ -176,6 +225,19 @@ fn commit(
     if tick.skipped_pose_eval {
         player.presentation.uro_skipped_pose_evals =
             player.presentation.uro_skipped_pose_evals.wrapping_add(1);
+        player
+            .presentation
+            .inertializer
+            .fast_forward_uro(tick.delta.as_secs_f32());
+    } else if tick.property_inertializer_updated {
+        player
+            .presentation
+            .inertializer
+            .swap_property(&mut scratch.staged_property);
+    }
+    #[cfg(test)]
+    {
+        player.presentation.last_sync_plan_passes = tick.sync_plan_passes;
     }
     player.presentation.uro_accumulated_delta = tick.uro_accumulated_delta;
     player.presentation.pending_inertialize_cut = tick.pending_inertialize_cut;
@@ -184,7 +246,6 @@ fn commit(
         &mut player.active_notify_windows,
         &mut scratch.active_notify_windows,
     );
-    player.presentation.inertializer = tick.inertializer;
     #[cfg(feature = "skeletal-3d")]
     if !tick.skipped_pose_eval || clock == SimClock::Fixed {
         if let Some(mut skeletal) = tick.skeletal_pose {
@@ -197,17 +258,24 @@ fn commit(
     if tick.installing {
         player.candidate = None;
     }
+    let sync_bindings_rev = player.sync_bindings_rev;
     let runtime = player.runtime.get_or_insert_with(|| Playback {
         asset: tick.asset.clone(),
         nodes: Vec::new(),
+        sync_bindings_rev: None,
+        slot_sync_groups: BTreeMap::new(),
     });
     runtime.asset = tick.asset;
     std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
-    if let Some(snapshot) = committed_pose {
+    if tick.cache_slot_sync_groups {
+        std::mem::swap(&mut runtime.slot_sync_groups, &mut scratch.slot_sync_groups);
+        runtime.sync_bindings_rev = Some(sync_bindings_rev);
+    }
+    if let Some(captured_snapshot) = committed_pose {
         player.bindings.commit(&mut scratch.pending_bindings);
         std::mem::swap(&mut player.held_fields, &mut scratch.held_fields);
-        if let Some(snapshot) = snapshot {
-            player.presentation.snapshot = snapshot;
+        if captured_snapshot {
+            std::mem::swap(&mut player.presentation.snapshot, &mut scratch.snapshot);
         }
         player.presentation.dead_blend = tick.blend;
         let player = &mut *player;
@@ -249,7 +317,13 @@ fn commit_skeletal_pose(
     if locals.is_empty() {
         return;
     }
-    if let Some(mut buffer) = world.get_mut::<crate::SkinPoseBuffer3d>(entity) {
+    let needs_write = world
+        .get::<crate::SkinPoseBuffer3d>(entity)
+        .is_some_and(|buffer| {
+            let count = buffer.pose().len().min(locals.len());
+            buffer.pose().locals()[..count] != locals[..count]
+        });
+    if needs_write && let Some(mut buffer) = world.get_mut::<crate::SkinPoseBuffer3d>(entity) {
         let count = buffer.pose().len().min(locals.len());
         buffer
             .pose_mut()
@@ -289,14 +363,19 @@ struct PreparedTick {
     writes: Vec<CommitProperty>,
     #[cfg(feature = "skeletal-3d")]
     skeletal_pose: Option<crate::graph::pose::SkeletalPoseOutput>,
+    delta: Duration,
     effective_delta: Duration,
     uro_accumulated_delta: Duration,
+    cut_halflife: Option<f32>,
     pending_inertialize_cut: Option<f32>,
     installing: bool,
     swapping: bool,
     skipped_pose_eval: bool,
     blend: Option<DeadBlend>,
-    inertializer: GraphInertializer,
+    property_inertializer_updated: bool,
+    cache_slot_sync_groups: bool,
+    #[cfg(test)]
+    sync_plan_passes: usize,
     reload_error: Option<AnimationGraphError>,
 }
 
@@ -420,23 +499,37 @@ fn prepare(
     scratch.visited_machines.resize(data.nodes.len(), false);
     scratch.navigation.clear();
     scratch.resolved_requests.clear();
-    scratch.slot_sync_groups.clear();
-    for (path, binding) in &player.sync_group_bindings {
-        if path.is_empty() {
-            scratch
-                .slot_sync_groups
-                .insert(data.base_slot(data.root()), binding.clone());
-        } else if let Some((state_name, machine_segments)) = path.split_last()
-            && let Ok(slot) = data.state_clock_slot(
-                machine_segments.iter().map(String::as_str),
-                state_name.as_str(),
-            )
-        {
-            scratch.slot_sync_groups.insert(slot, binding.clone());
+    let cached_sync_groups = (!installing)
+        .then_some(player.runtime.as_ref())
+        .flatten()
+        .filter(|runtime| runtime.sync_bindings_rev == Some(player.sync_bindings_rev))
+        .map(|runtime| &runtime.slot_sync_groups);
+    let cache_slot_sync_groups = cached_sync_groups.is_none();
+    if cache_slot_sync_groups {
+        scratch.slot_sync_groups.clear();
+        for (path, binding) in &player.sync_group_bindings {
+            if path.is_empty() {
+                scratch
+                    .slot_sync_groups
+                    .insert(data.base_slot(data.root()), binding.clone());
+            } else if let Some((state_name, machine_segments)) = path.split_last()
+                && let Ok(slot) = data.state_clock_slot(
+                    machine_segments.iter().map(String::as_str),
+                    state_name.as_str(),
+                )
+            {
+                scratch.slot_sync_groups.insert(slot, binding.clone());
+            }
         }
     }
     scratch.sync_groups.clone_from(&player.sync_groups);
-    scratch.sync_group_plans.clear();
+    scratch
+        .sync_group_plans
+        .clear_into(&mut scratch.sync_plan_pool);
+    #[cfg(test)]
+    {
+        scratch.sync_plan_passes = 0;
+    }
     scratch
         .active_notify_windows
         .clone_from(&player.active_notify_windows);
@@ -519,8 +612,17 @@ fn prepare(
 
     // Always sample the full fixed pose, including animated root ancestors.
     let skip_pose_eval = skip_display && !fixed;
-    let mut pose = Evaluation::new(world, entity, player, asset, root, skip_pose_eval, scratch)
-        .evaluate(delta)?;
+    let mut pose = Evaluation::new(
+        world,
+        entity,
+        player,
+        asset,
+        root,
+        skip_pose_eval,
+        cached_sync_groups,
+        scratch,
+    )
+    .evaluate(delta)?;
     let cut_halflife = scratch
         .inertialize_cut
         .or(player.presentation.pending_inertialize_cut);
@@ -549,19 +651,21 @@ fn prepare(
         writes: Vec::new(),
         #[cfg(feature = "skeletal-3d")]
         skeletal_pose: None,
+        delta,
         effective_delta: if skip_pose_eval { delta } else { accumulated },
         uro_accumulated_delta: if skipped { accumulated } else { Duration::ZERO },
+        cut_halflife,
         pending_inertialize_cut: cut_halflife.filter(|_| skipped),
         installing,
         swapping,
         skipped_pose_eval: skipped,
         blend: player.presentation.dead_blend.clone(),
-        inertializer: player.presentation.inertializer.clone(),
+        property_inertializer_updated: false,
+        cache_slot_sync_groups,
+        #[cfg(test)]
+        sync_plan_passes: scratch.sync_plan_passes,
         reload_error: navigation_error,
     };
-    if skipped {
-        tick.inertializer.fast_forward_uro(delta.as_secs_f32());
-    }
     if skip_pose_eval {
         scratch.poses.recycle(pose);
         return Ok(tick);
@@ -665,40 +769,39 @@ fn prepare(
         if !fixed && blending {
             preserve_planar_pose(&mut pose, fields, entity, planar_owner);
         }
-        let inertializer = &mut tick.inertializer;
-        inertializer.apply_property_pose(
-            world,
-            &mut pose,
-            fields,
-            &mut scratch.property_scratch,
-            snapshot,
-            delta.as_secs_f32(),
-            matches!(
-                player.transition_blend_mode(),
-                TransitionBlendMode::Inertialize { .. }
-            ),
-            cut_halflife,
+        let keep_tracking = matches!(
+            player.transition_blend_mode(),
+            TransitionBlendMode::Inertialize { .. }
         );
-        if fixed || inertializer.is_active() || cut_halflife.is_some() {
+        let prop_active = if keep_tracking
+            || cut_halflife.is_some()
+            || player.presentation.inertializer.has_property()
+        {
+            player
+                .presentation
+                .inertializer
+                .stage_property_into(&mut scratch.staged_property);
+            tick.property_inertializer_updated = true;
+            inertialize::apply_property_spring(
+                &mut scratch.staged_property,
+                world,
+                &mut pose,
+                fields,
+                &mut scratch.property_scratch,
+                snapshot,
+                delta.as_secs_f32(),
+                keep_tracking,
+                cut_halflife,
+            )
+        } else {
+            false
+        };
+        if fixed || prop_active || cut_halflife.is_some() {
             preserve_planar_pose(&mut pose, fields, entity, planar_owner);
         }
         #[cfg(feature = "skeletal-3d")]
         {
             tick.skeletal_pose = pose.skeletal.take();
-            if let Some(sample) = &mut tick.skeletal_pose {
-                let locals = if fixed {
-                    scratch.display_locals.clone_from(&sample.locals);
-                    &mut scratch.display_locals
-                } else {
-                    &mut sample.locals
-                };
-                inertializer.apply_skeletal(locals, delta.as_secs_f32(), cut_halflife);
-                if !fixed {
-                    sample.validate()?;
-                }
-            } else {
-                inertializer.clear_skeletal();
-            }
         }
         if fixed {
             scratch.samples.clear();

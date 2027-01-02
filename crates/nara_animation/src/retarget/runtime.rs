@@ -212,11 +212,9 @@ impl RetainedSkeleton {
 struct StagedJob {
     reads: Vec<Entity>,
     writes: Vec<(Entity, Transform)>,
-    src_models: Vec<nara_core::Mat3>,
+    src_models: Vec<nara_core::Affine3A>,
     src_locals: Vec<Option<(Transform, RetargetFrame)>>,
-    tgt_models: Vec<nara_core::Mat3>,
-    tgt_locals: Vec<Option<(Transform, RetargetFrame)>>,
-    tgt_mapped_rule: Vec<Option<usize>>,
+    tgt_models: Vec<nara_core::Affine3A>,
 }
 
 fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
@@ -453,21 +451,16 @@ impl<'a> JobInput<'a> {
         let tgt_required = binding.target_required();
         let src_len = src_skel.len();
         let tgt_len = tgt_skel.len();
+        let tgt_mapped_rules = binding.target_mapped_rules();
 
         job.src_locals.clear();
         job.src_locals.resize(src_len, None);
         job.src_models.clear();
-        job.src_models.resize(src_len, nara_core::Mat3::IDENTITY);
-        job.tgt_locals.clear();
-        job.tgt_locals.resize(tgt_len, None);
+        job.src_models
+            .resize(src_len, nara_core::Affine3A::IDENTITY);
         job.tgt_models.clear();
-        job.tgt_models.resize(tgt_len, nara_core::Mat3::IDENTITY);
-        job.tgt_mapped_rule.clear();
-        job.tgt_mapped_rule.resize(tgt_len, None);
-
-        for (rule_idx, bone) in binding.bones().iter().enumerate() {
-            job.tgt_mapped_rule[bone.target_bone_id().index()] = Some(rule_idx);
-        }
+        job.tgt_models
+            .resize(tgt_len, nara_core::Affine3A::IDENTITY);
 
         // Parse any PCLIP view ONCE across the whole retarget job instead of per-bone.
         let clip_sampler = match &self.source {
@@ -476,7 +469,7 @@ impl<'a> JobInput<'a> {
         };
 
         // 1) Gather all required source joints (including unmapped animated ancestors) in DFS order
-        //    and compute live model-space linear matrices matching batch `retarget_pose`.
+        //    and compute live model-space affines matching batch `retarget_pose`.
         for dfs in 0..src_len {
             let palette_idx = src_remap.new_to_old[dfs] as usize;
             if !src_required.get(palette_idx).copied().unwrap_or(false) {
@@ -498,23 +491,18 @@ impl<'a> JobInput<'a> {
             if !crate::retarget3d::transform_is_finite(local) {
                 return None;
             }
-            let parent_mat = src_skel
-                .parent(afterpose::BoneId(dfs as u16))
-                .map_or(nara_core::Mat3::IDENTITY, |p| job.src_models[p.index()]);
-            let rest_scale = src_skel.rest_local(afterpose::BoneId(dfs as u16)).scale;
-            let eff_scale = if local.scale.abs().min_element() == 0.0 {
-                rest_scale
-            } else {
-                local.scale
-            };
-            let local_mat = nara_core::Mat3::from_quat(local.orientation())
-                * nara_core::Mat3::from_diagonal(eff_scale);
-            let model_mat = parent_mat * nara_core::Mat3::from(relay.affine.matrix3) * local_mat;
-            if !model_mat.is_finite() {
+            let bone = afterpose::BoneId(dfs as u16);
+            let parent_affine = src_skel
+                .parent(bone)
+                .map_or(nara_core::Affine3A::IDENTITY, |p| job.src_models[p.index()]);
+            let rest_scale = src_skel.rest_local(bone).scale;
+            let local_affine = crate::retarget3d::compute_local_affine(local, rest_scale);
+            let model_affine = parent_affine * relay.affine * local_affine;
+            if !model_affine.is_finite() {
                 return None;
             }
             job.src_locals[dfs] = Some((local, relay));
-            job.src_models[dfs] = model_mat;
+            job.src_models[dfs] = model_affine;
         }
 
         // 2) Walk required target joints in DFS parent-before-child order so mapped children see
@@ -532,23 +520,24 @@ impl<'a> JobInput<'a> {
             let target_frame = self
                 .target
                 .relay_frame(world, palette_idx, &mut job.reads)?;
-            let tgt_parent_mat = tgt_skel
-                .parent(afterpose::BoneId(dfs as u16))
-                .map_or(nara_core::Mat3::IDENTITY, |p| job.tgt_models[p.index()]);
+            let bone = afterpose::BoneId(dfs as u16);
+            let tgt_parent_affine = tgt_skel
+                .parent(bone)
+                .map_or(nara_core::Affine3A::IDENTITY, |p| job.tgt_models[p.index()]);
 
-            let final_local = if let Some(rule_idx) = job.tgt_mapped_rule[dfs] {
-                let bone = &binding.bones()[rule_idx];
-                let src_dfs = bone.source_bone_id().index();
+            let final_local = if let Some(rule_idx) = tgt_mapped_rules[dfs] {
+                let rule = &binding.bones()[rule_idx];
+                let src_dfs = rule.source_bone_id().index();
                 let (animated, source_frame) = job.src_locals[src_dfs]?;
-                let src_parent_mat = src_skel
-                    .parent(bone.source_bone_id())
-                    .map_or(nara_core::Mat3::IDENTITY, |p| job.src_models[p.index()]);
-                let solved = bone.retarget_local_with_parents(
+                let src_parent_affine = src_skel
+                    .parent(rule.source_bone_id())
+                    .map_or(nara_core::Affine3A::IDENTITY, |p| job.src_models[p.index()]);
+                let solved = rule.retarget_local_with_parents(
                     animated,
-                    src_parent_mat,
+                    src_parent_affine,
                     source_frame,
                     base,
-                    tgt_parent_mat,
+                    tgt_parent_affine,
                     target_frame,
                 )?;
                 job.writes.push((entity, solved));
@@ -557,21 +546,13 @@ impl<'a> JobInput<'a> {
                 base
             };
 
-            let rest_scale = tgt_skel.rest_local(afterpose::BoneId(dfs as u16)).scale;
-            let eff_scale = if final_local.scale.abs().min_element() == 0.0 {
-                rest_scale
-            } else {
-                final_local.scale
-            };
-            let local_mat = nara_core::Mat3::from_quat(final_local.orientation())
-                * nara_core::Mat3::from_diagonal(eff_scale);
-            let model_mat =
-                tgt_parent_mat * nara_core::Mat3::from(target_frame.affine.matrix3) * local_mat;
-            if !model_mat.is_finite() {
+            let rest_scale = tgt_skel.rest_local(bone).scale;
+            let local_affine = crate::retarget3d::compute_local_affine(final_local, rest_scale);
+            let model_affine = tgt_parent_affine * target_frame.affine * local_affine;
+            if !model_affine.is_finite() {
                 return None;
             }
-            job.tgt_locals[dfs] = Some((final_local, target_frame));
-            job.tgt_models[dfs] = model_mat;
+            job.tgt_models[dfs] = model_affine;
         }
         Some(())
     }

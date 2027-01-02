@@ -71,6 +71,7 @@ pub struct AnimationGraphPlayer {
     notify_windows: NotifyWindows,
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     sync_group_bindings: BTreeMap<Vec<String>, SyncGroupBinding>,
+    sync_bindings_rev: u64,
     sync_groups: BTreeMap<String, SyncGroupState>,
     // Single cuts change which clocks advance. Spring tuning is local to the display.
     single_cut_transitions: bool,
@@ -99,6 +100,8 @@ struct GraphPresentation {
     snapshot: Snapshot,
     dead_blend: Option<DeadBlend>,
     hot_reload_blend_duration: Duration,
+    #[cfg(test)]
+    last_sync_plan_passes: usize,
 }
 impl Default for GraphPresentation {
     fn default() -> Self {
@@ -114,6 +117,8 @@ impl Default for GraphPresentation {
             snapshot: Snapshot::new(),
             dead_blend: None,
             hot_reload_blend_duration: Duration::from_millis(150),
+            #[cfg(test)]
+            last_sync_plan_passes: 0,
         }
     }
 }
@@ -213,6 +218,8 @@ struct ActiveNotifyWindow {
 struct Playback {
     asset: ResolvedGraph,
     nodes: Vec<NodeState>,
+    sync_bindings_rev: Option<u64>,
+    slot_sync_groups: BTreeMap<usize, SyncGroupBinding>,
 }
 
 #[derive(Clone)]
@@ -386,13 +393,21 @@ pub(crate) struct TickScratch {
     resolved_requests: Vec<u64>,
     slot_sync_groups: BTreeMap<usize, SyncGroupBinding>,
     sync_groups: BTreeMap<String, SyncGroupState>,
-    sync_group_plans: BTreeMap<String, evaluate::SyncGroupPlan>,
+    sync_group_plans: evaluate::SyncGroupPlanSet,
+    next_sync_group_plans: evaluate::SyncGroupPlanSet,
+    sync_plan_pool: Vec<(String, evaluate::SyncGroupPlan)>,
+    sync_participants: Vec<(String, Vec<evaluate::Participant>)>,
+    sync_boundaries: Vec<Duration>,
+    #[cfg(test)]
+    sync_plan_passes: usize,
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     visited_notify_keys: HashSet<NotifyWindowKey>,
     notify_state_events: BinaryHeap<QueuedEvent<AnimNotifyStateEvent>>,
     notify_event_order: usize,
     notify_scans: usize,
     inertialize_cut: Option<f32>,
+    staged_property: Option<inertialize::PropertySpring>,
+    snapshot: Snapshot,
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
     binding_remap: Vec<Option<usize>>,

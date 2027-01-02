@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    chain::{ResolvedChain, build_chain_skeleton},
+    chain::{CachedChainPose, ResolvedChain},
     space::{
         EPS, is_anisotropic_scale, perpendicular, pole_in_parent_space, target_in_parent_space,
     },
@@ -22,14 +22,10 @@ pub(super) struct ResolvedTwoBone {
     pub(super) root: Entity,
     pub(super) mid: Entity,
     pub(super) tip: Entity,
-    pub(super) target: Vec3,
     pub(super) target_entity: Option<Entity>,
-    pub(super) target_offset: Vec3,
-    pub(super) pole: Option<IkPole3d>,
-    pub(super) weight: f32,
-    pub(super) max_stretch: f32,
-    pub(super) min_stretch: f32,
-    pub(super) align_tip_rotation: Option<Quat>,
+    pub(super) pole_entity: Option<Entity>,
+    pub(super) align_tip: bool,
+    cache: Option<Box<CachedChainPose>>,
 }
 
 impl ResolvedTwoBone {
@@ -58,6 +54,10 @@ impl ResolvedTwoBone {
             ),
             None => None,
         };
+        let pole_entity = match solver.pole {
+            Some(IkPole3d::Entity(entity)) => entity.resolve(world, owner),
+            _ => None,
+        };
         if [root, mid, tip].into_iter().any(|e| {
             world.get::<Transform>(e).is_none() || world.get::<GlobalTransform>(e).is_none()
         }) {
@@ -69,14 +69,10 @@ impl ResolvedTwoBone {
             root,
             mid,
             tip,
-            target: solver.target,
             target_entity,
-            target_offset: solver.target_offset,
-            pole: solver.pole,
-            weight: solver.weight,
-            max_stretch: solver.max_stretch,
-            min_stretch: solver.min_stretch,
-            align_tip_rotation: solver.align_tip_rotation,
+            pole_entity,
+            align_tip: solver.align_tip_rotation.is_some(),
+            cache: None,
         })
     }
 }
@@ -85,8 +81,11 @@ pub(super) fn solve(
     world: &mut World,
     state: &mut PoseState,
     owner: Entity,
-    solver: &ResolvedTwoBone,
+    solver: &mut ResolvedTwoBone,
 ) -> Result<(), BevyError> {
+    let Some(&live) = world.get::<TwoBoneIk3d>(owner) else {
+        return Ok(());
+    };
     let Some((root_local, _)) = joint(world, solver.root) else {
         return Ok(());
     };
@@ -96,15 +95,15 @@ pub(super) fn solve(
     let Some((tip_local, tip_global)) = joint(world, solver.tip) else {
         return Ok(());
     };
-    let Some(parent) = parent_affine(world, solver.root) else {
+    let Some(parent) = parent_affine_in_slice(world, solver.chain.parents()) else {
         return Ok(());
     };
     if !socket::invertible(parent)
-        || !solver.min_stretch.is_finite()
-        || !solver.max_stretch.is_finite()
-        || !solver.weight.is_finite()
-        || !solver.target_offset.is_finite()
-        || (solver.target_entity.is_none() && !solver.target.is_finite())
+        || !live.min_stretch.is_finite()
+        || !live.max_stretch.is_finite()
+        || !live.weight.is_finite()
+        || !live.target_offset.is_finite()
+        || (solver.target_entity.is_none() && !live.target.is_finite())
     {
         return Ok(());
     }
@@ -112,12 +111,20 @@ pub(super) fn solve(
     if !parent_f64.is_finite() || parent_f64.matrix3.determinant() == 0.0 {
         return Ok(());
     }
-    let chain_entities = &solver.chain.nodes;
     let mid_idx = solver.chain.indices[1];
     let tip_idx = solver.chain.indices[2];
-    let Some((skeleton, mut pose, ids)) = build_chain_skeleton(world, chain_entities) else {
+    let Some(cached) = CachedChainPose::sync_from_world(
+        &mut solver.cache,
+        world,
+        &solver.chain.nodes,
+        Affine3A::IDENTITY,
+    ) else {
         return Ok(());
     };
+    let skeleton = &cached.skeleton;
+    let pose = &mut cached.pose;
+    let ids = &cached.ids;
+    let path_scratch = &mut cached.path_scratch;
     let start_bone = ids[0];
     let mid_bone = ids[mid_idx];
     let end_bone = ids[tip_idx];
@@ -126,18 +133,19 @@ pub(super) fn solve(
         world,
         solver.root,
         solver.target_entity,
-        solver.target,
-        solver.target_offset,
+        live.target,
+        live.target_offset,
         parent_f64,
+        path_scratch,
     ) else {
         return Ok(());
     };
 
     // Measure segment vectors in parent space (f32 from our origin-shifted pose).
-    pose.refresh_all(&skeleton);
-    let start_pos = Vec3::from(pose.model_lazy(&skeleton, start_bone).translation);
-    let mid_model = pose.model_lazy(&skeleton, mid_bone);
-    let end_model = pose.model_lazy(&skeleton, end_bone);
+    pose.refresh_all(skeleton);
+    let start_pos = Vec3::from(pose.model_lazy(skeleton, start_bone).translation);
+    let mid_model = pose.model_lazy(skeleton, mid_bone);
+    let end_model = pose.model_lazy(skeleton, end_bone);
     let mid_pos = Vec3::from(mid_model.translation);
     let end_pos = Vec3::from(end_model.translation);
     let upper_vec = mid_pos - start_pos;
@@ -154,8 +162,10 @@ pub(super) fn solve(
         owner,
         solver.root,
         root_local,
-        solver.pole,
+        live.pole,
+        solver.pole_entity,
         parent_f64,
+        path_scratch,
     );
 
     let raw_dir = raw_target
@@ -167,8 +177,8 @@ pub(super) fn solve(
 
     // Determine a continuous bend plane normal in parent space so straightening chains
     // or collinear poles never jump across frames.
-    let stretch = [solver.min_stretch, solver.max_stretch];
-    let pole_mode = solver.pole.as_ref().map(std::mem::discriminant);
+    let stretch = [live.min_stretch, live.max_stretch];
+    let pole_mode = live.pole.as_ref().map(std::mem::discriminant);
     let prev_normal = state
         .bends
         .get(&owner)
@@ -231,7 +241,7 @@ pub(super) fn solve(
     let start_local = pose.local(start_bone);
     let start_frame =
         AfterTransform::new(start_local.translation, start_local.rotation, Vec3::ONE).to_affine3a();
-    let mid_parent_model = pose.model_lazy(&skeleton, ids[mid_idx - 1]);
+    let mid_parent_model = pose.model_lazy(skeleton, ids[mid_idx - 1]);
     let mid_local = pose.local(mid_bone);
     let mid_frame = mid_parent_model
         * AfterTransform::new(mid_local.translation, mid_local.rotation, Vec3::ONE).to_affine3a();
@@ -303,10 +313,10 @@ pub(super) fn solve(
         if !inner.is_finite() || !outer.is_finite() || outer <= 1e-9 {
             return Ok(());
         }
-        let min_reach = (outer * f64::from(solver.min_stretch.clamp(0.0, 1.0)))
+        let min_reach = (outer * f64::from(live.min_stretch.clamp(0.0, 1.0)))
             .max(inner)
             .max(outer * 1e-9);
-        let max_reach = (outer * f64::from(solver.max_stretch.clamp(0.0, 1.0)))
+        let max_reach = (outer * f64::from(live.max_stretch.clamp(0.0, 1.0)))
             .max(inner)
             .max(outer * 1e-9);
         let near = min_reach.min(max_reach);
@@ -320,8 +330,8 @@ pub(super) fn solve(
     } else {
         let outer = l1 + l2;
         let inner = (l1 - l2).abs();
-        let min_reach = (outer * solver.min_stretch.clamp(0.0, 1.0)).max(inner);
-        let max_reach = (outer * solver.max_stretch.clamp(0.0, 1.0)).max(min_reach);
+        let min_reach = (outer * live.min_stretch.clamp(0.0, 1.0)).max(inner);
+        let max_reach = (outer * live.max_stretch.clamp(0.0, 1.0)).max(min_reach);
         let dist = raw_target.as_dvec3().length();
         if !dist.is_finite() {
             return Ok(());
@@ -351,7 +361,7 @@ pub(super) fn solve(
                 .unwrap_or_else(|| perpendicular(target_dir))
         });
 
-    let weight = solver.weight.clamp(0.0, 1.0);
+    let weight = live.weight.clamp(0.0, 1.0);
     let params = TwoBoneIkParams {
         start: start_bone,
         mid: mid_bone,
@@ -365,7 +375,7 @@ pub(super) fn solve(
         soften_curve: SoftenCurve::Rational,
     };
 
-    let _ = apply_two_bone_ik(&skeleton, &mut pose, &params);
+    let _ = apply_two_bone_ik(skeleton, pose, &params);
 
     let new_root_rot = pose.local(start_bone).rotation.normalize();
     let new_mid_rot = pose.local(mid_bone).rotation.normalize();
@@ -385,7 +395,7 @@ pub(super) fn solve(
         changed_root = true;
     }
 
-    if let Some(desired_world_rot) = solver.align_tip_rotation
+    if let Some(desired_world_rot) = live.align_tip_rotation
         && desired_world_rot.is_finite()
         && desired_world_rot.length_squared() > 0.0
     {
@@ -396,8 +406,8 @@ pub(super) fn solve(
         let mut parent_no_trans = parent;
         parent_no_trans.translation = Vec3::ZERO.into();
         pose.set_root(parent_no_trans);
-        pose.refresh_all(&skeleton);
-        if apply_end_effector_rotation(&skeleton, &mut pose, end_bone, blended_world_rot, 1.0) {
+        pose.refresh_all(skeleton);
+        if apply_end_effector_rotation(skeleton, pose, end_bone, blended_world_rot, 1.0) {
             let new_tip_rot = pose.local(end_bone).rotation.normalize();
             if new_tip_rot.is_finite() {
                 state.remember_rotation(solver.tip, tip_local.rotation, new_tip_rot);
