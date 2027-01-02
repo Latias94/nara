@@ -29,8 +29,13 @@ impl BaryxWorld3d {
                 self.state.errors.remove(&entity);
                 continue;
             };
-            match self.synchronize_body(input, ancestors, &mut visited, PhysicsInterpolation::None)
-            {
+            match self.synchronize_body(
+                input,
+                ancestors,
+                &mut visited,
+                PhysicsInterpolation::None,
+                None,
+            ) {
                 Ok(_) => {
                     self.state.errors.remove(&entity);
                 }
@@ -83,13 +88,22 @@ impl BaryxWorld3d {
         self.scratch.consumed_inputs.clear();
         self.scratch.area_events.clear();
         let mut advance = || {
-            self.sync_dirty_bodies(settings, bodies, dirty, ancestors, joints, visited);
+            self.sync_dirty_bodies(dt, settings, bodies, dirty, ancestors, joints, visited);
             self.flush_contact_retirements();
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
                 return Ok(());
             }
             self.apply_persistent_forces();
+            self.scratch.vehicle_wrenched_this_step.clear();
+            self.scratch.vehicle_woken_this_step.clear();
+            for body in std::mem::take(&mut self.state.pending_wakes) {
+                self.wake_dynamic_body(body);
+            }
+            #[cfg(feature = "reelback")]
+            if self.failure.is_some() {
+                return Ok(());
+            }
             let active_areas = self.sync_areas_and_effective_damping(dt, area_inputs);
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
@@ -115,8 +129,10 @@ impl BaryxWorld3d {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_dirty_bodies(
         &mut self,
+        dt: f32,
         settings: &PhysicsInterpolationSettings,
         bodies: &Query<BodyInput, BodyFilter>,
         dirty: &DirtyBodies,
@@ -178,7 +194,8 @@ impl BaryxWorld3d {
             {
                 self.scratch.bodies_synced_last_tick += 1;
             }
-            match self.synchronize_body(input, ancestors, visited, settings.default_mode) {
+            match self.synchronize_body(input, ancestors, visited, settings.default_mode, Some(dt))
+            {
                 Ok(consumed) => {
                     self.state.errors.remove(&entity);
                     if self
@@ -310,6 +327,7 @@ impl BaryxWorld3d {
         let substeps = self.storage.world().config().substeps.max(1);
         let standalone = self.storage.standalone().is_some();
         if dt > 0.0 && dt.is_finite() {
+            self.state.last_step_dt = dt;
             let ordered = &mut self.scratch.ordered_dynamic;
             let bodies = &self.state.bodies;
             // An external wake and sleep can cancel in the native count. Verify
@@ -389,7 +407,7 @@ impl BaryxWorld3d {
                         entry.vehicle_quiet_time = 0.0;
                     }
                 }
-                if entry.applied_damping == (eff_lin, eff_ang) {
+                if standalone && entry.applied_damping == (eff_lin, eff_ang) {
                     entry.damping_dt = dt;
                 }
             }
@@ -406,11 +424,6 @@ impl BaryxWorld3d {
         vehicles: &mut VehicleStep,
         vehicle_inputs: &mut VehicleInputs,
     ) -> Result<(), PhysicsError3d> {
-        self.scratch.vehicle_wrenched_this_step.clear();
-        self.scratch.vehicle_woken_this_step.clear();
-        for body in std::mem::take(&mut self.state.pending_wakes) {
-            self.wake_dynamic_body(body);
-        }
         #[cfg(feature = "reelback")]
         if self.storage.host().is_some() {
             self.network.wheel_ids.clear();

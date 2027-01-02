@@ -887,6 +887,7 @@ fn assert_rejected_edit(edit: impl FnOnce(EntityWorldMut<'_>), expected: Physics
         &ancestors,
         &mut EntityHashSet::default(),
         PhysicsInterpolation::None,
+        None,
     );
     assert!(matches!(result,Err(BodySyncError::Invalid(e)) if e==expected));
     assert_eq!(world.state_digest().unwrap(), before);
@@ -1890,5 +1891,732 @@ fn clock_change_defers_damping_on_sleepers_and_applies_explicit_edits_and_area_e
     assert_eq!(
         bx.state.bodies[&sleeper].applied_damping,
         old_sleeper_damping
+    );
+}
+
+#[test]
+fn character_sweep_pending_kinematic_target_jump_does_not_tunnel_and_hits_overrides() {
+    use crate::{CharacterController3d, Sensor3d};
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+
+    // Wide kinematic platform starting stationary at x = 0.
+    let platform = w
+        .spawn((
+            RigidBody3d::KinematicPosition,
+            Collider3d::cuboid_half(Vec3::new(20.0, 0.5, 4.0)),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .id();
+    // Solid wall far outside the tiny 0.1m displacement envelope, blocking the +12m target jump.
+    let wall = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 2.0, 2.0)),
+            Transform::from_xyz(6.0, 1.0, 0.0),
+        ))
+        .id();
+    // Nearby non-blocking sensor so `include_sensors: true` constructs a LocalSweepWorld.
+    let _nearby_sensor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 1.0, 0.2)),
+            Sensor3d,
+            Transform::from_xyz(0.0, 1.0, 1.5),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+
+    // Stage a large pending_kinematic_target jump (+12m along +X) while kinematic_vel is still 0.
+    let target = PhysicsPose3d::new(Vec3::new(12.0, -0.5, 0.0), Quat::IDENTITY);
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        assert_eq!(
+            bx.state.bodies[&platform].kinematic_vel,
+            (Vec3::ZERO, Vec3::ZERO)
+        );
+        let plat_id = bx.state.bodies[&platform].body_id;
+        bx.storage
+            .world_mut()
+            .set_kinematic_target(
+                plat_id,
+                to_bx_vec3(target.translation),
+                to_bx_quat(target.rotation),
+            )
+            .unwrap();
+        bx.state
+            .bodies
+            .get_mut(&platform)
+            .unwrap()
+            .pending_kinematic_target = Some(target);
+    }
+
+    let controller = CharacterController3d::new(
+        &Collider3d::capsule_y(0.5, 0.3),
+        CharacterConfig3d::default(),
+    )
+    .unwrap();
+    let pose = PhysicsPose3d::new(Vec3::new(0.0, 0.805, 0.0), Quat::IDENTITY);
+    let disp = Vec3::new(0.1, 0.0, 0.0);
+
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let bx = baryx_ref(physics);
+    bx.reset_character_micro_worlds_built();
+    let mv_live = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            STEP,
+            PhysicsQueryFilter3d {
+                include_sensors: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bx.character_micro_worlds_built(), 0);
+
+    let mv_micro = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            STEP,
+            PhysicsQueryFilter3d {
+                include_sensors: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bx.character_micro_worlds_built(), 1);
+    assert_eq!(mv_micro.wall_entity, Some(wall));
+    assert!(
+        mv_micro.translation.x > 4.0 && mv_micro.translation.x < 6.0,
+        "character must stop against solid wall along target path without tunneling: {mv_micro:?}"
+    );
+    assert_eq!(
+        mv_micro.translation.to_array().map(f32::to_bits),
+        mv_live.translation.to_array().map(f32::to_bits)
+    );
+
+    // Add a zero-mask override along the jump path (at x = 4.0, before the solid wall at x = 6.0)
+    // and keep the platform stationary at x = 0 before staging the pending target again.
+    let path_override = {
+        let ecs = app.world_mut().unwrap();
+        ecs.entity_mut(platform)
+            .insert((Transform::from_xyz(0.0, -0.5, 0.0), Teleport3d));
+        ecs.spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 2.0, 2.0)),
+            CollisionGroups3d::new(0, 0),
+            Transform::from_xyz(4.0, 1.0, 0.0),
+        ))
+        .id()
+    };
+    app.step_fixed(STEP).unwrap();
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        assert_eq!(
+            bx.state.bodies[&platform].kinematic_vel,
+            (Vec3::ZERO, Vec3::ZERO)
+        );
+        let plat_id = bx.state.bodies[&platform].body_id;
+        bx.storage
+            .world_mut()
+            .set_kinematic_target(
+                plat_id,
+                to_bx_vec3(target.translation),
+                to_bx_quat(target.rotation),
+            )
+            .unwrap();
+        bx.state
+            .bodies
+            .get_mut(&platform)
+            .unwrap()
+            .pending_kinematic_target = Some(target);
+    }
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let mv_override = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            STEP,
+            PhysicsQueryFilter3d {
+                include_sensors: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(mv_override.wall_entity, Some(path_override));
+    assert!(
+        mv_override.translation.x > 2.5 && mv_override.translation.x < 4.0,
+        "character must hit zero-mask override along pending_kinematic_target path: {mv_override:?}"
+    );
+}
+
+#[test]
+fn character_sweep_zero_duration_on_moving_support_matches_live_world_without_tunneling() {
+    use crate::{CharacterController3d, Sensor3d};
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+
+    // Moving KinematicVelocity platform: during Duration::ZERO, CharacterVirtual steps dt=1.0
+    // and carries by 10m along +X.
+    let _platform = w
+        .spawn((
+            RigidBody3d::KinematicVelocity,
+            Collider3d::cuboid_half(Vec3::new(20.0, 0.5, 4.0)),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            Velocity3d {
+                linear: Vec3::new(10.0, 0.0, 0.0),
+                angular: Vec3::ZERO,
+            },
+        ))
+        .id();
+    // Solid wall at x = 6.0 (well past the 0.1m displacement unless dt=1.0 carry is estimated).
+    let wall = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 2.0, 2.0)),
+            Transform::from_xyz(6.0, 1.0, 0.0),
+        ))
+        .id();
+    let _nearby_sensor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 1.0, 0.2)),
+            Sensor3d,
+            Transform::from_xyz(0.0, 1.0, 1.5),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+
+    let controller = CharacterController3d::new(
+        &Collider3d::capsule_y(0.5, 0.3),
+        CharacterConfig3d::default(),
+    )
+    .unwrap();
+    let pose = PhysicsPose3d::new(Vec3::new(0.0, 0.805, 0.0), Quat::IDENTITY);
+    let disp = Vec3::new(0.1, 0.0, 0.0);
+
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let bx = baryx_ref(physics);
+    bx.reset_character_micro_worlds_built();
+    let mv_live = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            Duration::ZERO,
+            PhysicsQueryFilter3d {
+                include_sensors: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bx.character_micro_worlds_built(), 0);
+
+    let mv_micro = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            Duration::ZERO,
+            PhysicsQueryFilter3d {
+                include_sensors: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bx.character_micro_worlds_built(), 1);
+    assert_eq!(mv_micro.wall_entity, Some(wall));
+    assert!(
+        mv_micro.translation.x > 4.0 && mv_micro.translation.x < 6.0,
+        "Duration::ZERO sweep on moving support must not tunnel through wall: {mv_micro:?}"
+    );
+    assert_eq!(
+        mv_micro.translation.to_array().map(f32::to_bits),
+        mv_live.translation.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn character_micro_world_preserves_gravity_config_locked_axes_gravity_scale_and_skips_disabled_overrides()
+ {
+    use crate::{CharacterController3d, GravityScale3d, Sensor3d};
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+
+    let locks = LockedAxes3d {
+        lock_translation_y: true,
+        lock_rotation_x: true,
+        lock_rotation_z: true,
+        ..Default::default()
+    };
+    let dyn_body = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::cuboid_half(Vec3::new(3.0, 0.5, 3.0)),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            GravityScale3d(0.0),
+            locks,
+            crate::Ccd3d,
+            Velocity3d {
+                linear: Vec3::new(1.5, 0.0, 0.0),
+                angular: Vec3::ZERO,
+            },
+        ))
+        .id();
+    let nearby_sensor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(0.2, 1.0, 0.2)),
+            Sensor3d,
+            Transform::from_xyz(0.0, 1.0, 1.5),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+
+    let controller = CharacterController3d::new(
+        &Collider3d::capsule_y(0.5, 0.3),
+        CharacterConfig3d::default(),
+    )
+    .unwrap();
+    let pose = PhysicsPose3d::new(Vec3::new(0.0, 0.82, 0.0), Quat::IDENTITY);
+    let disp = Vec3::new(0.5, 0.0, 0.0);
+
+    {
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let bx = baryx_ref(physics);
+        bx.reset_character_micro_worlds_built();
+
+        // Inspect LocalSweepWorld directly to prove zero phantom -9.81 gravity drift
+        // and faithful per-body locked_axes/gravity_scale/config propagation.
+        let filter = PhysicsQueryFilter3d {
+            include_sensors: true,
+            ..Default::default()
+        };
+        let validated = bx
+            .validate_character_sweep(&controller, pose, disp, STEP, None)
+            .unwrap();
+        let mut excluded = [BodyId::default(); 4];
+        let live_qf = bx.query_filter(filter, &mut excluded);
+        let mut probe_hits = Vec::new();
+        let local = bx
+            .character_query_world(
+                &validated,
+                pose,
+                disp,
+                filter,
+                live_qf,
+                &|_| true,
+                &mut probe_hits,
+            )
+            .unwrap()
+            .expect("nearby sensor must build a LocalSweepWorld");
+        let live_world = bx.storage.world();
+        assert_eq!(local.world.gravity(), live_world.gravity());
+        assert_eq!(local.world.config(), live_world.config());
+        let live_dyn_id = bx.state.bodies[&dyn_body].body_id;
+        let local_dyn_id = local.entity_to_body[&dyn_body];
+        assert_eq!(
+            local.world.body_gravity_scale(local_dyn_id),
+            live_world.body_gravity_scale(live_dyn_id)
+        );
+        assert_eq!(
+            local.world.body_locked_axes(local_dyn_id),
+            live_world.body_locked_axes(live_dyn_id)
+        );
+        assert_eq!(
+            local
+                .world
+                .predicted_step_pose(local_dyn_id, STEP.as_secs_f32())
+                .unwrap(),
+            live_world
+                .predicted_step_pose(live_dyn_id, STEP.as_secs_f32())
+                .unwrap()
+        );
+
+        // End-to-end move_character parity between micro-world and live world.
+        bx.reset_character_micro_worlds_built();
+        let mv_live = physics
+            .move_character(
+                &controller,
+                pose,
+                disp,
+                STEP,
+                PhysicsQueryFilter3d {
+                    include_sensors: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(bx.character_micro_worlds_built(), 0);
+        let mv_micro = physics
+            .move_character(&controller, pose, disp, STEP, filter)
+            .unwrap();
+        assert_eq!(bx.character_micro_worlds_built(), 1);
+        assert_eq!(
+            mv_micro.translation.to_array().map(f32::to_bits),
+            mv_live.translation.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            mv_micro.ground_carry.to_array().map(f32::to_bits),
+            mv_live.ground_carry.to_array().map(f32::to_bits)
+        );
+    }
+
+    // Disabling the nearby sensor in the native world must bypass LocalSweepWorld construction.
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        let sensor_id = bx.state.bodies[&nearby_sensor].body_id;
+        bx.storage
+            .world_mut()
+            .set_body_enabled(sensor_id, false)
+            .unwrap();
+        bx.storage.world_mut().sync_queries().unwrap();
+        bx.reset_character_micro_worlds_built();
+    }
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let _ = physics
+        .move_character(
+            &controller,
+            pose,
+            disp,
+            STEP,
+            PhysicsQueryFilter3d {
+                include_sensors: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        baryx_ref(physics).character_micro_worlds_built(),
+        0,
+        "disabled override body must not trigger LocalSweepWorld construction"
+    );
+}
+
+#[test]
+fn spawning_sleeping_dynamic_body_with_damping_stays_asleep_across_ticks_and_simultaneous_edits() {
+    use crate::Damping3d;
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    let sleeper = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(0.0, 5.0, 0.0),
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+            Sleeping3d {
+                sleeping: true,
+                can_sleep: true,
+            },
+        ))
+        .id();
+
+    let dt_20 = Duration::from_millis(20);
+    let dt_50 = Duration::from_millis(50);
+
+    // Tick 1: must initialize effective damping BEFORE sleeping so it does not wake on Tick 1.
+    app.step_fixed(dt_20).unwrap();
+    {
+        let bx = baryx_ref(app.world().resource());
+        let substeps = bx.storage.world().config().substeps.max(1);
+        let entry = &bx.state.bodies[&sleeper];
+        assert_eq!(
+            bx.storage.world().is_body_awake(entry.body_id),
+            Some(false),
+            "sleeping body spawned with non-zero Damping3d must stay asleep on Tick 1"
+        );
+        assert!(app.world().get::<Sleeping3d>(sleeper).unwrap().sleeping);
+        assert_eq!(
+            entry.applied_damping,
+            (
+                baryx_equivalent_damping(3.0, dt_20.as_secs_f32(), substeps),
+                baryx_equivalent_damping(2.0, dt_20.as_secs_f32(), substeps),
+            )
+        );
+        assert_eq!(entry.damping_dt, dt_20.as_secs_f32());
+        assert_eq!(
+            app.world().get::<Transform>(sleeper).unwrap().translation,
+            Vec3::new(0.0, 5.0, 0.0)
+        );
+    }
+
+    // Tick 2 & clock switch Tick 3: must remain asleep.
+    app.step_fixed(dt_20).unwrap();
+    app.step_fixed(dt_50).unwrap();
+    {
+        let bx = baryx_ref(app.world().resource());
+        let entry = &bx.state.bodies[&sleeper];
+        assert_eq!(bx.storage.world().is_body_awake(entry.body_id), Some(false));
+        assert!(app.world().get::<Sleeping3d>(sleeper).unwrap().sleeping);
+    }
+
+    // Wake it, then simultaneously edit Damping3d and put it back to sleep on the same tick.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Sleeping3d>(sleeper)
+        .unwrap()
+        .sleeping = false;
+    app.step_fixed(dt_50).unwrap();
+    assert!(!app.world().get::<Sleeping3d>(sleeper).unwrap().sleeping);
+
+    app.world_mut().unwrap().entity_mut(sleeper).insert((
+        Damping3d {
+            linear: 6.0,
+            angular: 4.0,
+        },
+        Sleeping3d {
+            sleeping: true,
+            can_sleep: true,
+        },
+    ));
+    app.step_fixed(dt_50).unwrap();
+    {
+        let bx = baryx_ref(app.world().resource());
+        let substeps = bx.storage.world().config().substeps.max(1);
+        let entry = &bx.state.bodies[&sleeper];
+        assert_eq!(
+            bx.storage.world().is_body_awake(entry.body_id),
+            Some(false),
+            "simultaneous Damping3d + Sleeping3d{{sleeping:true}} edit must leave body asleep"
+        );
+        assert!(app.world().get::<Sleeping3d>(sleeper).unwrap().sleeping);
+        assert_eq!(
+            entry.applied_damping,
+            (
+                baryx_equivalent_damping(6.0, dt_50.as_secs_f32(), substeps),
+                baryx_equivalent_damping(4.0, dt_50.as_secs_f32(), substeps),
+            )
+        );
+        assert_eq!(entry.damping_dt, dt_50.as_secs_f32());
+    }
+}
+
+#[test]
+fn dynamic_to_static_type_change_matches_fresh_static_solver_digest_and_pending_wake_refreshes_damping()
+ {
+    use crate::Damping3d;
+    let mut migrated = baryx_app();
+    migrated
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    let e_mig = migrated
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(1.0, 2.0, 3.0),
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+        ))
+        .id();
+    migrated.step_fixed(STEP).unwrap();
+    migrated
+        .world_mut()
+        .unwrap()
+        .entity_mut(e_mig)
+        .insert(RigidBody3d::Static);
+    migrated.step_fixed(STEP).unwrap();
+
+    let mut fresh = baryx_app();
+    fresh
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    let e_fresh = fresh
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(1.0, 2.0, 3.0),
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+        ))
+        .id();
+    fresh.step_fixed(STEP).unwrap();
+    fresh.step_fixed(STEP).unwrap();
+
+    let bx_mig = baryx_ref(migrated.world().resource());
+    let bx_fresh = baryx_ref(fresh.world().resource());
+    assert_eq!(bx_mig.state.bodies[&e_mig].damping_dt, 0.0);
+    assert_eq!(
+        solver_bytes(bx_mig, &[e_mig]),
+        solver_bytes(bx_fresh, &[e_fresh])
+    );
+
+    // Pending support wakes must drain BEFORE effective damping sync so a woken sleeper
+    // gets fresh dt2 damping on its very first awake tick.
+    let mut wake_app = baryx_app();
+    wake_app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    let sleeper = wake_app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::IDENTITY,
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+            Sleeping3d {
+                sleeping: true,
+                can_sleep: true,
+            },
+        ))
+        .id();
+    let dt1 = Duration::from_millis(20);
+    let dt2 = Duration::from_millis(50);
+    wake_app.step_fixed(dt1).unwrap();
+    {
+        let mut physics = wake_app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        assert_eq!(
+            bx.storage
+                .world()
+                .is_body_awake(bx.state.bodies[&sleeper].body_id),
+            Some(false)
+        );
+        bx.state.pending_wakes.push(sleeper);
+    }
+    wake_app.step_fixed(dt2).unwrap();
+    let bx = baryx_ref(wake_app.world().resource());
+    let substeps = bx.storage.world().config().substeps.max(1);
+    let entry = &bx.state.bodies[&sleeper];
+    assert_eq!(bx.storage.world().is_body_awake(entry.body_id), Some(true));
+    assert_eq!(
+        entry.applied_damping,
+        (
+            baryx_equivalent_damping(3.0, dt2.as_secs_f32(), substeps),
+            baryx_equivalent_damping(2.0, dt2.as_secs_f32(), substeps),
+        )
+    );
+    assert_eq!(entry.damping_dt, dt2.as_secs_f32());
+}
+
+#[test]
+fn revolute_out_of_range_limits_reject_before_mutating_contacts_enabled() {
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    let a = w.spawn((RigidBody3d::Static, Transform::IDENTITY)).id();
+    let b = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(0.0, 2.0, 0.0),
+            Sleeping3d {
+                sleeping: true,
+                can_sleep: true,
+            },
+        ))
+        .id();
+    let joint = Joint3d::new(
+        a,
+        b,
+        JointKind3d::Revolute {
+            limits: Some([-1.0, 1.0]),
+        },
+    );
+    let owner = w.spawn(joint).id();
+    app.step_fixed(STEP).unwrap();
+
+    // Directly invoke update_joint with simultaneous contacts_enabled flip + out-of-range
+    // [-4.0, 4.0] limits: must reject BEFORE mutating collide_connected or waking body b.
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        let joint_id = bx.state.joints[&owner].joint_id;
+        let body_b_id = bx.state.bodies[&b].body_id;
+        let order = bx.state.joints[&owner].order;
+        bx.storage
+            .world_mut()
+            .set_body_sleeping(body_b_id, true)
+            .unwrap();
+        assert_eq!(bx.storage.world().is_body_awake(body_b_id), Some(false));
+        assert!(
+            !bx.storage
+                .world()
+                .joint_desc(joint_id)
+                .unwrap()
+                .collide_connected
+        );
+
+        let mut bad_joint = joint;
+        bad_joint.contacts_enabled = true;
+        bad_joint.kind = JointKind3d::Revolute {
+            limits: Some([-4.0, 4.0]),
+        };
+        assert_eq!(
+            bx.update_joint(owner, bad_joint, None, order),
+            Err(PhysicsError3d::InvalidJoint)
+        );
+        assert!(
+            !bx.storage
+                .world()
+                .joint_desc(joint_id)
+                .unwrap()
+                .collide_connected,
+            "native collide_connected must not be mutated before limits validation fails"
+        );
+        assert_eq!(
+            bx.storage.world().is_body_awake(body_b_id),
+            Some(false),
+            "sleeping endpoint must not be woken by a rejected joint edit"
+        );
+    }
+
+    // End-to-end ECS step also reports InvalidJoint.
+    {
+        let mut j = app.world_mut().unwrap().get_mut::<Joint3d>(owner).unwrap();
+        j.contacts_enabled = true;
+        j.kind = JointKind3d::Revolute {
+            limits: Some([-4.0, 4.0]),
+        };
+    }
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().resource::<PhysicsWorld3d>().joint_error(owner),
+        Some(PhysicsError3d::InvalidJoint)
     );
 }

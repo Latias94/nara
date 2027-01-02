@@ -90,6 +90,10 @@ pub(crate) fn step_physics(
 ) -> Result<(), nara_ecs::BevyError> {
     let dt = time.delta().as_secs_f32();
     if !positive_finite(dt) {
+        #[cfg(feature = "baryx")]
+        if let WorldInner2d::Baryx(world) = &mut physics.inner {
+            world.discard_standalone_backup();
+        }
         return Ok(());
     }
     let physics = &mut *physics;

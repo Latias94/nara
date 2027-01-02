@@ -120,6 +120,8 @@ struct BodySyncPlan {
     has_collider: bool,
     remount: bool,
     edit: bool,
+    eff_dt: Option<f32>,
+    eff_damping: (f32, f32),
     user_data: u64,
     user_force: Vec3,
     user_torque: Vec3,
@@ -235,9 +237,10 @@ impl BaryxWorld3d {
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
         default_mode: PhysicsInterpolation,
+        step_dt: Option<f32>,
     ) -> Result<ConsumedImpulses, BodySyncError> {
         let target = self.validate_body_input(&input, ancestors, visited, default_mode)?;
-        let mut plan = self.plan_body_sync(&input, target)?;
+        let mut plan = self.plan_body_sync(&input, target, step_dt)?;
         let staged = self.apply_native_body_edit(&input, &mut plan)?;
         self.commit_body_wrapper_state(&input, &plan, staged)?;
         let consumed = self.sync_body_dynamics(&input, &plan);
@@ -356,6 +359,7 @@ impl BaryxWorld3d {
         &self,
         input: &BodyInputItem<'_, '_>,
         target: BodyTarget,
+        step_dt: Option<f32>,
     ) -> Result<BodySyncPlan, BodySyncError> {
         let BodyTarget {
             motion,
@@ -467,6 +471,24 @@ impl BaryxWorld3d {
         #[cfg(feature = "reelback")]
         let order = self.network.order(entity, order);
         let created = prior.is_none();
+        let damping = input.dynamics.damping_or_default();
+        let eff_dt = step_dt
+            .filter(|&dt| dt > 0.0 && dt.is_finite())
+            .or_else(|| {
+                (self.state.last_step_dt > 0.0 && self.state.last_step_dt.is_finite())
+                    .then_some(self.state.last_step_dt)
+            });
+        let substeps = self.storage.world().config().substeps.max(1);
+        let eff_damping = if body_type == BodyType::Dynamic
+            && let Some(dt) = eff_dt
+        {
+            (
+                baryx_equivalent_damping(damping.linear, dt, substeps),
+                baryx_equivalent_damping(damping.angular, dt, substeps),
+            )
+        } else {
+            (damping.linear, damping.angular)
+        };
         let shape_changed = replacement.is_some();
         let type_changed = !created && prior.is_some_and(|e| e.motion != motion);
         let old_sensor = prior_collider.map(|c| c.sensor);
@@ -503,6 +525,8 @@ impl BaryxWorld3d {
             has_collider,
             remount,
             edit,
+            eff_dt,
+            eff_damping,
             user_data,
             user_force,
             user_torque,
@@ -637,21 +661,97 @@ impl BaryxWorld3d {
         let BodySyncPlan {
             created,
             type_changed,
+            eff_dt,
+            eff_damping,
             user_force,
             user_torque,
             ..
         } = *plan;
         let body_type = plan.target.body_type;
         let velocity_driven = plan.target.motion == RigidBodyMode::KinematicVelocity;
+        let standalone = self.storage.standalone().is_some();
         let entry = self.state.bodies.get_mut(&input.entity).unwrap();
         let body_id = entry.body_id;
         let locks = input.dynamics.locked_axes_or_default();
         let damping = input.dynamics.damping_or_default();
         let gravity_scale = input.dynamics.gravity_scale_or_default();
+        let sleeping = input.sleeping.copied();
+
+        // Synchronize dynamics.
+        if velocity_driven {
+            entry.sleeping = sleeping;
+            let velocity = input.dynamics.velocity_or_default();
+            let current = self
+                .storage
+                .world()
+                .body_velocity(body_id)
+                .map(|(l, a)| Velocity3d {
+                    linear: from_bx_vec3(l),
+                    angular: from_bx_vec3(a),
+                })
+                .unwrap_or_default();
+            if velocity != current {
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_velocity(
+                        body_id,
+                        to_bx_vec3(velocity.linear),
+                        to_bx_vec3(velocity.angular),
+                    )
+                );
+            }
+            return ConsumedImpulses::default();
+        }
+        if body_type != BodyType::Dynamic {
+            entry.sleeping = sleeping;
+            return ConsumedImpulses::default();
+        }
+
+        // Apply body properties (locks, effective damping, gravity scale) BEFORE any
+        // `Sleeping3d { sleeping: true }` transition so property setters cannot re-wake
+        // a body explicitly put to sleep on the same tick.
+        if entry.locked_axes != locks {
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_locked_axes(body_id, to_bx_locked_axes(locks))
+            );
+            entry.locked_axes = locks;
+        }
+        if entry.damping != (damping.linear, damping.angular) || type_changed {
+            entry.damping = (damping.linear, damping.angular);
+            if entry.applied_damping != eff_damping {
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_damping(
+                        body_id,
+                        eff_damping.0,
+                        eff_damping.1
+                    )
+                );
+                entry.applied_damping = eff_damping;
+            }
+            if standalone && let Some(dt) = eff_dt {
+                entry.damping_dt = dt;
+            }
+            entry.vehicle_quiet_time = 0.0;
+        }
+        if entry.gravity_scale != gravity_scale {
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_gravity_scale(body_id, gravity_scale)
+            );
+            entry.gravity_scale = gravity_scale;
+            entry.applied_gravity_scale = gravity_scale;
+            entry.vehicle_quiet_time = 0.0;
+        }
+
         // Synchronize sleeping state without needlessly calling `set_body_can_sleep` (which
         // wakes the connected island in baryx-3d even when the flag is unchanged).
-        let sleeping = input.sleeping.copied();
-        if body_type == BodyType::Dynamic && (sleeping.is_some() || entry.sleeping.is_some()) {
+        if sleeping.is_some() || entry.sleeping.is_some() {
             let desired = sleeping.unwrap_or_default();
             let prev_can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
             if created || type_changed || prev_can_sleep != desired.can_sleep {
@@ -681,43 +781,6 @@ impl BaryxWorld3d {
         }
         entry.sleeping = sleeping;
 
-        // Synchronize dynamics.
-        if velocity_driven {
-            let velocity = input.dynamics.velocity_or_default();
-            let current = self
-                .storage
-                .world()
-                .body_velocity(body_id)
-                .map(|(l, a)| Velocity3d {
-                    linear: from_bx_vec3(l),
-                    angular: from_bx_vec3(a),
-                })
-                .unwrap_or_default();
-            if velocity != current {
-                checked_native!(
-                    self,
-                    self.storage.world_mut().set_body_velocity(
-                        body_id,
-                        to_bx_vec3(velocity.linear),
-                        to_bx_vec3(velocity.angular),
-                    )
-                );
-            }
-            return ConsumedImpulses::default();
-        }
-        if body_type != BodyType::Dynamic {
-            return ConsumedImpulses::default();
-        }
-
-        if entry.locked_axes != locks {
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_locked_axes(body_id, to_bx_locked_axes(locks))
-            );
-            entry.locked_axes = locks;
-        }
         let last_vel = if type_changed {
             None
         } else {
@@ -747,21 +810,6 @@ impl BaryxWorld3d {
                     to_bx_vec3(desired_vel.angular),
                 )
             );
-            entry.vehicle_quiet_time = 0.0;
-        }
-        if entry.damping != (damping.linear, damping.angular) {
-            entry.damping = (damping.linear, damping.angular);
-            entry.vehicle_quiet_time = 0.0;
-        }
-        if entry.gravity_scale != gravity_scale {
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_gravity_scale(body_id, gravity_scale)
-            );
-            entry.gravity_scale = gravity_scale;
-            entry.applied_gravity_scale = gravity_scale;
             entry.vehicle_quiet_time = 0.0;
         }
 
