@@ -87,8 +87,6 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
     let aabb = bounds[slot];
     let group = groups[aabb.group_index];
     let max_lod = group.max_lod_flags & 0xffu;
-    let is_static = (group.max_lod_flags & 0x100u) != 0u;
-    let group_bit = select(2u, 1u, is_static);
 
     let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
     let half_size = aabb.maximum * 0.5 - aabb.minimum * 0.5;
@@ -96,6 +94,10 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
 
     for (var layer_index = 0u; layer_index < params.layer_count; layer_index++) {
         let layer = layers[layer_index];
+        let is_static = ((group.max_lod_flags >> (10u + layer.source_layer)) & 1u) != 0u;
+        let group_bit = select(2u, 1u, is_static);
+        let anchored = (group.max_lod_flags & 0x100u) != 0u;
+        let freeze_wind = u32(anchored && is_static && (layer.lod_bias & 0x800u) != 0u);
         let filter_mask = (layer.lod_bias >> 8u) & 3u;
         if filter_mask != 0u && (filter_mask & group_bit) == 0u {
             continue;
@@ -135,7 +137,7 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);
         let out_slot = layer_index * params.slots_per_layer + select(group.lod_slot_bases[effective_lod], group.proxy_slot_base, proxy) + local_idx;
-        draw_slots[out_slot] = vec4u(aabb.draw_slot, 0u, 0u, templates[cmd].surface_index_override);
+        draw_slots[out_slot] = vec4u(aabb.draw_slot, freeze_wind, 0u, templates[cmd].surface_index_override);
     }
 }
 

@@ -8,6 +8,16 @@ fn usable_fraction(resolution: u32, margin: f32) -> Option<f32> {
     (fraction.is_finite() && fraction > 0.0).then_some(fraction)
 }
 
+/// Light-space boxes in a single camera-relative basis. Shared with the submitted
+/// history so walking inside a guard band never reprojects the forest.
+#[derive(Default)]
+pub(super) struct CachedStaticLightBounds {
+    static_caster_revision: u64,
+    origin: Vec3,
+    bounds: Vec<Aabb3d>,
+    proxies: Vec<Aabb3d>,
+}
+
 const NORMAL_OFFSET_TEXELS: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +25,7 @@ pub(in crate::gpu) struct FrozenCascade {
     pub(in crate::gpu) projection: ShadowProjection,
     pub(in crate::gpu) texel_size: f32,
     pub(in crate::gpu) inverse_depth_span: f32,
+    static_caster_revision: u64,
     light_from_world: Mat4,
     min_xy: Vec2,
     max_xy: Vec2,
@@ -80,13 +91,16 @@ impl FrozenCascade {
 }
 
 pub(in crate::gpu) struct Cascades {
+    #[cfg(test)]
+    pub(super) projection_visits: usize,
     pub(in crate::gpu) resolution: u32,
     pub(in crate::gpu) matrices: [ShadowProjection; CASCADE_COUNT],
+    pub(super) static_bounds: Arc<CachedStaticLightBounds>,
     pub(in crate::gpu) frozen: [Option<FrozenCascade>; CASCADE_COUNT],
     origin: Vec3,
     near_center_relative: Vec3,
     splits: [f32; CASCADE_COUNT],
-    pub(super) texel_sizes: [f32; CASCADE_COUNT],
+    pub(in crate::gpu) texel_sizes: [f32; CASCADE_COUNT],
     pub(super) inverse_depth_spans: [f32; CASCADE_COUNT],
     light: usize,
     pub(super) light_direction: Vec3,
@@ -225,39 +239,15 @@ impl Cascades {
             splits,
         } = *projection;
         let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
+        #[cfg(test)]
+        let projection_visits = std::cell::Cell::new(0);
         let relative_to_light = |bounds: Aabb3d| {
+            #[cfg(test)]
+            projection_visits.set(projection_visits.get() + 1);
             bounds
                 .transformed(Affine3A::from_translation(-origin))?
                 .transformed(light_transform)
         };
-        let mut caster_bounds = Vec::new();
-        let mut proxy_bounds = Vec::new();
-        for (draw, slots) in scene.instances.host_spans() {
-            if !visibility.sees(draw.entity, draw.layers) || !casts_shadow(scene, draw) {
-                continue;
-            }
-            if draw.multi.is_some()
-                && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
-            {
-                let instances = || {
-                    slots
-                        .iter()
-                        .filter_map(|&slot| scene.instances.draws[slot].bounds)
-                };
-                append_caster_bounds(&mut caster_bounds, buckets, instances(), relative_to_light);
-                if let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
-                    && proxy.padding > 0.0
-                {
-                    append_caster_bounds(&mut proxy_bounds, buckets, instances(), |b| {
-                        relative_to_light(pad_vertex_bounds(b, proxy.padding)?)
-                    });
-                }
-            } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
-                caster_bounds.push(bounds);
-            }
-        }
-        caster_bounds.extend(feature_bounds.iter().copied().filter_map(relative_to_light));
-
         let compatible_hint = hint.filter(|h| {
             config.static_cascade_cache
                 && h.resolution == resolution
@@ -269,6 +259,76 @@ impl Cascades {
                 && h.visibility == *visibility
         });
 
+        let revision = scene.instances.static_caster_revision;
+        let project_host =
+            |draw: &super::Draw, base: &mut Vec<Aabb3d>, proxies: &mut Vec<Aabb3d>| {
+                if draw.multi.is_some()
+                    && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
+                {
+                    let instances = || {
+                        scene
+                            .instances
+                            .multi_slots(draw)
+                            .iter()
+                            .filter_map(|&slot| scene.instances.draws[slot].bounds)
+                    };
+                    append_caster_bounds(base, buckets, instances(), relative_to_light);
+                    if let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
+                        && proxy.padding > 0.0
+                    {
+                        append_caster_bounds(proxies, buckets, instances(), |b| {
+                            relative_to_light(pad_vertex_bounds(b, proxy.padding)?)
+                        });
+                    }
+                } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
+                    base.push(bounds);
+                }
+            };
+        let build_static = || {
+            let mut cached = CachedStaticLightBounds {
+                static_caster_revision: revision,
+                origin,
+                ..Default::default()
+            };
+            for (draw, _) in scene.instances.host_spans() {
+                if !scene.instances.is_static_shadow_caster(draw)
+                    || !visibility.sees(draw.entity, draw.layers)
+                    || !casts_shadow(scene, draw)
+                {
+                    continue;
+                }
+                project_host(draw, &mut cached.bounds, &mut cached.proxies);
+            }
+            Arc::new(cached)
+        };
+        let mut static_bounds = compatible_hint
+            .map(|h| &h.static_bounds)
+            .filter(|b| b.static_caster_revision == revision)
+            .cloned()
+            .unwrap_or_else(build_static);
+        let mut caster_bounds = Vec::new();
+        let mut proxy_bounds = Vec::new();
+        for &slot in &scene.instances.dynamic_caster_hosts {
+            let draw = &scene.instances.draws[slot];
+            if !visibility.sees(draw.entity, draw.layers) {
+                continue;
+            }
+            project_host(draw, &mut caster_bounds, &mut proxy_bounds);
+        }
+        caster_bounds.extend(feature_bounds.iter().copied().filter_map(relative_to_light));
+        let mut fit_bounds = Vec::new();
+        let mut fill_fit_bounds =
+            |fit_bounds: &mut Vec<Aabb3d>, dynamic: &[Aabb3d], index: usize| {
+                if static_bounds.origin != origin {
+                    static_bounds = build_static();
+                }
+                fit_bounds.clear();
+                fit_bounds.extend_from_slice(&static_bounds.bounds);
+                if index == 2 {
+                    fit_bounds.extend_from_slice(&static_bounds.proxies);
+                }
+                fit_bounds.extend_from_slice(dynamic);
+            };
         let mut matrices = [ShadowProjection {
             origin,
             relative: Mat4::IDENTITY,
@@ -302,25 +362,40 @@ impl Cascades {
                     .fold(0.0, f32::max);
                 let base_radius =
                     ((raw_radius * 16.0).ceil() / 16.0) / usable_fraction(resolution, margin)?;
-                if let Some(prev) = compatible_hint.and_then(|h| h.frozen[index])
+                let previous = compatible_hint.and_then(|h| h.frozen[index]);
+                // Revalidate edited static casters against the guard band before refitting.
+                // An edit outside the projection must not move the frozen texel grid.
+                let unchanged = previous.is_some_and(|p| p.static_caster_revision == revision);
+                if !unchanged {
+                    fill_fit_bounds(&mut fit_bounds, &caster_bounds, index);
+                }
+                if let Some(mut prev) = previous
                     && prev.contains(
                         corners,
                         origin,
-                        &caster_bounds,
+                        if unchanged {
+                            &caster_bounds
+                        } else {
+                            &fit_bounds
+                        },
                         base_radius,
                         world_origin_offset,
                     )
                 {
+                    prev.static_caster_revision = revision;
                     *matrix = prev.projection;
                     texel_sizes[index] = prev.texel_size;
                     inverse_depth_spans[index] = prev.inverse_depth_span;
                     frozen[index] = Some(prev);
                     continue;
                 }
-                let fitted = fit_static_cascade(
+                if unchanged {
+                    fill_fit_bounds(&mut fit_bounds, &caster_bounds, index);
+                }
+                let mut fitted = fit_static_cascade(
                     corners,
                     light_from_world,
-                    &caster_bounds,
+                    &fit_bounds,
                     StaticFit {
                         resolution,
                         margin,
@@ -331,15 +406,17 @@ impl Cascades {
                         world_origin_offset,
                     },
                 )?;
+                fitted.static_caster_revision = revision;
                 *matrix = fitted.projection;
                 texel_sizes[index] = fitted.texel_size;
                 inverse_depth_spans[index] = fitted.inverse_depth_span;
                 frozen[index] = Some(fitted);
             } else {
+                fill_fit_bounds(&mut fit_bounds, &caster_bounds, index);
                 let fit = fit_cascade(
                     corners,
                     light_from_world,
-                    &caster_bounds,
+                    &fit_bounds,
                     resolution,
                     margin,
                     absolute_origin,
@@ -350,9 +427,12 @@ impl Cascades {
             }
         }
         Some(Self {
+            #[cfg(test)]
+            projection_visits: projection_visits.get(),
             resolution,
             matrices,
             frozen,
+            static_bounds,
             origin: projection_origin,
             near_center_relative,
             splits,
@@ -583,6 +663,7 @@ pub(super) fn fit_static_cascade(
         },
         texel_size: texel,
         inverse_depth_span: inverse_depth,
+        static_caster_revision: 0,
         light_from_world,
         min_xy,
         max_xy,

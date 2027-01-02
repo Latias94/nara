@@ -220,6 +220,12 @@ fn forest(world: &mut World) -> DemoResult<()> {
         canopy.instances = canopy_instances;
         canopy.displacement_margin = 0.56;
         dress(world, grove.canopy, Finish::Canopy);
+        // Both hooks share the same sway envelope and time-independent shadow coverage.
+        for entity in [grove.bark, grove.canopy] {
+            world
+                .entity_mut(entity)
+                .insert(ShadowMobility3d::anchored_displacement(0.28));
+        }
         if world.resource::<ShowcaseQuality>().skip_tree_shadows {
             world.entity_mut(grove.bark).insert(NotShadowCaster);
             world.entity_mut(grove.canopy).insert(NotShadowCaster);

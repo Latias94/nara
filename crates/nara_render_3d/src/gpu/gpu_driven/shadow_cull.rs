@@ -134,6 +134,11 @@ pub(in crate::gpu) struct ShadowDrawTemplate {
 
 #[derive(Default)]
 pub(in crate::gpu) struct ShadowCullScratch {
+    pub(in crate::gpu) key: Option<crate::gpu::shadow_pass::RosterKey>,
+    pub(in crate::gpu) direct_slots: Vec<usize>,
+    pub(in crate::gpu) dynamic_start: usize,
+    pub(in crate::gpu) generation: u64,
+    pub(in crate::gpu) cached_caster_revision: u64,
     pub(in crate::gpu) runs: Vec<super::MegaIndirectRun>,
     pub(in crate::gpu) order: crate::gpu::batch::IndirectOrder,
     pub(in crate::gpu) layers: Vec<ShadowLayerCamera>,
@@ -203,7 +208,15 @@ impl ShadowCapacities {
     }
 }
 
+#[derive(Default)]
+struct ShadowUploads {
+    revisions: Option<(u64, u64)>,
+    #[cfg(test)]
+    first_tail_write: Option<u64>,
+}
+
 pub(super) struct ShadowCullBuffers {
+    uploaded: ShadowUploads,
     pub(super) runs: Option<RunBuffer>,
     capacities: ShadowCapacities,
     pub(super) params: CullInput,
@@ -227,9 +240,19 @@ impl CullInput {
 impl UploadCache {
     // Each mirror belongs to a single allocation. Growth and device changes
     // recreate all mirrors alongside the buffers.
-    fn write_rows<T: Pod>(&mut self, rows: &[T], mut write: impl FnMut(u64, &[u8])) {
+    fn write_rows<T: Pod>(&mut self, rows: &[T], write: impl FnMut(u64, &[u8])) {
+        self.write_rows_from_offset(rows, 0, write);
+    }
+
+    fn write_rows_from_offset<T: Pod>(
+        &mut self,
+        rows: &[T],
+        start: usize,
+        mut write: impl FnMut(u64, &[u8]),
+    ) {
         let bytes: &[u8] = bytemuck::cast_slice(rows);
-        if self.bytes == bytes {
+        let start = start * size_of::<T>();
+        if self.bytes.len() == bytes.len() && self.bytes[start..] == bytes[start..] {
             return;
         }
         if self.bytes.len() != bytes.len() {
@@ -248,7 +271,7 @@ impl UploadCache {
         const BLOCK: usize = 64 * WORD;
         const MAX_SPARSE_WRITES: usize = 32;
         debug_assert!(size_of::<T>().is_multiple_of(WORD));
-        let mut offset = 0;
+        let mut offset = start;
         let mut writes = 0usize;
         while offset < bytes.len() {
             let end = (offset + BLOCK).min(bytes.len());
@@ -330,6 +353,7 @@ impl ShadowCullBuffers {
                     slots: U::VERTEX => cap.total_slots * INDIRECT_INSTANCE_STRIDE,
                     arguments: U::INDIRECT => cap.flat_commands * layout.stride(),
                 }
+                uploaded: ShadowUploads::default(),
             ),
         )
     }
@@ -342,9 +366,32 @@ impl ShadowCullBuffers {
     ) {
         self.params.write(context, &[params]);
         self.layers.write_rows(context, &scratch.layers);
-        self.bounds.write_rows(context, &scratch.bounds);
-        self.groups.write_rows(context, &scratch.groups);
-        self.templates.write_rows(context, &scratch.templates);
+        let next = (scratch.generation, scratch.cached_caster_revision);
+        #[cfg(test)]
+        {
+            self.uploaded.first_tail_write = None;
+        }
+        if self.uploaded.revisions.is_none_or(|old| old.0 != next.0) {
+            self.bounds.write_rows(context, &scratch.bounds);
+            self.groups.write_rows(context, &scratch.groups);
+            self.templates.write_rows(context, &scratch.templates);
+        } else if self.uploaded.revisions != Some(next) {
+            self.bounds.upload.write_rows_from_offset(
+                &scratch.bounds,
+                scratch.dynamic_start,
+                |offset, bytes| {
+                    #[cfg(test)]
+                    self.uploaded.first_tail_write.get_or_insert(offset);
+                    context.write_buffer(&self.bounds.buffer, offset, bytes)
+                },
+            );
+        }
+        self.uploaded.revisions = Some(next);
+    }
+
+    #[cfg(all(test, feature = "shader-reflect", not(target_family = "wasm")))]
+    pub(super) fn first_tail_write(&self) -> Option<u64> {
+        self.uploaded.first_tail_write
     }
 
     pub(super) fn bind(&mut self, device: &wgpu::Device, pipeline: &ShadowCullPipeline) {

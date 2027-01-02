@@ -40,12 +40,12 @@ use nara::{
         AmbientCubeGrid3d, BiomeScatter3d, CameraOcclusionFade3d, CloudWeatherMap3d, DdgiVolume3d,
         DetailLayer3d, FogVolume3d, FoliageField3dSource, GiDirtyRegion3d, GiEmissiveProxy3d,
         GpuParticleTrail3d, HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource,
-        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, ParticleInteractions3d, River3d,
-        ShadowMobility3d, SkinnedMultiMesh3d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
-        SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
-        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VolumetricClouds3d,
-        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterFloater3d,
-        WorldInteractor3d,
+        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, ParticleInteractions3d,
+        RenderDebugView3d, River3d, ShadowMobility3d, SkinnedMultiMesh3d, SscsSettings,
+        SsilSettings, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
+        SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, TemporalJitter3d,
+        Terrain3dSource, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d,
+        WaterExclusion3d, WaterFloater3d, WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -166,6 +166,12 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
     let app = app();
     let runtime = component_registry(app.world()).unwrap();
     let catalog = ComponentSchemaCatalog::from_components(new_schemas()).unwrap();
+    check_postcard(
+        &check_schema::<ShadowMobility3d>(&catalog, runtime),
+        ShadowMobility3d::AnchoredDisplacement {
+            max_displacement: 0.28,
+        },
+    );
     let ids: BTreeSet<_> = catalog
         .components()
         .iter()
@@ -176,6 +182,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             $(check_default::<$component>(&catalog, runtime);)+
             assert_eq!(ids, BTreeSet::from([
                 $(<$component>::COMPONENT_ID,)+
+                RenderDebugView3d::COMPONENT_ID,
                 Mesh2dSource::COMPONENT_ID,
                 MultiMesh3d::COMPONENT_ID,
                 AudioClipSource::COMPONENT_ID,
@@ -341,7 +348,11 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 160);
+    assert_eq!(ids.len(), 161);
+    check_postcard(
+        &check_schema::<RenderDebugView3d>(&catalog, runtime),
+        RenderDebugView3d::default(),
+    );
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

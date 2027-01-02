@@ -46,6 +46,40 @@ fn fit_scene(scene: &mut SceneWorld, world: &World, packet: &RenderFramePacket) 
 }
 
 #[test]
+fn dynamic_crowd_projects_only_occupied_cells_and_their_proxies() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let records = (0..10_000)
+        .map(|i| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(
+                (i % 100) as f32,
+                0.,
+                -(i / 100) as f32,
+            )),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let crowd = MultiMesh3d::from_mesh(
+        geometry::cuboid(Vec3::ONE).unwrap(),
+        MultiMesh3dInstances::new(records).unwrap(),
+    )
+    .with_shadow_proxy(geometry::cuboid(Vec3::splat(2.)).unwrap());
+    let owner = world.spawn((crowd, crate::ShadowMobility3d::Dynamic)).id();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut scene = SceneWorld::default();
+    for cache in [false, true] {
+        world.resource_mut::<ShadowConfig3d>().static_cascade_cache = cache;
+        let packet = cascade_frame(image, view, generation, 1 + u64::from(cache), Vec3::ZERO);
+        let result = fit_scene(&mut scene, &world, &packet);
+        assert_eq!(scene.instances.dynamic_caster_hosts.len(), 1);
+        assert_eq!(
+            scene.instances.multi_caster_buckets(owner).unwrap().len(),
+            64
+        );
+        assert_eq!(result.projection_visits, 2 * 64);
+    }
+}
+
+#[test]
 fn mixed_proxy_overflow_selects_and_fits_the_ordinary_mesh() {
     let (mut world, image, view) = oblique_cascade_scene();
     let packet = cascade_frame(
@@ -324,6 +358,7 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
         filter: c0.filter,
         pcss: c0.pcss,
         visibility: ViewVisibility::default(),
+        static_bounds: c0.static_bounds.clone(),
         frozen: c0.frozen,
     };
 

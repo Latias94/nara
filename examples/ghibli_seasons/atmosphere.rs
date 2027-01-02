@@ -218,6 +218,8 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
         ((2048.0 * quality.tier.shadow_resolution_scale()).round() as u32).clamp(512, 4096);
     world.insert_resource(ShadowConfig3d {
         static_cascade_cache: true,
+        anchored_displacement_freeze_texels: 3.0,
+        anchored_mid_cascade_interval: 2,
         cascade_resolution: shadow_res,
         shadow_distance: 140.0 * quality.tier.shadow_distance_scale(),
         cascade_overlap: 0.16,

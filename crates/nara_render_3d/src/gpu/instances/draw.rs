@@ -170,6 +170,13 @@ pub(in crate::gpu) fn coverage_alpha(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::gpu) enum ShadowMobilityClass {
+    Dynamic,
+    Static,
+    Anchored(f32),
+}
+
 struct StaticCaster<'a> {
     mobility: Option<ShadowMobility3d>,
     disabled: bool,
@@ -201,7 +208,7 @@ fn static_shadow_eligibility(
     }
     match flags.mobility {
         Some(ShadowMobility3d::Dynamic) => false,
-        Some(ShadowMobility3d::Static) => true,
+        Some(ShadowMobility3d::Static | ShadowMobility3d::AnchoredDisplacement { .. }) => true,
         None => !has_custom && alpha == PsoAlphaMode::Opaque,
     }
 }
@@ -214,6 +221,18 @@ impl InstanceTable {
     /// Shared eligibility for shadow submission and per-view fade invalidation.
     pub(in crate::gpu) fn casts_shadow(&self, draw: &Draw) -> bool {
         caster_geometry(draw) && self.materials.get(draw.material).alpha.blend().is_none()
+    }
+
+    pub(in crate::gpu) fn shadow_mobility_class(&self, draw: &Draw) -> ShadowMobilityClass {
+        if !self.is_static_shadow_caster(draw) {
+            ShadowMobilityClass::Dynamic
+        } else if let Some(ShadowMobility3d::AnchoredDisplacement { max_displacement }) =
+            draw.shadow_mobility
+        {
+            ShadowMobilityClass::Anchored(max_displacement)
+        } else {
+            ShadowMobilityClass::Static
+        }
     }
 
     /// Returns whether `draw` qualifies for cached static directional shadow cascade pages.

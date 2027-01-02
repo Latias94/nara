@@ -101,6 +101,10 @@ fn debug_color(input: Varyings, normal: vec3f, indirect_bits: u32) -> vec3f {
 }
 
 fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool, is_shadow_pass: bool) -> Varyings {
+    return mesh_varyings_with_wind(base, vertex_index, draw_index, projection, origin, aux, has_aux, is_shadow_pass, false);
+}
+
+fn mesh_varyings_with_wind(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool, is_shadow_pass: bool, freeze_wind: bool) -> Varyings {
     let draw = draws[draw_index];
     let appearance = appearances[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph);
@@ -136,11 +140,14 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     // Stock and custom pipelines use the same position computation with an identity hook by default.
     let local_tangent = unit((pose * vec4f(vertex.tangent.xyz, 0.0)).xyz, vec3f(0.0));
     let local_unit_normal = unit(local_normal, vec3f(0.0));
+    let hook_time = select(view.globals.wind_motion.z, 0.0, freeze_wind);
+    let hook_wind = select(view.globals.wind, vec4f(view.globals.wind.xy, 0.0, 0.0), freeze_wind);
+    let hook_wind_motion = select(view.globals.wind_motion, vec4f(0.0, view.globals.wind_motion.y, 0.0, 0.0), freeze_wind);
+    let hook_wind_uv = select(view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001), vec2f(0.0), freeze_wind);
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, local_unit_normal, vec4f(local_tangent, vertex.tangent.w * skin_sign),
         camera_relative, world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
-        appearance.custom, appearance.instance_color, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
-        view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
+        appearance.custom, appearance.instance_color, hook_time, hook_wind, hook_wind_motion, hook_wind_uv,
         select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
         center, world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz, is_shadow_pass, false, projection_eye(projection, translation),

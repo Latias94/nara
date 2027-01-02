@@ -365,6 +365,20 @@ impl ViewGraph<'_> {
 }
 
 impl crate::gpu::RenderPassContext<'_> {
+    /// Whether extra render pass boundaries may be introduced for subpass timing.
+    pub fn profiles_subpasses(&self) -> bool {
+        #[cfg(feature = "timestamp-support")]
+        {
+            self.timing
+                .as_deref()
+                .is_some_and(|t| t.profiles_subpasses())
+        }
+        #[cfg(not(feature = "timestamp-support"))]
+        {
+            false
+        }
+    }
+
     /// Match a worker interval when using the serial implementation of a step.
     /// Without subpass profiling this emits no extra commands or debug groups.
     pub fn record_sampled_scope<R>(
@@ -372,11 +386,7 @@ impl crate::gpu::RenderPassContext<'_> {
         _label: &'static str,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "timestamp-support")]
-        if crate::gpu::debug::ScopeContext::scope_parts(self)
-            .timing
-            .is_some_and(|t| t.profiles_subpasses())
-        {
+        if self.profiles_subpasses() {
             return self.record_scope(_label, record);
         }
         record(self)

@@ -30,6 +30,25 @@ pub(super) use fit::{CascadeProjection, Cascades, FrozenCascade};
 #[cfg(test)]
 use fit::{StaticFit, fit_static_cascade};
 
+pub(super) fn env_static_key(env: nara_scene::EnvironmentFrame3d) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    let surface = env.surface_targets;
+    for value in env.climate_weights.into_iter().chain([
+        env.cyclic_phase,
+        env.temperature_c,
+        env.moisture,
+        env.precipitation,
+        surface.snow,
+        surface.wetness,
+        surface.litter,
+        surface.frost,
+    ]) {
+        (value + 0.0).to_bits().hash(&mut key);
+    }
+    key.finish()
+}
+
 fn origin_key(offset: [f64; 3]) -> [u64; 3] {
     offset.map(|v| (v + 0.0).to_bits())
 }
@@ -42,15 +61,12 @@ pub(super) struct StaticPlanHint {
     filter: Vec3,
     pcss: [f32; 2],
     visibility: ViewVisibility,
+    static_bounds: Arc<fit::CachedStaticLightBounds>,
     frozen: [Option<FrozenCascade>; CASCADE_COUNT],
 }
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
     scene.instances.casts_shadow(draw)
-}
-
-pub(super) fn is_static_shadow_caster(scene: &Scene, draw: &Draw) -> bool {
-    scene.instances.is_static_shadow_caster(draw)
 }
 
 pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
@@ -163,8 +179,8 @@ pub(super) fn copy_cascade_layer(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CascadeAction {
-    /// Static valid, prev !dynamic, curr !dynamic -> reuse final `depth[i]` untouched.
+pub enum CascadeAction {
+    /// Reuse final depth when clean or during a scheduled anchored-only skip.
     ReuseFinal,
     /// Static valid, prev dynamic, curr !dynamic -> copy `static_depth[i] -> depth[i]` to clear stale dynamic shadow.
     CopyStaticOnly,
@@ -177,6 +193,29 @@ pub(super) enum CascadeAction {
 }
 
 impl CascadeAction {
+    /// Only a continuously occupied, anchored-only middle layer may miss an update.
+    const fn resolve_with_cadence(
+        valid: bool,
+        previous: (bool, bool),
+        current: (bool, bool),
+        skip_ticks: u32,
+        interval: u32,
+    ) -> Self {
+        let (was_rigid, was_anchored) = previous;
+        let (rigid, anchored) = current;
+        if valid
+            && !rigid
+            && !was_rigid
+            && anchored
+            && was_anchored
+            && skip_ticks.saturating_add(1) < interval
+        {
+            Self::ReuseFinal
+        } else {
+            Self::resolve(valid, was_rigid || was_anchored, rigid || anchored)
+        }
+    }
+
     #[inline]
     pub(super) const fn resolve(
         static_valid: bool,
@@ -252,6 +291,16 @@ fn static_change(previous: &StaticCasters, current: &StaticCasters) -> Option<Ca
 /// Per-layer counts and primary redraw causes for the last submitted view.
 #[derive(Debug, Clone, Copy)]
 pub struct CascadeStats {
+    /// Split-cache actions. Combined draws report no split operations.
+    pub actions: [CascadeAction; CASCADE_COUNT],
+    /// A new final cascade texture was allocated for this submission.
+    pub final_page_allocated: bool,
+    pub static_candidates: [u32; CASCADE_COUNT],
+    pub dynamic_candidates: [u32; CASCADE_COUNT],
+    pub wind_frozen_candidates: [u32; CASCADE_COUNT],
+    pub proxy_candidates: [u32; CASCADE_COUNT],
+    pub direct_spans: [u32; CASCADE_COUNT],
+    pub copy_bytes: [u64; CASCADE_COUNT],
     pub redrawn_cascades: [u8; CASCADE_COUNT],
     pub reused_cascades: [u8; CASCADE_COUNT],
     /// Layer cameras emitted into the indirect culling stream.
@@ -341,9 +390,14 @@ pub(super) struct Cache {
     pub(super) static_depth: Option<Arc<Depth>>,
     pub(super) stats: CascadeStats,
     pub(super) static_mode: bool,
-    pub(super) actions: [CascadeAction; CASCADE_COUNT],
     static_valid: [bool; CASCADE_COUNT],
-    final_contains_dynamic: [bool; CASCADE_COUNT],
+    final_contains_rigid_dynamic: [bool; CASCADE_COUNT],
+    final_contains_anchored_dynamic: [bool; CASCADE_COUNT],
+    anchored_skip_ticks: [u32; CASCADE_COUNT],
+    env_static_key: u64,
+    static_shadow_key: u64,
+    anchored_masks_digest: u64,
+    static_bounds: Arc<fit::CachedStaticLightBounds>,
     frozen: [Option<FrozenCascade>; CASCADE_COUNT],
     resolution: u32,
     settings: (
@@ -398,6 +452,7 @@ impl Cache {
             filter: self.light.2,
             pcss: self.light.3,
             visibility: self.static_casters.1.clone(),
+            static_bounds: self.static_bounds.clone(),
             frozen: std::array::from_fn(|i| {
                 self.static_valid[i].then_some(self.frozen[i]).flatten()
             }),
@@ -413,7 +468,12 @@ impl Cache {
         history: &mut super::history::Producer<Self>,
         record: super::ViewRecord<'_>,
         temporal: crate::ViewTemporalContext,
-        driven: super::GpuDrivenConfig,
+        (driven, policy, env_static_key, static_shadow_key): (
+            super::GpuDrivenConfig,
+            &super::shadow_pass::AnchoredPolicy,
+            u64,
+            u64,
+        ),
         features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
         budget: nara_render_core::gpu::RenderMemoryBudget,
     ) -> super::GpuResult<Self> {
@@ -451,8 +511,10 @@ impl Cache {
         let old = history.prior(context, record.view, temporal);
         let handle = context.view_plan(id).and_then(|p| p.transaction);
         let transactional = handle.is_some();
-        let storage = (if transactional {
-            old
+        // A camera cut invalidates history contents but retains the transaction's
+        // page bank. Only a missing bank or a resolution change is a cold start.
+        let storage = (if let Some(tx) = handle {
+            history.parent(tx)
         } else {
             history.submitted(id)
         })
@@ -468,45 +530,61 @@ impl Cache {
         let has_shadow_fades = scene.instances.has_shadow_fades(id);
         // Near cascades are always redrawn without a static cache. Only test
         // geometry for layers that might be retained or need an overlay.
-        let dynamic = std::array::from_fn::<_, CASCADE_COUNT, _>(|i| {
+        let instances = &scene.instances;
+        let intersects = |i: usize, draw: &Draw, bounds: Option<Aabb3d>| {
+            let padding = draw
+                .multi
+                .filter(|_| i == 2)
+                .and_then(|_| instances.shadow_proxy(draw.entity))
+                .map_or(0., |p| p.padding);
+            bounds
+                .and_then(|b| pad_vertex_bounds(b, padding))
+                .is_none_or(|b| cameras[i].intersects(b))
+        };
+        let rigid = std::array::from_fn::<_, CASCADE_COUNT, _>(|i| {
             if !use_static_cache && i < 2 {
                 return false;
             }
-            has_shadow_fades
-                || features[i].contains(&crate::ShadowStability::Dynamic)
-                || scene.instances.host_spans().any(|(draw, slots)| {
-                    if !visibility.sees(draw.entity, draw.layers) || !casts_shadow(scene, draw) {
+            if has_shadow_fades || features[i].contains(&crate::ShadowStability::Dynamic) {
+                return true;
+            }
+            if use_static_cache {
+                return instances.dynamic_caster_hosts.iter().any(|&index| {
+                    let draw = &instances.draws[index];
+                    visibility.sees(draw.entity, draw.layers)
+                        && instances.caster_intersects(draw, |b| intersects(i, draw, Some(b)))
+                });
+            }
+            instances.host_spans().any(|(draw, slots)| {
+                if !visibility.sees(draw.entity, draw.layers) || !casts_shadow(scene, draw) {
+                    return false;
+                }
+                let animated = instances.draw_materials(draw).any(|(material, tx)| {
+                    let alpha = coverage_alpha(material.alpha, tx);
+                    material.custom.is_some()
+                        || (alpha == PsoAlphaMode::Mask
+                            && (material.images.targets().next().is_some()
+                                || material.has_animated_mtoon_uv()))
+                }) || draw.dithered
+                    || draw.mesh.0.attributes().skin.is_some()
+                    || !draw.mesh.0.morph_targets().is_empty();
+                animated
+                    && slots
+                        .iter()
+                        .any(|&slot| intersects(i, draw, instances.draws[slot].bounds))
+            })
+        });
+        let anchored = std::array::from_fn::<_, CASCADE_COUNT, _>(|i| {
+            use_static_cache
+                && instances.anchored_caster_hosts.iter().any(|&slot| {
+                    let draw = &instances.draws[slot];
+                    if !visibility.sees(draw.entity, draw.layers) || policy.mask(draw).contains(i) {
                         return false;
                     }
-                    let animated = if use_static_cache {
-                        !is_static_shadow_caster(scene, draw)
-                    } else {
-                        scene.instances.draw_materials(draw).any(|(material, tx)| {
-                            let alpha = coverage_alpha(material.alpha, tx);
-                            material.custom.is_some()
-                                || (alpha == PsoAlphaMode::Mask
-                                    && (material.images.targets().next().is_some()
-                                        || material.has_animated_mtoon_uv()))
-                        }) || draw.dithered
-                            || draw.mesh.0.attributes().skin.is_some()
-                            || !draw.mesh.0.morph_targets().is_empty()
-                    };
-                    if !animated {
-                        return false;
-                    }
-                    let padding = draw
-                        .multi
-                        .filter(|_| i == 2)
-                        .and_then(|_| scene.instances.shadow_proxy(draw.entity))
-                        .map_or(0.0, |proxy| proxy.padding);
-                    slots.iter().any(|&index| {
-                        scene.instances.draws[index]
-                            .bounds
-                            .and_then(|b| pad_vertex_bounds(b, padding))
-                            .is_none_or(|bounds| cameras[i].intersects(bounds))
-                    })
+                    instances.caster_intersects(draw, |b| intersects(i, draw, Some(b)))
                 })
         });
+        let dynamic = std::array::from_fn::<_, CASCADE_COUNT, _>(|i| rigid[i] || anchored[i]);
         let animated = dynamic
             .iter()
             .enumerate()
@@ -526,6 +604,13 @@ impl Cache {
                 Some(s) if s.pending.upgrade().is_some() => Unverified,
                 Some(s) if settings != s.settings => Settings,
                 Some(s) if light != s.light => Light,
+                Some(s)
+                    if s.env_static_key != env_static_key
+                        || s.static_shadow_key != static_shadow_key
+                        || s.anchored_masks_digest != policy.digest =>
+                {
+                    Casters
+                }
                 Some(s)
                     if use_static_cache
                         && let Some(change) = static_change(&s.static_casters, &static_casters) =>
@@ -553,10 +638,24 @@ impl Cache {
         });
         let actions = std::array::from_fn(|i| {
             if use_static_cache {
-                CascadeAction::resolve(
+                let previous = old.map_or((false, false), |s| {
+                    (
+                        s.final_contains_rigid_dynamic[i],
+                        s.final_contains_anchored_dynamic[i],
+                    )
+                });
+                let interval =
+                    if i == 1 && scene.shadow_config.anchored_displacement_freeze_texels > 0.0 {
+                        scene.shadow_config.anchored_mid_cascade_interval
+                    } else {
+                        1
+                    };
+                CascadeAction::resolve_with_cadence(
                     invalid[i].is_none(),
-                    old.is_some_and(|s| s.final_contains_dynamic[i]),
-                    dynamic[i],
+                    previous,
+                    (rigid[i], anchored[i]),
+                    old.map_or(0, |s| s.anchored_skip_ticks[i]),
+                    interval,
                 )
             } else {
                 CascadeAction::ReuseFinal
@@ -566,7 +665,15 @@ impl Cache {
             CascadeAction::CopyStaticOnly | CascadeAction::CopyThenDynamic => Some(Animated),
             _ => invalid[i],
         });
-        let stats = CascadeStats {
+        let mut stats = CascadeStats {
+            actions,
+            final_page_allocated: false,
+            static_candidates: [0; CASCADE_COUNT],
+            dynamic_candidates: [0; CASCADE_COUNT],
+            wind_frozen_candidates: [0; CASCADE_COUNT],
+            proxy_candidates: [0; CASCADE_COUNT],
+            direct_spans: [0; CASCADE_COUNT],
+            copy_bytes: actions.map(|a| u64::from(a.needs_copy()) * u64::from(side).pow(2) * 4),
             redrawn_cascades: reasons.map(|r| u8::from(r.is_some())),
             reused_cascades: reasons.map(|r| u8::from(r.is_none())),
             prepared_layers: [0; CASCADE_COUNT],
@@ -601,6 +708,7 @@ impl Cache {
                 return Ok(depth.clone());
             }
             let mut allocate = || {
+                stats.final_page_allocated |= !base;
                 Arc::new(if base {
                     Depth::new_static(context, side)
                 } else {
@@ -614,12 +722,18 @@ impl Cache {
             if let Some(old) = old {
                 for (i, redraw) in dirty.into_iter().enumerate() {
                     if !redraw {
-                        copy_cascade_layer(
-                            context.encoder,
-                            old.view.texture(),
-                            depth.view.texture(),
-                            i as u32,
-                            side,
+                        stats.copy_bytes[i] += u64::from(side).pow(2) * 4;
+                        context.record_sampled_scope(
+                            super::shadow_pass::COPY_LABELS[i],
+                            |context| {
+                                copy_cascade_layer(
+                                    context.encoder,
+                                    old.view.texture(),
+                                    depth.view.texture(),
+                                    i as u32,
+                                    side,
+                                );
+                            },
                         );
                     }
                 }
@@ -654,9 +768,20 @@ impl Cache {
             static_depth,
             stats,
             static_mode: use_static_cache,
-            actions,
             static_valid: [use_static_cache; CASCADE_COUNT],
-            final_contains_dynamic: dynamic.map(|d| use_static_cache && d),
+            final_contains_rigid_dynamic: rigid.map(|d| use_static_cache && d),
+            final_contains_anchored_dynamic: anchored,
+            anchored_skip_ticks: std::array::from_fn(|i| {
+                if anchored[i] && actions[i] == CascadeAction::ReuseFinal {
+                    old.map_or(0, |s| s.anchored_skip_ticks[i] + 1)
+                } else {
+                    0
+                }
+            }),
+            env_static_key,
+            static_shadow_key,
+            anchored_masks_digest: policy.digest,
+            static_bounds: cascades.static_bounds.clone(),
             frozen: if use_static_cache {
                 cascades.frozen
             } else {

@@ -371,6 +371,20 @@ impl InstanceTable {
             })
     }
 
+    pub(in crate::gpu) fn caster_intersects(
+        &self,
+        draw: &super::Draw,
+        intersects: impl Fn(Aabb3d) -> bool,
+    ) -> bool {
+        if draw.multi.is_some() {
+            return self.multi.hosts.get(&draw.entity).is_none_or(|host| {
+                host.spatial.has_unknown_bounds
+                    || host.spatial.caster_buckets.iter().copied().any(intersects)
+            });
+        }
+        draw.bounds.is_none_or(intersects)
+    }
+
     pub(in crate::gpu) fn multi_caster_buckets(&self, entity: Entity) -> Option<&[Aabb3d]> {
         self.multi
             .hosts
@@ -626,12 +640,22 @@ impl MultiExtractor {
             }
             // An explicitly static host must invalidate cached depth when its palette
             // changes, even when the new pose has identical conservative bounds.
-            table.static_caster_changed |= fingerprint.host.shadow_mobility
-                == Some(crate::ShadowMobility3d::Static)
-                && !fingerprint.host.no_shadow_caster
+            table.static_caster_changed |= matches!(
+                fingerprint.host.shadow_mobility,
+                Some(
+                    crate::ShadowMobility3d::Static
+                        | crate::ShadowMobility3d::AnchoredDisplacement { .. }
+                )
+            ) && !fingerprint.host.no_shadow_caster
                 && previous
                     .as_ref()
                     .is_some_and(|cached| cached.palette_revision != palette_revision);
+            table.caster_topology_changed |= previous.as_ref().is_none_or(|old| {
+                old.count != records.len()
+                    || old.fingerprint.levels != fingerprint.levels
+                    || old.fingerprint.proxy != fingerprint.proxy
+                    || old.fingerprint.max_distance != fingerprint.max_distance
+            });
             let shadow_content_unchanged = previous.as_ref().is_some_and(|cached| {
                 cached.count == records.len()
                     && cached.fingerprint == fingerprint

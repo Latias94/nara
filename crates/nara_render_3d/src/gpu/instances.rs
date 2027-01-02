@@ -42,7 +42,8 @@ mod draw;
 mod host;
 use draw::world_bounds;
 pub(super) use draw::{
-    Draw, caster_geometry, coverage_alpha, pad_vertex_bounds, screen_outline_bounds,
+    Draw, ShadowMobilityClass, caster_geometry, coverage_alpha, pad_vertex_bounds,
+    screen_outline_bounds,
 };
 mod material_key;
 mod pod;
@@ -168,6 +169,10 @@ pub(super) struct InstanceTable {
     pub(super) dirty: BTreeSet<usize>,
     pub(super) caster_revision: u64,
     pub(super) static_caster_revision: u64,
+    pub(super) caster_topology_revision: u64,
+    pub(super) dynamic_caster_hosts: Vec<usize>,
+    pub(super) anchored_caster_hosts: Vec<usize>,
+    caster_topology_changed: bool,
     caster_changed: bool,
     static_caster_changed: bool,
     pub(super) pose_revisions: Vec<u64>,
@@ -392,6 +397,7 @@ impl InstanceTable {
             self.multi.lod_shadow_materials(),
         );
         self.static_caster_changed = self.caster_changed;
+        self.caster_topology_changed = self.caster_changed;
         meshes.extract(world, since, inspect, self)?;
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
@@ -466,6 +472,28 @@ impl InstanceTable {
             self.static_caster_revision = STATIC_REVISION.fetch_add(1, Ordering::Relaxed);
         }
         self.finish_materials(world)?;
+        if self.caster_topology_changed || self.static_caster_changed {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TOPOLOGY: AtomicU64 = AtomicU64::new(1);
+            if self.caster_topology_changed {
+                self.caster_topology_revision = TOPOLOGY.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut dynamic = std::mem::take(&mut self.dynamic_caster_hosts);
+            let mut anchored = std::mem::take(&mut self.anchored_caster_hosts);
+            dynamic.clear();
+            anchored.clear();
+            for (draw, slots) in self.host_spans() {
+                if self.casts_shadow(draw) {
+                    match self.shadow_mobility_class(draw) {
+                        ShadowMobilityClass::Dynamic => dynamic.push(slots[0]),
+                        ShadowMobilityClass::Anchored(_) => anchored.push(slots[0]),
+                        ShadowMobilityClass::Static => {}
+                    }
+                }
+            }
+            self.dynamic_caster_hosts = dynamic;
+            self.anchored_caster_hosts = anchored;
+        }
         self.mesh_snapshots.prune();
         self.material_snapshots.prune();
         self.live_materials.finish();
@@ -588,6 +616,17 @@ impl InstanceTable {
         });
         // MultiMesh compares the final world bounds after extraction. A different
         // local bound can round to the same world box.
+        self.caster_topology_changed |= mesh_changed
+            || material_changed
+            || mobility_changed
+            || previous.is_none_or(|old| {
+                old.no_shadow_caster != no_shadow_caster
+                    || old.layers != layers
+                    || old.route != route
+                    || old.dithered != (request.fade != 0.)
+                    || old.lod_group != lod_group
+                    || old.multi.is_some_and(|m| m.skinned) != multi.is_some_and(|m| m.skinned)
+            });
         self.caster_changed |= draw_caster_edited;
         // Explicit mobility edits invalidate even when automatic eligibility agrees.
         self.static_caster_changed |= mobility_changed
@@ -731,6 +770,11 @@ impl InstanceTable {
             uncertain_winding,
         };
         let slot = if let Some(slot) = slot {
+            let old = &self.draws[slot];
+            self.caster_topology_changed |= old.reflected != draw.reflected
+                || old.double_sided != draw.double_sided
+                || old.bounds.is_some() != draw.bounds.is_some();
+            self.caster_changed |= old.bounds != draw.bounds && !draw.no_shadow_caster;
             self.draws[slot] = draw;
             self.update_appearance(slot, appearance);
             if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
@@ -767,6 +811,7 @@ impl InstanceTable {
 
     fn remove(&mut self, slot: usize) {
         let was_static = self.is_static_shadow_caster(&self.draws[slot]);
+        self.caster_topology_changed = true;
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
         let removed_appearance = self.appearances.swap_remove(slot);
