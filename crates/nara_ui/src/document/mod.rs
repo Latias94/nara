@@ -93,6 +93,7 @@ pub(crate) struct UiDocumentInner {
     paint: PaintCache,
     draw_list: DrawList,
     scratch_draw_list: DrawList,
+    scratch_synced: bool,
     draw_fingerprint: u64,
     prepared: Option<SurfaceFrameInput>,
     clock: FrameClockSample,

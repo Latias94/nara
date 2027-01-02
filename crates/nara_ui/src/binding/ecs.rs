@@ -314,6 +314,7 @@ pub(crate) struct Bindings {
     pub(super) installed: HashSet<BindingType>,
     pub(super) sessions: HashMap<EditControl, EditSession<EditBaseline, ()>>,
     pub(super) retired: VecDeque<(EditControl, TransactionId)>,
+    pub(super) owned_scratch: HashSet<UiId>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     pub(super) cursor: MessageCursor<UiActionEvent>,
 }

@@ -12,6 +12,7 @@ pub(super) struct KeyboardBatch<'a, 'w> {
     seat: InputSeatId,
     world_stamp: Option<RenderPresentationStamp>,
     seats: &'a ActiveUiSeats<'w>,
+    menus: Option<&'a crate::navigation::MenuScopes>,
     screens: &'a [UiId],
 }
 
@@ -21,6 +22,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
         seat: InputSeatId,
         world_stamp: Option<RenderPresentationStamp>,
         seats: &'a ActiveUiSeats<'w>,
+        menus: Option<&'a crate::navigation::MenuScopes>,
         screens: &'a [UiId],
     ) -> Self {
         Self {
@@ -28,6 +30,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             seat,
             world_stamp,
             seats,
+            menus,
             screens,
         }
     }
@@ -38,6 +41,9 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
         let eligible = |id| {
             assigned.is_none_or(|assigned| assigned == id)
                 && (gamepad || self.seats.pointer_seat(id) == Some(self.seat))
+                && self
+                    .menus
+                    .is_none_or(|menus| menus.admits(self.window, self.seat, id, true))
         };
         let focused = |id, surface: &Surface| {
             let tree = surface.document.tree();

@@ -503,77 +503,79 @@ pub(super) fn flush_live_edits(world: &mut World) {
         }) {
             let _ = edits.cancel(world, key, baseline);
         }
-        let pending = std::mem::take(&mut edits.pending);
-        let mut seen = HashSet::new();
-        let mut keep = vec![true; pending.len()];
-        for (index, action) in pending.iter().enumerate().rev() {
-            let key = (action.key, action.tx);
-            match action.phase {
-                EditPhase::Begin => {
-                    seen.remove(&key);
-                }
-                EditPhase::Live => keep[index] = seen.insert(key),
-                EditPhase::Commit | EditPhase::Cancel => {
-                    seen.insert(key);
-                }
-            }
-        }
-        for (action, _) in pending.into_iter().zip(keep).filter(|(_, keep)| *keep) {
-            let retirement = edits.retirement(action.key, action.tx);
-            let settled = retirement == Some(Retirement::Settled);
-            let phase = match action.phase {
-                EditPhase::Begin => {
-                    if retirement.is_none() && edits.begin(world, &action).is_err() {
-                        if let Some(baseline) = edits.take_baseline(&action) {
-                            let _ = edits.cancel(world, action.key, baseline);
-                        } else {
-                            edits.reject_begin(action.key, action.tx);
-                        }
+        if !edits.pending.is_empty() {
+            let pending = std::mem::take(&mut edits.pending);
+            let mut seen = HashSet::new();
+            let mut keep = vec![true; pending.len()];
+            for (index, action) in pending.iter().enumerate().rev() {
+                let key = (action.key, action.tx);
+                match action.phase {
+                    EditPhase::Begin => {
+                        seen.remove(&key);
                     }
-                    continue;
+                    EditPhase::Live => keep[index] = seen.insert(key),
+                    EditPhase::Commit | EditPhase::Cancel => {
+                        seen.insert(key);
+                    }
                 }
-                EditPhase::Live | EditPhase::Cancel if settled => continue,
-                EditPhase::Live => UiEditPhase::Preview,
-                EditPhase::Commit => UiEditPhase::Commit,
-                EditPhase::Cancel => UiEditPhase::Cancel,
-            };
-            let mut outcome = edits.apply(world, &action);
-            let ui = action.key.ui;
-            let path = action.key.path;
-            let is_commit = phase == UiEditPhase::Commit;
-            if is_commit
-                && let Some(baseline) = edits.take_baseline(&action)
-                && outcome.is_err()
-                && let Err(error) = baseline.restore(world)
-            {
-                outcome = Err(error);
             }
-            let readback = world.get_non_send::<Ui>().map(|host| {
-                let entity = action.binding.source.target.entity(host, ui);
-                (action.binding.source.read)(world, entity, &action.binding.relative)
-            });
-            publish_edit(
-                world,
-                ui,
-                (action.root_path, action.base, path, action.channel),
-                readback,
-                is_commit.then_some((&action.action, &outcome)),
-            );
-            if !settled {
-                if phase != UiEditPhase::Preview {
-                    edits.settle(action.key, action.tx);
+            for (action, _) in pending.into_iter().zip(keep).filter(|(_, keep)| *keep) {
+                let retirement = edits.retirement(action.key, action.tx);
+                let settled = retirement == Some(Retirement::Settled);
+                let phase = match action.phase {
+                    EditPhase::Begin => {
+                        if retirement.is_none() && edits.begin(world, &action).is_err() {
+                            if let Some(baseline) = edits.take_baseline(&action) {
+                                let _ = edits.cancel(world, action.key, baseline);
+                            } else {
+                                edits.reject_begin(action.key, action.tx);
+                            }
+                        }
+                        continue;
+                    }
+                    EditPhase::Live | EditPhase::Cancel if settled => continue,
+                    EditPhase::Live => UiEditPhase::Preview,
+                    EditPhase::Commit => UiEditPhase::Commit,
+                    EditPhase::Cancel => UiEditPhase::Cancel,
+                };
+                let mut outcome = edits.apply(world, &action);
+                let ui = action.key.ui;
+                let path = action.key.path;
+                let is_commit = phase == UiEditPhase::Commit;
+                if is_commit
+                    && let Some(baseline) = edits.take_baseline(&action)
+                    && outcome.is_err()
+                    && let Err(error) = baseline.restore(world)
+                {
+                    outcome = Err(error);
                 }
-                world.write_message(UiTransactionOutcome {
-                    ui,
-                    path,
-                    path_name: action.path_name,
-                    transaction: action.tx,
-                    phase,
-                    outcome: outcome.clone(),
+                let readback = world.get_non_send::<Ui>().map(|host| {
+                    let entity = action.binding.source.target.entity(host, ui);
+                    (action.binding.source.read)(world, entity, &action.binding.relative)
                 });
-            }
-            if is_commit {
-                world.write_message(UiBindingResult { ui, path, outcome });
+                publish_edit(
+                    world,
+                    ui,
+                    (action.root_path, action.base, path, action.channel),
+                    readback,
+                    is_commit.then_some((&action.action, &outcome)),
+                );
+                if !settled {
+                    if phase != UiEditPhase::Preview {
+                        edits.settle(action.key, action.tx);
+                    }
+                    world.write_message(UiTransactionOutcome {
+                        ui,
+                        path,
+                        path_name: action.path_name,
+                        transaction: action.tx,
+                        phase,
+                        outcome: outcome.clone(),
+                    });
+                }
+                if is_commit {
+                    world.write_message(UiBindingResult { ui, path, outcome });
+                }
             }
         }
         edits

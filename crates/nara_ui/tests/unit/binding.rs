@@ -2635,3 +2635,104 @@ fn rollback_and_eviction_cancel_in_transaction_order() {
         assert_eq!((model.season, model.day), (1, 2));
     }
 }
+
+#[test]
+fn prune_keeps_pending_overlay_bindings_and_skips_overlay_scan_when_mounted() {
+    // Part 1: Steady state where all bound surfaces are mounted must never populate owned_scratch.
+    {
+        let mut app = App::new();
+        app.init_resource::<Settings>().unwrap();
+        let kept = mount(&mut app);
+        let extra = mount(&mut app);
+        app.bind_ui_resource::<Settings>(kept, "global").unwrap();
+        app.bind_ui_resource::<Settings>(extra, "global").unwrap();
+        let asset_id = "ed887534-027e-4735-a0ff-871c4aeefac0".parse().unwrap();
+        app.world_mut()
+            .unwrap()
+            .spawn(crate::UiOverlay::from_asset(asset_id, "Hud"));
+
+        for _ in 0..3 {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        let bindings = app.world().resource::<Bindings>();
+        assert_eq!(bindings.documents.len(), 2);
+        assert_eq!(
+            bindings.owned_scratch.capacity(),
+            0,
+            "steady-state mounted bindings must not allocate owned_scratch"
+        );
+    }
+
+    // Part 2: Pending asset-backed UiOverlay bindings stay alive while unmounted non-overlay
+    // surfaces are pruned, reusing owned_scratch without per-frame reallocation.
+    let mut app = App::new();
+    app.init_resource::<Settings>().unwrap();
+    let kept = mount(&mut app);
+    let dropped = mount(&mut app);
+    let asset_id = "ed887534-027e-4735-a0ff-871c4aeefac1".parse().unwrap();
+    let pending_overlay = crate::UiOverlay::from_asset(asset_id, "Hud");
+    let pending = pending_overlay.id();
+    let pending_entity = app.world_mut().unwrap().spawn(pending_overlay).id();
+
+    app.bind_ui_resource::<Settings>(kept, "global").unwrap();
+    app.bind_ui_resource::<Settings>(dropped, "global").unwrap();
+    app.bind_ui_resource::<Settings>(pending, "global").unwrap();
+    app.bind_world_hud(pending, "markers").unwrap();
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .unmount(dropped)
+            .is_some()
+    );
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let scratch_cap = {
+        let bindings = app.world().resource::<Bindings>();
+        assert!(bindings.documents.contains_key(&kept));
+        assert!(bindings.documents.contains_key(&pending));
+        assert!(!bindings.documents.contains_key(&dropped));
+        assert!(bindings.hud.contains_key(&pending));
+        assert!(
+            bindings
+                .projected
+                .values()
+                .flat_map(|v| v.iter())
+                .any(|p| p.ui == pending)
+        );
+        assert!(
+            !bindings
+                .projected
+                .values()
+                .flat_map(|v| v.iter())
+                .any(|p| p.ui == dropped)
+        );
+        let cap = bindings.owned_scratch.capacity();
+        assert!(cap > 0);
+        cap
+    };
+
+    // Repeated frames with the pending overlay reuse owned_scratch without reallocating.
+    for _ in 0..5 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert_eq!(
+        app.world().resource::<Bindings>().owned_scratch.capacity(),
+        scratch_cap
+    );
+    assert!(
+        app.world()
+            .resource::<Bindings>()
+            .documents
+            .contains_key(&pending)
+    );
+
+    // Despawning the pending UiOverlay prunes its bindings while retaining mounted ones.
+    app.world_mut().unwrap().despawn(pending_entity);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let bindings = app.world().resource::<Bindings>();
+    assert!(bindings.documents.contains_key(&kept));
+    assert!(!bindings.documents.contains_key(&pending));
+    assert!(!bindings.hud.contains_key(&pending));
+}

@@ -2339,3 +2339,148 @@ fn e10_host_density_does_not_change_screen_bounds_or_last_presented_picking() {
         assert!(fixture.send(click_at(Vec2::new(76., 45.)), true).is_empty());
     }
 }
+
+#[test]
+fn modal_menu_scope_overrides_occluded_dialog_for_keyboard_and_window_ime() {
+    use crate::{FocusKey, MenuFocusCoordinator, MenuFocusScope, MenuScopeId};
+    use nara_ecs::bevy_ecs::system::SystemState;
+
+    let mut fixture = Fixture::new();
+    let screen = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let modal_source = r#"@fret(1)
+extern bg_text: String = "bg.text"
+export component Hud() {
+    dialog(default_open: true, w: 100px, h: 100px) {
+        row(w: 100px, h: 100px) @wire(headless::Dialog::Content) as part content {
+            text_input(key: "bg_input", value <=> bg_text, w: 80px, h: 24px)
+        }
+    }
+}"#;
+    let bg_dialog = fixture.mount_source(modal_source, screen, fixture.view);
+    let menu_source = r#"@fret(1)
+extern modal_text: String = "modal.text"
+export component Hud() {
+    col(w: 100px, h: 100px) {
+        button(key: "ok", w: 60px, h: 24px, label: "Ok")
+        text_input(key: "modal_input", value <=> modal_text, w: 80px, h: 24px)
+    }
+}"#;
+    let menu_overlay = fixture.mount_source(menu_source, screen, fixture.view);
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        assert!(ui.set_overlay_z_order(bg_dialog, 20));
+        assert!(ui.set_overlay_z_order(menu_overlay, -10));
+        let mut bg_doc = ui.document_mut(bg_dialog).unwrap();
+        let input = bg_doc
+            .tree()
+            .find_by_key(bg_doc.root(), "bg_input")
+            .unwrap();
+        let root = bg_doc.root();
+        assert!(bg_doc.focus_tree().set_focus_in(root, input));
+        bg_doc.focus_tree().set_text_editing(input, true);
+    }
+
+    // Before the MenuFocusScope opens, the higher-order dialog owns window IME.
+    fixture.send([], false);
+    let bg_client = *fixture
+        .app
+        .world()
+        .get::<WindowImeClient>(fixture.window_entity)
+        .unwrap();
+    assert!(
+        fixture
+            .app
+            .world()
+            .get::<WindowImeState>(fixture.window_entity)
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        fixture.app.world().non_send::<Ui>().surfaces.borrow()[&bg_dialog]
+            .ime_client
+            .unwrap()
+            .2,
+        bg_client
+    );
+
+    // Open a modal MenuFocusScope focusing a button on the lower-order overlay.
+    let ecs = fixture.app.world_mut().unwrap();
+    let mut coordinator = SystemState::<MenuFocusCoordinator>::new(ecs);
+    coordinator
+        .get_mut(ecs)
+        .unwrap()
+        .open(MenuFocusScope {
+            id: MenuScopeId(41),
+            window: fixture.window.id,
+            seat: InputSeatId::PRIMARY,
+            surface: menu_overlay,
+            priority: 300,
+            context: nara_input::ActionContext::navigation(),
+            modal: true,
+            initial_focus: FocusKey {
+                scope: "menu".into(),
+                item: "ok".into(),
+            },
+            return_focus: None,
+        })
+        .unwrap();
+    fixture.send([], false);
+    assert!(
+        !fixture
+            .app
+            .world()
+            .get::<WindowImeState>(fixture.window_entity)
+            .unwrap()
+            .enabled,
+        "modal MenuFocusScope focusing a button must disable OS IME even over an occluded dialog"
+    );
+
+    // Move focus inside the admitted modal overlay to its TextInput: both WindowImeState and
+    // keyboard/IME routing must target menu_overlay despite bg_dialog's higher order and modal layer.
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(menu_overlay).unwrap();
+        let input = doc.tree().find_by_key(doc.root(), "modal_input").unwrap();
+        let root = doc.root();
+        assert!(doc.focus_tree().set_focus_in(root, input));
+        doc.focus_tree().set_text_editing(input, true);
+    }
+    fixture.send(
+        [InputEdgeKind::Ime(ImeEventKind::Commit("ok".into()))],
+        false,
+    );
+    let modal_client = *fixture
+        .app
+        .world()
+        .get::<WindowImeClient>(fixture.window_entity)
+        .unwrap();
+    assert!(
+        fixture
+            .app
+            .world()
+            .get::<WindowImeState>(fixture.window_entity)
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        fixture.app.world().non_send::<Ui>().surfaces.borrow()[&menu_overlay]
+            .ime_client
+            .unwrap()
+            .2,
+        modal_client
+    );
+    let doc = fixture
+        .app
+        .world()
+        .non_send::<Ui>()
+        .document(menu_overlay)
+        .unwrap();
+    let input = doc.tree().find_by_key(doc.root(), "modal_input").unwrap();
+    assert_eq!(
+        doc.tree()
+            .text_for_range_utf16(input, fret_core::Utf16Range::new(0, 2)),
+        Some("ok")
+    );
+}

@@ -509,24 +509,41 @@ pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiC
         .filter(|(_, s)| !s.is_internal_world_hud())
     {
         let doc = &surface.document;
+        let tree = doc.tree();
         let obs = &doc.inner.observation;
+        let focused = tree.focused_for_seat(seat);
+        let ime_target = tree.ime_target_for_seat(doc.root(), seat);
+        let marked = ime_target.and_then(|node| tree.marked_range_utf16(node));
         (
             id.raw(),
             doc.contract_revision(),
             doc.layout_revision(),
             doc.prepared_revision() != 0,
-            doc.tree().len(),
+            tree.has_settled_surface_layout(doc.root()),
+            tree.len(),
             surface.world.visible,
             obs.diagnostic_revision,
             obs.ime,
-            obs.presentation.layout_revision,
-            obs.presentation.geometry_valid,
         )
             .hash(&mut version);
-        doc.tree().focused_for_seat(seat).hash(&mut version);
+        (
+            obs.presentation.layout_revision,
+            obs.presentation.geometry_valid,
+            obs.presentation.geometry_revision,
+            obs.presentation.surface_generation,
+            obs.presentation.gpu_epoch,
+        )
+            .hash(&mut version);
+        focused
+            .map(|node| (node, tree.semantics_id(node)))
+            .hash(&mut version);
+        (ime_target, marked.map(|range| (range.start, range.end))).hash(&mut version);
         obs.hit.as_ref().map(|hit| hit.sequence).hash(&mut version);
         surface.presented.map(|p| p.window.get()).hash(&mut version);
-        for (_, frame) in doc.inner.collections.frames.values() {
+        for &(owner, frame) in doc.inner.collections.frames.values() {
+            if tree.kind(owner).is_none() {
+                continue;
+            }
             (
                 frame.total,
                 frame.visible,

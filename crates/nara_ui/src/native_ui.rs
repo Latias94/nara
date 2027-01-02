@@ -54,6 +54,20 @@ impl UiInputSeats {
             .as_ref()
             .map_or(seat == single, |s| s.contains_key(&seat))
     }
+
+    pub(crate) fn pointer_seat(&self, ui: UiId, single: InputSeatId) -> Option<InputSeatId> {
+        match &self.seats {
+            None => Some(single),
+            Some(seats) => seats
+                .iter()
+                .find_map(|(&seat, &target)| (target == Some(ui)).then_some(seat))
+                .or_else(|| {
+                    seats
+                        .iter()
+                        .find_map(|(&seat, target)| target.is_none().then_some(seat))
+                }),
+        }
+    }
     pub fn new(seats: impl IntoIterator<Item = InputSeatId>) -> Self {
         Self {
             seats: Some(seats.into_iter().map(|seat| (seat, None)).collect()),
@@ -89,17 +103,7 @@ impl ActiveUiSeats<'_> {
     }
 
     pub(crate) fn pointer_seat(&self, ui: UiId) -> Option<InputSeatId> {
-        match &self.multiple.seats {
-            None => Some(self.single.0),
-            Some(seats) => seats
-                .iter()
-                .find_map(|(&seat, &target)| (target == Some(ui)).then_some(seat))
-                .or_else(|| {
-                    seats
-                        .iter()
-                        .find_map(|(&seat, target)| target.is_none().then_some(seat))
-                }),
-        }
+        self.multiple.pointer_seat(ui, self.single.0)
     }
 }
 

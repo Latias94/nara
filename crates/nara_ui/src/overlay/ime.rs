@@ -6,18 +6,24 @@ pub(crate) fn window_ime(
     stamp: Option<RenderPresentationStamp>,
     scale: f32,
     current: WindowImeClient,
+    menus: Option<&crate::navigation::MenuScopes>,
+    seats: (nara_input::InputSeatId, Option<&crate::UiInputSeats>),
 ) -> Option<(WindowImeState, WindowImeClient)> {
-    let next = resolve_window_ime(surfaces, window, stamp, scale, current);
+    let next = resolve_window_ime(surfaces, window, stamp, scale, current, menus, seats);
     for surface in surfaces.values_mut() {
         if let Some((_, _, client)) = surface.ime_client {
             if let Some((state, owner)) = next
                 && owner == client
             {
+                let tree = surface.document.tree();
+                let composing = tree
+                    .ime_target_for_seat(surface.document.root(), fret_core::SeatId::PRIMARY)
+                    .is_some_and(|node| tree.marked_range_utf16(node).is_some());
                 surface.document.inner.observation.ime = crate::UiImeSnapshot {
                     enabled: state.enabled,
                     candidate_valid: state.candidate_rect.is_some(),
                     client_current: true,
-                    composing: false,
+                    composing,
                 };
             } else if client == current {
                 surface.document.inner.observation.ime = Default::default();
@@ -33,11 +39,30 @@ fn resolve_window_ime(
     stamp: Option<RenderPresentationStamp>,
     scale: f32,
     current: WindowImeClient,
+    menus: Option<&crate::navigation::MenuScopes>,
+    seats: (nara_input::InputSeatId, Option<&crate::UiInputSeats>),
 ) -> Option<(WindowImeState, WindowImeClient)> {
+    let admitted = |id: UiId| {
+        let Some(seat) = seats
+            .1
+            .map_or(Some(seats.0), |multiple| multiple.pointer_seat(id, seats.0))
+        else {
+            return false;
+        };
+        menus.is_none_or(|menus| menus.admits(window, seat, id, true))
+    };
+    let has_primary_ime_target = |surface: &Surface| {
+        surface
+            .document
+            .tree()
+            .ime_target_for_seat(surface.document.root(), fret_core::SeatId::PRIMARY)
+            .is_some()
+    };
     let screen_modal = surfaces
         .iter()
-        .filter(|(_, surface)| {
-            surface.world.visible
+        .filter(|(id, surface)| {
+            admitted(**id)
+                && surface.world.visible
                 && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                 && (surface.screen_owner == Some(window)
                     || surface
@@ -50,13 +75,14 @@ fn resolve_window_ime(
     let id = if let Some(modal_id) = screen_modal {
         surfaces
             .get(&modal_id)
-            .is_some_and(|surface| surface.document.tree().focused().is_some())
+            .is_some_and(has_primary_ime_target)
             .then_some(modal_id)?
     } else {
         // Between resize and the next confirmed world frame, retain only the exact
         // editor that already owns this window. Never select a different stale panel.
         if let Some(id) = surfaces.iter().find_map(|(&id, s)| {
-            (s.owns_world_ime(window, current)
+            (admitted(id)
+                && s.owns_world_ime(window, current)
                 && stamp.is_none_or(|stamp| s.world_focus_presentation(window, stamp).is_none()))
             .then_some(id)
         }) {
@@ -70,7 +96,8 @@ fn resolve_window_ime(
             ));
         }
         let world = surfaces.iter().rev().find_map(|(&id, surface)| {
-            (surface.document.tree().focused().is_some()
+            (admitted(id)
+                && has_primary_ime_target(surface)
                 && stamp
                     .is_some_and(|stamp| surface.world_focus_presentation(window, stamp).is_some()))
             .then_some(id)
@@ -78,14 +105,15 @@ fn resolve_window_ime(
         world.or_else(|| {
             surfaces
                 .iter()
-                .filter(|(_, surface)| {
-                    surface.world.visible
+                .filter(|(id, surface)| {
+                    admitted(**id)
+                        && surface.world.visible
                         && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                         && (surface.screen_owner == Some(window)
                             || surface
                                 .route_owner
                                 .is_some_and(|(owner, _)| owner == window))
-                        && surface.document.tree().focused().is_some()
+                        && has_primary_ime_target(surface)
                 })
                 .max_by_key(|(_, surface)| surface.overlay_order())
                 .map(|(&id, _)| id)
