@@ -71,25 +71,24 @@ impl AbsAffineF64 {
     }
 }
 
-fn hash_relative_f64(rel_m: Mat3, rel_t: [f64; 3], hasher: &mut DefaultHasher) {
+fn quantize_relative_f64(rel_m: Mat3, rel_t: [f64; 3]) -> ([i64; 9], [i64; 3]) {
     // Quantize linear basis at 1e-4 and translation at 1e-2 (1 cm) to absorb f32 rebase ULP
     // (~5e-4 at 4096 m) while still catching real terrain/barrier motion (P1-7).
-    for v in rel_m.to_cols_array() {
-        let q = if v.is_finite() {
+    let m = rel_m.to_cols_array().map(|v| {
+        if v.is_finite() {
             (f64::from(v) * 1.0e4).round() as i64
         } else {
             0
-        };
-        q.hash(hasher);
-    }
-    for v in rel_t {
-        let q = if v.is_finite() {
+        }
+    });
+    let t = rel_t.map(|v| {
+        if v.is_finite() {
             (v * 1.0e2).round() as i64
         } else {
             0
-        };
-        q.hash(hasher);
-    }
+        }
+    });
+    (m, t)
 }
 
 /// Constructs an absolute `f64` transform from a local `Affine3A` and its entity's world origin offset.
@@ -115,20 +114,38 @@ pub(crate) fn compute_bed_bake_key(
     terrains: &[(u64, u64, AbsAffineF64)],
     barriers: &[(WaterExclusion3d, AbsAffineF64)],
 ) -> BedBakeKey {
+    // Sort per-item quantized keys before hashing so ECS iteration order never causes spurious
+    // cache invalidation or non-deterministic hashes.
+    let mut sorted_terrains: Vec<(u64, u64, [i64; 9], [i64; 3])> = terrains
+        .iter()
+        .map(|&(asset_id, asset_gen, terrain_abs)| {
+            let (rel_m, rel_t) = terrain_abs.relative_to(domain_abs_from_local);
+            let (qm, qt) = quantize_relative_f64(rel_m, rel_t);
+            (asset_id, asset_gen, qm, qt)
+        })
+        .collect();
+    sorted_terrains.sort_unstable();
     let mut th = DefaultHasher::new();
-    terrains.len().hash(&mut th);
-    for &(asset_id, asset_gen, terrain_abs) in terrains {
-        asset_id.hash(&mut th);
-        asset_gen.hash(&mut th);
-        let (rel_m, rel_t) = terrain_abs.relative_to(domain_abs_from_local);
-        hash_relative_f64(rel_m, rel_t, &mut th);
+    sorted_terrains.len().hash(&mut th);
+    for entry in &sorted_terrains {
+        entry.hash(&mut th);
     }
+
+    let mut sorted_barriers: Vec<(u64, [i64; 9], [i64; 3])> = barriers
+        .iter()
+        .map(|&(volume, barrier_abs)| {
+            let mut sh = DefaultHasher::new();
+            crate::hydrology::hash_exclusion_shape(&volume.shape, &mut sh);
+            let (rel_m, rel_t) = barrier_abs.relative_to(domain_abs_from_local);
+            let (qm, qt) = quantize_relative_f64(rel_m, rel_t);
+            (sh.finish(), qm, qt)
+        })
+        .collect();
+    sorted_barriers.sort_unstable();
     let mut bh = DefaultHasher::new();
-    barriers.len().hash(&mut bh);
-    for &(volume, barrier_abs) in barriers {
-        crate::hydrology::hash_exclusion_shape(&volume.shape, &mut bh);
-        let (rel_m, rel_t) = barrier_abs.relative_to(domain_abs_from_local);
-        hash_relative_f64(rel_m, rel_t, &mut bh);
+    sorted_barriers.len().hash(&mut bh);
+    for entry in &sorted_barriers {
+        entry.hash(&mut bh);
     }
     BedBakeKey {
         resolution,
@@ -483,7 +500,6 @@ pub struct ShallowWaterCpuSolver {
     pub manning_n: f32,
     pub dry_epsilon: f32,
     pub boundary_mode: ShallowWaterBoundary3d,
-    pub bed: Vec<f32>,
     bed_arc: Arc<[f32]>,
     pub state: Vec<[f32; 4]>,
     scratch: Vec<[f32; 4]>,
@@ -501,7 +517,6 @@ impl Clone for ShallowWaterCpuSolver {
             manning_n: self.manning_n,
             dry_epsilon: self.dry_epsilon,
             boundary_mode: self.boundary_mode,
-            bed: self.bed.clone(),
             bed_arc: Arc::clone(&self.bed_arc),
             state: self.state.clone(),
             // Scratch buffers are lazily resized on demand so checkpoint cloning stays lean.
@@ -519,7 +534,7 @@ impl ShallowWaterCpuSolver {
         let sanitized = domain.sanitized();
         let n = resolution as usize;
         assert_eq!(bed.len(), n * n);
-        let bed_arc = Arc::from(bed.as_slice());
+        let bed_arc = Arc::from(bed);
         let mut solver = Self {
             size: sanitized.size,
             resolution,
@@ -527,7 +542,6 @@ impl ShallowWaterCpuSolver {
             manning_n: sanitized.manning_n,
             dry_epsilon: sanitized.dry_epsilon,
             boundary_mode: sanitized.boundary_mode,
-            bed,
             bed_arc,
             state: vec![[0.0; 4]; n * n],
             scratch: vec![[0.0; 4]; n * n],
@@ -537,6 +551,18 @@ impl ShallowWaterCpuSolver {
         };
         solver.init_fill(sanitized.initial_fill);
         solver
+    }
+
+    /// Returns the authoritative baked bed elevation slice shared with [`Self::snapshot`].
+    #[must_use]
+    pub fn bed(&self) -> &[f32] {
+        &self.bed_arc
+    }
+
+    /// Replaces the baked bed elevation atomically, keeping snapshots and solver state in sync.
+    pub fn set_bed(&mut self, new_bed: Vec<f32>) {
+        assert_eq!(new_bed.len(), self.bed_arc.len());
+        self.bed_arc = Arc::from(new_bed);
     }
 
     /// Synchronizes mutable solver parameters (`gravity`, `manning_n`, `dry_epsilon`,
@@ -552,14 +578,13 @@ impl ShallowWaterCpuSolver {
     /// Replaces the baked bed elevation while preserving live water depths and momenta (P1-7).
     /// Only newly covered solid obstacle cells (`> 1e4`) are cleared.
     pub fn update_bed_preserving_state(&mut self, new_bed: Vec<f32>) {
-        assert_eq!(new_bed.len(), self.bed.len());
+        assert_eq!(new_bed.len(), self.bed_arc.len());
         for (idx, &b) in new_bed.iter().enumerate() {
             if b > 1.0e4 {
                 self.state[idx] = [0.0; 4];
             }
         }
-        self.bed_arc = Arc::from(new_bed.as_slice());
-        self.bed = new_bed;
+        self.bed_arc = Arc::from(new_bed);
     }
 
     pub fn init_fill(&mut self, fill: ShallowWaterInitialFill3d) {
@@ -569,7 +594,7 @@ impl ShallowWaterCpuSolver {
         for iz in 0..n {
             for ix in 0..n {
                 let idx = iz * n + ix;
-                let b = self.bed[idx];
+                let b = self.bed_arc[idx];
                 let h = if b > 1.0e4 {
                     0.0
                 } else {
@@ -629,7 +654,7 @@ impl ShallowWaterCpuSolver {
                     return None;
                 }
                 let (eff_xz, eff_r, inv_w_area) = compute_source_kernel_norm(
-                    &self.bed,
+                    &self.bed_arc,
                     self.resolution,
                     self.size,
                     src.local_xz,
@@ -662,7 +687,7 @@ impl ShallowWaterCpuSolver {
             .map(|&(_, _, flow, vel, _, inv)| (flow, vel, inv))
             .collect();
         let mut max_speed = compute_cfl_speed_floor(
-            &self.bed,
+            &self.bed_arc,
             self.resolution,
             self.boundary_mode,
             g,
@@ -706,7 +731,7 @@ impl ShallowWaterCpuSolver {
                     return None;
                 }
                 let (eff_xz, eff_r, inv_w_area) = compute_source_kernel_norm(
-                    &self.bed,
+                    &self.bed_arc,
                     self.resolution,
                     self.size,
                     src.local_xz,
@@ -757,7 +782,7 @@ impl ShallowWaterCpuSolver {
         // Precompute all interface fluxes once so face-symmetric positivity scaling is strictly
         // mass-conserving (exact same flux leaves cell L and enters cell R) (P1-3).
         let state = &self.state;
-        let bed = &self.bed;
+        let bed = self.bed_arc.as_ref();
         let fx_faces = &mut self.fx_faces;
         let fz_faces = &mut self.fz_faces;
         let theta = &mut self.theta;
@@ -1069,7 +1094,7 @@ mod tests {
         for (idx, &s) in solver.state.iter().enumerate() {
             assert!(s.iter().all(|v| v.is_finite()), "non-finite cell {idx}");
             if s[0] > domain.dry_epsilon {
-                let stage = solver.bed[idx] + s[0];
+                let stage = solver.bed()[idx] + s[0];
                 max_stage_err = max_stage_err.max((stage - 1.5).abs());
                 let v = Vec2::new(s[1] / s[0], s[2] / s[0]).length();
                 max_vel = max_vel.max(v);
@@ -1720,5 +1745,63 @@ mod tests {
         solver.update_bed_preserving_state(vec![0.1; (n * n) as usize]);
         let snap_c = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
         assert!(!Arc::ptr_eq(&snap_a.bed, &snap_c.bed));
+
+        // set_bed keeps bed() and snapshot().bed atomically synchronized.
+        solver.set_bed(vec![0.25; (n * n) as usize]);
+        assert!((solver.bed()[0] - 0.25).abs() < 1e-6);
+        let snap_d = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
+        assert!((snap_d.bed[0] - 0.25).abs() < 1e-6);
+        assert!(!Arc::ptr_eq(&snap_c.bed, &snap_d.bed));
+    }
+
+    #[test]
+    fn compute_bed_bake_key_is_order_independent_for_terrains_and_barriers() {
+        use nara_render_data_3d::WaterExclusionShape3d;
+
+        let dom_abs = AbsAffineF64::IDENTITY;
+        let t1 = (
+            11u64,
+            1u64,
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [3.0, 0.0, -4.0],
+            },
+        );
+        let t2 = (
+            22u64,
+            2u64,
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [-5.0, 1.0, 2.0],
+            },
+        );
+        let b1 = (
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Box {
+                    half_extents: Vec3::new(1.0, 2.0, 3.0),
+                },
+                ..Default::default()
+            },
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [1.0, 0.0, 2.0],
+            },
+        );
+        let b2 = (
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Cylinder {
+                    radius: 1.5,
+                    half_height: 2.0,
+                },
+                ..Default::default()
+            },
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [-2.0, 0.5, 4.0],
+            },
+        );
+        let k_ab = compute_bed_bake_key(Vec2::splat(16.0), 32, dom_abs, &[t1, t2], &[b1, b2]);
+        let k_ba = compute_bed_bake_key(Vec2::splat(16.0), 32, dom_abs, &[t2, t1], &[b2, b1]);
+        assert_eq!(k_ab, k_ba);
     }
 }

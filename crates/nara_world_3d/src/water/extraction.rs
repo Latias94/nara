@@ -33,6 +33,7 @@ impl WaterFeature3d {
             self.rivers.clear();
             self.prev_vessel_positions.clear();
             self.staged_vessel_positions = None;
+            self.water_bearing_targets.clear();
         }
         if self.river_query.is_none() {
             self.river_query = QueryState::try_new(world);
@@ -406,8 +407,10 @@ impl WaterFeature3d {
             }
         }
         self.world_id = Some(world.id());
-        // Stage absolute f64 vessel positions; commit only on finish_frame_extraction(true)
-        // so aborted frames never erase the last committed swept-wake endpoint (10B-6).
+        self.water_bearing_targets.clear();
+        // Stage absolute f64 vessel positions; commit only when at least one water-bearing
+        // target submits via finish_target(..., true) so TargetsBusy/aborts never erase the
+        // last committed swept-wake endpoint.
         let mut staged = self.staged_vessel_positions.take().unwrap_or_default();
         staged.clear();
         for src in &self.wake_sources {

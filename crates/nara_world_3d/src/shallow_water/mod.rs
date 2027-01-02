@@ -49,9 +49,45 @@ fn domain_overlaps_footprint_xz(
     rel.translation.x.abs() <= half.x + hx && rel.translation.z.abs() <= half.y + hz
 }
 
+#[cfg(any(feature = "render", test))]
+fn terrain_fully_covers_domain_xz(
+    rel_domain_from_terrain: Affine3A,
+    domain_size: Vec2,
+    asset: &Heightfield3dAsset,
+) -> bool {
+    let terrain_size = asset.size();
+    if asset.columns() < 2
+        || asset.rows() < 2
+        || !terrain_size.is_finite()
+        || terrain_size.x <= 0.0
+        || terrain_size.y <= 0.0
+    {
+        return false;
+    }
+    let terrain_from_domain = rel_domain_from_terrain.inverse();
+    if !terrain_from_domain.is_finite() {
+        return false;
+    }
+    let dom_half = domain_size * 0.5;
+    let ter_half = terrain_size * 0.5;
+    for sx in [-1.0_f32, 1.0] {
+        for sz in [-1.0_f32, 1.0] {
+            let p = terrain_from_domain.transform_point3(Vec3::new(
+                sx * dom_half.x,
+                0.0,
+                sz * dom_half.y,
+            ));
+            if !p.is_finite() || p.x.abs() > ter_half.x || p.z.abs() > ter_half.y {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Computes conservative domain-local Y frustum bounds `[min_y, max_y]` from intersecting
-/// terrain `height_range()`, initial fill, boundary stage, and inflow headroom instead of a
-/// hardcoded `±32.0 m` slab.
+/// terrain `height_range()`, fallback `0.0` bed on partial coverage, initial fill, boundary stage,
+/// and inflow headroom instead of a hardcoded `±32.0 m` slab.
 #[cfg(any(feature = "render", test))]
 pub(crate) fn shallow_water_local_y_bounds(
     domain: &ShallowWaterDomain3d,
@@ -61,6 +97,7 @@ pub(crate) fn shallow_water_local_y_bounds(
 ) -> [f32; 2] {
     let mut min_bed = f32::INFINITY;
     let mut max_bed = f32::NEG_INFINITY;
+    let mut fully_covered = false;
     for &(terrain_world, asset) in terrains {
         let (lo, hi) = asset.height_range();
         if !lo.is_finite() || !hi.is_finite() {
@@ -69,6 +106,9 @@ pub(crate) fn shallow_water_local_y_bounds(
         let rel = local_from_world * terrain_world;
         if !rel.is_finite() {
             continue;
+        }
+        if !fully_covered && terrain_fully_covers_domain_xz(rel, domain.size, asset) {
+            fully_covered = true;
         }
         let half_xz = asset.size() * 0.5;
         let mid_y = 0.5 * (lo + hi);
@@ -85,6 +125,10 @@ pub(crate) fn shallow_water_local_y_bounds(
     if !min_bed.is_finite() || !max_bed.is_finite() {
         min_bed = 0.0;
         max_bed = 0.0;
+    } else if !fully_covered {
+        // Cells uncovered by any terrain heightfield bake to fallback bed height 0.0.
+        min_bed = min_bed.min(0.0);
+        max_bed = max_bed.max(0.0);
     }
     let mut min_y = min_bed;
     let mut max_y = max_bed;
@@ -148,11 +192,12 @@ type ExclusionRow<'a> = (
     &'a Visibility,
 );
 type SourceRow<'a> = (
+    Entity,
     &'a ShallowWaterSource3d,
     &'a GlobalTransform,
     Option<&'a InheritedVisibility>,
 );
-type WaterfallRow<'a> = (&'a Waterfall3d, Option<&'a InheritedVisibility>);
+type WaterfallRow<'a> = (Entity, &'a Waterfall3d, Option<&'a InheritedVisibility>);
 
 /// Resident CPU solvers for `cpu_simulation: true` [`ShallowWaterDomain3d`] entities,
 /// stepped in `SpatialFixedSet::UpdateWater` and published into [`HydrologyField3d`].
@@ -190,8 +235,6 @@ impl FixedResourceCheckpoint for ShallowWaterCpuRegistry {
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.resolution.cmp(&b.3.resolution))
                 .then_with(|| a.3.size_bits.cmp(&b.3.size_bits))
-                .then_with(|| a.3.terrain_hash.cmp(&b.3.terrain_hash))
-                .then_with(|| a.3.barrier_hash.cmp(&b.3.barrier_hash))
         });
         out.len_prefix(entries.len());
         for (_, entity, rev, key, solver) in entries {
@@ -200,8 +243,6 @@ impl FixedResourceCheckpoint for ShallowWaterCpuRegistry {
             out.u64(u64::from(key.resolution));
             out.u64(u64::from(key.size_bits[0]));
             out.u64(u64::from(key.size_bits[1]));
-            out.u64(key.terrain_hash);
-            out.u64(key.barrier_hash);
             out.floats([
                 solver.size.x,
                 solver.size.y,
@@ -218,8 +259,9 @@ impl FixedResourceCheckpoint for ShallowWaterCpuRegistry {
                     out.f32(stage_y);
                 }
             }
-            out.len_prefix(solver.bed.len());
-            out.floats(solver.bed.iter().copied());
+            let bed = solver.bed();
+            out.len_prefix(bed.len());
+            out.floats(bed.iter().copied());
             out.len_prefix(solver.state.len());
             for cell in &solver.state {
                 out.floats(*cell);
@@ -338,11 +380,29 @@ pub(crate) fn update_cpu_shallow_water_system(mut inputs: ShallowWaterCpuInputs<
         .collect();
 
     let active_domains_ref = active_domains.as_slice();
-    let waterfall_impacts: Vec<_> = inputs
+    let mut ordered_sources: Vec<_> = inputs
+        .sources
+        .iter()
+        .filter_map(|(entity, src, sg, svis)| {
+            if svis.is_some_and(|v| !v.get()) {
+                return None;
+            }
+            Some((entity, src.sanitized()?, sg.translation()))
+        })
+        .collect();
+    ordered_sources.sort_unstable_by_key(|(entity, ..)| *entity);
+
+    let mut ordered_waterfalls: Vec<_> = inputs
         .waterfalls
         .iter()
-        .filter(|(wf, vis)| wf.enabled && vis.is_none_or(|v| v.get()))
-        .flat_map(|(wf, _)| {
+        .filter(|(_, wf, vis)| wf.enabled && vis.is_none_or(|v| v.get()))
+        .map(|(entity, wf, _)| (entity, wf))
+        .collect();
+    ordered_waterfalls.sort_unstable_by_key(|(entity, _)| *entity);
+
+    let waterfall_impacts: Vec<_> = ordered_waterfalls
+        .into_iter()
+        .flat_map(|(_, wf)| {
             let layers = wf.render_layers;
             wf.plunge_impacts(4).into_iter().map(move |imp| {
                 let rel = Vec3::new(
@@ -443,15 +503,11 @@ pub(crate) fn update_cpu_shallow_water_system(mut inputs: ShallowWaterCpuInputs<
         solver.sync_params(&domain);
 
         let mut local_sources = Vec::new();
-        for (src, sg, svis) in inputs.sources.iter() {
-            let Some(src) = src.sanitized() else {
-                continue;
-            };
-            if svis.is_some_and(|v| !v.get()) || !src.render_layers.intersects(domain.render_layers)
-            {
+        for &(_, src, world_pos) in &ordered_sources {
+            if !src.render_layers.intersects(domain.render_layers) {
                 continue;
             }
-            let local = inv.transform_point3(sg.translation());
+            let local = inv.transform_point3(world_pos);
             let half = domain.size * 0.5 + Vec2::splat(src.radius);
             if local.x.abs() <= half.x && local.z.abs() <= half.y {
                 let vel3 =
@@ -498,7 +554,7 @@ pub(crate) fn update_cpu_shallow_water_system(mut inputs: ShallowWaterCpuInputs<
 
 #[cfg(feature = "render")]
 mod feature {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use nara_asset::Heightfield3dAsset;
     use nara_core::{Aabb3d, Affine3A, Mat3, Mat4, Vec2, Vec3};
@@ -544,7 +600,8 @@ mod feature {
         bed_key: BedBakeKey,
         resolution: u32,
         sources: Vec<SweSourceCpu>,
-        // Only populated on cache miss when GPU needs a bed bake.
+        // Always retained in extract() so prepare() can bake accurately after epoch reset,
+        // clear_caches(), or budget eviction.
         terrains_for_bake: Vec<(Affine3A, std::sync::Arc<Heightfield3dAsset>)>,
         barriers_for_bake: Vec<(WaterExclusion3d, Affine3A)>,
     }
@@ -581,9 +638,6 @@ mod feature {
         waterfall_query: Option<QueryState<WaterfallRow<'static>>>,
         domains: Vec<ExtractedDomain>,
         visible: HashMap<RenderViewId, Vec<usize>>,
-        // P1-4: ensures each domain dispatches compute AT MOST ONCE per frame/submission
-        // even when seen by multiple cameras or reflection views.
-        stepped_this_frame: HashSet<Entity>,
         gpu: Option<ShallowWaterGpuState>,
         lighting: Option<wgpu::BindGroup>,
         uniform_bytes: Vec<u8>,
@@ -600,6 +654,14 @@ mod feature {
                 .domains
                 .get(&entity)
                 .map(|dom| &dom.state_a_tex)
+        }
+
+        #[cfg(test)]
+        pub(super) fn extracted_bake_inputs_len(&self, entity: Entity) -> Option<(usize, usize)> {
+            self.domains
+                .iter()
+                .find(|d| d.entity == entity)
+                .map(|d| (d.terrains_for_bake.len(), d.barriers_for_bake.len()))
         }
     }
 
@@ -637,7 +699,11 @@ mod feature {
         }
 
         fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.stepped_this_frame.clear();
+            if let Some(gpu) = self.gpu.as_mut() {
+                for dom in gpu.domains.values_mut() {
+                    dom.lifecycle.clear_stepped();
+                }
+            }
             if self.compute_unavailable {
                 self.domains.clear();
                 self.visible.clear();
@@ -743,45 +809,46 @@ mod feature {
             let mut raw_sources = Vec::new();
             if let Some(q) = &mut self.source_query {
                 q.update_archetypes(world);
-                for (src, g, vis) in q.iter_manual(world) {
+                for (entity, src, g, vis) in q.iter_manual(world) {
                     if let Some(sanitized) = src.sanitized()
                         && vis.is_none_or(|v| v.get())
                     {
-                        raw_sources.push((sanitized, g.translation()));
+                        raw_sources.push((entity, sanitized, g.translation()));
                     }
                 }
             }
-            let mut waterfall_impacts = Vec::new();
+            raw_sources.sort_unstable_by_key(|(entity, ..)| *entity);
+            let mut raw_waterfalls = Vec::new();
             if let Some(q) = &mut self.waterfall_query {
                 q.update_archetypes(world);
-                for (wf, vis) in q.iter_manual(world) {
+                for (entity, wf, vis) in q.iter_manual(world) {
                     if wf.enabled && vis.is_none_or(|v| v.get()) {
-                        for impact in wf.plunge_impacts(4) {
-                            let rel = Vec3::new(
-                                (impact.world_position[0] - origin[0]) as f32,
-                                (impact.world_position[1] - origin[1]) as f32,
-                                (impact.world_position[2] - origin[2]) as f32,
-                            );
-                            let match_count = raw_domains
-                                .iter()
-                                .filter(|(_, d, _, inv)| {
-                                    wf.render_layers.intersects(d.render_layers)
-                                        && waterfall_hits_domain_3d(
-                                            inv.transform_point3(rel),
-                                            d.size,
-                                            impact.radius,
-                                        )
-                                })
-                                .count()
-                                .max(1);
-                            waterfall_impacts.push((
-                                wf.render_layers,
-                                impact,
-                                rel,
-                                match_count as f32,
-                            ));
-                        }
+                        raw_waterfalls.push((entity, wf));
                     }
+                }
+            }
+            raw_waterfalls.sort_unstable_by_key(|(entity, _)| *entity);
+            let mut waterfall_impacts = Vec::new();
+            for (_, wf) in raw_waterfalls {
+                for impact in wf.plunge_impacts(4) {
+                    let rel = Vec3::new(
+                        (impact.world_position[0] - origin[0]) as f32,
+                        (impact.world_position[1] - origin[1]) as f32,
+                        (impact.world_position[2] - origin[2]) as f32,
+                    );
+                    let match_count = raw_domains
+                        .iter()
+                        .filter(|(_, d, _, inv)| {
+                            wf.render_layers.intersects(d.render_layers)
+                                && waterfall_hits_domain_3d(
+                                    inv.transform_point3(rel),
+                                    d.size,
+                                    impact.radius,
+                                )
+                        })
+                        .count()
+                        .max(1);
+                    waterfall_impacts.push((wf.render_layers, impact, rel, match_count as f32));
                 }
             }
 
@@ -826,13 +893,8 @@ mod feature {
                     &dom_terrain_keys,
                     &dom_barrier_keys,
                 );
-                let needs_bake = self
-                    .gpu
-                    .as_ref()
-                    .and_then(|gpu| gpu.domains.get(&entity))
-                    .is_none_or(|dom| dom.lifecycle.bed_key != Some(bed_key));
                 let mut sources = Vec::new();
-                for &(src, world_pos) in &raw_sources {
+                for &(_, src, world_pos) in &raw_sources {
                     if sources.len() >= MAX_SWE_SOURCES {
                         break;
                     }
@@ -899,16 +961,8 @@ mod feature {
                     bed_key,
                     resolution: res,
                     sources,
-                    terrains_for_bake: if needs_bake {
-                        dom_terrains_for_bake
-                    } else {
-                        Vec::new()
-                    },
-                    barriers_for_bake: if needs_bake {
-                        dom_barriers_for_bake
-                    } else {
-                        Vec::new()
-                    },
+                    terrains_for_bake: dom_terrains_for_bake,
+                    barriers_for_bake: dom_barriers_for_bake,
                 });
             }
             self.domains.sort_unstable_by_key(|d| d.entity);
@@ -953,7 +1007,6 @@ mod feature {
                 .is_some_and(|g| g.epoch != gpu.gpu_context().epoch())
             {
                 self.gpu = None;
-                self.stepped_this_frame.clear();
             }
             self.draws.clear();
             self.lighting = None;
@@ -962,6 +1015,8 @@ mod feature {
             let Some(indices) = self.visible.get(&view.view.id) else {
                 return Ok(());
             };
+            let packet = gpu.frame_packet();
+            let target_key = (packet.target().logical_id(), packet.presentation_stamp());
             let (Some(color), Some(depth)) = (view.opaque_scene_color, view.opaque_depth) else {
                 return Ok(());
             };
@@ -1045,7 +1100,7 @@ mod feature {
                     .domains
                     .get_mut(&dom_in.entity)
                     .expect("resident shallow-water domain");
-                dom.lifecycle.touch();
+                dom.lifecycle.touch(target_key);
 
                 if dom.lifecycle.effective_bed_key() != Some(dom_in.bed_key) {
                     let terrain_refs: Vec<_> = dom_in
@@ -1061,13 +1116,15 @@ mod feature {
                         &dom_in.barriers_for_bake,
                     );
                     dom.upload_bed(gpu, &bed)?;
-                    dom.lifecycle.stage_bed(dom_in.bed_key, bed);
+                    dom.lifecycle.stage_bed(target_key, dom_in.bed_key, bed);
                 }
 
-                // P1-4: dispatch compute AT MOST ONCE per frame/submission across all views.
-                if !self.stepped_this_frame.contains(&dom_in.entity) {
-                    let reseed = !dom.lifecycle.effective_initialized()
-                        || dom.lifecycle.effective_reset_revision() != comp.reset_revision;
+                // P1-4: dispatch compute AT MOST ONCE per frame/submission across all views,
+                // keyed per target so TargetsBusy discards let surviving sibling targets re-record.
+                let reseed = !dom.lifecycle.effective_initialized()
+                    || dom.lifecycle.effective_reset_revision() != comp.reset_revision;
+                let needs_step = !dom.lifecycle.is_stepped() && (reseed || dt > 0.0);
+                if needs_step {
                     let bed_ref = dom.lifecycle.effective_bed();
                     let mut gpu_sources = Vec::with_capacity(dom_in.sources.len());
                     let mut cfl_source_hints = Vec::with_capacity(dom_in.sources.len());
@@ -1155,8 +1212,8 @@ mod feature {
                         cfl_hint: [speed_floor, 0.0, 0.0, 0.0],
                     };
                     dom.dispatch_compute(gpu, compute, &swe_params, &gpu_sources, reseed)?;
-                    self.stepped_this_frame.insert(dom_in.entity);
-                    dom.lifecycle.stage_step(comp.reset_revision);
+                    dom.lifecycle
+                        .stage_step(target_key, comp.reset_revision, dt > 0.0);
                 }
 
                 let mut rel_xform = Mat4::from(dom_in.world_from_local).as_dmat4();
@@ -1346,26 +1403,44 @@ mod feature {
             Ok(())
         }
 
+        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            if let Some(state) = self.gpu.as_mut() {
+                let target = (frame.target().logical_id(), frame.presentation_stamp());
+                let committed_frame = state.frame;
+                for dom in state.domains.values_mut() {
+                    dom.lifecycle
+                        .finish_target(target, submitted, committed_frame);
+                }
+            }
+        }
+
         fn finish_frame_extraction(&mut self, submitted: bool) {
             self.draws.clear();
             self.lighting = None;
             self.reactive.clear();
-            self.stepped_this_frame.clear();
             if let Some(state) = self.gpu.as_mut() {
                 state.lighting.finish_frame();
+                for dom in state.domains.values_mut() {
+                    dom.prune_dead_bind_groups();
+                }
                 if submitted {
                     state.frame = state.frame.saturating_add(1);
-                }
-                let committed_frame = state.frame;
-                for dom in state.domains.values_mut() {
-                    dom.lifecycle.settle(submitted, committed_frame);
-                }
-                if submitted {
+                    let committed_frame = state.frame;
+                    for dom in state.domains.values_mut() {
+                        dom.lifecycle.clear_stepped();
+                    }
                     let policy = crate::GpuRetentionPolicy::TRANSIENT;
                     state.domains.retain(|entity, dom| {
                         self.domains.iter().any(|d| d.entity == *entity)
-                            || !policy.expired(committed_frame, dom.lifecycle.last_use)
+                            || !policy.expired(
+                                committed_frame,
+                                dom.lifecycle.effective_last_use(committed_frame),
+                            )
                     });
+                } else {
+                    for dom in state.domains.values_mut() {
+                        dom.lifecycle.discard_unsubmitted();
+                    }
                 }
             }
         }
@@ -1375,7 +1450,6 @@ mod feature {
             self.draws.clear();
             self.lighting = None;
             self.reactive.clear();
-            self.stepped_this_frame.clear();
         }
     }
 }
@@ -1576,6 +1650,266 @@ mod terrace_tests {
                 .resource::<HydrologyField3d>()
                 .sample_water([0.5, 1.0, 0.0])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn partial_terrain_overlap_includes_fallback_zero_bed_in_y_bounds() {
+        // Small elevated terrain at y = +50 m covering only one corner of a 32x32 domain.
+        let small_hf = Heightfield3dAsset::flat(4, 4, Vec2::splat(6.0), 50.0).unwrap();
+        let domain = ShallowWaterDomain3d {
+            size: Vec2::splat(32.0),
+            initial_fill: ShallowWaterInitialFill3d::UniformDepth { depth: 1.0 },
+            ..Default::default()
+        };
+        let [min_y, max_y] = shallow_water_local_y_bounds(
+            &domain,
+            Affine3A::IDENTITY,
+            &[(
+                Affine3A::from_translation(Vec3::new(12.0, 0.0, 12.0)),
+                &small_hf,
+            )],
+            false,
+        );
+        assert!(
+            min_y <= 0.0 && max_y >= 51.0,
+            "partial elevated terrain must still include fallback bed 0.0: [{min_y}, {max_y}]"
+        );
+
+        // Partial canyon terrain at y = -50 m must also include fallback bed 0.0 at the top.
+        let low_hf = Heightfield3dAsset::flat(4, 4, Vec2::splat(6.0), -50.0).unwrap();
+        let [l_min, l_max] = shallow_water_local_y_bounds(
+            &domain,
+            Affine3A::IDENTITY,
+            &[(
+                Affine3A::from_translation(Vec3::new(12.0, 0.0, 12.0)),
+                &low_hf,
+            )],
+            false,
+        );
+        assert!(
+            l_min <= -50.0 && l_max >= 1.0,
+            "partial canyon terrain must include fallback bed 0.0: [{l_min}, {l_max}]"
+        );
+
+        // Full coverage terrain at y = +50 m stays tight above 0.0.
+        let full_hf = Heightfield3dAsset::flat(4, 4, Vec2::splat(40.0), 50.0).unwrap();
+        let [f_min, f_max] = shallow_water_local_y_bounds(
+            &domain,
+            Affine3A::IDENTITY,
+            &[(Affine3A::IDENTITY, &full_hf)],
+            false,
+        );
+        assert!(
+            f_min >= 45.0 && f_max >= 51.0,
+            "fully covering terrain keeps tight bounds: [{f_min}, {f_max}]"
+        );
+    }
+
+    #[test]
+    fn cpu_registry_encode_is_invariant_across_asset_ids_and_ecs_spawn_order() {
+        use nara_app::{App, FixedTime};
+        use nara_asset::AssetPlugin;
+        use nara_render_data_3d::{WaterExclusionShape3d, WaterfallCrestPoint3d};
+        use nara_scene::spatial::{SpatialPlugin, Transform};
+
+        let run_world = |reverse_spawns: bool| -> Vec<u8> {
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, SpatialPlugin, crate::World3dSimulationPlugin))
+                .unwrap();
+            // Fresh Heightfield3dAsset each call gets a distinct monotonic process-local id().
+            let hf_a = Heightfield3dAsset::flat(4, 4, Vec2::splat(10.0), 0.3).unwrap();
+            let hf_b = Heightfield3dAsset::flat(4, 4, Vec2::splat(10.0), 0.6).unwrap();
+            let w = app.world_mut().unwrap();
+            w.spawn((
+                ShallowWaterDomain3d {
+                    size: Vec2::splat(16.0),
+                    resolution: 16,
+                    cpu_simulation: true,
+                    initial_fill: ShallowWaterInitialFill3d::UniformStage { stage_y: 1.5 },
+                    ..Default::default()
+                },
+                Transform::default(),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+            ));
+            let spawn_t_a = |w: &mut World, hf: Heightfield3dAsset| {
+                let t = Transform::from_xyz(-3.0, 0.0, 0.0);
+                w.spawn((
+                    Terrain3d::new(hf),
+                    t,
+                    GlobalTransform::from_transform(t),
+                    InheritedVisibility::VISIBLE,
+                    Visibility::Visible,
+                ));
+            };
+            let spawn_t_b = |w: &mut World, hf: Heightfield3dAsset| {
+                let t = Transform::from_xyz(3.0, 0.0, 0.0);
+                w.spawn((
+                    Terrain3d::new(hf),
+                    t,
+                    GlobalTransform::from_transform(t),
+                    InheritedVisibility::VISIBLE,
+                    Visibility::Visible,
+                ));
+            };
+            let spawn_barriers = |w: &mut World, rev: bool| {
+                let tb1 = Transform::from_xyz(4.0, 0.5, 4.0);
+                let b1 = (
+                    WaterExclusion3d {
+                        shape: WaterExclusionShape3d::Box {
+                            half_extents: Vec3::splat(1.0),
+                        },
+                        ..Default::default()
+                    },
+                    tb1,
+                    GlobalTransform::from_transform(tb1),
+                    InheritedVisibility::VISIBLE,
+                    Visibility::Visible,
+                );
+                let tb2 = Transform::from_xyz(-4.0, 0.5, -4.0);
+                let b2 = (
+                    WaterExclusion3d {
+                        shape: WaterExclusionShape3d::Cylinder {
+                            radius: 1.0,
+                            half_height: 1.0,
+                        },
+                        ..Default::default()
+                    },
+                    tb2,
+                    GlobalTransform::from_transform(tb2),
+                    InheritedVisibility::VISIBLE,
+                    Visibility::Visible,
+                );
+                if rev {
+                    w.spawn(b2);
+                    w.spawn(b1);
+                } else {
+                    w.spawn(b1);
+                    w.spawn(b2);
+                }
+            };
+            if reverse_spawns {
+                spawn_t_b(w, hf_b);
+                spawn_t_a(w, hf_a);
+            } else {
+                spawn_t_a(w, hf_a);
+                spawn_t_b(w, hf_b);
+            }
+            spawn_barriers(w, reverse_spawns);
+            w.spawn((
+                ShallowWaterSource3d {
+                    radius: 1.5,
+                    flow_rate_m3_s: 2.0,
+                    ..Default::default()
+                },
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+            ));
+            w.spawn((
+                Waterfall3d {
+                    crest: vec![
+                        WaterfallCrestPoint3d {
+                            position: Vec3::new(-1.0, 3.0, 0.0),
+                            launch_direction: Vec3::Z,
+                            launch_speed: 2.0,
+                            sheet_thickness: 0.25,
+                            plunge_y: 0.0,
+                        },
+                        WaterfallCrestPoint3d {
+                            position: Vec3::new(1.0, 3.0, 0.0),
+                            launch_direction: Vec3::Z,
+                            launch_speed: 2.0,
+                            sheet_thickness: 0.25,
+                            plunge_y: 0.0,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+            ));
+
+            let dt = FixedTime::DEFAULT_TIMESTEP;
+            for _ in 0..4 {
+                app.step_fixed(dt).unwrap();
+            }
+            let mut entities = Vec::new();
+            app.fixed_checkpoint_entities(&mut entities);
+            entities.sort_unstable();
+            entities.dedup();
+            let ordinal = |entity| entities.binary_search(&entity).ok().map(|idx| idx as u64);
+            let mut out = FixedBytes::new(&ordinal);
+            app.encode_fixed_checkpoints(&entities, &mut out);
+            out.try_finish().unwrap()
+        };
+
+        assert_eq!(
+            run_world(false),
+            run_world(true),
+            "ShallowWaterCpuRegistry::encode must not leak process-local asset IDs or ECS order"
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn extract_always_retains_terrains_and_barriers_for_bed_bake_after_clear_caches() {
+        use nara_core::Mat4;
+        use nara_render_3d::RenderFeature3d;
+        use nara_render_data_3d::WaterExclusionShape3d;
+        use nara_scene::spatial::Transform;
+
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        let hf = Heightfield3dAsset::flat(4, 4, Vec2::splat(24.0), 3.5).unwrap();
+        world.spawn((
+            Terrain3d::new(hf),
+            Transform::default(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ));
+        world.spawn((
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Box {
+                    half_extents: Vec3::splat(1.0),
+                },
+                ..Default::default()
+            },
+            Transform::default(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ));
+        let dom = world
+            .spawn((
+                ShallowWaterDomain3d {
+                    size: Vec2::splat(16.0),
+                    resolution: 16,
+                    ..Default::default()
+                },
+                Transform::default(),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+            ))
+            .id();
+        let frame = crate::gpu::test_frame(
+            &world,
+            [(cam, nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+        );
+        let mut feature = ShallowWaterFeature3d::default();
+        feature.extract(&world, &[&frame]);
+        assert_eq!(feature.extracted_bake_inputs_len(dom), Some((1, 1)));
+        feature.clear_caches();
+        feature.extract(&world, &[&frame]);
+        assert_eq!(
+            feature.extracted_bake_inputs_len(dom),
+            Some((1, 1)),
+            "extract must always populate terrains_for_bake and barriers_for_bake"
         );
     }
 }

@@ -290,6 +290,7 @@ impl WaterGpu {
                     && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
+        self.wake_pool.clear_stepped();
         self.wake_pool
             .prune_idle(self.frame, crate::GpuRetentionPolicy::TRANSIENT);
         self.begin_bindings();
@@ -299,6 +300,8 @@ impl WaterGpu {
         for maps in self.oceans.values_mut() {
             maps.finish_target(frame, submitted);
         }
+        let target = (frame.target().logical_id(), frame.presentation_stamp());
+        self.wake_pool.finish_target(target, submitted, self.frame);
     }
 
     pub(super) fn grid(
