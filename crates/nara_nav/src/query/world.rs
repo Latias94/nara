@@ -245,6 +245,15 @@ impl NavMesh3dQuery {
         self.update_carves(&carves, &mut Vec::new())
     }
     pub(crate) fn update_carves(&mut self, carves: &[Carve], masked: &mut Vec<bool>) -> bool {
+        debug_assert!(
+            {
+                let view = self.view();
+                carves
+                    .iter()
+                    .all(|c| c.island.0 == 0 || view.island(c.island).is_some())
+            },
+            "update_carves requires every non-static carve island to be mounted"
+        );
         let Some(surface) = &self.surface else {
             return false;
         };

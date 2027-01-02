@@ -65,6 +65,7 @@ impl NavAgent3d {
         nav: &NavMesh3dQuery,
         position: glam::Vec3,
         dt: f64,
+        external_edit: bool,
     ) -> CarryOutcome {
         let Some(key) = self
             .current_face
@@ -87,6 +88,33 @@ impl NavAgent3d {
             .filter(|s| s.key.island == key.island && s.key.incarnation == key.incarnation);
         let old = previous.map_or(pose, |s| s.pose);
         let point = to_h(self.precise_position(position) - nav.source_to_local());
+        if external_edit {
+            // Transform mode receives impulses in the prior deck frame before carry();
+            // Velocity mode owns the world pose in the live deck frame.
+            let frame = if self.motion_mode == crate::MotionMode::Transform {
+                old
+            } else {
+                pose
+            };
+            let local = frame.world_to_local(point);
+            let tol = 0.001_f64
+                .max(f64::from(position.abs().max_element()) * (2.0 * f64::from(f32::EPSILON)));
+            let extents = hodox::verim::DVec3::splat(tol);
+            let all = nav.runtime.filter(&crate::NavQueryFilter::default());
+            let on_deck = view
+                .query()
+                .nearest_surface_on_island(key.island, local, extents, all)
+                .is_some_and(|hit| hit.distance_squared <= tol * tol);
+            if !on_deck {
+                self.passenger = None;
+                self.current_face = None;
+                self.motion_remainder = None;
+                if self.has_path() {
+                    self.failed_step();
+                }
+                return CarryOutcome::unchanged(position);
+            }
+        }
         let carried = if pose == old {
             point
         } else {

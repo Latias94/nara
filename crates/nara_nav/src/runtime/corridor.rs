@@ -196,6 +196,7 @@ pub(crate) enum ApplyStep {
 
 pub(crate) struct SurfaceStepResult<P> {
     pub point: P,
+    #[cfg_attr(not(feature = "2d"), expect(dead_code))]
     pub blocked: bool,
     pub replaced: bool,
 }
@@ -247,18 +248,20 @@ macro_rules! agent_motion {
                                    location: hodox::SurfaceLocation<hodox::verim::$point>,
                                    visits: &[hodox::SurfaceVisit],
                                    walk_filter: &crate::NavQueryFilter| {
-                agent.current_face = Some(location.key);
                 if !agent.has_path() {
+                    agent.current_face = Some(location.key);
                     return;
                 }
                 let lookahead = agent.next_waypoint().map(|p| nav.source_point(p));
                 let Some(path) = agent.path.as_mut() else {
+                    agent.current_face = Some(location.key);
                     return;
                 };
                 if path.sequence != nav.runtime.history.seq
                     && path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
                         == hodox::CorridorStatus::TopologyChanged
                 {
+                    agent.current_face = Some(location.key);
                     replaced = true;
                     agent.path = nav.runtime
                         .refresh_cut(&path.corridor, path.sequence, location, filter)
@@ -273,37 +276,48 @@ macro_rules! agent_motion {
                 thread_local! {
                     static STEPS: std::cell::RefCell<Vec<hodox::NavPathStep<hodox::verim::$point>>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
+                let departed = walk_filter.area_mask != filter.area_mask;
+                let mut candidate = departed.then(|| path.corridor.clone());
+                let corridor = candidate.as_mut().unwrap_or(&mut path.corridor);
                 let update = STEPS.with_borrow_mut(|steps| {
-                    nav.runtime.move_corridor(&mut path.corridor, location, visits, lookahead, steps, walk_filter)
+                    nav.runtime.move_corridor(corridor, location, visits, lookahead, steps, walk_filter)
                 });
                 match update {
                     Ok(None) => {
-                        if path.sequence != nav.runtime.history.seq {
+                        if departed
+                            && corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
+                                == hodox::CorridorStatus::Blocked
+                        {
+                            agent.failed_step();
+                            return;
+                        }
+                        if let Some(updated) = candidate {
+                            path.corridor = updated;
+                        }
+                        agent.current_face = Some(location.key);
+                        if path.sequence != nav.runtime.history.seq || departed {
                             path.sequence = nav.runtime.history.seq;
                             #[cfg(feature = "rollback")]
                             {
-                                let recipe_filter = if walk_filter.area_mask == filter.area_mask
-                                    || path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
-                                        != hodox::CorridorStatus::Blocked
-                                {
-                                    filter
-                                } else {
-                                    walk_filter
-                                };
-                                path.recipe = Some(nav.runtime.recipe(recipe_filter));
+                                path.recipe = Some(nav.runtime.recipe(filter));
                             }
                         }
                     }
                     Ok(Some((output, repriced))) => {
+                        if departed
+                            && output.path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
+                                == hodox::CorridorStatus::Blocked
+                        {
+                            agent.failed_step();
+                            return;
+                        }
                         #[cfg(feature = "rollback")]
                         let mut output = output;
                         #[cfg(feature = "rollback")]
-                        if walk_filter.area_mask != filter.area_mask
-                            && output.path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
-                                != hodox::CorridorStatus::Blocked
-                        {
+                        if departed {
                             output.recipe = nav.runtime.recipe(filter);
                         }
+                        agent.current_face = Some(location.key);
                         replaced = true;
                         agent.path = nav.live_path(output);
                         agent.next = usize::from(agent.path.is_some());
@@ -313,8 +327,16 @@ macro_rules! agent_motion {
                     }
                     // Explicit routes may wait at a closed launch until it reopens.
                     Err(hodox::CorridorMoveOutcome::Blocked)
-                        if agent.target.is_none() && path.corridor.next_link().is_some() => (),
-                    Err(_) => agent.failed_step(),
+                        if agent.target.is_none() && path.corridor.next_link().is_some() =>
+                    {
+                        agent.current_face = Some(location.key);
+                    }
+                    Err(_) => {
+                        if !departed {
+                            agent.current_face = Some(location.key);
+                        }
+                        agent.failed_step();
+                    }
                 }
             };
             let mut reached = self.current_face;
@@ -335,10 +357,11 @@ macro_rules! agent_motion {
                 },
             );
             // An external edit can cross a portal just before the filter closes
-            // the departure area. Retry with all areas open when the landing
-            // itself is admitted by the live filter.
+            // the departure area. Only retry with all areas open when the start
+            // itself is rejected by the live filter and the landing is admitted.
             if apply == ApplyStep::Observe
                 && !observed
+                && result.is_none()
                 && filter.area_mask != crate::NavAreaMask::ALL
             {
                 let mut departure = filter.clone();
@@ -368,7 +391,7 @@ macro_rules! agent_motion {
             }
             result.map(|(point, blocked)| crate::runtime::SurfaceStepResult { point, blocked, replaced })
         }
-        fn failed_step(&mut self) {
+        pub(super) fn failed_step(&mut self) {
             self.outcome = self.outcome.invalidate();
             if self.target.is_some() {
                 self.path = None;

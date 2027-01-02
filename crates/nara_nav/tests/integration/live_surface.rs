@@ -1212,3 +1212,905 @@ fn moving_island_external_push_advances_corridor_in_transform_and_velocity_modes
         }
     }
 }
+
+#[test]
+fn forbidden_zone_external_knockback_never_splices_forbidden_area_and_replans_cleanly() {
+    // Zone A: x in [0, 2], Zone B (Area 1, forbidden): x in [2, 5] & z/y in [0, 3],
+    // Detour D (Area 0): x in [2, 5] & z/y in [3, 5], Zone C (Area 0): x in [5, 7].
+    let (mut planar, mut spatial) = grid(7, 5);
+    let lava = NavAreaId(1);
+    assert!(
+        planar
+            .set_area_in_bounds(xy(2.1, 0.1), xy(4.9, 2.9), lava)
+            .unwrap()
+            > 0
+    );
+    assert!(
+        spatial
+            .set_area_in_bounds(xz(2.1, 0.1), xz(4.9, 2.9), lava)
+            .unwrap()
+            > 0
+    );
+    let mut allowed_only = NavQueryFilter::default();
+    allowed_only.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    planar.set_filter(allowed_only.clone());
+    spatial.set_filter(allowed_only.clone());
+
+    macro_rules! check_knockback {
+        ($plugin:ident, $query_ty:ty, $agent_ty:ident, $nav:expr, $p:ident, $tf:expr, $pos_of:expr, $set_pos:expr, $in_lava:expr) => {{
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, $plugin)).unwrap();
+            app.insert_resource($nav).unwrap();
+            let dt = Duration::from_millis(50);
+
+            // Agent 1 plans a short route inside Zone A; Agent 2 plans the detour A -> D -> C.
+            let a_start = $p(1.5, 1.5);
+            let a_goal = $p(0.5, 1.5);
+            let c_start = $p(1.5, 0.5);
+            let c_goal = $p(6.5, 1.5);
+            let knock_to_c_1 = $p(6.0, 1.5);
+            let knock_to_c_2 = $p(6.0, 0.5);
+            let (e1, e2) = {
+                let w = app.world_mut().unwrap();
+                let e1 = w
+                    .spawn((
+                        $tf(a_start),
+                        $agent_ty::autonomous(a_goal)
+                            .with_radius(0.25)
+                            .with_speed(2.0)
+                            .with_acceleration(0.0)
+                            .with_auto_repath(true),
+                    ))
+                    .id();
+                let e2 = w
+                    .spawn((
+                        $tf(c_start),
+                        $agent_ty::autonomous(c_goal)
+                            .with_radius(0.25)
+                            .with_speed(2.0)
+                            .with_acceleration(0.0)
+                            .with_auto_repath(true),
+                    ))
+                    .id();
+                (e1, e2)
+            };
+            app.step_fixed(dt).unwrap();
+
+            // Externally knock both agents from allowed Zone A straight across forbidden Zone B into Zone C.
+            {
+                let w = app.world_mut().unwrap();
+                $set_pos(w.get_mut::<Transform>(e1).unwrap().as_mut(), knock_to_c_1);
+                $set_pos(w.get_mut::<Transform>(e2).unwrap().as_mut(), knock_to_c_2);
+            }
+            app.step_fixed(dt).unwrap();
+
+            // Neither corridor may ever contain a forbidden Zone B (Area 1) face.
+            {
+                let view = app.world().resource::<$query_ty>().view();
+                for e in [e1, e2] {
+                    let agent = app.world().get::<$agent_ty>(e).unwrap();
+                    for key in agent.corridor_surfaces() {
+                        let face = view.resolve_surface(key).unwrap();
+                        assert_ne!(
+                            face.area.index() as u8,
+                            lava.0,
+                            "forbidden area was spliced into {} corridor",
+                            stringify!($agent_ty)
+                        );
+                    }
+                }
+            }
+
+            // Both agents must replan cleanly via detour D (never entering lava) and finish.
+            for _ in 0..240 {
+                app.step_fixed(dt).unwrap();
+                let view = app.world().resource::<$query_ty>().view();
+                for e in [e1, e2] {
+                    let p = $pos_of(app.world().get::<Transform>(e).unwrap());
+                    assert!(
+                        !$in_lava(p),
+                        "{} entered forbidden Zone B at {p:?}",
+                        stringify!($agent_ty)
+                    );
+                    let agent = app.world().get::<$agent_ty>(e).unwrap();
+                    for key in agent.corridor_surfaces() {
+                        assert_ne!(view.resolve_surface(key).unwrap().area.index() as u8, lava.0);
+                    }
+                }
+                if app.world().get::<$agent_ty>(e1).unwrap().is_finished()
+                    && app.world().get::<$agent_ty>(e2).unwrap().is_finished()
+                {
+                    break;
+                }
+            }
+            for (e, goal) in [(e1, a_goal), (e2, c_goal)] {
+                let agent = app.world().get::<$agent_ty>(e).unwrap();
+                let p = $pos_of(app.world().get::<Transform>(e).unwrap());
+                let nav = app.world().resource::<$query_ty>();
+                assert!(
+                    agent.is_finished(),
+                    "{} stuck after knockback: status={:?} pos={p:?} vel={:?} desired={:?} rem={:?} corridor={:?} walk={:?}",
+                    stringify!($agent_ty),
+                    agent.path_status(),
+                    agent.velocity(),
+                    agent.desired_velocity(),
+                    agent.remaining(),
+                    agent.corridor_surfaces().collect::<Vec<_>>(),
+                    nav.move_along_surface(p, goal - p, SurfaceMotionMode::Stop)
+                );
+                assert!(
+                    p.distance(goal) <= 0.55,
+                    "{} finished far from goal: pos={p:?} vs goal={goal:?}",
+                    stringify!($agent_ty)
+                );
+            }
+        }};
+    }
+
+    check_knockback!(
+        Nav2dPlugin,
+        NavMesh2dQuery,
+        NavAgent2d,
+        planar,
+        xy,
+        |p: Vec2| Transform::from_xy(p.x, p.y),
+        |t: &Transform| t.translation.truncate(),
+        |t: &mut Transform, p: Vec2| t.set_xy(p),
+        |p: Vec2| p.x > 2.15 && p.x < 4.85 && p.y < 2.85
+    );
+    check_knockback!(
+        Nav3dPlugin,
+        NavMesh3dQuery,
+        NavAgent3d,
+        spatial,
+        xz,
+        |p: Vec3| Transform::from_translation(p),
+        |t: &Transform| t.translation,
+        |t: &mut Transform, p: Vec3| t.translation = p,
+        |p: Vec3| p.x > 2.15 && p.x < 4.85 && p.z < 2.85
+    );
+}
+
+#[test]
+fn departure_fallback_rejects_blocked_splice_without_corrupting_explicit_path() {
+    // Strip x in [0, 9]: left Zone L (Area 0, x in [0, 3]), middle Zone M (Area 1, x in [3, 6]),
+    // right Zone R (Area 0, x in [6, 9]).
+    // Agent starts in M heading right to R. On tick 2, Area 1 is closed AND agent is pushed LEFT
+    // into L (off-corridor), so splicing L -> M -> R would keep forbidden M inside the corridor.
+    let (mut planar, mut spatial) = grid(9, 3);
+    let mid = NavAreaId(1);
+    assert!(
+        planar
+            .set_area_in_bounds(xy(3.1, 0.1), xy(5.9, 2.9), mid)
+            .unwrap()
+            > 0
+    );
+    assert!(
+        spatial
+            .set_area_in_bounds(xz(3.1, 0.1), xz(5.9, 2.9), mid)
+            .unwrap()
+            > 0
+    );
+
+    macro_rules! check_departure_reject {
+        ($plugin:ident, $query_ty:ty, $agent_ty:ident, $nav:expr, $p:ident, $tf:expr, $set_pos:expr) => {{
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, $plugin)).unwrap();
+            let start = $p(4.5, 1.5);
+            let goal = $p(8.5, 1.5);
+            let off_corridor_left = $p(1.5, 1.5);
+            let explicit_path = $nav.find_path_to_any(start, &[goal], 0.0).unwrap().1;
+            app.insert_resource($nav).unwrap();
+            let dt = Duration::from_millis(50);
+
+            let (explicit_e, auto_e) = {
+                let w = app.world_mut().unwrap();
+                let mut explicit = $agent_ty::default()
+                    .with_motion_mode(MotionMode::Transform)
+                    .with_radius(0.0)
+                    .with_speed(1.0)
+                    .with_acceleration(0.0);
+                explicit.follow_path(explicit_path);
+                let explicit_e = w.spawn(($tf(start), explicit)).id();
+                let auto_e = w
+                    .spawn((
+                        $tf(start),
+                        $agent_ty::autonomous(goal)
+                            .with_radius(0.0)
+                            .with_speed(1.0)
+                            .with_acceleration(0.0)
+                            .with_auto_repath(true),
+                    ))
+                    .id();
+                (explicit_e, auto_e)
+            };
+            app.step_fixed(dt).unwrap();
+            let expected_explicit_remaining = app
+                .world()
+                .get::<$agent_ty>(explicit_e)
+                .unwrap()
+                .remaining()
+                .to_vec();
+
+            // Close Area 1 and push both agents off-corridor left into L (Area 0).
+            {
+                let w = app.world_mut().unwrap();
+                let mut filter = NavQueryFilter::default();
+                filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+                w.resource_mut::<$query_ty>().set_filter(filter);
+                for e in [explicit_e, auto_e] {
+                    $set_pos(
+                        w.get_mut::<Transform>(e).unwrap().as_mut(),
+                        off_corridor_left,
+                    );
+                }
+            }
+            app.step_fixed(dt).unwrap();
+
+            // Explicit follow_path must be invalidated without overwriting or clearing its path.
+            let explicit_agent = app.world().get::<$agent_ty>(explicit_e).unwrap();
+            assert_eq!(explicit_agent.path_status(), NavPathStatus::Invalidated);
+            assert_eq!(explicit_agent.remaining(), expected_explicit_remaining);
+
+            // Autonomous agent must NOT have forbidden Area 1 spliced into its corridor.
+            let view = app.world().resource::<$query_ty>().view();
+            let auto_agent = app.world().get::<$agent_ty>(auto_e).unwrap();
+            for key in auto_agent.corridor_surfaces() {
+                assert_ne!(
+                    view.resolve_surface(key).unwrap().area.index() as u8,
+                    mid.0,
+                    "blocked departure splice leaked forbidden area into {}",
+                    stringify!($agent_ty)
+                );
+            }
+        }};
+    }
+
+    check_departure_reject!(
+        Nav2dPlugin,
+        NavMesh2dQuery,
+        NavAgent2d,
+        planar,
+        xy,
+        |p: Vec2| Transform::from_xy(p.x, p.y),
+        |t: &mut Transform, p: Vec2| t.set_xy(p)
+    );
+    check_departure_reject!(
+        Nav3dPlugin,
+        NavMesh3dQuery,
+        NavAgent3d,
+        spatial,
+        xz,
+        |p: Vec3| Transform::from_translation(p),
+        |t: &mut Transform, p: Vec3| t.translation = p
+    );
+}
+
+#[test]
+fn off_deck_teleport_on_moving_island_preserves_static_ground_and_detaches_cleanly() {
+    const DECK: IslandId = IslandId(3);
+    let (_, deck_mesh) = grid(6, 4);
+    let deck_tile = deck_mesh.view().tile(TileCoord(0, 0)).unwrap().clone();
+    let initial_pose = IslandPose3d::new(DVec3::new(20., 0., 0.), 0.).unwrap();
+    let moved_pose =
+        IslandPose3d::new(DVec3::new(30., 0., 5.), std::f64::consts::FRAC_PI_2).unwrap();
+    let later_pose = IslandPose3d::new(DVec3::new(40., 0., 12.), std::f64::consts::PI).unwrap();
+    let ground = xz(1.5, 1.5);
+    let deck_start = xz(21.0, 2.0);
+    let dt = Duration::from_millis(50);
+
+    let make_app = || {
+        let (_, mut nav) = grid(4, 4);
+        nav.mount_island(DECK, initial_pose).unwrap();
+        nav.mount_tile_on_island(DECK, TileCoord(0, 0), deck_tile.clone())
+            .unwrap();
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+        app.insert_resource(nav).unwrap();
+        app
+    };
+
+    // 1. Arrived idle passenger teleported off a MOVING/ROTATING deck AND off a STATIONARY deck.
+    for move_on_teleport_tick in [true, false] {
+        let mut app = make_app();
+        let deck_end = xz(21.1, 2.0);
+        let path = app
+            .world()
+            .resource::<NavMesh3dQuery>()
+            .find_path(deck_start, deck_end, 0.0)
+            .unwrap();
+        let mut passenger = NavAgent3d::default()
+            .with_motion_mode(MotionMode::Transform)
+            .with_speed(5.0)
+            .with_acceleration(0.0)
+            .with_radius(0.0);
+        passenger.follow_path(path);
+        let e = app
+            .world_mut()
+            .unwrap()
+            .spawn((Transform::from_translation(deck_start), passenger))
+            .id();
+        app.step_fixed(dt).unwrap();
+        assert!(app.world().get::<NavAgent3d>(e).unwrap().is_finished());
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            deck_end
+        );
+
+        // Teleport off-deck onto static ground (with or without deck motion on this tick).
+        {
+            let w = app.world_mut().unwrap();
+            if move_on_teleport_tick {
+                w.resource_mut::<NavMesh3dQuery>()
+                    .set_island_pose(DECK, moved_pose)
+                    .unwrap();
+            }
+            w.get_mut::<Transform>(e).unwrap().translation = ground;
+        }
+        app.step_fixed(dt).unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            ground,
+            "idle passenger must stay at teleported static ground (move={move_on_teleport_tick})"
+        );
+        assert_eq!(
+            app.world().get::<NavAgent3d>(e).unwrap().velocity(),
+            Vec3::ZERO
+        );
+
+        // Moving the deck on a later tick must NOT drag the detached entity.
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .set_island_pose(DECK, later_pose)
+            .unwrap();
+        app.step_fixed(dt).unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            ground,
+            "detached passenger must ignore subsequent deck motion (move={move_on_teleport_tick})"
+        );
+    }
+
+    // 2. Moving Transform agent (explicit follow_path + autonomous auto_repath=false/true)
+    //    teleported off-deck on the exact tick the deck moves and rotates.
+    {
+        let mut app = make_app();
+        let deck_goal = xz(25.5, 2.0);
+        let path = app
+            .world()
+            .resource::<NavMesh3dQuery>()
+            .find_path(deck_start, deck_goal, 0.0)
+            .unwrap();
+        let (explicit_e, static_auto_e, repath_e) = {
+            let w = app.world_mut().unwrap();
+            let mut explicit = NavAgent3d::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(2.0)
+                .with_acceleration(0.0)
+                .with_radius(0.0);
+            explicit.follow_path(path);
+            let explicit_e = w
+                .spawn((Transform::from_translation(deck_start), explicit))
+                .id();
+            let static_auto_e = w
+                .spawn((
+                    Transform::from_translation(deck_start),
+                    NavAgent3d::autonomous(deck_goal)
+                        .with_speed(2.0)
+                        .with_acceleration(0.0)
+                        .with_radius(0.0)
+                        .with_auto_repath(false),
+                ))
+                .id();
+            let repath_e = w
+                .spawn((
+                    Transform::from_translation(deck_start),
+                    NavAgent3d::autonomous(deck_goal)
+                        .with_speed(2.0)
+                        .with_acceleration(0.0)
+                        .with_radius(0.0)
+                        .with_auto_repath(true),
+                ))
+                .id();
+            (explicit_e, static_auto_e, repath_e)
+        };
+        app.step_fixed(dt).unwrap();
+
+        {
+            let w = app.world_mut().unwrap();
+            w.resource_mut::<NavMesh3dQuery>()
+                .set_island_pose(DECK, moved_pose)
+                .unwrap();
+            for e in [explicit_e, static_auto_e, repath_e] {
+                w.get_mut::<Transform>(e).unwrap().translation = ground;
+            }
+            w.get_mut::<NavAgent3d>(repath_e)
+                .unwrap()
+                .set_destination(xz(3.5, 1.5));
+        }
+        app.step_fixed(dt).unwrap();
+        assert_eq!(
+            app.world()
+                .get::<Transform>(explicit_e)
+                .unwrap()
+                .translation,
+            ground
+        );
+        assert_eq!(
+            app.world()
+                .get::<Transform>(static_auto_e)
+                .unwrap()
+                .translation,
+            ground
+        );
+        let repath_pos = app.world().get::<Transform>(repath_e).unwrap().translation;
+        assert!(
+            repath_pos.x >= ground.x
+                && repath_pos.x <= 3.5
+                && (repath_pos.z - ground.z).abs() < 1e-4,
+            "repathing Transform agent should step along static ground, got {repath_pos:?}"
+        );
+        assert!(
+            app.world()
+                .get::<NavAgent3d>(repath_e)
+                .unwrap()
+                .corridor_surfaces()
+                .all(|k| k.island == IslandId(0))
+        );
+    }
+
+    // 3. Velocity mode: teleporting off-deck OR resetting route in prepare() must never
+    //    inject stale old-deck linear/angular transport velocity.
+    {
+        let mut app = make_app();
+        let deck_goal = xz(25.5, 2.0);
+        let (teleported_e, retarget_e, invalidated_e) = {
+            let w = app.world_mut().unwrap();
+            let teleported_e = w
+                .spawn((
+                    Transform::from_translation(deck_start),
+                    NavAgent3d::autonomous(deck_goal)
+                        .with_motion_mode(MotionMode::Velocity)
+                        .with_speed(2.0)
+                        .with_acceleration(0.0)
+                        .with_radius(0.0)
+                        .with_auto_repath(false),
+                ))
+                .id();
+            let retarget_e = w
+                .spawn((
+                    Transform::from_translation(deck_start),
+                    NavAgent3d::autonomous(deck_goal)
+                        .with_motion_mode(MotionMode::Velocity)
+                        .with_speed(2.0)
+                        .with_acceleration(0.0)
+                        .with_radius(0.0)
+                        .with_auto_repath(true),
+                ))
+                .id();
+            let invalidated_e = w
+                .spawn((
+                    Transform::from_translation(deck_start),
+                    NavAgent3d::autonomous(deck_goal)
+                        .with_motion_mode(MotionMode::Velocity)
+                        .with_speed(2.0)
+                        .with_acceleration(0.0)
+                        .with_radius(0.0)
+                        .with_auto_repath(false),
+                ))
+                .id();
+            (teleported_e, retarget_e, invalidated_e)
+        };
+        app.step_fixed(dt).unwrap();
+
+        {
+            let w = app.world_mut().unwrap();
+            w.resource_mut::<NavMesh3dQuery>()
+                .set_island_pose(DECK, moved_pose)
+                .unwrap();
+            w.get_mut::<Transform>(teleported_e).unwrap().translation = ground;
+            w.get_mut::<Transform>(retarget_e).unwrap().translation = ground;
+            w.get_mut::<NavAgent3d>(retarget_e)
+                .unwrap()
+                .set_destination(xz(3.5, 1.5));
+            // Trigger prepare() -> reset_route() on invalidated_e by forbidding Area 0.
+            w.get_mut::<NavAgent3d>(invalidated_e).unwrap().area_mask =
+                NavAreaMask::from_area(NavAreaId(7));
+        }
+        app.step_fixed(dt).unwrap();
+
+        let teleported = app.world().get::<NavAgent3d>(teleported_e).unwrap();
+        assert_eq!(teleported.velocity(), Vec3::ZERO);
+        assert_eq!(teleported.desired_velocity(), Vec3::ZERO);
+
+        let retargeted = app.world().get::<NavAgent3d>(retarget_e).unwrap();
+        assert!(
+            retargeted.velocity().x > 0.5
+                && retargeted.velocity().z.abs() < 1e-4
+                && retargeted.velocity().length() <= 2.01,
+            "Velocity mode after off-deck teleport must not include old deck transport: {:?}",
+            retargeted.velocity()
+        );
+        assert!(
+            retargeted.desired_velocity().length() <= 2.01,
+            "desired_velocity must not include old deck transport: {:?}",
+            retargeted.desired_velocity()
+        );
+
+        let invalidated = app.world().get::<NavAgent3d>(invalidated_e).unwrap();
+        assert_eq!(invalidated.velocity(), Vec3::ZERO);
+        assert_eq!(invalidated.desired_velocity(), Vec3::ZERO);
+    }
+}
+
+#[test]
+fn explicit_follow_path_resumed_off_mesh_link_over_walkable_ground_finishes_cleanly() {
+    let dt = Duration::from_millis(50);
+
+    for kind in [NavTraversalKind::Jump, NavTraversalKind::MovingPlatform] {
+        // 3D check
+        {
+            let (_, mut nav) = grid(12, 4);
+            let link_start = xz(2.5, 2.0);
+            let link_end = xz(6.5, 2.0);
+            let link_id = nav
+                .add_off_mesh_link(
+                    OffMeshLink3d {
+                        start: link_start,
+                        end: link_end,
+                        bidirectional: false,
+                        cost_multiplier: 0.01,
+                        area: NavAreaId(0),
+                        tag: 11,
+                    },
+                    0.0,
+                )
+                .unwrap();
+            assert!(nav.set_off_mesh_link_kind(link_id, kind));
+            let start = xz(0.5, 2.0);
+            let goal = xz(11.5, 2.0);
+            let path = nav.find_path(start, goal, 0.0).unwrap();
+            assert_eq!(path.links().len(), 1);
+            assert!(path.points().len() >= 4);
+
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+            app.insert_resource(nav).unwrap();
+            let mut agent = NavAgent3d::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(4.0)
+                .with_acceleration(0.0)
+                .with_radius(0.0);
+            agent.follow_path(path);
+            let e = app
+                .world_mut()
+                .unwrap()
+                .spawn((Transform::from_translation(start), agent))
+                .id();
+
+            for _ in 0..40 {
+                app.step_fixed(dt).unwrap();
+                if app
+                    .world()
+                    .get::<NavAgent3d>(e)
+                    .unwrap()
+                    .traversal_request()
+                    .is_some_and(|r| r.kind == kind)
+                {
+                    break;
+                }
+            }
+            let req = app
+                .world()
+                .get::<NavAgent3d>(e)
+                .unwrap()
+                .traversal_request()
+                .expect("expected traversal request at off-mesh link");
+            assert_eq!(req.link, link_id);
+
+            // Submit mid-link poses directly over walkable ground (y = 0) across multiple ticks.
+            for progress in [0.25_f32, 0.5, 0.75] {
+                let pose = link_start.lerp(link_end, progress);
+                app.world_mut().unwrap().resource_scope(
+                    |world, nav: nara_ecs::Mut<NavMesh3dQuery>| {
+                        let applied = world
+                            .get_mut::<NavAgent3d>(e)
+                            .unwrap()
+                            .submit_traversal_progress(&nav, link_id, progress, pose)
+                            .unwrap();
+                        world.get_mut::<Transform>(e).unwrap().translation = applied;
+                    },
+                );
+                app.step_fixed(dt).unwrap();
+                let a = app.world().get::<NavAgent3d>(e).unwrap();
+                assert_ne!(
+                    a.path_status(),
+                    NavPathStatus::Invalidated,
+                    "3D {kind:?} invalidated at progress {progress}"
+                );
+                assert_eq!(a.traversal_request().unwrap().progress, progress);
+            }
+
+            // Land at progress = 1.0 and continue along the rest of the explicit path.
+            app.world_mut()
+                .unwrap()
+                .resource_scope(|world, nav: nara_ecs::Mut<NavMesh3dQuery>| {
+                    let landed = world
+                        .get_mut::<NavAgent3d>(e)
+                        .unwrap()
+                        .submit_traversal_progress(&nav, link_id, 1.0, link_end)
+                        .unwrap();
+                    world.get_mut::<Transform>(e).unwrap().translation = landed;
+                });
+            assert!(
+                app.world()
+                    .get::<NavAgent3d>(e)
+                    .unwrap()
+                    .traversal_request()
+                    .is_none()
+            );
+            assert_eq!(
+                app.world().get::<NavAgent3d>(e).unwrap().path_status(),
+                NavPathStatus::Following
+            );
+
+            for _ in 0..80 {
+                app.step_fixed(dt).unwrap();
+                if app.world().get::<NavAgent3d>(e).unwrap().is_finished() {
+                    break;
+                }
+            }
+            let a = app.world().get::<NavAgent3d>(e).unwrap();
+            let final_pos = app.world().get::<Transform>(e).unwrap().translation;
+            assert_eq!(
+                a.path_status(),
+                NavPathStatus::Arrived,
+                "3D {kind:?} failed to finish explicit path: pos={final_pos:?} rem={:?}",
+                a.remaining()
+            );
+            assert!(final_pos.abs_diff_eq(goal, 1e-4));
+        }
+
+        // 2D check
+        {
+            let (mut nav, _) = grid(12, 4);
+            let link_start = xy(2.5, 2.0);
+            let link_end = xy(6.5, 2.0);
+            let link_id = nav
+                .add_off_mesh_link(OffMeshLink2d {
+                    start: link_start,
+                    end: link_end,
+                    bidirectional: false,
+                    cost_multiplier: 0.01,
+                    area: NavAreaId(0),
+                    tag: 11,
+                    max_snap_distance: 0.0,
+                })
+                .unwrap();
+            assert!(nav.set_off_mesh_link_kind(link_id, kind));
+            let start = xy(0.5, 2.0);
+            let goal = xy(11.5, 2.0);
+            let path = nav.find_path(start, goal, nav.filter()).unwrap();
+            assert_eq!(path.links().len(), 1);
+            assert!(path.points().len() >= 4);
+
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+            app.insert_resource(nav).unwrap();
+            let mut agent = NavAgent2d::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(4.0)
+                .with_acceleration(0.0)
+                .with_arrival_distance(0.01)
+                .with_radius(0.0);
+            agent.follow_path(path);
+            let e = app
+                .world_mut()
+                .unwrap()
+                .spawn((Transform::from_xy(start.x, start.y), agent))
+                .id();
+
+            for _ in 0..40 {
+                app.step_fixed(dt).unwrap();
+                if app
+                    .world()
+                    .get::<NavAgent2d>(e)
+                    .unwrap()
+                    .traversal_request()
+                    .is_some_and(|r| r.kind == kind)
+                {
+                    break;
+                }
+            }
+            let req = app
+                .world()
+                .get::<NavAgent2d>(e)
+                .unwrap()
+                .traversal_request()
+                .expect("expected 2D traversal request at off-mesh link");
+            assert_eq!(req.link, link_id);
+
+            for progress in [0.25_f32, 0.5, 0.75] {
+                let pose = link_start.lerp(link_end, progress);
+                app.world_mut().unwrap().resource_scope(
+                    |world, nav: nara_ecs::Mut<NavMesh2dQuery>| {
+                        let applied = world
+                            .get_mut::<NavAgent2d>(e)
+                            .unwrap()
+                            .submit_traversal_progress(&nav, link_id, progress, pose)
+                            .unwrap();
+                        world.get_mut::<Transform>(e).unwrap().set_xy(applied);
+                    },
+                );
+                app.step_fixed(dt).unwrap();
+                let a = app.world().get::<NavAgent2d>(e).unwrap();
+                assert_ne!(
+                    a.path_status(),
+                    NavPathStatus::Invalidated,
+                    "2D {kind:?} invalidated at progress {progress}"
+                );
+                assert_eq!(a.traversal_request().unwrap().progress, progress);
+            }
+
+            app.world_mut()
+                .unwrap()
+                .resource_scope(|world, nav: nara_ecs::Mut<NavMesh2dQuery>| {
+                    let landed = world
+                        .get_mut::<NavAgent2d>(e)
+                        .unwrap()
+                        .submit_traversal_progress(&nav, link_id, 1.0, link_end)
+                        .unwrap();
+                    world.get_mut::<Transform>(e).unwrap().set_xy(landed);
+                });
+            assert!(
+                app.world()
+                    .get::<NavAgent2d>(e)
+                    .unwrap()
+                    .traversal_request()
+                    .is_none()
+            );
+            assert_eq!(
+                app.world().get::<NavAgent2d>(e).unwrap().path_status(),
+                NavPathStatus::Following
+            );
+
+            for _ in 0..80 {
+                app.step_fixed(dt).unwrap();
+                if app.world().get::<NavAgent2d>(e).unwrap().is_finished() {
+                    break;
+                }
+            }
+            let a = app.world().get::<NavAgent2d>(e).unwrap();
+            let final_pos = app
+                .world()
+                .get::<Transform>(e)
+                .unwrap()
+                .translation
+                .truncate();
+            assert_eq!(
+                a.path_status(),
+                NavPathStatus::Arrived,
+                "2D {kind:?} failed to finish explicit path: pos={final_pos:?} rem={:?}",
+                a.remaining()
+            );
+            assert!(final_pos.abs_diff_eq(goal, 0.02));
+        }
+    }
+}
+
+#[test]
+fn transform_arrival_syncs_previous_position_for_next_tick_observe() {
+    // Tick 1: agent starts at P0, arrives at P1 on the same tick (motion_remainder cleared).
+    // Tick 2a: give a new explicit path starting at P1 without moving Transform -> no spurious Observe.
+    // Tick 2b: give a new explicit path starting at P1 and push Transform back to P0 -> Observe triggers.
+    let dt = Duration::from_millis(50);
+    let (planar, spatial) = grid(8, 3);
+
+    // 3D
+    {
+        let p0 = xz(1.0, 1.5);
+        let p1 = xz(1.5, 1.5);
+        let p2 = xz(5.5, 1.5);
+        for teleport_back_to_p0 in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+            app.insert_resource(spatial.clone()).unwrap();
+            let first = spatial.find_path(p0, p1, 0.0).unwrap();
+            let second = spatial.find_path(p1, p2, 0.0).unwrap();
+            let mut agent = NavAgent3d::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(20.0)
+                .with_acceleration(0.0)
+                .with_radius(0.0);
+            agent.follow_path(first);
+            let e = app
+                .world_mut()
+                .unwrap()
+                .spawn((Transform::from_translation(p0), agent))
+                .id();
+            app.step_fixed(dt).unwrap();
+            assert!(app.world().get::<NavAgent3d>(e).unwrap().is_finished());
+            assert_eq!(app.world().get::<Transform>(e).unwrap().translation, p1);
+
+            {
+                let w = app.world_mut().unwrap();
+                w.get_mut::<NavAgent3d>(e).unwrap().follow_path(second);
+                if teleport_back_to_p0 {
+                    w.get_mut::<Transform>(e).unwrap().translation = p0;
+                }
+            }
+            app.step_fixed(dt).unwrap();
+            let a = app.world().get::<NavAgent3d>(e).unwrap();
+            assert_eq!(a.path_status(), NavPathStatus::Following);
+            let pos = app.world().get::<Transform>(e).unwrap().translation;
+            if teleport_back_to_p0 {
+                // Started from P0 after Observe spliced P0 in front of P1 -> moves from P0 toward P1.
+                assert!(pos.x > p0.x && pos.x < p1.x + 1.1, "pos={pos:?}");
+            } else {
+                // Started from P1 without spurious Observe -> advances past P1 toward P2.
+                assert!(pos.x > p1.x + 0.5, "pos={pos:?}");
+            }
+        }
+    }
+
+    // 2D
+    {
+        let p0 = xy(1.0, 1.5);
+        let p1 = xy(1.5, 1.5);
+        let p2 = xy(5.5, 1.5);
+        for teleport_back_to_p0 in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+            let (nav, _) = grid(8, 3);
+            let first = nav.find_path(p0, p1, nav.filter()).unwrap();
+            let second = nav.find_path(p1, p2, nav.filter()).unwrap();
+            app.insert_resource(nav).unwrap();
+            let mut agent = NavAgent2d::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(20.0)
+                .with_acceleration(0.0)
+                .with_arrival_distance(0.01)
+                .with_radius(0.0);
+            agent.follow_path(first);
+            let e = app
+                .world_mut()
+                .unwrap()
+                .spawn((Transform::from_xy(p0.x, p0.y), agent))
+                .id();
+            app.step_fixed(dt).unwrap();
+            assert!(app.world().get::<NavAgent2d>(e).unwrap().is_finished());
+            assert_eq!(
+                app.world()
+                    .get::<Transform>(e)
+                    .unwrap()
+                    .translation
+                    .truncate(),
+                p1
+            );
+
+            {
+                let w = app.world_mut().unwrap();
+                w.get_mut::<NavAgent2d>(e).unwrap().follow_path(second);
+                if teleport_back_to_p0 {
+                    w.get_mut::<Transform>(e).unwrap().set_xy(p0);
+                }
+            }
+            app.step_fixed(dt).unwrap();
+            let a = app.world().get::<NavAgent2d>(e).unwrap();
+            assert_eq!(a.path_status(), NavPathStatus::Following);
+            let pos = app
+                .world()
+                .get::<Transform>(e)
+                .unwrap()
+                .translation
+                .truncate();
+            if teleport_back_to_p0 {
+                assert!(pos.x > p0.x && pos.x < p1.x + 1.1, "pos={pos:?}");
+            } else {
+                assert!(pos.x > p1.x + 0.5, "pos={pos:?}");
+            }
+        }
+    }
+    let _ = planar;
+}

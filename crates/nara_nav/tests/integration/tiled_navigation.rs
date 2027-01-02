@@ -1921,3 +1921,181 @@ fn ecs_obstacle_spawn_order_produces_bit_identical_3d_simulation_and_checkpoint(
         );
     }
 }
+
+#[test]
+fn tiled_obstacle_despawn_produces_bit_identical_simulation_and_checkpoint() {
+    use nara_core::EntityUuid;
+    use nara_scene::EntityIdentity;
+
+    struct DeterministicSurfaceBaker {
+        base: NavMesh3dAsset,
+    }
+    impl NavTileBaker for DeterministicSurfaceBaker {
+        fn bake(
+            &self,
+            coord: NavTileCoord,
+            request: NavTileBakeRequest,
+        ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+            let tile_grid = TiledNavMesh3d::from_mesh(request.grid, &self.base)
+                .map_err(|e| NavTileBakeError::Failed(e.to_string()))?;
+            let Some(tile) = tile_grid.tile(coord) else {
+                return Ok(None);
+            };
+            Ok(Some(NavMeshTile3d::new(tile.mesh().clone())))
+        }
+    }
+
+    let surface = rectangle(point(0.0, 0.0), point(16.0, 12.0));
+    // Spawn 12 carving obstacles (> rstar node capacity) so simultaneous despawns exercise
+    // R-Tree underflow and reinsertion across forward vs reverse ECS spawn orders.
+    let obstacle_specs: Vec<(u128, Transform, NavObstacle3d)> = (0..12_u32)
+        .map(|i| {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            let x = 4.25 + col * 2.5;
+            let z = 2.0 + row * 4.0;
+            (
+                500_u128 + u128::from(i),
+                Transform::from_xyz(x, 0.5, z),
+                NavObstacle3d {
+                    carve: true,
+                    shape: NavObstacleShape3d::Box {
+                        half_extents: Vec3::new(0.45, 0.8, 0.45),
+                    },
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let agent_specs = [
+        (601_u128, point(1.0, 2.0), point(15.0, 10.0)),
+        (602_u128, point(1.0, 10.0), point(15.0, 2.0)),
+    ];
+
+    let run = |reverse: bool| {
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        let cfg = NavTileConfig {
+            tile_size: 4.0,
+            tile_border: 0.25,
+            origin: Vec2::ZERO,
+            ..Default::default()
+        };
+        let grid = TiledNavMesh3d::from_mesh(cfg, &surface)
+            .unwrap()
+            .with_baker(DeterministicSurfaceBaker {
+                base: surface.clone(),
+            });
+        app.insert_resource(grid).unwrap();
+        app.add_plugin(TiledNavMesh3dPlugin::default().with_deterministic_bakes(true))
+            .unwrap();
+
+        let world = app.world_mut().unwrap();
+        if reverse {
+            for _ in 0..11 {
+                world.spawn_empty();
+            }
+        }
+        let mut obs_indices: Vec<_> = (0..obstacle_specs.len()).collect();
+        let mut ag_indices: Vec<_> = (0..agent_specs.len()).collect();
+        if reverse {
+            obs_indices.reverse();
+            ag_indices.reverse();
+        }
+        let mut obstacle_entities = vec![Entity::PLACEHOLDER; obstacle_specs.len()];
+        for idx in obs_indices {
+            let (id, transform, obstacle) = obstacle_specs[idx];
+            obstacle_entities[idx] = world
+                .spawn((
+                    EntityIdentity(EntityUuid::try_from_bytes(id.to_be_bytes()).unwrap()),
+                    transform,
+                    obstacle,
+                ))
+                .id();
+            if reverse {
+                world.spawn_empty();
+            }
+        }
+        let mut agent_entities = vec![Entity::PLACEHOLDER; agent_specs.len()];
+        for idx in ag_indices {
+            let (id, start, goal) = agent_specs[idx];
+            agent_entities[idx] = world
+                .spawn((
+                    EntityIdentity(EntityUuid::try_from_bytes(id.to_be_bytes()).unwrap()),
+                    Transform::from_translation(start),
+                    NavAgent3d::autonomous(goal)
+                        .with_speed(2.8)
+                        .with_acceleration(10.0)
+                        .with_radius(0.3),
+                ))
+                .id();
+        }
+
+        let dt = Duration::from_millis(50);
+        for tick in 0..24 {
+            if tick == 6 {
+                // Despawn 6 carving obstacles simultaneously on the same tick.
+                let world = app.world_mut().unwrap();
+                for &idx in &[1_usize, 3, 4, 7, 8, 10] {
+                    world.despawn(obstacle_entities[idx]);
+                }
+            } else if tick == 12 {
+                // Despawn 3 more and move a surviving obstacle.
+                let world = app.world_mut().unwrap();
+                for &idx in &[0_usize, 5, 11] {
+                    world.despawn(obstacle_entities[idx]);
+                }
+                world
+                    .get_mut::<Transform>(obstacle_entities[2])
+                    .unwrap()
+                    .translation += Vec3::new(0.4, 0.0, -0.35);
+            }
+            app.step_fixed(dt).unwrap();
+        }
+
+        let world = app.world();
+        let states: Vec<[u32; 6]> = agent_entities
+            .iter()
+            .map(|&entity| {
+                let p = world.get::<Transform>(entity).unwrap().translation;
+                let v = world.get::<NavAgent3d>(entity).unwrap().velocity();
+                assert!(p.x > 2.5, "agent should progress forward: p={p:?}");
+                [p.x, p.y, p.z, v.x, v.y, v.z].map(f32::to_bits)
+            })
+            .collect();
+
+        #[cfg(feature = "rollback")]
+        let checkpoint_digest = {
+            use nara_input::replay::CanonicalDigest;
+            use nara_nav::rollback::NavCheckpoint3d;
+
+            let mut digest = CanonicalDigest::new("tiled-despawn-determinism");
+            NavCheckpoint3d::write_digest(
+                world,
+                |entity| {
+                    world
+                        .get::<EntityIdentity>(entity)
+                        .map(|id| id.0.as_uuid().as_u128() as u64)
+                },
+                &mut digest,
+            )
+            .unwrap();
+            digest.finish()
+        };
+        #[cfg(not(feature = "rollback"))]
+        let checkpoint_digest = [0_u8; 32];
+
+        (states, checkpoint_digest)
+    };
+
+    let forward = run(false);
+    let reverse = run(true);
+    assert_eq!(
+        forward.0, reverse.0,
+        "agent pose/velocity diverged after despawn"
+    );
+    assert_eq!(
+        forward.1, reverse.1,
+        "checkpoint digest diverged after despawn"
+    );
+}

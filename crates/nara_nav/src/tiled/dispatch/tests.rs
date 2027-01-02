@@ -345,18 +345,21 @@ fn track(
     grid.track_obstacles(
         epsilon,
         obstacles.into_iter().map(|obstacle| {
-            SourceObstacle::new(
-                obstacle.entity,
-                NavObstacle3d {
-                    shape: obstacle.shape,
-                    carve: obstacle.carve,
-                    padding: obstacle.padding,
-                    ..Default::default()
-                },
-                obstacle.world_transform,
-                Vec3::from(obstacle.world_transform.translation).as_dvec3(),
+            (
+                EntityOrderKey::Runtime(obstacle.entity),
+                SourceObstacle::new(
+                    obstacle.entity,
+                    NavObstacle3d {
+                        shape: obstacle.shape,
+                        carve: obstacle.carve,
+                        padding: obstacle.padding,
+                        ..Default::default()
+                    },
+                    obstacle.world_transform,
+                    Vec3::from(obstacle.world_transform.translation).as_dvec3(),
+                )
+                .unwrap(),
             )
-            .unwrap()
         }),
     );
 }
@@ -983,4 +986,80 @@ fn fractional_halo_at_large_origin_keeps_touching_obstacle_until_baked() {
     }
     driver.frame(&mut grid, 2);
     assert!(grid.obstacle_is_baked(entity));
+}
+
+#[test]
+fn obstacle_tracking_despawn_keeps_identical_rtree_order_across_entity_indices() {
+    use nara_core::EntityUuid;
+
+    let run = |reverse: bool| {
+        let mut world = nara_ecs::World::new();
+        if reverse {
+            for _ in 0..9 {
+                world.spawn_empty();
+            }
+        }
+        let specs: Vec<_> = (0..12_u32)
+            .map(|i| {
+                let id =
+                    EntityUuid::try_from_bytes((700_u128 + u128::from(i)).to_be_bytes()).unwrap();
+                let x = 2.0 + f32::from(i as u16) * 0.9;
+                (id, x)
+            })
+            .collect();
+        let mut indices: Vec<_> = (0..specs.len()).collect();
+        if reverse {
+            indices.reverse();
+        }
+        let mut entities = vec![Entity::PLACEHOLDER; specs.len()];
+        let mut id_by_entity = std::collections::HashMap::new();
+        for idx in indices {
+            let e = world.spawn_empty().id();
+            entities[idx] = e;
+            id_by_entity.insert(e, specs[idx].0);
+            if reverse {
+                world.spawn_empty();
+            }
+        }
+        let mut grid = TiledNavMesh3d::default();
+        let all: Vec<_> = (0..specs.len())
+            .map(|i| {
+                let o = door(entities[i], specs[i].1);
+                (
+                    EntityOrderKey::Authored(specs[i].0),
+                    SourceObstacle::new(
+                        o.entity,
+                        NavObstacle3d {
+                            shape: o.shape,
+                            carve: o.carve,
+                            padding: o.padding,
+                            ..Default::default()
+                        },
+                        o.world_transform,
+                        Vec3::from(o.world_transform.translation).as_dvec3(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        grid.track_obstacles(0.0, all.iter().copied());
+        // Despawn half of the obstacles in one pass, triggering R-Tree removals/reinsertions.
+        let kept: Vec<_> = all
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, item)| item)
+            .collect();
+        grid.track_obstacles(0.0, kept.into_iter());
+        let query_bounds = super::super::grid::SourceBounds {
+            min: glam::DVec2::new(0.0, 0.0),
+            max: glam::DVec2::new(20.0, 20.0),
+        };
+        grid.obstacles
+            .intersecting(query_bounds)
+            .map(|o| id_by_entity[&o.entity])
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(run(false), run(true));
 }

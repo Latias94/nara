@@ -197,10 +197,18 @@ impl SourceObstacle {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrackedObstacle {
+    obstacle: SourceObstacle,
+    order: nara_scene::EntityOrderKey,
+    revision: u64,
+    seen: bool,
+}
+
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct ObstacleTracking {
-    active: BTreeMap<Entity, (SourceObstacle, u64, bool)>,
+    active: BTreeMap<Entity, TrackedObstacle>,
     seen_generation: bool,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, Entity>>,
     revision: u64,
@@ -223,9 +231,10 @@ impl ObstacleTracking {
             .collect();
         rows.sort_unstable_by_key(|row| row.0);
         digest.push_u64(rows.len() as u64);
-        for (ordinal, (obstacle, revision, _)) in rows {
+        for (ordinal, entry) in rows {
+            let obstacle = entry.obstacle;
             digest.push_u64(ordinal);
-            digest.push_u64(*revision);
+            digest.push_u64(entry.revision);
             obstacle.obstacle.write_checkpoint_digest(digest)?;
             for coordinate in obstacle.affine.to_cols_array() {
                 digest.push_f32(coordinate)?;
@@ -236,42 +245,77 @@ impl ObstacleTracking {
         Ok(())
     }
 
+    #[cfg(feature = "rollback")]
+    pub(crate) fn rebind_order(&mut self, world: &nara_ecs::World) {
+        let mut entries: Vec<_> = self
+            .active
+            .iter_mut()
+            .map(|(&entity, entry)| {
+                entry.order = nara_scene::EntityOrderKey::new(
+                    entity,
+                    world.get::<nara_scene::EntityIdentity>(entity),
+                );
+                (entry.order, entry.obstacle)
+            })
+            .collect();
+        entries.sort_unstable_by_key(|&(order, obstacle)| (order, obstacle.entity));
+        self.index = RTree::new();
+        for (_, obstacle) in entries {
+            self.index.insert(indexed(obstacle));
+        }
+    }
+
     fn update(
         &mut self,
         config: NavTileConfig,
         epsilon: f32,
-        obstacles: impl Iterator<Item = SourceObstacle>,
+        obstacles: impl Iterator<Item = (nara_scene::EntityOrderKey, SourceObstacle)>,
     ) -> Vec<SourceBounds> {
         let mut changes = Vec::new();
         let revision = self.revision + 1;
         // Every retained entry was seen last pass, so one generation bit suffices.
         self.seen_generation = !self.seen_generation;
-        for current in obstacles.filter(|obstacle| obstacle.obstacle.carve) {
+        for (order, current) in obstacles.filter(|(_, obstacle)| obstacle.obstacle.carve) {
             let rect = current.bounds();
-            if let Some((old, _, seen)) = self.active.get_mut(&current.entity) {
-                let old_rect = old.bounds();
-                if old.same_shape_and_pose(current, epsilon)
+            if let Some(entry) = self.active.get_mut(&current.entity) {
+                let old_rect = entry.obstacle.bounds();
+                if entry.obstacle.same_shape_and_pose(current, epsilon)
                     && overlap(config, old_rect) == overlap(config, rect)
                 {
-                    *seen = self.seen_generation;
+                    entry.seen = self.seen_generation;
+                    entry.order = order;
                     continue;
                 }
-                self.index.remove(&indexed(*old));
+                self.index.remove(&indexed(entry.obstacle));
                 changes.push(old_rect);
             }
             self.index.insert(indexed(current));
             changes.push(rect);
-            self.active
-                .insert(current.entity, (current, revision, self.seen_generation));
+            self.active.insert(
+                current.entity,
+                TrackedObstacle {
+                    obstacle: current,
+                    order,
+                    revision,
+                    seen: self.seen_generation,
+                },
+            );
         }
-        self.active.retain(|_, (obstacle, _, seen)| {
-            if *seen == self.seen_generation {
+        let mut removed = Vec::new();
+        self.active.retain(|_, entry| {
+            if entry.seen == self.seen_generation {
                 return true;
             }
-            self.index.remove(&indexed(*obstacle));
-            changes.push(obstacle.bounds());
+            removed.push((entry.order, entry.obstacle));
             false
         });
+        if !removed.is_empty() {
+            removed.sort_unstable_by_key(|&(order, obstacle)| (order, obstacle.entity));
+            for (_, obstacle) in removed {
+                self.index.remove(&indexed(obstacle));
+                changes.push(obstacle.bounds());
+            }
+        }
         if !changes.is_empty() {
             self.revision = revision;
         }
@@ -288,16 +332,21 @@ impl ObstacleTracking {
     ) -> impl Iterator<Item = SourceObstacle> + '_ {
         self.index
             .locate_in_envelope_intersecting(rectangle(bounds).envelope())
-            .map(|entry| self.active[&entry.data].0)
+            .map(|entry| self.active[&entry.data].obstacle)
     }
 }
 
 impl TiledNavMesh3d {
+    #[cfg(feature = "rollback")]
+    pub(crate) fn rebind_obstacle_order(&mut self, world: &nara_ecs::World) {
+        self.obstacles.rebind_order(world);
+    }
+
     pub(crate) fn obstacle_is_baked(&self, entity: Entity) -> bool {
-        let Some((obstacle, revision, _)) = self.obstacles.active.get(&entity) else {
+        let Some(entry) = self.obstacles.active.get(&entity) else {
             return false;
         };
-        let Some(range) = overlap(self.bake_config(), obstacle.bounds()) else {
+        let Some(range) = overlap(self.bake_config(), entry.obstacle.bounds()) else {
             return false;
         };
         self.baker.is_some()
@@ -306,7 +355,7 @@ impl TiledNavMesh3d {
                 .locate_in_envelope(range.envelope())
                 .all(|&[x, z]| {
                     self.tile(super::NavTileCoord::new(x as i32, z as i32))
-                        .is_none_or(|t| t.obstacle_revision >= *revision)
+                        .is_none_or(|t| t.obstacle_revision >= entry.revision)
                 })
     }
     // A wider halo can expose already settled obstacles to additional tiles.
@@ -319,9 +368,9 @@ impl TiledNavMesh3d {
             .obstacles
             .active
             .values_mut()
-            .map(|(obstacle, revision, _)| {
-                *revision = self.obstacles.revision;
-                obstacle.bounds()
+            .map(|entry| {
+                entry.revision = self.obstacles.revision;
+                entry.obstacle.bounds()
             })
             .collect();
         self.queue_obstacle_changes(changes, union);
@@ -329,7 +378,7 @@ impl TiledNavMesh3d {
     pub(super) fn track_obstacles(
         &mut self,
         epsilon: f32,
-        obstacles: impl Iterator<Item = SourceObstacle>,
+        obstacles: impl Iterator<Item = (nara_scene::EntityOrderKey, SourceObstacle)>,
     ) {
         let changes = self
             .obstacles
@@ -368,7 +417,7 @@ impl TiledNavMesh3d {
             self.obstacles
                 .active
                 .values()
-                .map(|(o, _, _)| *o)
+                .map(|entry| entry.obstacle)
                 .filter(|o| !self.obstacle_is_baked(o.entity)),
         );
         active.sort_unstable_by_key(|o| (order(o.entity), o.entity));
@@ -421,12 +470,13 @@ mod portable {
                 &self
                     .active
                     .iter()
-                    .map(|(&e, &(s, rev, seen))| {
+                    .map(|(&e, entry)| {
+                        let s = entry.obstacle;
                         (
                             e,
                             (
                                 (s.obstacle, s.affine.to_cols_array()),
-                                (s.center, (rev, seen)),
+                                (s.center, (entry.revision, entry.seen)),
                             ),
                         )
                     })
@@ -447,7 +497,15 @@ mod portable {
                 check(rev <= state.revision && seen == state.seen_generation && obstacle.carve)?;
                 obstacle.validate_portable()?;
                 state.index.insert(indexed(source));
-                state.active.insert(e, (source, rev, seen));
+                state.active.insert(
+                    e,
+                    TrackedObstacle {
+                        obstacle: source,
+                        order: nara_scene::EntityOrderKey::Runtime(e),
+                        revision: rev,
+                        seen,
+                    },
+                );
             }
             Ok(state)
         }

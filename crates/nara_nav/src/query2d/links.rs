@@ -150,6 +150,15 @@ impl NavMesh2dQuery {
     }
 
     pub(super) fn publish_carves(&mut self, footprints: &[crate::runtime::Carve]) {
+        debug_assert!(
+            {
+                let view = self.view();
+                footprints
+                    .iter()
+                    .all(|c| c.island.0 == 0 || view.island(c.island).is_some())
+            },
+            "publish_carves requires every non-static carve island to be mounted"
+        );
         let offset = self.origin_translation;
         let bounds = self.runtime.resolve_carves(
             &self.footprints,
