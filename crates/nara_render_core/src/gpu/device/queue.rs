@@ -27,7 +27,7 @@ impl GpuContext {
         owner: &GpuBoundary<'_>,
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
         retained: Vec<Box<dyn Send + Sync>>,
-    ) -> Result<(GpuSubmission, wgpu::SubmissionIndex), WgpuRenderError> {
+    ) -> Result<(GpuSubmission, Option<wgpu::SubmissionIndex>), WgpuRenderError> {
         let (submission, raw, _) =
             self.submit_owned_with_staging(owner, commands, retained, std::iter::empty())?;
         Ok((submission, raw))
@@ -39,7 +39,14 @@ impl GpuContext {
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
         retained: Vec<Box<dyn Send + Sync>>,
         staging: impl IntoIterator<Item = &'a GpuMapBuffer>,
-    ) -> Result<(GpuSubmission, wgpu::SubmissionIndex, StagingMapResults), WgpuRenderError> {
+    ) -> Result<
+        (
+            GpuSubmission,
+            Option<wgpu::SubmissionIndex>,
+            StagingMapResults,
+        ),
+        WgpuRenderError,
+    > {
         self.collect(owner)?;
         #[cfg(target_arch = "wasm32")]
         let (commands, proof) = {

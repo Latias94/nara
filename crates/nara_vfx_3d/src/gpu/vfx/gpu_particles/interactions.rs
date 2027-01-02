@@ -255,6 +255,7 @@ impl FieldsGpu {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         let field = ctx.uploads().create_texture(&desc, Some(budget))?;
         let empty = field.get(ctx.gpu_context().epoch())?;
@@ -400,6 +401,7 @@ fn volume(
             format: wgpu::TextureFormat::R16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         Some(budget),
     )?;

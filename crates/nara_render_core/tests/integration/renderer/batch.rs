@@ -206,6 +206,7 @@ fn overlay_scratch_declarations_distinguish_equal_size_targets_before_prepare() 
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
     let view = texture.create_view(&Default::default());
     let target = RenderTargetView {
@@ -234,7 +235,7 @@ fn overlay_scratch_declarations_distinguish_equal_size_targets_before_prepare() 
         .unwrap();
     assert_eq!(executions.get(), 4);
     assert_eq!(output.report.work.created_texture_calls, 2);
-    wait(renderer.context().device(), Some(output.report.submission));
+    wait(renderer.context().device(), output.report.submission);
     renderer.check_errors().unwrap();
 }
 
@@ -306,6 +307,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let attachment = target.create_view(&Default::default());
     let attachment = [(

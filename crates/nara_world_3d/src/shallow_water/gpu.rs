@@ -362,6 +362,7 @@ impl ShallowWaterDomainGpu {
             format: BED_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let bed_view = bed_tex.create_view(&Default::default());
         let make_state = |gpu: &mut RenderFeature3dPrepare<'_, '_>, label: &str| {
@@ -381,6 +382,7 @@ impl ShallowWaterDomainGpu {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let state_a_tex = make_state(gpu, "nara_shallow_water_state_a");

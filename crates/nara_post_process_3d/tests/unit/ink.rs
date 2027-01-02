@@ -44,6 +44,7 @@ fn ink_width_is_in_display_pixels() {
                 format,
                 usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     };

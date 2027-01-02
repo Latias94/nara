@@ -348,7 +348,7 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
                 drop(output);
                 gpu.device()
                     .poll(wgpu::PollType::Wait {
-                        submission_index: Some(report.submission),
+                        submission_index: report.submission,
                         timeout: Some(std::time::Duration::from_secs(10)),
                     })
                     .unwrap();

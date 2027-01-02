@@ -1,83 +1,165 @@
 @fret(1)
-import { AppTokens } from "../themes/light.fret"
+import "../themes/radius.fret" as radii
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
+import "../themes/accent.fret" as brand
 
-import { AppTextSkin, FocusSkin } from "./button.fret"
+import { InteractiveSurfaceMotionSkin } from "./overlay_motion.fret"
 
-skin SliderThumbSkin(invalid: Bool = false) {
-    bg: $AppTokens.surface.raised
-    border: { width: 1px, color: $AppTokens.border.strong }
-    radius: $AppTokens.radius.sm
-    cursor: .pointer
-    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
-    when .hover && !.disabled { bg: $AppTokens.accent.subtle }
-    when (.pressed || .active) && !.disabled {
-        bg: $AppTokens.accent.primary
-        border_color: $AppTokens.accent.primary
-        when $AppTokens.border.strong == $AppTokens.text.primary {
+import { LayoutOrientation } from "./separator.fret"
+
+import { AppTokens, motion_instant } from "../themes/light.fret"
+
+import { AppDensityTokens, app_target } from "../themes/comfortable.fret"
+
+import { AppTextSkin, FocusSkin } from "./chrome.fret"
+
+export skin SliderThumbSkin(invalid: Bool = false) {
+    bg: brand::slider_thumb()
+    border: { width: 1px, color: brand::slider_fill() }
+    radius: radii::radius_md() == 0dp ? 0dp : min(
+        radii::radius_pill(),
+        radii::radius_slider_thumb(),
+    )
+    corner_smoothing: 0.0
+    cursor: .default
+    ...InteractiveSurfaceMotionSkin
+    @transition(prop: .border_color, duration: $AppTokens.motion.border, curve: .ease_out)
+    when .high_contrast && !.disabled && !invalid && !.invalid && !.focus_visible {
+        bg: $AppTokens.surface.raised
+        border_color: $AppTokens.border.strong
+    }
+    when !.disabled && (.pressed || .active) {
+        bg: mix_color(brand::slider_thumb(), $AppTokens.surface.pressed, 0.35)
+        border_color: brand::solid_selection_active()
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+        @transition(prop: .border_color, duration: motion_instant, curve: .linear)
+        when .high_contrast && !invalid && !.invalid && !.focus_visible {
             bg: $AppTokens.surface.base
             border_color: $AppTokens.border.subtle
         }
-        @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when invalid || .invalid { border_color: $AppTokens.status.danger }
+    else when .hover { border_color: brand::solid_hover() }
+    when invalid || .invalid {
+        bg: $AppTokens.surface.input
+        border_color: $AppTokens.status.danger
+    }
     when .disabled {
         bg: $AppTokens.surface.elevated
-        border_color: $AppTokens.border.default
+        border_color: mix_color($AppTokens.border.default, $AppTokens.text.disabled, 0.3)
         cursor: .auto
+        @transition(prop: .border_color, duration: motion_instant, curve: .linear)
+    }
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .border_color, duration: motion_instant, curve: .linear)
     }
     ...FocusSkin(invalid: invalid)
+    when !.disabled && !.high_contrast && !invalid && !.invalid && (
+        .focus_visible || .hover || .pressed || .active
+    ) {
+        outline: {
+            width: $AppTokens.focus.halo_width,
+            color: with_alpha($AppTokens.focus.ring_color, $AppTokens.focus.halo_alpha),
+        }
+    }
+}
+
+export skin SliderTrackSkin {
+    bg: $AppTokens.slider.track
+    radius: radii::radius_md() == 0dp ? 0dp : radii::radius_pill()
+    corner_smoothing: 0.0
+    when .disabled { bg: mix_color($AppTokens.slider.track, $AppTokens.surface.base, 0.45) }
+}
+
+export skin SliderFillSkin {
+    bg: brand::slider_fill()
+    radius: radii::radius_md() == 0dp ? 0dp : radii::radius_pill()
+    corner_smoothing: 0.0
+    when .high_contrast && !.disabled {
+        box_shadow: { color: $AppTokens.surface.base, spread: 1px, inset: true }
+    }
+    when .disabled { bg: mix_color($AppTokens.text.disabled, $AppTokens.slider.track, 0.3) }
 }
 
 export component Slider<T>(
-    inout value: T,
+    inout? value: T,
     min: Number = 0.0,
     max: Number = 100.0,
     step: Number = 1.0,
-    orientation: String = "horizontal",
-    label: String = "Level",
+    orientation: LayoutOrientation = .Horizontal,
+    label: String = t("fret-ui-app-level"),
+    a11y_label: String? = null,
+    show_value: Bool = true,
+    value_text: String? = null,
+    invalid: Bool = false,
     aria_invalid: Bool = false,
     range: Bool = false,
-    lower_label: String = "Minimum",
-    upper_label: String = "Maximum",
+    lower_label: String = t("fret-ui-app-minimum"),
+    upper_label: String = t("fret-ui-app-maximum"),
     collision: Collision = .none,
     min_steps_between_values: Int = 0,
+    large_step: Number? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Slider {
-    let vertical = orientation == "vertical"
+    event change(T)
+    let is_invalid = invalid || aria_invalid
+    let accessible_label = a11y_label ?? (label != "" ? label : t("fret-ui-app-level"))
+    let vertical = orientation == .Vertical
+    let coarse = $env.pointer_coarse
+    let cross_size = app_target(coarse, $AppDensityTokens.control.height)
+    let track_thickness = 4dp
     col(
         w: 100%,
         gap: $AppTokens.space.xs,
         skin: AppTextSkin,
         ...root,
-        value <=> value,
+        value <=>? value,
         min: min,
         max: max,
         step: step,
-        orientation: orientation == "vertical" ? .vertical : .horizontal,
+        large_step: large_step,
+        orientation: vertical ? .vertical : .horizontal,
         collision: collision,
         min_steps_between_values: min_steps_between_values,
-        a11y_label: label,
-        aria_invalid: aria_invalid,
+        a11y_label: accessible_label,
+        aria_invalid: is_invalid,
     ) {
-        text(label, selectable: false)
+        if label != "" || has_slot(value) || (show_value && value_text != null) {
+            row(w: 100%, align_y: .center, gap: $AppTokens.space.sm, distribute: .end) {
+                if label != "" {
+                    text(label, w: flex_fit(1), overflow_wrap: .anywhere, text_align: .start)
+                        as export part label: Skin<Paint, Typography>
+                }
+                slot value {
+                    if show_value && value_text != null {
+                        text(
+                            value_text ?? "",
+                            key: "slider_value",
+                            color: $AppTokens.text.secondary,
+                            font_size: $AppTokens.font.size_sm,
+                            font_numeric: .tabular,
+                            direction: .ltr,
+                        ) as export part value: Skin<Paint, Typography>
+                    }
+                }
+            }
+        }
         stack(
-            w: vertical ? $AppDensityTokens.control.height : 100%,
-            h: vertical ? 160dp : $AppDensityTokens.control.height,
+            w: vertical ? cross_size : 100%,
+            h: vertical ? 160dp : cross_size,
+            overflow: coarse ? .clip : .visible,
         ) {
             // Base uses the track's cross-axis size for the fill and centers thumbs on it.
             stack(
-                w: vertical ? 5px : 100%,
-                h: vertical ? 100% : 5px,
-                hit_slop: 8px,
+                w: vertical ? track_thickness : 100%,
+                h: vertical ? 100% : track_thickness,
+                // The outer box reserves the expanded target and clips slop at adjacent controls.
+                hit_slop: coarse ? (app_target(coarse, 0dp) - track_thickness) / 2 : 8dp,
                 anchor: .center,
             ) @wire(headless::Slider::Track) as export part track: Skin<Paint> {
                 frame(
                     key: "slider_track",
                     size: 100%,
-                    bg: $AppTokens.slider.track,
-                    radius: $AppTokens.radius.pill,
+                    skin: SliderTrackSkin,
                     a11y: .decorative,
                     hit: .none,
                 )
@@ -85,38 +167,30 @@ export component Slider<T>(
                     key: "slider_fill",
                     w: vertical ? 100% : 0px,
                     h: vertical ? 0px : 100%,
-                    radius: $AppTokens.radius.pill,
-                    bg: $AppTokens.accent.primary,
+                    skin: SliderFillSkin,
                     a11y: .decorative,
                     hit: .none,
-                ) @wire(headless::Slider::Fill) as export part fill: Skin<Paint> {
-                    when (
-                        $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
-                    ) && !.disabled {
-                        box_shadow: { color: $AppTokens.surface.base, spread: 1px, inset: true }
-                    }
-                    when .disabled { bg: $AppTokens.text.disabled }
-                }
+                ) @wire(headless::Slider::Fill) as export part fill: Skin<Paint>
                 frame(
                     key: "slider_thumb",
-                    w: 16px,
-                    h: 20px,
-                    skin: SliderThumbSkin(invalid: aria_invalid),
+                    w: 14dp,
+                    h: 14dp,
+                    skin: SliderThumbSkin(invalid: is_invalid),
                     hit: .opaque,
                     anchor: .center,
-                    a11y_label: range ? lower_label : label,
-                    aria_invalid: aria_invalid,
+                    a11y_label: range ? lower_label : accessible_label,
+                    aria_invalid: is_invalid,
                 ) @wire(headless::Slider::Thumb) as export part thumb: Skin<Paint>
                 if range {
                     frame(
                         key: "slider_upper_thumb",
-                        w: 16px,
-                        h: 20px,
-                        skin: SliderThumbSkin(invalid: aria_invalid),
+                        w: 14dp,
+                        h: 14dp,
+                        skin: SliderThumbSkin(invalid: is_invalid),
                         hit: .opaque,
                         anchor: .center,
                         a11y_label: upper_label,
-                        aria_invalid: aria_invalid,
+                        aria_invalid: is_invalid,
                     ) @wire(headless::Slider::Thumb) as export part thumb: Skin<Paint>
                 }
             }
@@ -125,36 +199,44 @@ export component Slider<T>(
 }
 
 export component RangeSlider(
-    inout value: List<Number>,
+    inout? value: List<Number>,
     min: Number = 0.0,
     max: Number = 100.0,
     step: Number = 1.0,
-    orientation: String = "horizontal",
+    orientation: LayoutOrientation = .Horizontal,
+    invalid: Bool = false,
     aria_invalid: Bool = false,
-    lower_label: String = "Minimum",
-    upper_label: String = "Maximum",
+    lower_label: String = t("fret-ui-app-minimum"),
+    upper_label: String = t("fret-ui-app-maximum"),
     collision: Collision = .none,
     min_steps_between_values: Int = 0,
-    label: String = "Range",
+    label: String = t("fret-ui-app-range"),
+    show_value: Bool = true,
+    value_text: String? = null,
+    large_step: Number? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
+    let is_invalid = invalid || aria_invalid
     Slider::<List<Number>>(
-        value <=> value,
+        value <=>? value,
         min: min,
         max: max,
         step: step,
+        large_step: large_step,
         orientation: orientation,
-        aria_invalid: aria_invalid,
+        invalid: is_invalid,
         range: true,
         lower_label: lower_label,
         upper_label: upper_label,
         collision: collision,
         min_steps_between_values: min_steps_between_values,
         label: label,
+        show_value: show_value,
+        value_text: value_text,
         ...root,
     ) {
-        export part track = track
-        export part thumb = thumb
-        export part fill = fill
+        export on { change }
+        export part { label, value, track, thumb, fill }
+        export slot value
     }
 }

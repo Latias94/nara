@@ -99,6 +99,7 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let attachment = target.create_view(&Default::default());
     let view = RenderTargetView {
@@ -127,7 +128,7 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
         assert_ne!(fallback.key.glyph_id, 0);
         assert_ne!(latin.key.font_id, fallback.key.font_id);
         assert_eq!(
-            document.font(fallback.key.font_id).unwrap().data,
+            document.font(fallback.key.font_id).unwrap().data(),
             FALLBACK_FONT
         );
         list.cache_key()
@@ -316,6 +317,7 @@ export component Hud() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let attachment = target.create_view(&Default::default());
     let view = RenderTargetView {
@@ -927,7 +929,7 @@ fn readback(context: &GpuContext, target: &wgpu::Texture) -> Vec<u8> {
     let timeout = Duration::from_secs(10);
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission_index),
+            submission_index,
             timeout: Some(timeout),
         })
         .unwrap();

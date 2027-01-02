@@ -508,6 +508,7 @@ fn tracked_layers_have_distinct_binding_keys() {
         format: HDR_SCENE_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let allocation = GpuAllocation::default();
     let layer = |base_array_layer| {

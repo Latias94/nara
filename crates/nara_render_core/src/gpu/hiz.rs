@@ -70,6 +70,7 @@ impl DepthPyramid {
             format: wgpu::TextureFormat::R32Float,
             usage: Self::USAGE,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mip = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {

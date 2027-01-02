@@ -187,7 +187,7 @@ fn copy_to_readback(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     extent: Extent2d,
-) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
+) -> (wgpu::Buffer, Option<wgpu::SubmissionIndex>) {
     let row_stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -215,7 +215,7 @@ fn copy_to_readback(
 fn read_pixels(
     device: &wgpu::Device,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     extent: Extent2d,
 ) -> Vec<[u8; 4]> {
     let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
@@ -225,7 +225,7 @@ fn read_pixels(
         .map_async(wgpu::MapMode::Read, move |result| {
             mapped.send(result).unwrap()
         });
-    wait(device, Some(submission));
+    wait(device, submission);
     received
         .recv_timeout(Duration::from_secs(5))
         .unwrap()

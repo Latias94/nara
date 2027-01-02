@@ -92,6 +92,7 @@ fn zero_skirt_clipmaps_share_the_displaced_snow_edge() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut texels = [[0u8; 4]; 32];
     texels[9][0] = 255;

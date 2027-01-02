@@ -39,6 +39,7 @@ export tokens Icons {
     keyframe: AssetRef<Icon> = "assets/icons/keyframe.svg"
     layers: AssetRef<Icon> = "assets/icons/layers.svg"
     light: AssetRef<Icon> = "assets/icons/light.svg"
+    loader: AssetRef<Icon> = "assets/icons/loader.svg"
     lock: AssetRef<Icon> = "assets/icons/lock.svg"
     material: AssetRef<Icon> = "assets/icons/material.svg"
     menu: AssetRef<Icon> = "assets/icons/menu.svg"
@@ -46,17 +47,23 @@ export tokens Icons {
     minus: AssetRef<Icon> = "assets/icons/minus.svg"
     more_horizontal: AssetRef<Icon> = "assets/icons/more_horizontal.svg"
     more_vertical: AssetRef<Icon> = "assets/icons/more_vertical.svg"
+    move_tool: AssetRef<Icon> = "assets/icons/move_tool.svg"
     palette: AssetRef<Icon> = "assets/icons/palette.svg"
     paste: AssetRef<Icon> = "assets/icons/paste.svg"
     pause: AssetRef<Icon> = "assets/icons/pause.svg"
     pin: AssetRef<Icon> = "assets/icons/pin.svg"
     play: AssetRef<Icon> = "assets/icons/play.svg"
     plus: AssetRef<Icon> = "assets/icons/plus.svg"
+    point_light: AssetRef<Icon> = "assets/icons/point_light.svg"
+    prefab: AssetRef<Icon> = "assets/icons/prefab.svg"
     redo: AssetRef<Icon> = "assets/icons/redo.svg"
     refresh: AssetRef<Icon> = "assets/icons/refresh.svg"
     reset: AssetRef<Icon> = "assets/icons/reset.svg"
+    rotate_tool: AssetRef<Icon> = "assets/icons/rotate_tool.svg"
+    scale_tool: AssetRef<Icon> = "assets/icons/scale_tool.svg"
     scene: AssetRef<Icon> = "assets/icons/scene.svg"
     search: AssetRef<Icon> = "assets/icons/search.svg"
+    select: AssetRef<Icon> = "assets/icons/select.svg"
     settings: AssetRef<Icon> = "assets/icons/settings.svg"
     sliders: AssetRef<Icon> = "assets/icons/sliders.svg"
     sort: AssetRef<Icon> = "assets/icons/sort.svg"
@@ -72,21 +79,32 @@ export tokens Icons {
     warning: AssetRef<Icon> = "assets/icons/warning.svg"
 }
 
-/// Keep a 24-unit outline glyph's stroke at 1.5px when sized in pixels.
+/// Render a registered outline glyph with a crisp 1.5dp logical stroke independent of icon size.
+/// Inherits the surrounding text color by default; pass an explicit `color` to override.
 export component Icon(
     glyph: AssetRef<Icon>,
-    size: Length = 16px,
-    color: Color = $Icons.default_color,
+    size: Length = 16dp,
+    color: Color? = null,
     mirror_rtl: Bool = false,
-    ...root: Props<Layout, Paint, Hit, A11y>,
+    ...root: Props<Layout, Paint, Typography, Hit, A11y>,
 ) {
-    icon(
-        glyph,
-        w: size,
-        h: size,
-        color: color,
-        mirror_rtl: mirror_rtl,
-        stroke_width: 1.5px * (24.0 / max(1.0, size / 1px)),
-        ...root,
-    ) as export part root: Skin<Paint>
+    icon(glyph, w: size, h: size, mirror_rtl: mirror_rtl, stroke_width: 1.5dp, ...root)
+        as export part root: Skin<Paint> {
+        when color != null { color: color ?? $Icons.default_color }
+    }
+}
+
+/// Resolve a host-published vector by logical name, preserving the SVG's paint styles.
+/// Inherits the surrounding text color by default; pass an explicit `color` to override.
+export component NamedIcon(
+    name: String,
+    size: Length = 16dp,
+    color: Color? = null,
+    mirror_rtl: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Hit, A11y>,
+) {
+    icon(path: f"icon://{name}", w: size, h: size, mirror_rtl: mirror_rtl, ...root)
+        as export part root: Skin<Paint> {
+        when color != null { color: color ?? $Icons.default_color }
+    }
 }

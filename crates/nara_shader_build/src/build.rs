@@ -289,16 +289,19 @@ pub enum BuiltinCapabilities {
 
 impl BuiltinCapabilities {
     fn into_naga(self) -> Capabilities {
+        // Naga 31 gates core WebGPU `@interpolate(linear)` behind LINEAR_INTERPOLATION
+        // solely for GLES/WebGL backends; Nara targets WebGPU core and above.
+        let core_default = Capabilities::default() | Capabilities::LINEAR_INTERPOLATION;
         match self {
-            Self::Default => Capabilities::default(),
-            Self::RayQuery => Capabilities::default() | Capabilities::RAY_QUERY,
+            Self::Default => core_default,
+            Self::RayQuery => core_default | Capabilities::RAY_QUERY,
             Self::BindlessArrays => {
-                Capabilities::default()
+                core_default
                     | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
                     | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
             }
-            Self::Empty => Capabilities::empty(),
-            Self::Immediates => Capabilities::IMMEDIATES,
+            Self::Empty => Capabilities::LINEAR_INTERPOLATION,
+            Self::Immediates => Capabilities::LINEAR_INTERPOLATION | Capabilities::IMMEDIATES,
         }
     }
 }

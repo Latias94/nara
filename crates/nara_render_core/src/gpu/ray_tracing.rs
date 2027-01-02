@@ -389,6 +389,8 @@ impl TlasInstanceDesc {
             bytemuck::cast(self.transform),
             custom_data,
             self.mask,
+            0,
+            wgpu::AccelerationStructureInstanceFlags::empty(),
         ))
     }
 

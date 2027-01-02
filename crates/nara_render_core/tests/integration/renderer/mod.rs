@@ -233,6 +233,7 @@ fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() 
             format: WgpuImageOutput::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
     let view = texture.create_view(&Default::default());
     renderer.passes_mut().prepare(world, &window);
@@ -493,6 +494,7 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let multisampled_view = multisampled.create_view(&Default::default());
     assert!(matches!(
@@ -517,6 +519,7 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let target = RenderTargetView {
@@ -572,13 +575,13 @@ fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
     let (early, early_report) = renderer.render_to_image(&World::new(), &input).unwrap();
     drop(early);
     assert_eq!(renderer.texture_cache_stats().idle, 0);
-    wait(context.device(), Some(early_report.submission));
+    wait(context.device(), early_report.submission);
     renderer.poll_gpu().unwrap();
     assert_eq!(renderer.texture_cache_stats().idle, 1);
     let (output, initial) = renderer.render_to_image(&World::new(), &input).unwrap();
     let texture = output.native_texture().unwrap().clone();
     let imported = Arc::new(output);
-    wait(context.device(), Some(initial.submission));
+    wait(context.device(), initial.submission);
     renderer.poll_gpu().unwrap();
     assert_eq!(renderer.texture_cache_stats().idle, 0);
     let (next, _) = renderer.render_to_image(&World::new(), &input).unwrap();
@@ -600,7 +603,7 @@ fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
     assert_eq!(reused.native_texture(), Some(&texture));
     assert_eq!(report.work.created_texture_calls, 0);
     assert_eq!(report.work.created_buffer_calls, 0);
-    wait(context.device(), Some(report.submission));
+    wait(context.device(), report.submission);
     context.device().destroy();
     assert!(matches!(
         renderer.check_errors(),
@@ -650,13 +653,13 @@ fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
     let (first_output, first) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(first.work.created_buffer_calls, 2);
     drop(first_output);
-    wait(context.device(), Some(first.submission));
+    wait(context.device(), first.submission);
 
     let (second_output, second) = renderer.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(second.work.created_buffer_calls, 0);
     assert_eq!(second.work.created_texture_calls, 0);
     drop(second_output);
-    wait(context.device(), Some(second.submission));
+    wait(context.device(), second.submission);
 
     assert_eq!(clears.load(Ordering::Relaxed), 0);
     context.device().destroy();
@@ -762,6 +765,7 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
     let view = texture.create_view(&Default::default());
     let target = RenderTargetView {
@@ -982,6 +986,7 @@ fn unorm_window_texture(gpu: &GpuContext, extent: Extent2d) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1121,6 +1126,7 @@ fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let report = renderer
@@ -1358,7 +1364,7 @@ fn copy_to_readback(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     extent: Extent2d,
-) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
+) -> (wgpu::Buffer, Option<wgpu::SubmissionIndex>) {
     let row_stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("nara_test_readback"),
@@ -1386,7 +1392,7 @@ fn copy_to_readback(
 fn read_pixels(
     device: &wgpu::Device,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     extent: Extent2d,
 ) -> Vec<[u8; 4]> {
     let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
@@ -1396,7 +1402,7 @@ fn read_pixels(
         .map_async(wgpu::MapMode::Read, move |result| {
             mapped.send(result).unwrap()
         });
-    wait(device, Some(submission));
+    wait(device, submission);
     received
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
@@ -1525,6 +1531,7 @@ fn immutable_unorm_window_encodes_linear_gray_after_graph_admission() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let target = RenderTargetView {

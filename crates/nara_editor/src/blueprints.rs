@@ -25,20 +25,18 @@ pub fn load_editor_module() -> anyhow::Result<Arc<CompiledModule>> {
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/editor.fretb"));
     let bundle = fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default())?;
     use fret_data::patch::{BundleHostBindings, CompiledBundleOptions};
-    let options = CompiledBundleOptions {
-        bindings: BundleHostBindings {
-            externs: bindings::EXTERNS.iter().copied().map(Into::into).collect(),
-            actions: bindings::ACTIONS.iter().copied().map(Into::into).collect(),
-            token_schemas: bindings::SCHEMAS.iter().copied().map(Into::into).collect(),
-            record_fields: bindings::RECORDS
+    let options = CompiledBundleOptions::default().with(|options| {
+        options.bindings = BundleHostBindings::default().with(|b| {
+            b.externs = bindings::EXTERNS.iter().copied().map(Into::into).collect();
+            b.actions = bindings::ACTIONS.iter().copied().map(Into::into).collect();
+            b.token_schemas = bindings::SCHEMAS.iter().copied().map(Into::into).collect();
+            b.record_fields = bindings::RECORDS
                 .iter()
                 .map(|&(id, names)| (id, names.iter().copied().map(String::from).collect()))
-                .collect(),
-            ..Default::default()
-        },
-        internal_row_entries: bindings::INTERNAL.iter().copied().map(Into::into).collect(),
-        ..Default::default()
-    };
+                .collect();
+        });
+        options.internal_row_entries = bindings::INTERNAL.iter().copied().map(Into::into).collect();
+    });
     Ok(CompiledModule::from_verified_bundle_with_options(
         bundle,
         CONTROL_TAGS,
@@ -97,10 +95,7 @@ pub fn mount_pane_surface(
             &mut tree,
             &mut store,
             template,
-            MountOptions {
-                track_changes: true,
-                ..Default::default()
-            },
+            MountOptions::default().with(|options| options.track_changes = true),
         )
         .map_err(|error| anyhow::anyhow!("Failed to mount template '{template}': {error}"))?;
     let mut surface = HostedSurface::new(tree, store, Default::default(), mount.root());

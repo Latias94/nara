@@ -17,7 +17,7 @@ separate authoring dependencies and a single WGPU identity per host for shared t
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, VRM, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.4.0"`, currently locked to `0.4.0`. |
 | `dockspace` | Use the crates.io `0.11` release (currently `0.11.1`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `7eb91f49bbf98addbf021f1fbd59576350a8bd33` from `https://github.com/fret-ui/fret` across the active lockfiles. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `f9eb5aa54e171c4e3e78bf4888b13d2296f381a0` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component schemas, and spatial propagation.
@@ -86,7 +86,7 @@ WGSL. `nara_render_shaders` (zero-dep) publishes shared core/post WESL roots via
 `OffscreenRunner`, and PNG encoding; `nara_post_process` owns shared stock 2D/3D post-process and
 custom fullscreen passes. `nara_pbr_shader` owns the PBR contract and `nara_post_process_3d` owns
 3D-only passes. Cook and dev source mounts enable `shader-wesl` for runtime compilation.
-Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, `nara_editor`,
+Resolve one crates.io `wgpu = "=31.0.1"` identity per active lockfile across Nara, `nara_editor`,
 and Fret. Check the all-feature workspace consumers with
 `cargo tree --locked --workspace --all-features --invert wgpu --depth 1`. Keep engine and reference
 package versions aligned in standalone manifests and local lockfile entries.

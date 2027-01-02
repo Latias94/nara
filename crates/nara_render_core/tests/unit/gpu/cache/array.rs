@@ -439,7 +439,7 @@ mod native {
         });
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(Duration::from_secs(10)),
             })
             .unwrap();

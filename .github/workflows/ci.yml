@@ -181,7 +181,7 @@ jobs:
             cargo check --manifest-path "$starter/Cargo.toml" --features desktop --all-targets
             cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
             wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
-            test "$wgpu" = 'wgpu v30.0.2'
+            test "$wgpu" = 'wgpu v31.0.1'
             cargo test --manifest-path "$starter/Cargo.toml" --locked --features desktop --bin game
             cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features editor-play --tests
           done
@@ -820,7 +820,7 @@ jobs:
           bash tools/ci/install_wasm_opt.sh
       - uses: *install-tools
         with:
-          tool: wasm-bindgen@0.2.131
+          tool: wasm-bindgen@0.2.132
           fallback: none
       - uses: *install-tools
         with:

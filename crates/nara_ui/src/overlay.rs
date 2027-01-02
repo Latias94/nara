@@ -625,7 +625,10 @@ impl DrawSurface {
     fn metrics(&self, safe_area: UiSafeAreaMode) -> ViewportMetrics {
         let mut metrics = ViewportMetrics::new(self.surface.logical_size().into());
         if safe_area == UiSafeAreaMode::ApplyInsets {
-            metrics.safe_area = logical_safe_area(self.safe_area, self.surface.scale_factor());
+            metrics = metrics.with_safe_area(logical_safe_area(
+                self.safe_area,
+                self.surface.scale_factor(),
+            ));
         }
         metrics
     }

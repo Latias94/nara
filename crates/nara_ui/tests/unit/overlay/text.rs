@@ -275,10 +275,9 @@ fn prewarm_coalesces_offsets_and_excludes_transparent_stroked_and_unsnapped_runs
 fn settings_are_finite_and_density_steps_remain_reachable() {
     let mut ui = Ui::default();
     let mut settings = UiTextRenderSettings::default();
-    settings.coverage.gamma = Some(crate::GammaParams {
-        gamma: f32::NAN,
-        ..Default::default()
-    });
+    let mut gamma = crate::GammaParams::default();
+    gamma.gamma = f32::NAN;
+    settings.coverage.gamma = Some(gamma);
     settings.coverage.hdr_white_scale = f32::NAN;
     settings.world_density = WorldTextDensity::Fixed(f32::INFINITY);
     ui.set_default_text_render_settings(settings);

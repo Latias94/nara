@@ -193,6 +193,7 @@ fn upload(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if sources.is_empty() {
         context.write_texture(
@@ -249,6 +250,7 @@ fn lru_eviction_respects_in_flight_page_charges() {
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for last_used in [2, 1, 3] {
         cache.entries.push(Page {

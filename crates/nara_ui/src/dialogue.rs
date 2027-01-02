@@ -166,7 +166,7 @@ impl UiDocument {
             original: tree.text_style(node).cloned(),
             kind: tree.kind(node).cloned().ok_or(UiTextError::InvalidTarget)?,
             semantics: tree.authored_semantics(node).cloned(),
-            steps: reveal_grapheme_count(&line.body.rich.text),
+            steps: reveal_grapheme_count(line.body.rich.text()),
             step: 0,
             motion: line.motion,
             last_press: None,

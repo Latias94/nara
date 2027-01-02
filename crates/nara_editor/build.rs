@@ -106,13 +106,21 @@ fn bind_icons(files: &mut [(String, Vec<u8>)], out: &std::path::Path) -> anyhow:
             let mut start = 0;
             for (index, token) in text.match_indices("icon(") {
                 let end = index + token.len();
+                let rest = text[end..].trim_start();
+                let starts_named = rest.split_once(':').is_some_and(|(lhs, rhs)| {
+                    !rhs.starts_with(':')
+                        && !lhs.is_empty()
+                        && lhs
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                });
                 if !text[..index]
                     .rsplit('\n')
                     .next()
                     .unwrap_or_default()
                     .trim()
                     .is_empty()
-                    || text[end..].trim_start().starts_with("path:")
+                    || starts_named
                 {
                     continue;
                 }
@@ -122,6 +130,7 @@ fn bind_icons(files: &mut [(String, Vec<u8>)], out: &std::path::Path) -> anyhow:
             }
             converted.push_str(&text[start..]);
             *bytes = converted
+                .replace("{ icon: ", "{ path: ")
                 .replace("AssetRef<Icon>", "String")
                 .replace("\"assets/icons/", "\"icon://fret.")
                 .into_bytes();

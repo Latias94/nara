@@ -1,0 +1,118 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { PanelSkin } from "./card.fret"
+
+export skin MetricTileSkin {
+    ...PanelSkin
+    gap: $AppTokens.space.sm
+}
+
+skin EmbeddedMetricSkin {
+    text_style: $AppTokens.font.body
+    color: $AppTokens.text.primary
+}
+
+skin MetricCaptionSkin {
+    color: $AppTokens.text.secondary
+    font_size: $AppTokens.font.size_sm
+    line_height: $AppTokens.font.leading_relaxed
+    text_align: .start
+    overflow_wrap: .anywhere
+}
+
+// Let the parent place each number on its logical edge while keeping signs and units in order.
+skin SummaryValueSkin {
+    w: clamp(0dp, .fit, 100%)
+    direction: .ltr
+    font_numeric: .tabular
+    overflow_wrap: .anywhere
+}
+
+/// A labeled value with an optional trailing action and a footer below the detail.
+export component MetricTile(
+    label: String,
+    value: String,
+    detail: String = "",
+    compact: Bool = false,
+    embedded: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col(
+        w: 100%,
+        skin: embedded ? EmbeddedMetricSkin : MetricTileSkin,
+        gap: compact ? $AppTokens.space.xs : $AppTokens.space.sm,
+        ...root,
+    ) as export part root: Skin<Paint, Typography> {
+        if has_slot(action) {
+            row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
+                text(label, w: 1fr, skin: MetricCaptionSkin, font_weight: 500)
+                    as export part label: Skin<Paint, Typography>
+                slot action
+            }
+        } else {
+            text(label, w: 100%, skin: MetricCaptionSkin, font_weight: 500)
+                as export part label: Skin<Paint, Typography>
+        }
+        text(
+            value,
+            skin: SummaryValueSkin,
+            font_size: compact ? $AppTokens.font.size_2xl : $AppTokens.font.size_3xl,
+            font_weight: 600,
+            line_height: $AppTokens.font.leading_none,
+            letter_spacing: $AppTokens.font.tracking_tight,
+            text_align: .start,
+            selectable: true,
+        ) as export part value: Skin<Paint, Typography>
+        if detail != "" {
+            text(detail, w: 100%, skin: MetricCaptionSkin)
+                as export part detail: Skin<Paint, Typography>
+        }
+        if has_slot(footer) {
+            slot footer
+        }
+    }
+}
+
+export skin ComparisonRowSkin {
+    ...PanelSkin
+    pad_y: $AppTokens.space.sm
+}
+
+const comparison_inline_width: Length = 18rem
+
+/// Keep both values side by side, moving the label above them when space is tight.
+export component ComparisonRow(
+    label: String,
+    primary: String,
+    secondary: String,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    grid(
+        w: 100%,
+        cols: [1fr, 1fr, 1fr],
+        skin: ComparisonRowSkin,
+        align_x: .end,
+        align_y: .center,
+        ...root,
+    ) @container(axis: .inline) as export part root: Skin<Paint, Typography> {
+        when container.w < comparison_inline_width {
+            cols: [1fr, 1fr]
+            pad_x: $AppTokens.space.md
+            gap: $AppTokens.space.sm
+        }
+        text(label, w: 100%, font_weight: 500, text_align: .start, overflow_wrap: .anywhere)
+            as export part label: Skin<Paint, Typography> {
+            when container.w < comparison_inline_width { col_span: 2 }
+        }
+        text(primary, skin: SummaryValueSkin, font_weight: 500, text_align: .end, selectable: true)
+            as export part primary: Skin<Paint, Typography>
+        text(
+            secondary,
+            skin: SummaryValueSkin,
+            color: $AppTokens.text.secondary,
+            text_align: .end,
+            selectable: true,
+        ) as export part secondary: Skin<Paint, Typography>
+    }
+}

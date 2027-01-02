@@ -30,6 +30,7 @@ pub fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }

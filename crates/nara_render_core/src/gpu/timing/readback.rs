@@ -105,7 +105,7 @@ impl GpuTimestampProfiler {
                     submitted_at,
                     map,
                     #[cfg(not(target_family = "wasm"))]
-                    resolve_index: Some(raw_index),
+                    resolve_index: raw_index,
                     scopes,
                 }));
                 #[cfg(target_family = "wasm")]

@@ -130,7 +130,7 @@ impl Scene {
             .unwrap();
         poll_gpu(
             self.renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             std::time::Duration::from_secs(30),
         )
         .unwrap();

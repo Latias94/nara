@@ -7,10 +7,10 @@ use fret_base::{WriteOutcome, WriteRejection};
 use fret_data::PathId;
 
 fn rejected(message: &str) -> WriteOutcome {
-    WriteOutcome::Rejected(WriteRejection {
-        code: "editor.invalid_value".into(),
-        message: message.into(),
-    })
+    WriteOutcome::Rejected(WriteRejection::new(
+        "editor.invalid_value".into(),
+        message.into(),
+    ))
 }
 
 fn readback(store: &DataStore, path: PathId, result: &ControlResult, index: usize) -> WriteOutcome {
@@ -287,9 +287,9 @@ impl EditorApp {
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == ANIMATION
-                    && i64::from(payload.kind.0) == InspectorPanel::KEY_DRAG_KIND =>
+                    && i64::from(payload.kind().0) == InspectorPanel::KEY_DRAG_KIND =>
                 {
-                    if let [handle] = payload.handles.as_slice()
+                    if let [handle] = payload.handles().as_slice()
                         && let Some(bounds) = ui.tree.bounds(*target)
                         && let Some(InputEvent::PointerUp { point, .. }) = event
                         && let Some(ws) = &mut self.workspace
@@ -302,10 +302,10 @@ impl EditorApp {
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == HIERARCHY
-                    && i64::from(payload.kind.0)
+                    && i64::from(payload.kind().0)
                         == crate::panels::hierarchy::HIERARCHY_DRAG_KIND =>
                 {
-                    if let [source] = payload.handles.as_slice()
+                    if let [source] = payload.handles().as_slice()
                         && let Some(parent) = drop_key(&ui.store, *target, "nara.hierarchy.drop")
                             .and_then(|v| v.as_u64())
                         && let Some(ws) = &mut self.workspace
@@ -317,10 +317,10 @@ impl EditorApp {
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == INSPECTOR
-                    && i64::from(payload.kind.0)
+                    && i64::from(payload.kind().0)
                         == crate::panels::hierarchy::HIERARCHY_DRAG_KIND =>
                 {
-                    if let [key] = payload.handles.as_slice()
+                    if let [key] = payload.handles().as_slice()
                         && let Some(entity) = self.hierarchy_panel.entity_for_row(*key)
                         && let Some(field) =
                             drop_key(&ui.store, *target, "nara.inspector.asset_drop")
@@ -333,9 +333,9 @@ impl EditorApp {
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == INSPECTOR
-                    && i64::from(payload.kind.0) == crate::panels::assets::ASSET_DRAG_KIND =>
+                    && i64::from(payload.kind().0) == crate::panels::assets::ASSET_DRAG_KIND =>
                 {
-                    if let [key] = payload.handles.as_slice()
+                    if let [key] = payload.handles().as_slice()
                         && let Some(path) = self.assets_panel.path_for_key(*key)
                         && let Some(field) =
                             drop_key(&ui.store, *target, "nara.inspector.asset_drop")
@@ -350,9 +350,9 @@ impl EditorApp {
                     target, payload, ..
                 } if id == SCENE
                     && *target == self.viewport_node
-                    && i64::from(payload.kind.0) == crate::panels::assets::ASSET_DRAG_KIND =>
+                    && i64::from(payload.kind().0) == crate::panels::assets::ASSET_DRAG_KIND =>
                 {
-                    if let [key] = payload.handles.as_slice()
+                    if let [key] = payload.handles().as_slice()
                         && let Some(path) = self.assets_panel.path_for_key(*key).cloned()
                         && let Some(ws) = &mut self.workspace
                     {

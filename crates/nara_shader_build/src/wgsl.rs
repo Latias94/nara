@@ -278,8 +278,7 @@ pub fn validate_with_capabilities(
     origin: impl Fn(usize) -> Option<String>,
     additional: Capabilities,
 ) -> Result<ModuleInfo, String> {
-    let capabilities =
-        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32 | additional;
+    let capabilities = Capabilities::default() | Capabilities::LINEAR_INTERPOLATION | additional;
     validate_exact(module, source, origin, capabilities)
 }
 

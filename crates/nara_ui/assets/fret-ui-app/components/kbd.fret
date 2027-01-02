@@ -1,25 +1,359 @@
 @fret(1)
+import "../themes/radius.fret" as radii
+
+import "../themes/accent.fret" as brand
+
 import { AppTokens } from "../themes/light.fret"
 
+import { inverted_surface } from "./overlay_motion.fret"
+
+/// The keyboard conventions of the surface or remote workspace.
+export enum ShortcutPlatform { MacOs, Control }
+
+/// Override the presenting tree's keyboard conventions for a subtree.
+export context shortcut_platform: ShortcutPlatform? = null
+
+/// Active pending chord prefix (raw hint such as `"Primary+K"` or formatted keycap label)
+/// highlighted on matching leading strokes inside [`KbdSequence`].
+export context active_chord_prefix: String? = null
+
+export struct ShortcutChord {
+    /// A logical key name such as Enter or ArrowUp, or a printable key cap such as S.
+    key: String
+    primary: Bool = false
+    ctrl: Bool = false
+    alt: Bool = false
+    shift: Bool = false
+    meta: Bool = false
+}
+
+fn key_cap(key: String) -> String {
+    match key {
+        "ArrowUp" => "↑",
+        "ArrowDown" => "↓",
+        "ArrowLeft" => "←",
+        "ArrowRight" => "→",
+        "ArrowUpLeft" => "↖",
+        "ArrowUpRight" => "↗",
+        "ArrowDownLeft" => "↙",
+        "ArrowDownRight" => "↘",
+        "Escape" => "Esc",
+        "ContextMenu" => "Menu",
+        _ => key,
+    }
+}
+
+/// Share logical key caps across shortcut formats. Keep the common primary
+/// chord small enough to use repeatedly in v1 action lists.
+export fn shortcut_with_modifiers(key: String, modifiers: String) -> String {
+    let cap = key_cap(key)
+    key == "" ? "" : f"{modifiers}{cap}"
+}
+
+/// Format a logical key in control, alt, shift, meta order.
+export fn format_shortcut(
+    key: String,
+    mac: Bool,
+    primary: Bool,
+    ctrl: Bool,
+    alt: Bool,
+    shift: Bool,
+    meta: Bool,
+) -> String {
+    let control = ctrl || (primary && !mac) ? (mac ? "⌃" : "Ctrl+") : ""
+    let option = alt ? (mac ? "⌥" : "Alt+") : ""
+    let upper = shift ? (mac ? "⇧" : "Shift+") : ""
+    let command = meta || (primary && mac) ? (mac ? "⌘" : "Meta+") : ""
+    shortcut_with_modifiers(key, f"{control}{option}{upper}{command}")
+}
+
+export struct ShortcutBinding {
+    chord: ShortcutChord = { key: "" }
+    /// Omit to inherit the keyboard convention in Kbd.
+    mac: Bool? = null
+}
+
+export fn shortcut_caption(binding: ShortcutBinding) -> String {
+    let chord = binding.chord
+    format_shortcut(
+        chord.key,
+        binding.mac ?? false,
+        chord.primary,
+        chord.ctrl,
+        chord.alt,
+        chord.shift,
+        chord.meta,
+    )
+}
+
+export fn shortcut_name(binding: ShortcutBinding) -> String {
+    let chord = binding.chord
+    let mac = binding.mac ?? false
+    let control = chord.ctrl || (chord.primary && !mac)
+    let meta = chord.meta || (chord.primary && mac)
+    let name = match chord.key {
+        "ArrowUp" => "Up Arrow",
+        "ArrowDown" => "Down Arrow",
+        "ArrowLeft" => "Left Arrow",
+        "ArrowRight" => "Right Arrow",
+        "ArrowUpLeft" => "Up Left Arrow",
+        "ArrowUpRight" => "Up Right Arrow",
+        "ArrowDownLeft" => "Down Left Arrow",
+        "ArrowDownRight" => "Down Right Arrow",
+        "ContextMenu" => "Context Menu",
+        _ => chord.key,
+    }
+    let ctrl_name = control ? "Control " : ""
+    let alt_name = chord.alt ? (mac ? "Option " : "Alt ") : ""
+    let shift_name = chord.shift ? "Shift " : ""
+    let meta_name = meta ? (mac ? "Command " : "Meta ") : ""
+    chord.key == "" ? "" : f"{ctrl_name}{alt_name}{shift_name}{meta_name}{name}"
+}
+
+export fn shortcut_keys(binding: ShortcutBinding) -> String {
+    let chord = binding.chord
+    let mac = binding.mac ?? false
+    let ctrl_key = chord.ctrl || (chord.primary && !mac) ? "Control+" : ""
+    let alt_key = chord.alt ? "Alt+" : ""
+    let shift_key = chord.shift ? "Shift+" : ""
+    let meta_key = chord.meta || (chord.primary && mac) ? "Meta+" : ""
+    chord.key == "" ? "" : f"{ctrl_key}{alt_key}{shift_key}{meta_key}{chord.key}"
+}
+
+skin KbdSkin(inverted: Bool = false, active: Bool = false) {
+    w: clamp(1.25rem, .fit, .unbounded)
+    h: clamp(1.25rem, .fit, 64dp)
+    align_x: .center
+    align_y: .center
+    gap: $AppTokens.space.xs
+    pad_x: 0.25rem
+    pad_y: 0.125rem
+    radius: radii::radius_sm()
+    corner_smoothing: radii::radius_smoothing()
+    border: { width: 1px, color: $AppTokens.border.input }
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_xs
+    font_weight: 500
+    match (inverted, active) {
+        (false, false) => {
+            bg: $AppTokens.surface.elevated
+            border_color: $AppTokens.border.input
+            color: $AppTokens.text.secondary
+            when .high_contrast {
+                border_color: $AppTokens.border.strong
+                color: $AppTokens.text.primary
+            }
+        },
+        (false, true) => {
+            bg: mix_color(
+                $AppTokens.surface.elevated,
+                brand::solid_primary(),
+                $AppTokens.surface.dark ? 0.14 : 0.08,
+            )
+            border_color: $AppTokens.border.focus
+            color: $AppTokens.text.primary
+            when .high_contrast {
+                bg: brand::solid_primary()
+                border_color: brand::solid_primary()
+                color: brand::solid_ink()
+            }
+        },
+        (true, false) => {
+            bg: mix_color(
+                $AppTokens.text.primary,
+                $AppTokens.surface.overlay,
+                $AppTokens.surface.dark ? 0.18 : 0.06,
+            )
+            bg_clip: .border_box
+            border_color: .transparent
+            color: $AppTokens.surface.overlay
+            when .high_contrast {
+                bg: $AppTokens.text.primary
+                border_color: $AppTokens.surface.overlay
+                color: $AppTokens.surface.overlay
+            }
+        },
+        (true, true) => {
+            bg: $AppTokens.surface.overlay
+            bg_clip: .border_box
+            border_color: $AppTokens.surface.overlay
+            color: $AppTokens.text.primary
+            when .high_contrast { border_color: $AppTokens.text.primary }
+        },
+    }
+}
+
+component KbdChordLabel(
+    chord: String?,
+    structured_chord: ShortcutChord?,
+    label: String,
+    accessible_label: String?,
+) {
+    consume shortcut_platform as platform
+    let mac = platform == .MacOs
+    let binding: ShortcutBinding = { chord: structured_chord ?? { key: "" }, mac: mac }
+    let hint = chord ?? shortcut_keys(binding)
+    let fallback = structured_chord != null ? shortcut_caption(binding) : (
+        hint == "" ? label : hint
+    )
+    let caption = structured_chord != null ? fallback : (key_chord_caption(hint, mac) ?? fallback)
+    let then = t("fret-ui-app-key-then")
+    let spoken = accessible_label ?? (
+        hint == "" ? fallback : key_chord_spoken(
+            hint,
+            mac,
+            f", {then} ",
+            [
+                ("Control", t("fret-ui-app-key-control")),
+                ("Option", t("fret-ui-app-key-option")),
+                ("Alt", t("fret-ui-app-key-alt")),
+                ("Shift", t("fret-ui-app-key-shift")),
+                ("Command", t("fret-ui-app-key-command")),
+                ("Meta", t("fret-ui-app-key-meta")),
+                ("ArrowUp", t("fret-ui-app-key-arrow-up")),
+                ("ArrowDown", t("fret-ui-app-key-arrow-down")),
+                ("ArrowLeft", t("fret-ui-app-key-arrow-left")),
+                ("ArrowRight", t("fret-ui-app-key-arrow-right")),
+                ("ArrowUpLeft", t("fret-ui-app-key-arrow-up-left")),
+                ("ArrowUpRight", t("fret-ui-app-key-arrow-up-right")),
+                ("ArrowDownLeft", t("fret-ui-app-key-arrow-down-left")),
+                ("ArrowDownRight", t("fret-ui-app-key-arrow-down-right")),
+                ("ContextMenu", t("fret-ui-app-key-context-menu")),
+                ("Escape", t("fret-ui-app-key-escape")),
+                ("Tab", t("fret-ui-app-key-tab")),
+                ("Space", t("fret-ui-app-key-space")),
+                ("Backspace", t("fret-ui-app-key-backspace")),
+                ("Delete", t("fret-ui-app-key-delete")),
+                ("Enter", t("fret-ui-app-enter")),
+                ("Home", t("fret-ui-app-key-home")),
+                ("End", t("fret-ui-app-key-end")),
+                ("PageUp", t("fret-ui-app-key-page-up")),
+                ("PageDown", t("fret-ui-app-key-page-down")),
+                ("Insert", t("fret-ui-app-key-insert")),
+                ("CapsLock", t("fret-ui-app-key-caps-lock")),
+                ("NumLock", t("fret-ui-app-key-num-lock")),
+                ("PrintScreen", t("fret-ui-app-key-print-screen")),
+                ("+", t("fret-ui-app-key-plus")),
+            ],
+        ) ?? fallback
+    )
+    text(caption, a11y_label: spoken, aria_keyshortcuts: key_chord_aria(hint, mac))
+        as export part label: Skin<Paint, Typography>
+}
+
+/// A keycap for a verbatim label, a formatted shortcut chord, or custom inline glyphs/icons.
 export component Kbd(
-    label: String = "Enter",
-    accessible_label: String = label,
+    label: String = t("fret-ui-app-enter"),
+    accessible_label: String? = null,
+    chord: String? = null,
+    binding: ShortcutBinding? = null,
+    platform: ShortcutPlatform? = null,
+    active: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    frame(
-        w: .fit,
-        pad_x: $AppTokens.space.xs,
-        pad_y: 2px,
-        radius: $AppTokens.radius.xs,
-        bg: $AppTokens.surface.elevated,
-        border: { width: 1px, color: $AppTokens.border.subtle },
-        color: $AppTokens.text.secondary,
-        text_style: $AppTokens.font.code,
-        font_size: $AppTokens.font.size_xs,
-        ...root,
+    consume shortcut_platform as inherited_platform
+    consume inverted_surface as on_inverted
+    let host_platform: ShortcutPlatform = $env.shortcut_uses_command ? .MacOs : .Control
+    let structured = chord == null ? binding : null
+    let inherited = inherited_platform ?? host_platform
+    let mac = structured?.mac ?? (inherited == .MacOs)
+    let resolved_platform: ShortcutPlatform = platform ?? (mac ? .MacOs : .Control)
+    row(
+        skin: KbdSkin(inverted: on_inverted, active: active),
         direction: .ltr,
+        hit: .none,
+        a11y_label: has_slot() ? accessible_label : null,
+        ...root,
     ) as export part root: Skin<Paint, Typography> {
-        text(label, selectable: false, a11y_label: accessible_label)
-            as export part label: Skin<Paint, Typography>
+        provide shortcut_platform: resolved_platform
+        slot {
+            KbdChordLabel(
+                chord: chord,
+                structured_chord: structured?.chord,
+                label: label,
+                accessible_label: accessible_label,
+            ) as export part label = label: Skin<Paint, Typography>
+        }
+    }
+}
+
+/// Groups related [`Kbd`] keycaps and inline separators as a physical LTR shortcut cluster.
+export component KbdGroup(
+    platform: ShortcutPlatform? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    consume shortcut_platform as inherited_platform
+    let host_platform: ShortcutPlatform = $env.shortcut_uses_command ? .MacOs : .Control
+    let resolved_platform: ShortcutPlatform = platform ?? (inherited_platform ?? host_platform)
+    row(w: .fit, align_y: .center, gap: $AppTokens.space.xs, direction: .ltr, ...root)
+        as export part root: Skin<Layout, Paint> {
+        provide shortcut_platform: resolved_platform
+        slot
+    }
+}
+
+fn chord_stroke_matches_prefix(
+    stroke: String,
+    stroke_caption: String?,
+    pending: String?,
+    pending_caption: String?,
+) -> Bool {
+    let has_pending = pending != null
+    let same_raw = has_pending && pending == stroke
+    let same_caption = has_pending && stroke_caption != null && (
+        pending == stroke_caption || pending_caption == stroke_caption
+    )
+    same_raw || same_caption
+}
+
+fn stroke_is_active(stroke: String, mac: Bool, pending: String?, pending_caption: String?) -> Bool {
+    chord_stroke_matches_prefix(stroke, key_chord_caption(stroke, mac), pending, pending_caption)
+}
+
+/// Adjacent keycaps for multi-stroke chords with active first-stroke highlighting.
+/// Pass `strokes: ["Primary+K", "Primary+S"]` for multi-stroke chords so each stroke renders its
+/// own keycap and only the leading stroke highlights on `active_prefix` / `active_chord_prefix`.
+/// The flat `chord` prop is a single-stroke fallback used only when `strokes` is empty.
+export component KbdSequence(
+    strokes: List<String> = [],
+    chord: String? = null,
+    active_prefix: String? = null,
+    platform: ShortcutPlatform? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    consume shortcut_platform as inherited_platform
+    consume active_chord_prefix as inherited_prefix
+    let host_platform: ShortcutPlatform = $env.shortcut_uses_command ? .MacOs : .Control
+    let resolved_platform: ShortcutPlatform = platform ?? (inherited_platform ?? host_platform)
+    let mac = resolved_platform == .MacOs
+    let pending = active_prefix ?? inherited_prefix
+    let pending_caption = pending != null ? key_chord_caption(pending ?? "", mac) : null
+    KbdGroup(platform: resolved_platform, ...root) {
+        export part root = root
+        if len(strokes) == 2 {
+            let first = strokes[0]
+            let first_active = stroke_is_active(first, mac, pending, pending_caption)
+            Kbd(key: "first", chord: first, active: first_active, platform: resolved_platform)
+            Kbd(key: "second", chord: strokes[1], active: false, platform: resolved_platform)
+        } else if len(strokes) == 3 {
+            let first = strokes[0]
+            let first_active = stroke_is_active(first, mac, pending, pending_caption)
+            Kbd(key: "first", chord: first, active: first_active, platform: resolved_platform)
+            Kbd(key: "second", chord: strokes[1], active: false, platform: resolved_platform)
+            Kbd(key: "third", chord: strokes[2], active: false, platform: resolved_platform)
+        } else if len(strokes) > 0 {
+            for stroke, index in strokes key stroke {
+                let is_active = index == 0 && stroke_is_active(
+                    stroke,
+                    mac,
+                    pending,
+                    pending_caption,
+                )
+                Kbd(chord: stroke, active: is_active, platform: resolved_platform)
+            }
+        } else if let hint = chord {
+            let is_active = stroke_is_active(hint, mac, pending, pending_caption)
+            Kbd(chord: hint, active: is_active, platform: resolved_platform)
+        }
     }
 }

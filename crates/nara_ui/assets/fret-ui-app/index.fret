@@ -1,2 +1,4 @@
 @fret(1)
 export import "./core.fret"
+
+export import { TooltipProvider } from "./components/tooltip.fret"

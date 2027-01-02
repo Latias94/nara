@@ -1,0 +1,51 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import { AppTokens } from "../themes/light.fret"
+
+import { ElevatedSurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+export(package) skin PopupSurfaceSkin(inverted: Bool = false, translucent: Bool = false) {
+    ...ElevatedSurfaceSkin(translucent: translucent)
+    when inverted {
+        bg: $AppTokens.text.primary
+        backdrop_blur: 0px
+        color: $AppTokens.surface.overlay
+        border_color: $AppTokens.text.primary
+        radius: radii::radius_md()
+        font_size: $AppTokens.font.size_xs
+    }
+}
+
+export(package) skin PopupPanelSkin(
+    menu: Bool = false,
+    combo: Bool = false,
+    translucent: Bool = false,
+) {
+    ...PopupSurfaceSkin(translucent: translucent)
+    ...PopupMotionSkin(menu: menu, combo: combo)
+}
+
+const popup_arrow_size: Length = 10dp
+
+export(package) skin PopupArrowSkin(inverted: Bool = false) {
+    w: popup_arrow_size
+    h: popup_arrow_size
+    bg: inverted ? $AppTokens.text.primary : $AppTokens.border.subtle
+    when .high_contrast { bg: $AppTokens.border.default }
+    clip_path: [(0%, 50%), (50%, 0%), (100%, 50%)]
+}
+
+export(package) component PopupArrowGlyph(inverted: Bool = false) {
+    stack(key: "popup_arrow", size: popup_arrow_size, hit: .none)
+        as export part arrow: Skin<Paint> {
+        // Keep the fill outside the border triangle's clip so it covers the panel seam.
+        frame(skin: PopupArrowSkin(inverted: inverted))
+        frame(
+            w: 100%,
+            h: 100%,
+            bg: inverted ? $AppTokens.text.primary : $AppTokens.surface.overlay,
+            clip_path: [(14%, 50%), (50%, 14%), (86%, 50%), (86%, 68%), (14%, 68%)],
+        )
+    }
+}

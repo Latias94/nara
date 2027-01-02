@@ -45,7 +45,11 @@ pub fn check(
         let limits = wgpu::Limits {
             max_bind_groups: if contract == Native { 8 } else { 4 },
             max_storage_buffers_per_shader_stage: buffers,
+            max_storage_buffers_in_vertex_stage: buffers,
+            max_storage_buffers_in_fragment_stage: buffers,
             max_storage_textures_per_shader_stage: storage,
+            max_storage_textures_in_vertex_stage: storage,
+            max_storage_textures_in_fragment_stage: storage,
             max_sampled_textures_per_shader_stage: sampled,
             max_color_attachments: mrt,
             // RT layout checks assume the optional ray-query feature.

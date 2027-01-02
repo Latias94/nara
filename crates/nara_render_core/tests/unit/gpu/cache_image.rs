@@ -364,7 +364,7 @@ fn sample_levels(gpu: &GpuContext, bc: bool) -> Vec<f32> {
         });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(Duration::from_secs(10)),
         })
         .unwrap();
@@ -555,7 +555,7 @@ fn verify_strip_pixels(gpu: &GpuContext, view: &wgpu::TextureView) {
         });
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(Duration::from_secs(10)),
         })
         .unwrap();
@@ -728,6 +728,7 @@ fn check_sibling_format(gpu: GpuContext, inject: bool, format: wgpu::TextureForm
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     });
     let views = textures
@@ -783,7 +784,7 @@ fn check_sibling_format(gpu: GpuContext, inject: bool, format: wgpu::TextureForm
         );
         assert!(output.report.includes_target(frame.packets()[1].target()));
         let sibling = frame.packets()[1].target();
-        let encode = !format.is_srgb();
+        let encode = !format.has_srgb_suffix();
         assert_eq!(
             output
                 .report
@@ -833,7 +834,7 @@ fn window_pixel(gpu: &GpuContext, texture: &wgpu::Texture) -> [u8; 4] {
         });
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(Duration::from_secs(10)),
         })
         .unwrap();
@@ -883,7 +884,7 @@ fn mobile_upload_selects_only_enabled_formats_and_preserves_color_space() {
         };
         let native = upload_format(&image, features);
         assert_eq!(native.required_features(), features);
-        assert_eq!(native.is_srgb(), i % 2 == 1);
+        assert_eq!(native.has_srgb_suffix(), i % 2 == 1);
         assert_eq!(native.block_dimensions(), (side, side));
         assert_eq!(native.block_copy_size(None), Some(format.bytes_per_block()));
         let fallback = if i % 2 == 0 {
@@ -1139,7 +1140,7 @@ fn image_uploads_rgba16f_directly_and_preserves_linear_hdr_values_above_one() {
         .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(Duration::from_secs(10)),
         })
         .unwrap();

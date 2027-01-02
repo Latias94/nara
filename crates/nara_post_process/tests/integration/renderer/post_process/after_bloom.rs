@@ -226,6 +226,7 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     gpu.queue().write_texture(
         exposure.as_image_copy(),

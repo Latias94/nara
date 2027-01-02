@@ -111,8 +111,8 @@ pub(crate) fn compile_package(
         ),
     ];
 
-    for package in &provider.manifest().packages {
-        let Some(directory) = (match package.package_id.as_str() {
+    for package in provider.manifest().packages() {
+        let Some(directory) = (match package.package_id() {
             "@fret_ui/studio" => Some("registries/fret-ui-studio"),
             "@fret_ui/app" => Some("registries/fret-ui-app"),
             "@fret_ui/icons" => Some("registries/fret-ui-icons"),
@@ -120,12 +120,12 @@ pub(crate) fn compile_package(
         }) else {
             continue;
         };
-        let prefix = format!("{}/", package.package_id);
-        for entry in &package.assets {
-            let Some(relative) = entry.uri.strip_prefix(&prefix) else {
+        let prefix = format!("{}/", package.package_id());
+        for entry in package.assets() {
+            let Some(relative) = entry.uri().strip_prefix(&prefix) else {
                 continue;
             };
-            if let AssetStatus::Ready { bytes, .. } = provider.fetch(&entry.uri) {
+            if let AssetStatus::Ready { bytes, .. } = provider.fetch(entry.uri()) {
                 files.push((format!("{directory}/{relative}"), bytes.as_ref().to_vec()));
             }
         }

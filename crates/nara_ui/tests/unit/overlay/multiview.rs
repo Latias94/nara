@@ -66,6 +66,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let color_view = color.create_view(&Default::default());
     let window_target = RenderTargetView {
@@ -182,7 +183,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
             .unwrap();
         gpu.device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(output.report.submission.clone()),
+                submission_index: output.report.submission.clone(),
                 timeout: Some(Duration::from_secs(5)),
             })
             .unwrap();
@@ -508,6 +509,7 @@ fn invalid_panels_skip_draw_and_input_without_blocking_the_target_and_resume() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let texture_view = texture.create_view(&Default::default());
     let target_view = RenderTargetView {
@@ -858,6 +860,7 @@ fn projected_text(prewarm: bool) {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let output = color.create_view(&Default::default());
     let target = RenderTargetView {

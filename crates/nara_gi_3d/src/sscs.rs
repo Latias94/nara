@@ -473,6 +473,7 @@ fn retained_contact_shadows_survive_only_until_release() {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let mut context = nara_render_core::gpu::RenderPassContext::new(

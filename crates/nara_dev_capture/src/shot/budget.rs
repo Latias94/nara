@@ -154,7 +154,7 @@ pub fn run_with_profile(
         }
         readback::poll_gpu(
             renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             readback::GPU_TIMEOUT,
         )?;
         renderer.check_errors()?;

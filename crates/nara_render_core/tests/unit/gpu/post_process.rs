@@ -207,6 +207,7 @@ fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let view =
@@ -411,11 +412,17 @@ fn composite_and_fused_pipelines_compile_within_webgpu_core_limits() {
             max_samplers_per_shader_stage: 4,
             max_uniform_buffers_per_shader_stage: 1,
             max_storage_buffers_per_shader_stage: 0,
+            max_storage_buffers_in_vertex_stage: 0,
+            max_storage_buffers_in_fragment_stage: 0,
             max_storage_textures_per_shader_stage: 0,
+            max_storage_textures_in_vertex_stage: 0,
+            max_storage_textures_in_fragment_stage: 0,
             ..Default::default()
         },
         ..Default::default()
     });
+    assert_eq!(device.limits().max_storage_buffers_per_shader_stage, 0);
+    assert_eq!(device.limits().max_storage_textures_per_shader_stage, 0);
     assert!(SceneComposite::supports_fused_composite(&device.limits()));
     let native = NativePostProcess::new(&device);
     assert!(native.graded.is_none());

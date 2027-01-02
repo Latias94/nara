@@ -31,7 +31,8 @@ fn policy_brain(policies: &[ActionDeliveryPolicy], targeted: bool) -> Arc<Compil
         min_commit_ticks: TickDelta(0),
         cooldown_ticks: TickDelta(0),
         max_duration_ticks: None,
-        quota_pool: None,
+        quota_bindings: QuotaBindings::NONE,
+        cooldown_group: None,
         quota_lease_ticks: TickDelta(0),
         delivery,
     };
@@ -65,6 +66,8 @@ fn policy_brain(policies: &[ActionDeliveryPolicy], targeted: bool) -> Arc<Compil
             slot_writes: Box::new([]),
             transient_slots: Box::new([]),
             persistent_slots: Box::new([]),
+            group_slots: Box::new([]),
+            num_cooldown_groups: 0,
             quota_pools: Box::new([]),
         })
         .unwrap(),
@@ -637,7 +640,7 @@ mod htn {
         use krisix::brain::{BrainSpec, QuotaPoolDef};
         let base = brain(ActionDeliveryPolicy::Continuous, true);
         let actions = [ActionDef {
-            quota_pool: Some(PoolId(0)),
+            quota_bindings: QuotaBindings::from_single(Some(PoolId(0))),
             quota_lease_ticks: TickDelta(8),
             ..base.actions()[0]
         }];
@@ -705,6 +708,125 @@ mod htn {
             check(slot, slot, TargetKey::None, bad),
             Err(AiError::InvalidTarget(ActionId(0)))
         );
+    }
+    #[test]
+    fn vantage_quota_validates_defaults_and_all_dynamic_writes() {
+        use krisix::brain::{BrainSpec, QuotaPoolDef};
+        for keying in [
+            QuotaKeying::ByVantageCell,
+            QuotaKeying::ByGroupAndVantageCell,
+        ] {
+            let base = brain(ActionDeliveryPolicy::Continuous, true);
+            let actions = [ActionDef {
+                quota_bindings: QuotaBindings::from_single(Some(PoolId(0))),
+                quota_lease_ticks: TickDelta(8),
+                ..base.actions()[0]
+            }];
+            let pools = [QuotaPoolDef {
+                id: PoolId(0),
+                capacity: 1,
+                keying,
+            }];
+            let b = CompiledBrain::bind(BrainSpec {
+                actions: &actions,
+                quota_pools: &pools,
+                ..base.as_spec()
+            })
+            .unwrap();
+            let check = |default, write, unused, copied| {
+                let task = TaskDef::Primitive {
+                    action: ActionId(0),
+                    default_target: unused,
+                    target_fact: Some(FactKey(0)),
+                    precond_start: 0,
+                    precond_len: 0,
+                    exec_cond_start: 0,
+                    exec_cond_len: 0,
+                    effect_start: 0,
+                    effect_len: 4,
+                };
+                let fact = |target| FactDef {
+                    kind: FactKind::Target,
+                    default: FactValue::Target(target),
+                };
+                let effect = |dst, op| FactEffect {
+                    key: FactKey(dst),
+                    op,
+                    effect_type: EffectType::PlanAndExecute,
+                };
+                let d = CompiledDomain::bind_owned(DomainSpec {
+                    facts: &[fact(default), fact(TargetKey::None), fact(copied)],
+                    tasks: &[task],
+                    methods: &[],
+                    subtasks: &[],
+                    conditions: &[],
+                    effects: &[
+                        effect(0, FactEffectOp::Set(FactValue::Target(write))),
+                        effect(1, FactEffectOp::CopyFact(FactKey(2))),
+                        effect(0, FactEffectOp::CopyFact(FactKey(1))),
+                        effect(2, FactEffectOp::CopyFact(FactKey(0))),
+                    ],
+                })
+                .unwrap();
+                planning::validate(&b, &d)
+            };
+            let cell_key = CellKey {
+                chunk_x: 1,
+                chunk_y: -2,
+                floor: 0,
+                local_x: 3,
+                local_y: 4,
+            };
+            let cell = TargetKey::Cell(cell_key);
+            let positioned = TargetKey::positioned(cell_key, 9);
+            let bad_slot = TargetKey::Slot(SlotId(2));
+            let bad_entity = TargetKey::Entity(5);
+            assert!(check(cell, positioned, bad_entity, cell).is_ok());
+            assert!(check(TargetKey::None, cell, TargetKey::None, positioned).is_ok());
+            assert_eq!(
+                check(bad_slot, cell, TargetKey::None, cell),
+                Err(AiError::InvalidTarget(ActionId(0)))
+            );
+            assert_eq!(
+                check(cell, bad_entity, TargetKey::None, cell),
+                Err(AiError::InvalidTarget(ActionId(0)))
+            );
+            assert_eq!(
+                check(cell, cell, TargetKey::None, bad_slot),
+                Err(AiError::InvalidTarget(ActionId(0)))
+            );
+            let static_task = |default_target| {
+                let d = CompiledDomain::bind_owned(DomainSpec {
+                    facts: &[FactDef {
+                        kind: FactKind::Bool,
+                        default: FactValue::Bool(false),
+                    }],
+                    tasks: &[TaskDef::Primitive {
+                        action: ActionId(0),
+                        default_target,
+                        target_fact: None,
+                        precond_start: 0,
+                        precond_len: 0,
+                        exec_cond_start: 0,
+                        exec_cond_len: 0,
+                        effect_start: 0,
+                        effect_len: 0,
+                    }],
+                    methods: &[],
+                    subtasks: &[],
+                    conditions: &[],
+                    effects: &[],
+                })
+                .unwrap();
+                planning::validate(&b, &d)
+            };
+            assert!(static_task(cell).is_ok());
+            assert!(static_task(positioned).is_ok());
+            assert_eq!(
+                static_task(bad_slot),
+                Err(AiError::InvalidTarget(ActionId(0)))
+            );
+        }
     }
     #[test]
     fn empty_planner_config_is_part_of_checkpoint_identity() {

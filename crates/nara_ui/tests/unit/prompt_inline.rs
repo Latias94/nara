@@ -13,43 +13,46 @@ fn family_convention_localization_and_rebind_replace_explicit_label() {
     let seat = InputSeatId::PRIMARY;
     let active = ActiveInputDevice::default();
     let mut catalog = PromptCatalog::default();
-    let mut check =
-        |maps: &ActionMaps, catalog: &PromptCatalog, family, action: &str, expected: &str| {
-            let content = catalog
-                .resolve(
-                    &PromptResolver::new(maps, &active),
-                    BindingQuery::new(seat, &ActionContext::navigation(), action),
-                    Some(family),
-                    "Press ",
-                    "!",
-                )
-                .unwrap();
-            let label = format!("Press {expected}!");
-            assert_eq!(content.accessible_text(), label);
-            doc.set_prompt(node, content).unwrap();
-            assert_eq!(
-                doc.tree()
-                    .authored_semantics(node)
-                    .unwrap()
-                    .label
-                    .as_deref(),
-                Some(label.as_str())
-            );
-            assert_eq!(
-                doc.tree().semantic_node(node).unwrap().label.as_deref(),
-                Some(label.as_str())
-            );
-            let paints = doc
-                .tree()
-                .text_style(node)
+    let mut check = |maps: &ActionMaps,
+                     catalog: &PromptCatalog,
+                     family,
+                     action: &str,
+                     expected: &str| {
+        let content = catalog
+            .resolve(
+                &PromptResolver::new(maps, &active),
+                BindingQuery::new(seat, &ActionContext::navigation(), action),
+                Some(family),
+                "Press ",
+                "!",
+            )
+            .unwrap();
+        let label = format!("Press {expected}!");
+        assert_eq!(content.accessible_text(), label);
+        doc.set_prompt(node, content).unwrap();
+        assert_eq!(
+            doc.tree()
+                .authored_semantics(node)
                 .unwrap()
-                .inline_token_paints
-                .as_ref()
-                .unwrap();
-            assert!(
-                matches!(&paints[0].visual,RichTokenVisual::Keycap{caption,..} if caption==expected)
-            );
-        };
+                .label
+                .as_deref(),
+            Some(label.as_str())
+        );
+        assert_eq!(
+            doc.tree().semantic_node(node).unwrap().label.as_deref(),
+            Some(label.as_str())
+        );
+        let paints = doc
+            .tree()
+            .text_style(node)
+            .unwrap()
+            .inline_token_paints
+            .as_ref()
+            .unwrap();
+        assert!(
+            matches!(paints[0].visual(), RichTokenVisual::Keycap { caption, .. } if caption == expected)
+        );
+    };
     use PromptFamily::*;
     for (family, alt) in [(Xbox, "A"), (PlayStation, "Cross"), (Nintendo, "B")] {
         check(&maps, &catalog, family, "ui.confirm", alt);
@@ -121,12 +124,7 @@ fn sprite_hold_updates_paint_without_changing_accessible_content() {
     };
     doc.set_prompt(node, catalog.assemble(&prompt, "Hold ", "").unwrap())
         .unwrap();
-    let hold = HoldAction {
-        texture: TextureId(2),
-        uv: Default::default(),
-        tint: Color::WHITE,
-        progress: 0.7,
-    };
+    let hold = HoldAction::new(TextureId(2), Default::default(), Color::WHITE, 0.7);
     assert!(doc.set_prompt_hold(node, 0, Some(hold)));
     assert!(!doc.set_prompt_hold(node, 0, Some(hold)));
     assert_eq!(

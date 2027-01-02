@@ -335,7 +335,7 @@ pub(crate) fn read(
     });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submitted),
+            submission_index: submitted,
             timeout: Some(Duration::from_secs(5)),
         })
         .unwrap();

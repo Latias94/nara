@@ -3,7 +3,7 @@ use anyhow::Context as _;
 use dockspace::{Dockspace, LayoutDirection, LogicalRect, SolvedSplitter, SolvedTabs};
 use fret_core::{
     layout::{Direction, ViewportMetrics},
-    text::{ResolvedTextStyle, TextStyle},
+    text::TextStyle,
 };
 use fret_dockspace::{
     DockChromeState, DockPainter, PanePlacement, StaticMetrics, TabLabelMeasurer, TabTextNodes,
@@ -110,9 +110,10 @@ pub(super) fn compose(
         decorations.insert(item, decoration);
     }
     let style = TextStyle::default();
-    let resolved = || ResolvedTextStyle {
-        font_size: 13.,
-        ..style.resolve(Direction::Ltr, None, 16.)
+    let resolved = || {
+        let mut resolved = style.resolve(Direction::Ltr, None, 16.);
+        resolved.font_size = 13.;
+        resolved
     };
     let size = size.map(|v| v as f32);
     let work = docking::chrome_slots().work_rect(size);
@@ -141,9 +142,9 @@ pub(super) fn compose(
         let bounds = solved
             .panes()
             .iter()
-            .find(|p| p.item == item)
+            .find(|p| p.item() == item)
             .ok_or_else(|| anyhow::anyhow!("Missing dock pane {id:?}"))?
-            .layout_bounds;
+            .layout_bounds();
         let input = SurfaceFrameInput::new(
             ui.root,
             ViewportMetrics::new([bounds.width, bounds.height]),
@@ -201,22 +202,16 @@ pub(super) fn compose(
         1.,
         Default::default(),
     );
+    let mut label_style = resolved();
+    label_style.alignment = fret_core::text::Alignment::Left;
+    label_style.wrap = false;
+    label_style.text_overflow = fret_core::text::TextOverflow::Ellipsis;
     fret_dockspace::paint_surface(
         &solved,
         &mut Painter {
             list: &mut list,
             panes: lists,
-            labels: TabLabelMeasurer::new(
-                text,
-                &mut titles,
-                ResolvedTextStyle {
-                    alignment: fret_core::text::Alignment::Left,
-                    wrap: false,
-                    text_overflow: fret_core::text::TextOverflow::Ellipsis,
-                    ..resolved()
-                },
-                1.,
-            ),
+            labels: TabLabelMeasurer::new(text, &mut titles, label_style, 1.),
             theme,
             decorations,
             cards: HashMap::new(),
@@ -415,15 +410,15 @@ impl DockPainter for Painter<'_> {
     fn paint_pane(&mut self, pane: PanePlacement) -> anyhow::Result<()> {
         let source = self
             .panes
-            .get(&pane.item)
+            .get(&pane.item())
             .ok_or_else(|| anyhow::anyhow!("Missing pane draw list"))?;
         let card = self
             .cards
-            .get(&pane.item)
+            .get(&pane.item())
             .copied()
-            .unwrap_or(pane.layout_bounds);
+            .unwrap_or(pane.layout_bounds());
         self.list.push(DrawCmd::PushClip(self.card_clip(card)));
-        append_surface(self.list, source, pane.clip, pane.layout_bounds)?;
+        append_surface(self.list, source, pane.clip(), pane.layout_bounds())?;
         self.list.push(DrawCmd::PopClip);
         Ok(())
     }

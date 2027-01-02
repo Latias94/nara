@@ -41,7 +41,7 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
                 offset = anchor.restore(
                     &axis,
                     height,
-                    source.index_of(&anchor.key).map(|i| i / lanes),
+                    source.index_of(anchor.key()).map(|i| i / lanes),
                 );
             }
             if self.scope(doc).is_some()
@@ -195,9 +195,9 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
                 }
                 stats.presenter_writes += 1;
             }
-            let top = plan.sticky.filter(|h| h.index == index).map_or_else(
+            let top = plan.sticky.filter(|h| h.index() == index).map_or_else(
                 || axis.prefix(index / lanes),
-                |h| plan.scroll_offset + h.offset,
+                |h| plan.scroll_offset + h.offset(),
             );
             tree.node_mut(node)
                 .and_then(|mut n| {
@@ -217,11 +217,7 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
             tree.set_logical_focus_row(
                 node,
                 self.owner,
-                LogicalFocusRow {
-                    key: row.logical.to_string().into(),
-                    index,
-                    parent: None,
-                },
+                LogicalFocusRow::new(row.logical.to_string().into(), index, None),
             );
             order.push(node);
             self.resident.insert(key, row);

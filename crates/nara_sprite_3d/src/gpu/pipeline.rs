@@ -169,6 +169,7 @@ impl Pipelines {
                 format: Format::Depth32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Self {

@@ -139,6 +139,7 @@ impl RegionPyramid {
             format: wgpu::TextureFormat::R32Float,
             usage: DepthPyramid::USAGE,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mip = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {

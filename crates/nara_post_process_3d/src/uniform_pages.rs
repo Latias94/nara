@@ -124,6 +124,7 @@ fn upload_rejects_empty_unaligned_and_oversized_slices() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let target = RenderTargetView {

@@ -106,7 +106,9 @@ mod native {
             "timing adapter {} ({:?}), features {features:?}",
             info.name, info.backend
         );
-        assert_eq!(gpu.device().features(), features);
+        let expected =
+            features | (gpu.adapter().features() & wgpu::Features::CORE_FEATURES_AND_LIMITS);
+        assert_eq!(gpu.device().features(), expected);
         Some(gpu)
     }
 

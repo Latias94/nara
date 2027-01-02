@@ -106,6 +106,7 @@ impl PooledTextureDescriptor {
             format: self.format,
             usage: self.usage,
             view_formats: &[],
+            texture_binding_view_dimension: self.view_dimension,
         }
     }
 

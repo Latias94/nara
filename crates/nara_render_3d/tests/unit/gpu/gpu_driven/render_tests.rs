@@ -2315,6 +2315,7 @@ fn e05_poison_inactive_gtao_attachments_and_ungenerated_hiz_levels() {
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let params = Params::new(
         ViewportRect::new(0, 0, 6, 6).unwrap(),

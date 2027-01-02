@@ -127,7 +127,7 @@ skin WindowCloseSkin {
 }
 
 skin SeverityChipSkin(active: Bool = false, empty: Bool = false, warn: Bool = false, danger: Bool = false) {
-    ...TabChipSkin(active: active && !empty && !warn && !danger)
+    ...TabChipSkin(active: active)
     when empty && active {
         bg: $Studio.surface.section
         color: $Studio.text.muted
@@ -151,6 +151,9 @@ skin SeverityChipSkin(active: Bool = false, empty: Bool = false, warn: Bool = fa
     }
     when !empty && danger && !active {
         color: $Studio.status.danger
+    }
+    when .hover && active && (empty || warn || danger) && !.pressed && !.disabled {
+        bg: $Studio.surface.hover
     }
 }
 

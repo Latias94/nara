@@ -338,8 +338,8 @@ impl Workbench {
             });
             point = next;
             assert_eq!(
-                state(&self.inspector, other).expect("swept axis").tx,
-                key.tx
+                state(&self.inspector, other).expect("swept axis").tx(),
+                key.tx()
             );
         }
         self.send(InputEvent::PointerUp { id, point, button });

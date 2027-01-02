@@ -112,17 +112,17 @@ nara_telemetry = { version = "0.1.0", path = "crates/nara_telemetry" }
 nara_video = { version = "0.1.0", path = "crates/nara_video" }
 nara_video_render = { version = "0.1.0", path = "crates/nara_video_render" }
 nara_video_web = { version = "0.1.0", path = "crates/nara_video_web" }
-krisix = { version = "0.2.0", default-features = false }
-krisix-spatial = { version = "0.2.0", default-features = false }
-krisix-htn = { version = "0.2.0", default-features = false }
-krisix-crowd = { version = "0.2.0", default-features = false }
-krisix-cook = { version = "0.2.0", default-features = false }
+krisix = { version = "0.3.0", default-features = false }
+krisix-spatial = { version = "0.3.0", default-features = false }
+krisix-htn = { version = "0.3.0", default-features = false }
+krisix-crowd = { version = "0.3.0", default-features = false }
+krisix-cook = { version = "0.3.0", default-features = false }
 hodox = { version = "0.4.0", default-features = false }
 hodox-avoid = { version = "0.4.0", default-features = false }
 hodox-grid = { version = "0.4.0", default-features = false }
 hodox-cook = { version = "0.4.0", default-features = false }
 hodox-bake = { version = "0.4.0", default-features = false }
-verim = { version = "0.4.3", default-features = false }
+verim = { version = "0.4.4", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
 nara_ai = { version = "0.1.0", path = "crates/nara_ai", default-features = false }
@@ -208,37 +208,37 @@ bevy_tasks = { version = "=0.20.1", default-features = false }
 bevy_ecs_macro_logic = "=0.20.1"
 base64 = "0.23"
 bevy_macro_utils = "=0.20.1"
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
-clap_complete = "4.5"
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 dockspace = "0.11.2"
-dopesheet = "0.4.0"
+dopesheet = "0.6.0"
 encase = "=0.13.0"
 flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
-fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-dockspace = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-host = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-ui-assets = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
-fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "7eb91f49bbf98addbf021f1fbd59576350a8bd33" }
+fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-dockspace = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-host = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-ui-assets = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
+fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0" }
 glam = { version = "0.34", features = ["serde"] }
 bitflags = "2"
-getrandom = { version = "0.4.3", features = ["std"] }
+getrandom = { version = "0.4.4", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-js-sys = "0.3.108"
+js-sys = "0.3.109"
 kira = { version = "0.12.6", default-features = false }
 libc = "0.2"
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
 notify = "=9.0.1"
-naga = { version = "=30.0.2", features = ["wgsl-in"] }
-postcard = { version = "1.1.3", default-features = false }
+naga = { version = "=31.0.1", features = ["wgsl-in"] }
+postcard = { version = "1.2.0", default-features = false }
 prepose = { version = "0.4.1", default-features = false }
 prepose-baozi = { version = "0.4.1", default-features = false }
 prepose-cook = { version = "0.4.1", default-features = false }
@@ -273,10 +273,10 @@ thiserror = "2"
 tokio = { version = "1.55", default-features = false, features = ["rt"] }
 toml = "1.2"
 tracing = "0.1"
-uuid = "1.30.0"
-wasm-bindgen = "0.2.131"
-wasm-bindgen-futures = "0.4.81"
-web-sys = "0.3.108"
+uuid = "1.30.1"
+wasm-bindgen = "0.2.132"
+wasm-bindgen-futures = "0.4.82"
+web-sys = "0.3.109"
 wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "1.0"
@@ -287,7 +287,7 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full", "visit"] }
 trybuild = "1.0.128"
-wgpu = "=30.0.2"
+wgpu = "=31.0.1"
 windows-sys = "0.101.0"
 
 [patch.crates-io]

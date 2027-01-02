@@ -284,6 +284,7 @@ fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
         format: TextureFormat::Bc1RgbaUnorm,
         usage: TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     assert_eq!(
         estimated_allocation_bytes(&compressed, false),
@@ -715,6 +716,7 @@ fn transient_allocation_is_free_only_on_memory_saving_adapters() {
         format: TextureFormat::Rgba16Float,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     assert_eq!(estimated_allocation_bytes(&descriptor, true), 0);
     assert_eq!(
