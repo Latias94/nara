@@ -82,8 +82,8 @@ impl Uniform {
             u.inverse_depth_spans = Vec3::from_array(c.inverse_depth_spans)
                 .extend(c.pcss[1])
                 .to_array();
-            u.depth_axis = c.depth_axis.to_array();
-            u.filter = v(c.filter);
+            u.depth_axis = c.depth_axis_relative_to(origin).to_array();
+            u.filter = c.filter.extend(c.near_distance).to_array();
             u.caster = (-c.light_direction)
                 .extend(if c.is_dominant { 2. } else { 1. })
                 .to_array();
@@ -106,9 +106,6 @@ impl Uniform {
         self.fog[1][0] = (f64::from(self.fog[1][0]) - origin.y) as f32;
         self.cloud_bounds[0] = (f64::from(self.cloud_bounds[0]) - origin.x) as f32;
         self.cloud_bounds[1] = (f64::from(self.cloud_bounds[1]) - origin.z) as f32;
-        let point = origin.extend(1.);
-        let depth = nara_core::Vec4::from_array(self.depth_axis).as_dvec4();
-        self.depth_axis[3] = depth.dot(point) as f32;
     }
 }
 fn v(p: Vec3) -> V {
@@ -392,7 +389,7 @@ impl Item {
                 s.directional_shadow_strength,
                 s.min_diffuse_luminance,
                 s.max_diffuse_multiplier,
-                0.,
+                flag(s.cast_local_shadows),
             ],
         }
         .checked()
@@ -500,13 +497,15 @@ mod tests {
         u.fog[4] = [large, large, large, 2.];
         u.fog[1][0] = large;
         u.cloud_bounds = [large, large, 0.25, 1.];
-        u.depth_axis = [1., 1. / 33554432., 0., -large];
+        // Cascade depth_axis is already computed origin-relative via
+        // RenderFeature3dCascades::depth_axis_relative_to(origin) in Uniform::new.
+        u.depth_axis = [0., 0., -1., -0.1];
         u.rebase(origin);
         assert_eq!(u.eye, [0., 0., 0., 1.]);
         assert_eq!(u.fog[4], [0., 0., 0., 2.]);
         assert_eq!(u.fog[1][0], 0.);
         assert_eq!(u.cloud_bounds, [0., 0., 0.25, 1.]);
-        assert_eq!(u.depth_axis[3], 0.03125);
+        assert_eq!(u.depth_axis, [0., 0., -1., -0.1]);
 
         // P2-13: origin-relative cascade projection preserves sub-texel offsets at 2^20.
         let scale = 1. / 16.;

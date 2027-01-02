@@ -160,7 +160,7 @@ fn water_directional_visibility(light: Light, caster: bool, relative: vec3f, geo
     if caster {
         let csm = DirectionalCascades(pbr_view.shadow_matrices, pbr_view.shadow_splits,
             pbr_view.shadow_texel_sizes, pbr_view.shadow_inverse_depth_spans,
-            pbr_view.shadow_depth_axis, vec4f(light.shadow_filter.xyz, 0.0));
+            pbr_view.shadow_depth_axis, vec4f(light.shadow_filter.xyz, pbr_view.camera_world_origin.w));
         visibility *= directional_visibility(world_csm, world_csm_sampler, csm, relative, geometric,
             toward_light, rotation, dx, dy, 16u);
     }

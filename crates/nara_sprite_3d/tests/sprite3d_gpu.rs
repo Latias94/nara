@@ -1546,3 +1546,102 @@ fn directional_shadow_strength_continuously_scales_shadow_depth() {
         "expected monotonic directional shadow strength: 0.0={unshadowed}, 0.5={half}, 1.0={full}"
     );
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn min_and_max_diffuse_guard_honor_floor_without_soft_knee_pullback() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::splat(2.0))
+            .with_min_diffuse_luminance(0.8)
+            .with_max_diffuse_multiplier(1.0);
+    });
+
+    // Pure darkness with min=0.8, max=1.0 must stay at exact ~0.8 (not pulled down to 0.6875).
+    let both = scene.render("guard-min08-max10");
+    let px = pixel(&both, 128, 128);
+    // Linear 0.8 -> sRGB ~= 0.906 -> ~231 (0.6875 would be ~216).
+    assert!(
+        px[0] >= 226 && px[0] <= 236 && px[0].abs_diff(px[1]) <= 2 && px[1].abs_diff(px[2]) <= 2,
+        "expected min=0.8 floor preserved when max=1.0, got {px:?}"
+    );
+
+    // min > max clamps effective floor to max so ceiling invariant holds.
+    scene.change(|w| {
+        let mut sprite = w.get_mut::<Sprite3d>(id).unwrap();
+        sprite.min_diffuse_luminance = 1.4;
+        sprite.max_diffuse_multiplier = 0.5;
+    });
+    let clamped = scene.render("guard-min14-max05");
+    let clamped_px = pixel(&clamped, 128, 128);
+    // Linear 0.5 -> sRGB ~= 0.735 -> ~187.
+    assert!(
+        clamped_px[0] >= 182 && clamped_px[0] <= 194,
+        "expected min > max clamped cleanly to max=0.5, got {clamped_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn face_light_sprite_receives_local_shadow_without_false_plane_shift() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    let mut occluder = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        // Wide FaceLight sprite centered at origin; edge pixel at x=+1.0 lies ON the z=0 shadow card plane.
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::new(2.8, 2.0))
+            .with_shadow_policy(Sprite3dShadowPolicy::FaceLight)
+            .with_cast_local_shadows(true);
+        // Close point light at (0, 0, 2.0) in front of the sprite.
+        w.spawn((
+            PointLight {
+                color: Color::WHITE,
+                intensity: 14.0,
+                range: 12.0,
+                shadows_enabled: true,
+            },
+            Transform::from_xyz(0.0, 0.0, 2.0),
+        ));
+        // Close occluder between light (0, 0, 2.0) and right edge (1.2, 0, 0.0) at t=0.8 -> (0.96, 0.0, 0.4).
+        // Width 0.28 spans x in [0.82, 1.10], leaving the orthographic camera ray at x=+1.2 unobstructed.
+        // Distance from (1.2, 0, 0) to occluder along light ray is 0.466m (< old buggy 0.617m shift).
+        occluder = w
+            .spawn((
+                white()
+                    .with_size(Vec2::new(0.28, 2.0))
+                    .with_shadow_policy(Sprite3dShadowPolicy::FollowTransform)
+                    .with_cast_local_shadows(true),
+                Transform::from_xyz(0.96, 0.0, 0.4),
+            ))
+            .id();
+    });
+
+    // Edge pixel at x=+1.2 maps to sx = 128 + 1.2 * 64 = 205.
+    // With the fixed plane intersection, x=+1.2 has signed_plane == 0 so zero false shift occurs
+    // and the close occluder cleanly shadows it.
+    let shadowed = scene.render("face-light-local-shadowed");
+    let shadowed_edge = pixel(&shadowed, 205, 128)[0];
+
+    scene.change(|w| {
+        w.despawn(occluder);
+    });
+    let lit = scene.render("face-light-local-lit");
+    let lit_edge = pixel(&lit, 205, 128)[0];
+    assert!(
+        lit_edge > shadowed_edge.saturating_add(45),
+        "expected close occluder to shadow FaceLight edge without false shift leak: lit={lit_edge}, shadowed={shadowed_edge}"
+    );
+}

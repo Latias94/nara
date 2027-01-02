@@ -1,4 +1,7 @@
-import package::pbr::view_lighting::{DirectionalCascades, directional_visibility, hemisphere_radiance, shadow_rotation, cloud_shadow_visibility};
+import package::pbr::view_lighting::{
+    DirectionalCascades, cloud_shadow_visibility, directional_visibility_with_depth_position,
+    hemisphere_radiance, shadow_rotation,
+};
 import package::pbr::fog_profile::{ViewFog, apply_fog_with};
 import package::pbr::scene_lighting::{
     cluster_words, ibl_sampler, lightmap_array, lights, pbr_view, scene_lighting_surface,
@@ -288,11 +291,14 @@ fn apply_diffuse_guard(irradiance_in: vec3f, min_lum: f32, max_cap: f32) -> vec3
     }
     if max_cap > 0.0 {
         let lum = dot(result, LUMA);
-        let knee = 0.5 * max_cap;
+        let knee = max(eff_min, 0.5 * max_cap);
         if lum > knee {
-            let excess = lum - knee;
             let headroom = max_cap - knee;
-            let lum_out = knee + headroom * (excess / (excess + headroom));
+            let lum_out = select(
+                max_cap,
+                knee + headroom * ((lum - knee) / ((lum - knee) + headroom)),
+                headroom > 1e-5,
+            );
             result *= lum_out / max(lum, 1e-5);
         }
     }
@@ -345,29 +351,53 @@ fn shade_color(v: Vertex, s: Instance, front: bool, relative: vec3f) -> vec4f {
     let env_diffuse = sprite_diffuse_environment(n);
     var total_irradiance = (camera.ambient.rgb + env_diffuse) * fill.a + fill.rgb;
     var rim_light = vec3f(0.0);
+    let footprint = mat3x3f(local_surface.dx, local_surface.dy, vec3f(0.0));
     var visibility = 1.0;
     var cloud = 1.0;
     let receive_shadows = s.lighting.z > 0.0;
     let dir_shadow_strength = select(0.0, s.lighting_guard.x, receive_shadows);
-    if receive_shadows {
+    if dir_shadow_strength > 0.0 {
         cloud = cloud_shadow_visibility(clouds, linear_clamp, camera.cloud_bounds, relative.xz);
-        if dir_shadow_strength > 0.0 && camera.caster.w > 0.0 {
+        if camera.caster.w > 0.0 {
             let geometric = face * select(-1.0, 1.0, dot(face, L) >= 0.0);
-            let raw_visibility = directional_visibility(
-                cascades, shadow_sampler, camera.csm, receiver, geometric, camera.caster.xyz,
+            let caster_cloud = select(1.0, cloud, dot(camera.cloud_light.xyz, camera.caster.xyz) > 0.999);
+            let raw_visibility = directional_visibility_with_depth_position(
+                cascades, shadow_sampler, camera.csm, relative, receiver, geometric, camera.caster.xyz,
                 local_surface.rotation, dx, dy, 16u,
-            ) * visibility_sample(textureLoad(contact, min(pixel, vec2i(textureDimensions(contact)) - 1)).r);
+            ) * visibility_sample(textureLoad(contact, min(pixel, vec2i(textureDimensions(contact)) - 1)).r)
+                * caster_cloud;
             visibility = mix(1.0, raw_visibility, dir_shadow_strength);
         }
     }
     let wrap = s.lighting.y;
-    let sun_cloud = select(1.0, cloud, dot(camera.cloud_light.xyz, camera.sun.xyz) > 0.999);
-    let sun_rad = camera.intensity.rgb * sun_cloud * select(1.0, visibility, camera.caster.w == 2.0);
+    var sun_cookie = vec3f(1.0);
+    if camera.caster.w != 2.0 && pbr_view.counts.w > 0u {
+        sun_cookie = cookie_modulation(lights[0], relative, footprint, lightmap_array, ibl_sampler);
+    }
+    var caster_cookie = vec3f(1.0);
+    if camera.caster.w != 0.0 && pbr_view.counts.z > 0u {
+        caster_cookie = cookie_modulation(
+            lights[pbr_view.counts.z - 1u],
+            relative,
+            footprint,
+            lightmap_array,
+            ibl_sampler,
+        );
+    }
+    let sun_vis = select(
+        mix(
+            1.0,
+            select(1.0, cloud, dot(camera.cloud_light.xyz, camera.sun.xyz) > 0.999),
+            dir_shadow_strength,
+        ),
+        visibility,
+        camera.caster.w == 2.0,
+    );
+    let sun_rad = camera.intensity.rgb * select(sun_cookie, caster_cookie, camera.caster.w == 2.0) * sun_vis;
     total_irradiance += sun_rad * diffuse_response(n, camera.sun.xyz, wrap);
     rim_light += rim_response(n, camera.sun.xyz, s) * sun_rad;
     if camera.caster.w == 1.0 {
-        let caster_cloud = select(1.0, cloud, dot(camera.cloud_light.xyz, camera.caster.xyz) > 0.999);
-        let caster_rad = camera.caster_intensity.rgb * visibility * caster_cloud;
+        let caster_rad = camera.caster_intensity.rgb * caster_cookie * visibility;
         total_irradiance += caster_rad * diffuse_response(n, camera.caster.xyz, wrap);
         rim_light += rim_response(n, camera.caster.xyz, s) * caster_rad;
     }
@@ -380,20 +410,36 @@ fn shade_color(v: Vertex, s: Instance, front: bool, relative: vec3f) -> vec4f {
         }
         var local_vis = incident.w;
         if receive_shadows && light.shadow_base != 0u {
-            let local_horiz = dot(incident.xyz.xz, incident.xyz.xz);
             var local_receiver = relative;
-            if s.flags.w > 0.0 && local_horiz > 0.00001 {
-                let to_light_plane = dot(s.anchor.xz - relative.xz, incident.xyz.xz) / local_horiz;
-                let max_shift = max(length(light.position_range.xyz - relative) - 0.05, 0.0);
-                local_receiver += clamp(to_light_plane, 0.0, max_shift) * incident.xyz;
+            var local_dx = local_surface.dx;
+            var local_dy = local_surface.dy;
+            var local_geo = face * select(-1.0, 1.0, dot(face, incident.xyz) >= 0.0);
+            if s.flags.w > 0.0 && s.lighting_guard.w > 0.0 {
+                // Match CPU FaceLight/ShadowProxy card plane: passes through s.anchor with
+                // horizontal normal along (light.xz - anchor.xz).
+                let card_n = (light.position_range.xyz - s.anchor.xyz).xz;
+                let card_n_len2 = dot(card_n, card_n);
+                if card_n_len2 > 1e-5 {
+                    let denom = dot(incident.xyz.xz, card_n);
+                    if denom > 1e-4 * sqrt(card_n_len2) {
+                        let signed_plane = dot(s.anchor.xz - relative.xz, card_n);
+                        if signed_plane > 0.0 {
+                            let max_shift = max(length(light.position_range.xyz - relative) - 0.05, 0.0);
+                            let t = min(signed_plane / denom, max_shift);
+                            local_receiver = relative + t * incident.xyz;
+                            let inv_denom = 1.0 / denom;
+                            local_dx = local_surface.dx - (dot(local_surface.dx.xz, card_n) * inv_denom) * incident.xyz;
+                            local_dy = local_surface.dy - (dot(local_surface.dy.xz, card_n) * inv_denom) * incident.xyz;
+                            local_geo = unit(vec3f(card_n.x, 0.0, card_n.y), local_geo);
+                        }
+                    }
+                }
             }
-            let local_geo = face * select(-1.0, 1.0, dot(face, incident.xyz) >= 0.0);
             local_vis *= scene_local_visibility(
                 light, local_receiver, local_geo, incident.xyz,
-                local_surface.rotation, local_surface.dx, local_surface.dy,
+                local_surface.rotation, local_dx, local_dy,
             );
         }
-        let footprint = mat3x3f(local_surface.dx, local_surface.dy, vec3f(0.0));
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
         let local_rad = light.radiance * cookie * local_vis;
         total_irradiance += local_rad * diffuse_response(n, incident.xyz, wrap);

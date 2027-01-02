@@ -654,7 +654,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     if mode == SHADING_SHADOW_CASCADES {
         let csm = surface.view.csm;
         let depth = dot(vec4f(input.world, 1.0), csm.depth_axis);
-        return vec4f(cascade_color(csm.splits, depth) * debug_form(geometric_normal), 1.0);
+        return vec4f(cascade_color(csm.splits, csm.bias_radius.w, depth) * debug_form(geometric_normal), 1.0);
     }
     if mode == SHADING_CLUSTER_DENSITY {
         let lights = scene_local_range(input.position.xy, relative);

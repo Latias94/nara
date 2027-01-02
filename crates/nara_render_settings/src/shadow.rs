@@ -217,10 +217,12 @@ impl ShadowBias3d {
 }
 
 fn nonnegative(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
+    if !value.is_finite() {
         fallback
+    } else if value > 0.0 {
+        value
+    } else {
+        0.0
     }
 }
 

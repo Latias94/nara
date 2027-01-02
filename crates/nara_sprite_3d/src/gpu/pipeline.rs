@@ -120,6 +120,24 @@ fn layouts() -> [Vec<Entry>; 3] {
     ]
 }
 
+pub(super) fn non_color_pipeline_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let entries = layouts();
+    PipelineRequirements::from_bind_group_layouts(&[&entries[0], &entries[1]])
+}
+
+pub(super) fn color_pipeline_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let entries = layouts();
+    let scene_lighting = nara_render_3d::scene_lighting_layout_entries();
+    PipelineRequirements::from_bind_group_layouts(&[
+        &entries[0],
+        &entries[1],
+        &entries[2],
+        &scene_lighting,
+    ])
+}
+
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     non_color_layout: wgpu::PipelineLayout,
