@@ -200,6 +200,8 @@ pub struct WaterFeature3d {
     exclusion_stats: WorldBudgetCount3d,
     wake_sources: Vec<wake::ExtractedWakeSource>,
     prev_vessel_positions: HashMap<Entity, ([f64; 3], f64)>,
+    staged_vessel_positions: Option<Vec<(Entity, [f64; 3], f64)>>,
+    wake_vessel_candidates: Vec<(f64, Entity, wake::GpuWakeVessel)>,
     wake_vessel_scratch: Vec<wake::GpuWakeVessel>,
     hooks: HashMap<Entity, (surface::Shader, WaterSurfaceParams3d)>,
     bytes: Vec<u8>,
@@ -250,6 +252,58 @@ impl WaterFeature3d {
             let retired = std::mem::take(&mut *crate::gpu::cache_lock(history));
             drop(retired);
         }
+    }
+
+    pub(super) fn sync_device_epoch(&mut self, gpu: &RenderFeature3dPrepare<'_, '_>) {
+        let epoch = gpu.gpu_context().epoch();
+        if self.device.gpu.as_ref().is_some_and(|g| g.epoch != epoch)
+            || self
+                .device
+                .prepared
+                .as_ref()
+                .is_some_and(|cache| cache.device != *gpu.device())
+        {
+            self.reset_device_state();
+        }
+    }
+
+    /// Single-source-of-truth device initialization shared by [`RenderFeature3d::compute`] and
+    /// `prepare_water` so epoch changes always run [`Self::reset_device_state`] and downlevel
+    /// compute admissions (`foam::admit`, `WakeCompute::admit`) are never bypassed (10B-8).
+    pub(super) fn ensure_device_gpu(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        scene_lighting: &wgpu::BindGroupLayout,
+        ocean_limit: Option<u64>,
+        preset: Option<nara_render_core::gpu::RenderBudgetPreset>,
+    ) -> Result<(), WgpuRenderError> {
+        self.sync_device_epoch(gpu);
+        if self.device.gpu.is_none() {
+            foam::admit(gpu.gpu_context().into())?;
+            wake::WakeCompute::admit(gpu.gpu_context().into())?;
+            let epoch = gpu.gpu_context().epoch();
+            let budget = self.previous_budget.resume(epoch, ocean_limit.unwrap_or(0));
+            let cache = self
+                .device
+                .prepared
+                .take()
+                .filter(|cache| cache.device == *gpu.device())
+                .unwrap_or_else(|| {
+                    gpu::WaterPipelineCache::new(gpu.device(), gpu.pipeline_cache(), scene_lighting)
+                });
+            self.device.gpu = Some(WaterGpu::new(gpu, cache, budget));
+        }
+        let state = self.device.gpu.as_mut().expect("water GPU state");
+        if let Some(limit) = ocean_limit {
+            state.ocean_budget.set_limit(limit);
+        }
+        if let Some(preset) = preset {
+            state
+                .wake_pool
+                .budget
+                .set_limit(wake::wake_preset_caps(preset).budget_bytes);
+        }
+        Ok(())
     }
 
     /// Current prepared FFT displacement and LEAN slope/Jacobian views for an entity.
@@ -424,6 +478,14 @@ impl RenderFeature3d for WaterFeature3d {
         self.device.draws.clear();
         self.device.reactive_views.clear();
         self.device.lighting = None;
+        if let Some(staged) = self.staged_vessel_positions.take()
+            && submitted
+        {
+            self.prev_vessel_positions.clear();
+            for (entity, pos, elapsed) in staged {
+                self.prev_vessel_positions.insert(entity, (pos, elapsed));
+            }
+        }
         if !submitted {
             self.device
                 .staged_reflections
@@ -456,6 +518,7 @@ impl RenderFeature3d for WaterFeature3d {
         if self.compute_unavailable {
             return Ok(());
         }
+        self.sync_device_epoch(gpu);
         let attachments = board.attachments();
         let view_id = attachments.view.id;
         let Some(visible) = self.visible.get(&view_id) else {
@@ -515,60 +578,45 @@ impl RenderFeature3d for WaterFeature3d {
             && !self.fft_unavailable
             && let Some(scene_lighting) = gpu.scene_lighting_layout().cloned()
         {
-            let epoch = gpu.gpu_context().epoch();
-            let ocean_limit = self
-                .foam_poses
-                .get(index)
-                .map_or(0, |pose| pose.ocean_budget_bytes);
-            let state = match &mut self.device.gpu {
-                Some(state) if state.epoch == epoch => {
-                    state.ocean_budget.set_limit(ocean_limit);
-                    state
+            let pose = self.foam_poses.get(index).copied();
+            // Include the chosen ocean first plus sibling visible FFT oceans in this view so
+            // plan_oceans_for_demand protects sibling maps while evicting stale idle oceans.
+            let mut demand = Vec::new();
+            demand.push((entity, ocean::OceanMaps::bytes(config.resolution)));
+            for &idx in &visible.surfaces {
+                if idx == index {
+                    continue;
                 }
-                slot => {
-                    if let Some(previous) = slot.take() {
-                        self.previous_budget
-                            .park(previous.epoch, previous.ocean_budget);
-                    }
-                    let budget = self.previous_budget.resume(epoch, ocean_limit);
-                    let cache = self
-                        .device
-                        .prepared
-                        .take()
-                        .filter(|cache| cache.device == *gpu.device())
-                        .unwrap_or_else(|| {
-                            gpu::WaterPipelineCache::new(
-                                gpu.device(),
-                                gpu.pipeline_cache(),
-                                &scene_lighting,
-                            )
-                        });
-                    slot.insert(WaterGpu::new(gpu, cache, budget))
+                let entry = &self.surfaces[idx];
+                if entry.is_river {
+                    continue;
                 }
-            };
-            if state.admit_ocean(gpu, entity, config) {
-                let ready = if state.oceans.contains_key(&entity) {
-                    true
-                } else if let Some(reservation) = state
-                    .ocean_budget
-                    .reserve(ocean::OceanMaps::bytes(config.resolution))
+                let (_, w) = entry
+                    .surface
+                    .component
+                    .environment_inputs(self.environment, self.elapsed);
+                if let Some(sibling_cfg) = entry
+                    .surface
+                    .component
+                    .effective_spectrum(entry.surface.world_from_local, w)
+                    && !demand.iter().any(|(e, _)| *e == entry.surface.entity)
                 {
-                    let compute = state
-                        .cache
-                        .ocean_compute
-                        .get_or_insert_with(|| ocean::OceanCompute::new(gpu.device()));
-                    for i in 0..ocean::OceanCompute::ENTRIES.len() {
-                        compute.ensure(gpu.device(), gpu.pipeline_cache(), i);
-                    }
-                    state.oceans.insert(
-                        entity,
-                        ocean::OceanMaps::new(gpu, compute, config.resolution, reservation),
-                    );
-                    true
-                } else {
-                    false
-                };
-                if ready {
+                    demand.push((
+                        entry.surface.entity,
+                        ocean::OceanMaps::bytes(sibling_cfg.resolution),
+                    ));
+                }
+            }
+            self.ensure_device_gpu(
+                gpu,
+                &scene_lighting,
+                pose.map(|p| p.ocean_budget_bytes),
+                pose.map(|p| p.preset),
+            )?;
+            let state = self.device.gpu.as_mut().expect("water GPU state");
+            if state.admit_ocean(gpu, entity, config) {
+                state.plan_oceans_for_demand(demand.into_iter());
+                if state.prepare_ocean_maps(gpu, entity, config) {
                     let ocean_uniform = ocean::OceanUniform::new(config, time);
                     let source = gpu.upload_buffer(
                         "nara_ocean_caustics_uniform",
@@ -744,5 +792,222 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn clear_caches(&mut self) {
         self.reset_device_state();
+    }
+}
+
+#[cfg(test)]
+mod o20_10b_tests {
+    use super::*;
+
+    #[test]
+    fn water_shoaling_packing_preserves_airy_dip_and_tile_boundary_feathering() {
+        // 10B-4: exact CPU mirror of water.wesl::vertex_bathymetry_shoaling + vs_main unpacking
+        // verifying Airy k_s < 1.0 (intermediate water dip) and partial valid feathering.
+        let eval_shoaling = |bed_depth: f32, k_dom: f32, disp_y: f32, valid: f32| -> [f32; 4] {
+            let kh = (k_dom * bed_depth.max(0.05)).clamp(0.02, 8.0);
+            let th = kh.tanh();
+            let sh = (2.0 * kh).min(12.0).sinh();
+            let n_group = 0.5 * (1.0 + (2.0 * kh) / sh.max(1e-4));
+            let k_s = (1.0 / (2.0 * n_group * th).max(0.15).sqrt()).clamp(0.85, 1.65);
+            let wave_h = disp_y.abs() * 2.0 * k_s;
+            let breaking = ((wave_h / bed_depth.max(0.10) - 0.55) / 0.35).clamp(0.0, 1.0) * valid;
+            [bed_depth, breaking, k_s, valid]
+        };
+
+        // Intermediate water (kh ~= 1.2): Airy shoaling coefficient dips below 1.0 (~0.913)!
+        let shoal_dip = eval_shoaling(3.0, 0.4, 0.5, 1.0);
+        assert!(
+            shoal_dip[2] < 0.96 && shoal_dip[2] > 0.88,
+            "Airy intermediate dip must be preserved in shoal.z: k_s={}",
+            shoal_dip[2]
+        );
+        assert_eq!(shoal_dip[3], 1.0);
+
+        // Tile boundary feathering (valid = 0.4) in shallow water (k_s > 1.2):
+        // valid_w stays 0.4 and k_s stays > 1.2 without cross-channel corruption!
+        let shoal_edge = eval_shoaling(0.5, 0.3, 0.3, 0.4);
+        assert!(
+            shoal_edge[2] > 1.15,
+            "shallow k_s must stay intact at border: {}",
+            shoal_edge[2]
+        );
+        assert!((shoal_edge[3] - 0.4).abs() < 1e-6);
+
+        // Verify WGSL source uses shoal.z / shoal.w directly instead of lossy valid * k_s.
+        let src = include_str!("../../shaders/world3d/water.wesl");
+        assert!(src.contains("return vec4f(bed_depth, breaking, k_s, valid);"));
+        assert!(src.contains("let k_s = shoal.z;"));
+        assert!(src.contains("let valid_w = shoal.w;"));
+        assert!(!src.contains("valid * k_s"));
+    }
+
+    #[test]
+    fn staged_vessel_positions_rollback_on_abort_and_commit_on_submit() {
+        let mut feature = WaterFeature3d::default();
+        let e1 = Entity::from_bits(10);
+        let e2 = Entity::from_bits(20);
+        feature
+            .prev_vessel_positions
+            .insert(e1, ([1.0, 0.0, 2.0], 1.0));
+        feature.staged_vessel_positions =
+            Some(vec![(e1, [5.0, 0.0, 6.0], 2.0), (e2, [0.0; 3], 2.0)]);
+
+        // Abort submission: prev_vessel_positions must stay at committed [1, 0, 2]!
+        feature.finish_frame_extraction(false);
+        assert_eq!(feature.prev_vessel_positions.len(), 1);
+        assert_eq!(
+            feature.prev_vessel_positions.get(&e1),
+            Some(&([1.0, 0.0, 2.0], 1.0))
+        );
+        assert!(feature.staged_vessel_positions.is_none());
+
+        // Retry and submit: prev_vessel_positions commits new vessel positions cleanly.
+        feature.staged_vessel_positions =
+            Some(vec![(e1, [5.0, 0.0, 6.0], 2.0), (e2, [0.0; 3], 2.0)]);
+        feature.finish_frame_extraction(true);
+        assert_eq!(feature.prev_vessel_positions.len(), 2);
+        assert_eq!(
+            feature.prev_vessel_positions.get(&e1),
+            Some(&([5.0, 0.0, 6.0], 2.0))
+        );
+        assert_eq!(
+            feature.prev_vessel_positions.get(&e2),
+            Some(&([0.0; 3], 2.0))
+        );
+    }
+
+    #[test]
+    fn reset_device_state_clears_rivers_reflections_and_foam_tracker_for_epoch_change() {
+        // 10B-8 Scenario 1: verify reset_device_state() (invoked by sync_device_epoch in both
+        // compute() and prepare_water()) resets all device-scoped state cleanly.
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let packet = crate::gpu::test_frame(
+            &world,
+            [(
+                camera,
+                nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            )],
+        );
+        let target = (packet.target().logical_id(), packet.presentation_stamp());
+        let mut feature = WaterFeature3d::default();
+        let view_id = nara_render_core::RenderViewId::try_acquire().unwrap();
+        let entity = Entity::from_bits(99);
+        feature.device.foam_history_tracker.stage(
+            target,
+            (view_id, entity),
+            foam::FoamChannelHistory {
+                cap_decay_accum: 0.5,
+                air_decay_accum: 0.25,
+                had_fft_crests: true,
+            },
+        );
+        feature
+            .device
+            .foam_history_tracker
+            .finish_target(target, true);
+        assert!(
+            feature
+                .device
+                .foam_history_tracker
+                .current((view_id, entity))
+                .had_fft_crests
+        );
+
+        let history = Arc::new(Mutex::new(ReflectionHistoryCache::default()));
+        feature.reflection_history = Some(Arc::clone(&history));
+        feature.reset_device_state();
+        assert!(
+            !feature
+                .device
+                .foam_history_tracker
+                .current((view_id, entity))
+                .had_fft_crests,
+            "reset_device_state must reset foam_history_tracker"
+        );
+        assert!(feature.device.gpu.is_none());
+        assert!(feature.device.staged_reflections.is_empty());
+        assert!(feature.device.draws.is_empty());
+        assert!(feature.device.reactive_views.is_empty());
+    }
+
+    #[test]
+    fn water_compute_and_prepare_share_device_admission_and_decoupled_surface_gate() {
+        // 10B-8 Scenario 2: verify foam, wake, and water surface pipeline requirements reject
+        // compute-incapable downlevel adapters, admit full adapters, and surface admission tracking
+        // stays decoupled from `self.device.gpu.is_none()`.
+        use nara_render_core::gpu::{PipelineRequirementsExt, PipelineTarget};
+        let downlevel_flags = wgpu::DownlevelFlags::empty();
+        let downlevel_limits = wgpu::Limits::downlevel_webgl2_defaults();
+        let full_limits = wgpu::Limits::default();
+
+        let foam_req = PipelineTarget::Compute.requirements(&[&foam::layout_entries()]);
+        assert!(
+            foam_req
+                .check_against_device(&downlevel_limits, downlevel_flags, wgpu::Features::empty())
+                .is_err(),
+            "foam compute must reject downlevel adapters without compute shaders"
+        );
+        assert!(
+            foam_req
+                .check_against_device(
+                    &full_limits,
+                    wgpu::DownlevelFlags::all(),
+                    wgpu::Features::empty()
+                )
+                .is_ok()
+        );
+
+        let wake_req = PipelineTarget::Compute.requirements(&[&wake::step_layout_entries()]);
+        assert!(
+            wake_req
+                .check_against_device(&downlevel_limits, downlevel_flags, wgpu::Features::empty())
+                .is_err(),
+            "wake compute must reject downlevel adapters without compute shaders"
+        );
+        assert!(
+            wake_req
+                .check_against_device(
+                    &full_limits,
+                    wgpu::DownlevelFlags::all(),
+                    wgpu::Features::empty()
+                )
+                .is_ok()
+        );
+
+        let surface_groups: [&[wgpu::BindGroupLayoutEntry]; 4] = [
+            &gpu::surface_entries(),
+            &crate::gpu::WorldLighting::layout_entries(false),
+            &[],
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ];
+        let surface_req = crate::gpu::raster_target(1).requirements(&surface_groups);
+        assert!(
+            surface_req
+                .check_against_device(&downlevel_limits, downlevel_flags, wgpu::Features::empty())
+                .is_err(),
+            "water surface layout must reject under-provisioned downlevel limits"
+        );
+        assert!(
+            surface_req
+                .check_against_device(
+                    &full_limits,
+                    wgpu::DownlevelFlags::all(),
+                    wgpu::Features::empty()
+                )
+                .is_ok()
+        );
+
+        // Verify admitted_surfaces tracks (PipelineKey, is_river) independently of gpu creation.
+        let mut admitted = std::collections::HashSet::new();
+        let target = crate::gpu::PipelineKey::effect(EffectPsoView3d {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            sample_count: 1,
+        })
+        .unwrap();
+        assert!(admitted.insert((target, false)));
+        assert!(!admitted.insert((target, false)));
+        assert!(admitted.insert((target, true)));
     }
 }

@@ -30,6 +30,8 @@ struct SweCflState {
 @group(0) @binding(5) var<storage, read_write> cfl_state: SweCflState;
 @group(0) @binding(6) var<storage, read_write> indirect_args: array<u32>;
 @group(0) @binding(7) var<storage, read> cfl_read: SweCflState;
+@group(0) @binding(8) var theta_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(9) var theta_in: texture_2d<f32>;
 
 var<workgroup> wg_max_speed: array<f32, 256>;
 
@@ -202,6 +204,49 @@ fn rusanov_interface(
     return FaceFlux(f_h, f_qn, f_qt, f_foam, h_sl, h_sr);
 }
 
+fn load_theta_or_one(coord: vec2i) -> f32 {
+    let n = i32(params.grid.x);
+    if all(coord >= vec2i(0)) && all(coord < vec2i(n)) {
+        return textureLoad(theta_in, coord, 0).x;
+    }
+    return 1.0;
+}
+
+@compute @workgroup_size(8, 8)
+fn compute_theta(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= vec2u(params.grid.xx)) {
+        return;
+    }
+    let coord = vec2i(id.xy);
+    let dt = cfl_read.dt_sub;
+    let c = load_cell_or_ghost(coord, coord, true);
+    if c.bed > 1.0e4 {
+        textureStore(theta_out, coord, vec4f(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    if dt <= 0.0 {
+        textureStore(theta_out, coord, vec4f(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    let w = load_cell_or_ghost(coord + vec2i(-1, 0), coord, true);
+    let e = load_cell_or_ghost(coord + vec2i(1, 0), coord, true);
+    let s = load_cell_or_ghost(coord + vec2i(0, -1), coord, false);
+    let nn = load_cell_or_ghost(coord + vec2i(0, 1), coord, false);
+
+    let fx_e = rusanov_interface(c.h, c.q.x, c.q.y, c.foam, c.bed, e.h, e.q.x, e.q.y, e.foam, e.bed);
+    let fx_w = rusanov_interface(w.h, w.q.x, w.q.y, w.foam, w.bed, c.h, c.q.x, c.q.y, c.foam, c.bed);
+    let fz_n = rusanov_interface(c.h, c.q.y, c.q.x, c.foam, c.bed, nn.h, nn.q.y, nn.q.x, nn.foam, nn.bed);
+    let fz_s = rusanov_interface(s.h, s.q.y, s.q.x, s.foam, s.bed, c.h, c.q.y, c.q.x, c.foam, c.bed);
+
+    let inv_dx = dt / params.spacing.x;
+    let inv_dz = dt / params.spacing.y;
+    let h = max(c.h, 0.0);
+    let out_mass = inv_dx * (max(fx_e.f_h, 0.0) + max(-fx_w.f_h, 0.0))
+        + inv_dz * (max(fz_n.f_h, 0.0) + max(-fz_s.f_h, 0.0));
+    let theta = select(1.0, clamp(h / max(out_mass, 1e-12), 0.0, 1.0), out_mass > h);
+    textureStore(theta_out, coord, vec4f(theta, 0.0, 0.0, 0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn step_swe(@builtin(global_invocation_id) id: vec3u) {
     let n = i32(params.grid.x);
@@ -211,8 +256,12 @@ fn step_swe(@builtin(global_invocation_id) id: vec3u) {
     let coord = vec2i(id.xy);
     let dt = cfl_read.dt_sub;
     let c = load_cell_or_ghost(coord, coord, true);
-    if dt <= 0.0 || c.bed > 1.0e4 {
+    if c.bed > 1.0e4 {
         textureStore(state_out, coord, vec4f(0.0));
+        return;
+    }
+    if dt <= 0.0 {
+        textureStore(state_out, coord, vec4f(c.h, c.q.x, c.q.y, c.foam));
         return;
     }
     let w = load_cell_or_ghost(coord + vec2i(-1, 0), coord, true);
@@ -233,14 +282,28 @@ fn step_swe(@builtin(global_invocation_id) id: vec3u) {
     let inv_dx = dt / dx;
     let inv_dz = dt / dz;
 
-    // P1-3: positivity-preserving outgoing mass-flux safety limiter.
-    let out_mass = inv_dx * (max(fx_e.f_h, 0.0) + max(-fx_w.f_h, 0.0))
-        + inv_dz * (max(fz_n.f_h, 0.0) + max(-fz_s.f_h, 0.0));
-    let out_scale = select(1.0, min(1.0, c.h / max(out_mass, 1e-12)), out_mass > c.h);
-    let fh_e = select(fx_e.f_h, fx_e.f_h * out_scale, fx_e.f_h > 0.0);
-    let fh_w = select(fx_w.f_h, fx_w.f_h * out_scale, fx_w.f_h < 0.0);
-    let fh_n = select(fz_n.f_h, fz_n.f_h * out_scale, fz_n.f_h > 0.0);
-    let fh_s = select(fz_s.f_h, fz_s.f_h * out_scale, fz_s.f_h < 0.0);
+    // Conservative donor-cell positivity limiter matching solver_cpu.rs: both sides of every
+    // face scale f_h and f_foam by the exact same donor-cell theta[donor] in [0, 1].
+    let theta_c = load_theta_or_one(coord);
+    let theta_w = load_theta_or_one(coord + vec2i(-1, 0));
+    let theta_e = load_theta_or_one(coord + vec2i(1, 0));
+    let theta_s = load_theta_or_one(coord + vec2i(0, -1));
+    let theta_n = load_theta_or_one(coord + vec2i(0, 1));
+
+    let scale_e = select(theta_e, theta_c, fx_e.f_h >= 0.0);
+    let scale_w = select(theta_c, theta_w, fx_w.f_h >= 0.0);
+    let scale_n = select(theta_n, theta_c, fz_n.f_h >= 0.0);
+    let scale_s = select(theta_c, theta_s, fz_s.f_h >= 0.0);
+
+    let fh_e = fx_e.f_h * scale_e;
+    let fh_w = fx_w.f_h * scale_w;
+    let fh_n = fz_n.f_h * scale_n;
+    let fh_s = fz_s.f_h * scale_s;
+
+    let ffoam_e = fx_e.f_foam * scale_e;
+    let ffoam_w = fx_w.f_foam * scale_w;
+    let ffoam_n = fz_n.f_foam * scale_n;
+    let ffoam_s = fz_s.f_foam * scale_s;
 
     var h_new = max(c.h - inv_dx * (fh_e - fh_w) - inv_dz * (fh_n - fh_s), 0.0);
     // Well-balanced Audusse centered bed-slope source term.
@@ -293,7 +356,7 @@ fn step_swe(@builtin(global_invocation_id) id: vec3u) {
 
     let froude = length(v_final) / max(sqrt(g * h_new), 0.05);
     let jump_foam = smoothstep(0.85, 1.65, froude) * 0.85;
-    let foam_h = c.foam * c.h - inv_dx * (fx_e.f_foam - fx_w.f_foam) - inv_dz * (fz_n.f_foam - fz_s.f_foam);
+    let foam_h = c.foam * c.h - inv_dx * (ffoam_e - ffoam_w) - inv_dz * (ffoam_n - ffoam_s);
     let advected_foam = clamp(foam_h / max(h_new, eps), 0.0, 1.0) * exp(-dt * 0.65);
     let foam_new = clamp(max(max(advected_foam, jump_foam), foam_src), 0.0, 1.0);
 

@@ -227,6 +227,9 @@ impl Plugin for World3dSimulationPlugin {
         authored::install(app)?;
         interactors::install(app)?;
         hydrology::install(app)?;
+        app.register_plugin_resource_checkpoint::<shallow_water::ShallowWaterCpuRegistry>(
+            WORLD_3D_SIMULATION_PLUGIN_ID,
+        )?;
         #[cfg(feature = "physics")]
         {
             collider::install(app)?;

@@ -6,19 +6,7 @@ impl WaterFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        if self
-            .device
-            .gpu
-            .as_ref()
-            .is_some_and(|g| g.epoch != gpu.gpu_context().epoch())
-            || self
-                .device
-                .prepared
-                .as_ref()
-                .is_some_and(|cache| cache.device != *gpu.device())
-        {
-            self.reset_device_state();
-        }
+        self.sync_device_epoch(gpu);
         let view = board.attachments();
         self.device.draws.clear();
         self.device.reactive_views.remove(&view.view.id);
@@ -447,28 +435,28 @@ impl WaterFeature3d {
                     "Water3d requires the scene lighting layout",
                 ))?;
         let target = crate::gpu::PipelineKey::from(view);
-        if self.device.gpu.is_none() {
-            foam::admit(gpu.gpu_context().into())?;
-            wake::WakeCompute::admit(gpu.gpu_context().into())?;
-            gpu::admit_surface(
-                gpu.gpu_context().into(),
-                Some(target),
-                self.device.pending[0].is_river,
-            )?;
+        let ocean_limit = self
+            .device
+            .pending
+            .first()
+            .map(|draw| draw.foam_pose.ocean_budget_bytes);
+        let preset = self
+            .device
+            .pending
+            .first()
+            .map(|draw| draw.foam_pose.preset);
+        let has_grid = self.device.pending.iter().any(|draw| !draw.is_river);
+        let has_river = self.device.pending.iter().any(|draw| draw.is_river);
+        self.ensure_device_gpu(gpu, &scene_lighting, ocean_limit, preset)?;
+        let state = self.device.gpu.as_mut().expect("water GPU state");
+        // 10B-8: decouple surface admission from `self.device.gpu.is_none()` so Frame 0 FFT
+        // construction inside `compute()` never bypasses surface admission in `prepare_water`.
+        for (present, is_river) in [(has_grid, false), (has_river, true)] {
+            if present && !state.admitted_surfaces.contains(&(target, is_river)) {
+                gpu::admit_surface(gpu.gpu_context().into(), Some(target), is_river)?;
+                state.admitted_surfaces.insert((target, is_river));
+            }
         }
-        let state = self.device.gpu.get_or_insert_with(|| {
-            WaterGpu::new(
-                gpu,
-                self.device.prepared.take().unwrap_or_else(|| {
-                    gpu::WaterPipelineCache::new(
-                        gpu.device(),
-                        gpu.pipeline_cache(),
-                        &scene_lighting,
-                    )
-                }),
-                self.previous_budget.resume(gpu.gpu_context().epoch(), 0),
-            )
-        });
         for draw in &mut self.device.pending {
             if let Some(config) = draw.spectrum
                 && !state.admit_ocean(gpu, draw.entity, config)
@@ -494,6 +482,7 @@ impl WaterFeature3d {
         // Water-2B Pillar A: Step 2D SWE dynamic vessel wakes & pack into dedicated wake_layers
         // BEFORE packing WaterUniform bytes and BEFORE FoamCompute::update (zero aliasing).
         if targets.writable && visible_wake_layers > 0 {
+            let view_vis = &self.extraction.view_layers[&view.view.id];
             let mut wake_ordinal = 0u32;
             for draw in &mut self.device.pending {
                 if wake_ordinal >= visible_wake_layers {
@@ -516,35 +505,29 @@ impl WaterFeature3d {
                 let dx = f64::from(sanitized.domain_size_m) / f64::from(sim_res);
                 let target_origin = wake::toroidal_origin_texel(anchor_abs_xz, dx, sim_res);
                 let domain_min_abs = [target_origin[0] as f64 * dx, target_origin[1] as f64 * dx];
-                self.wake_vessel_scratch.clear();
-                for src in &self.wake_sources {
-                    if self.wake_vessel_scratch.len() >= caps.max_vessels {
-                        break;
-                    }
-                    // P2-4: check both full camera ViewVisibility (including entity exclusions)
-                    // and intersection with the receiving water surface's render_layers.
-                    if !view_vis.sees(src.entity, src.render_layers)
-                        || !src.render_layers.intersects(draw.render_layers)
-                    {
-                        continue;
-                    }
-                    if let Some(packed) = wake::pack_vessel_for_domain(
-                        src,
-                        src.prev_abs_pos,
-                        domain_min_abs,
-                        draw.water_y_abs,
-                        f64::from(sanitized.domain_size_m),
-                    ) {
-                        self.wake_vessel_scratch.push(packed);
-                    }
-                }
-                if let Some(dom) = state.wake_pool.get_or_create(
-                    gpu,
-                    &state.wake,
-                    (view.view.id, draw.entity),
-                    sim_res,
-                    state.frame,
-                ) {
+                // 10B-7: sort vessels deterministically by (dist_sq, entity) before max_vessels cap.
+                let surface_layers = draw.render_layers;
+                wake::select_domain_vessels(
+                    &self.wake_sources,
+                    anchor_abs_xz,
+                    domain_min_abs,
+                    draw.water_y_abs,
+                    f64::from(sanitized.domain_size_m),
+                    caps.max_vessels,
+                    |src| {
+                        view_vis.sees(src.entity, src.render_layers)
+                            && src.render_layers.intersects(surface_layers)
+                    },
+                    &mut self.wake_vessel_candidates,
+                    &mut self.wake_vessel_scratch,
+                );
+                let wake_key =
+                    wake::WakeDomainKey::for_surface(sanitized.anchor, view.view.id, draw.entity);
+                if let Some(dom) =
+                    state
+                        .wake_pool
+                        .get_or_create(gpu, &state.wake, wake_key, sim_res, state.frame)
+                {
                     let abs_region = dom.step_and_pack(
                         gpu,
                         &state.wake,
