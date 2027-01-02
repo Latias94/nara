@@ -175,6 +175,48 @@ pub fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Opti
     Aabb3d::new(min, max)
 }
 
+/// Check the entire affine image of the bind box before using an animation
+/// envelope. An inconclusive test (including overflow) takes the exact path.
+pub fn animation_palette_bounds(
+    bind: Aabb3d,
+    palette: &[Mat4],
+    envelope: Option<Aabb3d>,
+) -> Option<Aabb3d> {
+    if let Some(bounds) = envelope
+        && bounds.contains(bind.min())
+        && bounds.contains(bind.max())
+    {
+        let min = bind.min();
+        let max = bind.max();
+        let inside = palette.iter().all(|m| {
+            let x = m.x_axis.truncate();
+            let y = m.y_axis.truncate();
+            let z = m.z_axis.truncate();
+            let t = m.w_axis.truncate();
+            let lo = (x * min.x).min(x * max.x)
+                + (y * min.y).min(y * max.y)
+                + (z * min.z).min(z * max.z)
+                + t;
+            let hi = (x * min.x).max(x * max.x)
+                + (y * min.y).max(y * max.y)
+                + (z * min.z).max(z * max.z)
+                + t;
+            // Bound roundoff by the sum of absolute products, including when
+            // large terms cancel. Also cover subnormal products and sums.
+            let magnitude = min.abs().max(max.abs());
+            let error =
+                (x.abs() * magnitude.x + y.abs() * magnitude.y + z.abs() * magnitude.z + t.abs())
+                    * (16. * f32::EPSILON)
+                    + nara_core::Vec3::splat(16. * f32::MIN_POSITIVE);
+            bounds.contains(lo - error) && bounds.contains(hi + error)
+        });
+        if inside {
+            return Some(bounds);
+        }
+    }
+    skinned_bounds(bind, Affine3A::IDENTITY, palette)
+}
+
 #[cfg(all(test, feature = "model-scene"))]
 mod tests {
     use super::*;

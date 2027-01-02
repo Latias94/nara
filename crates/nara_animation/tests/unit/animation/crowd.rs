@@ -1,4 +1,4 @@
-use super::runtime::matrix_storage;
+use super::runtime::{matrix_len, matrix_storage};
 use super::*;
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::Quat;
@@ -121,8 +121,8 @@ fn lod_tiers_preserve_full_palette_length_and_stagger_and_dedup_cache() {
     assert_eq!(out0.joints_per_instance, joint_count as u32);
     assert_eq!(out0.tier_counts, [1, 2, 100]);
     assert_eq!(out0.shared_palette_count, 3);
-    assert_eq!(out0.unique_palette_count, 3);
-    assert_eq!(out0.matrices.len(), 6 * joint_count);
+    assert_eq!(out0.unique_palette_count, 1);
+    assert_eq!(out0.matrices.len(), 4 * joint_count);
     assert_eq!(out0.instance_palette_slots.len(), 103);
 
     // LOD0 includes joint 18's animated offset (+9 X); LOD1 keeps joint 18 rigidly attached
@@ -733,7 +733,7 @@ fn t10_stagger_tier_identity_and_shared_crowd_memory() {
     };
     let view = &[Vec3::ZERO];
     let full = eval.evaluate(&[agent], view).unwrap();
-    assert!(eval.prev_agent_palettes.is_empty());
+    assert!(eval.prev_agent_palettes.is_none());
     agent.world_position = 30. * Vec3::X;
     let fast = eval.evaluate(&[agent], view).unwrap();
     assert_eq!(fast.staggered_reused_count, 0);
@@ -766,9 +766,273 @@ fn t10_stagger_tier_identity_and_shared_crowd_memory() {
     agent.world_position = 100. * Vec3::X;
     let output = eval.evaluate(&vec![agent; 50000], view).unwrap();
     assert_eq!(output.shared_palette_count, 1);
-    assert_eq!(eval.prev_agent_palettes.capacity(), 0);
+    assert!(eval.prev_agent_palettes.is_none());
     assert_eq!(
-        matrix_storage(usize::MAX, 2),
+        matrix_len(usize::MAX, 2),
         Err(CrowdEvalError::MatrixCapacity)
     );
+}
+
+fn mixed_tier_fixture() -> (
+    SkinnedCrowdEvaluator,
+    CrowdAgentAnimState,
+    CrowdAgentAnimState,
+) {
+    let mut eval = SkinnedCrowdEvaluator::new(
+        build_chain_skeleton(20),
+        CrowdLodPolicy {
+            lod2_quantized_fps: 8.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frames = rest_chain_frames(20);
+    let clip_index = eval
+        .register_clip(build_test_pclip(&frames, 8, true))
+        .unwrap();
+    let fast = CrowdAgentAnimState {
+        clip_index,
+        time_seconds: 0.125,
+        world_position: Vec3::X * 35.,
+        min_tier: None,
+        agent_id: None,
+    };
+    let far = CrowdAgentAnimState {
+        world_position: Vec3::X * 90.,
+        ..fast
+    };
+    (eval, fast, far)
+}
+
+#[test]
+fn aliases_share_one_cold_job_and_no_warm_jobs_in_every_tier_order() {
+    let (mut eval, fast, far) = mixed_tier_fixture();
+    let alias = CrowdAgentAnimState {
+        clip_index: eval
+            .register_clip(build_test_pclip(&rest_chain_frames(20), 8, true))
+            .unwrap(),
+        ..far
+    };
+    assert_ne!(fast.clip_index, alias.clip_index);
+    let views = &[Vec3::ZERO];
+    let expected = eval.evaluate(&[fast], views).unwrap();
+    for mut agents in [[fast, far, alias], [fast, alias, far]] {
+        for _ in 0..3 {
+            eval.reset();
+            for misses in [1, 0] {
+                let out = eval.evaluate(&agents, views).unwrap();
+                assert_eq!(&*out.instance_palette_slots, &[0, 0, 0]);
+                assert_eq!((out.unique_palette_count, out.shared_palette_count), (0, 1));
+                assert_eq!(out.matrices, expected.matrices);
+                assert_eq!((out.cache_hits, out.cache_misses), (2 - misses, misses));
+                assert_eq!(eval.scratch.job_count(), misses);
+                assert_eq!(eval.shared_cache_len(), 1);
+            }
+            agents.rotate_left(1);
+        }
+    }
+}
+
+#[test]
+fn different_quantized_keys_for_one_sample_count_only_fresh_fk() {
+    let (mut eval, fast, far) = mixed_tier_fixture();
+    // One cache step is smaller than half of a 16-bit subframe at 8 fps.
+    let fps = 4_194_304.;
+    eval.set_policy(CrowdLodPolicy {
+        lod2_quantized_fps: fps,
+        ..eval.policy()
+    })
+    .unwrap();
+    let adjacent = CrowdAgentAnimState {
+        time_seconds: far.time_seconds + 1. / f64::from(fps),
+        ..far
+    };
+    let views = &[Vec3::ZERO];
+    for warm in [false, true] {
+        eval.reset();
+        if warm {
+            eval.evaluate(&[far], views).unwrap();
+        }
+        let out = eval.evaluate(&[fast, adjacent, far], views).unwrap();
+        let misses = usize::from(!warm);
+        assert_eq!(eval.shared_cache_len(), 2);
+        assert_eq!(out.total_palette_count(), 1);
+        assert_eq!((out.cache_hits, out.cache_misses), (2 - misses, misses));
+        assert_eq!(eval.scratch.job_count(), misses);
+    }
+}
+
+#[test]
+fn stagger_history_fills_cold_shared_key_without_a_miss_in_either_order() {
+    let (mut eval, fast, far) = mixed_tier_fixture();
+    let views = &[Vec3::ZERO];
+    for index in 0..3 {
+        eval.reset();
+        let mut agents = [fast; 3];
+        agents[index].agent_id = Some(0);
+        let first = eval.evaluate(&agents, views).unwrap();
+        assert_eq!(eval.shared_cache_len(), 0);
+        agents[index].time_seconds = 0.25;
+        agents[(index + 1) % 3] = far;
+        let out = eval.evaluate(&agents, views).unwrap();
+        assert_eq!(out.staggered_reused_count, 1);
+        assert_eq!(out.matrices, first.matrices);
+        assert_eq!((out.cache_hits, out.cache_misses), (1, 0));
+        assert_eq!(eval.scratch.job_count(), 0);
+        assert_eq!(eval.shared_cache_len(), 1);
+        let warm = eval.evaluate(&[far], views).unwrap();
+        assert_eq!(warm.matrices, first.matrices);
+        assert_eq!(eval.scratch.job_count(), 0);
+    }
+}
+
+#[test]
+fn primary_reservation_failure_preserves_stagger_history_and_resident_cache() {
+    let (mut eval, mut fast, far) = mixed_tier_fixture();
+    fast.agent_id = Some(0);
+    let views = &[Vec3::ZERO];
+    let first = eval.evaluate(&[fast, far, far], views).unwrap();
+    let meta = eval.prev_agent_meta.clone();
+    let key = eval
+        .shared_cache_key(far.clip_index, far.time_seconds)
+        .unwrap()
+        .0;
+    let cached = eval.shared_cache[&key].matrices.clone();
+    fast.time_seconds = 0.25;
+    let agents = [
+        fast,
+        far,
+        CrowdAgentAnimState {
+            time_seconds: 0.25,
+            ..far
+        },
+    ];
+    let result = eval.evaluate_frame(&agents, views, false, &mut Default::default(), |len| {
+        assert_eq!(len, 40);
+        // Force try_reserve_exact to fail deterministically without exhausting memory.
+        matrix_storage(usize::MAX)
+    });
+    assert_eq!(result, Err(CrowdEvalError::MatrixCapacity));
+    assert_eq!((eval.tick, eval.prev_agent_count), (1, 3));
+    assert!(eval.prev_agent_meta == meta);
+    assert!(Arc::ptr_eq(
+        eval.prev_agent_palettes.as_ref().unwrap(),
+        &first.matrices
+    ));
+    assert!(Arc::ptr_eq(
+        &eval.previous_slots,
+        &first.instance_palette_slots
+    ));
+    assert_eq!(eval.shared_cache_len(), 1);
+    assert_eq!(eval.shared_cache[&key].last_used_tick, 0);
+    assert_eq!(eval.shared_cache[&key].matrices, cached);
+    let retry = eval.evaluate(&agents, views).unwrap();
+    assert_eq!(retry.staggered_reused_count, 1);
+    assert_eq!((retry.cache_hits, retry.cache_misses), (1, 1));
+    assert_eq!(&*retry.instance_palette_slots, &[0, 0, 1]);
+}
+
+#[test]
+fn exact_pose_groups_cover_shared_and_shuffled_crowds_at_every_tier() {
+    let layout = build_chain_skeleton(20);
+    let clip = build_test_pclip(&rest_chain_frames(20), 3, true);
+    for count in [1000, 5000, 10000] {
+        let mut phases: Vec<_> = (0..count).collect();
+        let mut seed = 0x3a15_b219_u32;
+        for n in (1..count).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            phases.swap(n, seed as usize % (n + 1));
+        }
+        for (tier, distance) in [0., 35., 90.].into_iter().enumerate() {
+            for unique in [false, true] {
+                let mut eval = SkinnedCrowdEvaluator::new(
+                    layout.clone(),
+                    CrowdLodPolicy {
+                        lod2_quantized_fps: 65536.,
+                        lod1_active_bones: 12,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                eval.register_clip(clip.clone()).unwrap();
+                let agents: Vec<_> = phases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &phase)| CrowdAgentAnimState {
+                        clip_index: 0,
+                        time_seconds: if unique {
+                            phase as f64 / 16384.
+                        } else {
+                            (i % 4) as f64 / 8.
+                        },
+                        world_position: Vec3::X * distance,
+                        min_tier: None,
+                        agent_id: Some(i as u64),
+                    })
+                    .collect();
+                let output = eval.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+                assert_eq!(output.tier_counts[tier], count);
+                assert_eq!(output.total_palette_count(), if unique { count } else { 4 });
+
+                for (i, &slot) in output.instance_palette_slots.iter().enumerate() {
+                    assert_eq!(slot as usize, if unique { i } else { i % 4 });
+                }
+                let repeated = eval.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+                assert!(Arc::ptr_eq(
+                    &output.instance_palette_slots,
+                    &repeated.instance_palette_slots
+                ));
+                assert_eq!(repeated.matrices, output.matrices);
+                assert_eq!(
+                    repeated.staggered_reused_count,
+                    if tier == 1 { count / 2 } else { 0 }
+                );
+                // Compare representative group members with independent singleton evaluations.
+                for i in [0, count / 3, count - 1] {
+                    let slot = output.instance_palette_slots[i] as usize;
+                    eval.reset();
+                    let one = eval
+                        .evaluate_sequential(&agents[i..=i], &[Vec3::ZERO])
+                        .unwrap();
+                    assert_eq!(&output.matrices[slot * 20..(slot + 1) * 20], &*one.matrices);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overrides_and_staggered_history_split_then_rejoin_exact_groups() {
+    let mut eval =
+        SkinnedCrowdEvaluator::new(build_chain_skeleton(20), CrowdLodPolicy::default()).unwrap();
+    let clip = build_test_pclip(&rest_chain_frames(20), 10, true);
+    eval.register_clip(clip).unwrap();
+    let mut agents = [CrowdAgentAnimState {
+        clip_index: 0,
+        time_seconds: 0.,
+        world_position: Vec3::X * 40.,
+        min_tier: None,
+        agent_id: Some(0),
+    }; 4];
+    agents[1].agent_id = Some(1);
+    agents[2].min_tier = Some(CrowdLodTier::Full);
+    agents[3].min_tier = Some(CrowdLodTier::Full);
+    let views = &[Vec3::ZERO];
+    let a = eval.evaluate(&agents, views).unwrap();
+    assert_eq!(&*a.instance_palette_slots, &[0, 0, 1, 1]);
+    for agent in &mut agents {
+        agent.time_seconds = 0.1;
+    }
+    agents[3].time_seconds += 1. / 655360.;
+    let b = eval.evaluate(&agents, views).unwrap();
+    assert_eq!(b.staggered_reused_count, 1);
+    // Splitting the first group leaves the second group's old slot in place.
+    assert_eq!(&*b.instance_palette_slots, &[0, 2, 1, 3]);
+    assert_eq!(&b.matrices[..20], &a.matrices[..20]);
+    assert_ne!(b.matrices[0], b.matrices[40]);
+    agents[3].time_seconds = 0.1;
+    let c = eval.evaluate(&agents, views).unwrap();
+    assert_eq!(&*c.instance_palette_slots, &[0, 0, 1, 1]);
 }

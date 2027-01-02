@@ -261,6 +261,22 @@ pub fn run(dir: Option<PathBuf>) -> DemoResult {
 
 pub const BENCH_WARMUP: u64 = 16;
 
+fn unique_phases_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[test]
+fn unique_phases_require_explicit_opt_in() {
+    for (value, expected) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("1"), true),
+    ] {
+        assert_eq!(unique_phases_enabled(value), expected, "value={value:?}");
+    }
+}
+
 pub fn bench(extent: Extent2d, frames: u32) -> DemoResult {
     let (gpu, mut config) = showcase_verify::request_offscreen()?;
     println!(
@@ -282,10 +298,18 @@ pub fn bench(extent: Extent2d, frames: u32) -> DemoResult {
         RenderTarget::Image(image.image()),
         Director::new(2, false, 10_000),
     )?;
+    if unique_phases_enabled(std::env::var("NARA_CROWD_UNIQUE").ok().as_deref()) {
+        builder
+            .app_mut()
+            .world_mut()?
+            .resource_mut::<Crowd>()
+            .unique_phases()?;
+        println!("phases=unique lod2_fps=1048576");
+    }
     let mut runner = builder.start()?;
     let dt = FixedTime::DEFAULT_TIMESTEP;
     runner.step_frames(BENCH_WARMUP, dt)?;
-    let (mut buffers, mut textures) = (0, 0);
+    let (mut buffers, mut textures, mut pipelines) = (0, 0, 0);
     for _ in 0..frames {
         let frame = runner.step(dt)?;
         assert!(
@@ -296,6 +320,7 @@ pub fn bench(extent: Extent2d, frames: u32) -> DemoResult {
         );
         buffers += frame.report.work.created_buffer_calls;
         textures += frame.report.work.created_texture_calls;
+        pipelines += frame.report.work.created_pipeline_calls;
     }
     let timing = runner.timing_summary();
     for (unit, summary) in [("cpu", timing.cpu), ("gpu", timing.gpu)] {
@@ -309,7 +334,10 @@ pub fn bench(extent: Extent2d, frames: u32) -> DemoResult {
             t.p99.as_secs_f64() * 1000.
         );
     }
-    println!("steady created_buffers={buffers} created_textures={textures}");
+    println!(
+        "steady created_buffers={buffers} created_textures={textures} created_pipelines={pipelines}"
+    );
+    assert_eq!((buffers, textures, pipelines), (0, 0, 0));
     runner.finish()?;
     Ok(())
 }

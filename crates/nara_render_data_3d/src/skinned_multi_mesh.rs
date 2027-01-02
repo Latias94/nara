@@ -58,7 +58,23 @@ pub struct SkinnedPaletteBuffer3d {
     instance_bounds: Arc<[Option<Aabb3d>]>,
     joints_per_instance: u32,
     revision: u64,
-    history: DirtyRevisionHistory,
+    palette_revision: u64,
+    mapping_revision: u64,
+    bounds_revision: u64,
+    palette_history: DirtyRevisionHistory,
+    // Keep the last exact slot set even for highly fragmented stagger updates.
+    // Older readers can conservatively use the bounded, coalesced history.
+    latest_palette_edit: (u64, Arc<[Range<usize>]>),
+    mapping_history: DirtyRevisionHistory,
+    bounds_history: DirtyRevisionHistory,
+    animation_bounds: Option<Aabb3d>,
+}
+
+fn same_matrix_bits(a: &[Mat4], b: &[Mat4]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.to_cols_array().map(f32::to_bits) == right.to_cols_array().map(f32::to_bits)
+        })
 }
 
 impl PartialEq for SkinnedPaletteBuffer3d {
@@ -66,8 +82,9 @@ impl PartialEq for SkinnedPaletteBuffer3d {
         self.revision == other.revision
             || (self.joints_per_instance == other.joints_per_instance
                 && self.instance_palette_slots == other.instance_palette_slots
+                && self.animation_bounds == other.animation_bounds
                 && self.instance_bounds == other.instance_bounds
-                && self.matrices == other.matrices)
+                && same_matrix_bits(&self.matrices, &other.matrices))
     }
 }
 
@@ -117,17 +134,74 @@ impl SkinnedPaletteBuffer3d {
         self.revision
     }
 
-    /// Returns dirty-history diagnostics.
+    /// Revision of the packed joint matrices, independent of placement and mapping.
     #[must_use]
-    pub fn dirty_stats(&self) -> DirtyRevisionStats {
-        self.history.dirty_stats()
+    pub fn palette_revision(&self) -> u64 {
+        self.palette_revision
     }
 
-    /// Returns sorted disjoint instance spans whose palette or mapping changed since `revision`.
     #[must_use]
-    pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
-        self.history
-            .spans(revision, self.revision, self.instance_palette_slots.len())
+    pub fn mapping_revision(&self) -> u64 {
+        self.mapping_revision
+    }
+
+    #[must_use]
+    pub fn bounds_revision(&self) -> u64 {
+        self.bounds_revision
+    }
+
+    /// Mesh-local envelope for the entire animation. Extraction checks each changed
+    /// palette and falls back to its actual bounds if it escapes this envelope.
+    #[must_use]
+    pub fn animation_bounds(&self) -> Option<Aabb3d> {
+        self.animation_bounds
+    }
+
+    pub fn set_animation_bounds(
+        &mut self,
+        bounds: Option<Aabb3d>,
+    ) -> Result<(), SkinnedMultiMeshError> {
+        if self.animation_bounds != bounds {
+            self.revision = next_palette_revision()?;
+            self.animation_bounds = bounds;
+            self.bounds_revision = self.revision;
+            self.bounds_history = DirtyRevisionHistory::default();
+        }
+        Ok(())
+    }
+
+    /// Number and extent of changes to the instance mapping.
+    #[must_use]
+    pub fn dirty_stats(&self) -> DirtyRevisionStats {
+        self.mapping_history.dirty_stats()
+    }
+
+    /// Ranges in palette slots, not matrix or instance indices.
+    #[must_use]
+    pub fn palette_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        if revision != 0 && revision == self.latest_palette_edit.0 {
+            return self.latest_palette_edit.1.to_vec();
+        }
+        self.palette_history
+            .spans(revision, self.palette_revision, self.palette_count())
+    }
+
+    #[must_use]
+    pub fn mapping_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        self.mapping_history.spans(
+            revision,
+            self.mapping_revision,
+            self.instance_palette_slots.len(),
+        )
+    }
+
+    #[must_use]
+    pub fn bounds_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        self.bounds_history.spans(
+            revision,
+            self.bounds_revision,
+            self.instance_palette_slots.len(),
+        )
     }
 
     /// Replaces all unique per-instance palettes (1:1 mapping: instance `i` -> palette slot `i`).
@@ -174,21 +248,45 @@ impl SkinnedPaletteBuffer3d {
             });
         }
         let palette_count = matrices.len() / joints;
-        for (index, matrix) in matrices.iter().enumerate() {
-            if !matrix.is_finite() {
-                return Err(SkinnedMultiMeshError::NonFiniteMatrix(index));
-            }
-            if matrix.row(3) != nara_core::Vec4::W {
-                return Err(SkinnedMultiMeshError::NonAffineMatrix(index));
+        let resized = self.joints_per_instance != joints_per_instance
+            || self.palette_count() != palette_count;
+        let mut changed: Vec<Range<usize>> = Vec::new();
+        if resized || !Arc::ptr_eq(&matrices, &self.matrices) {
+            for (slot, block) in matrices.chunks_exact(joints).enumerate() {
+                let start = slot * joints;
+                if self.joints_per_instance == joints_per_instance
+                    && start < self.matrices.len()
+                    && same_matrix_bits(block, &self.matrices[start..start + joints])
+                {
+                    continue;
+                }
+                for (offset, matrix) in block.iter().enumerate() {
+                    if !matrix.is_finite() {
+                        return Err(SkinnedMultiMeshError::NonFiniteMatrix(start + offset));
+                    }
+                    if matrix.row(3) != nara_core::Vec4::W {
+                        return Err(SkinnedMultiMeshError::NonAffineMatrix(start + offset));
+                    }
+                }
+                if let Some(last) = changed.last_mut()
+                    && last.end == slot
+                {
+                    last.end += 1;
+                } else {
+                    changed.push(slot..slot + 1);
+                }
             }
         }
-        for (instance, &slot) in instance_palette_slots.iter().enumerate() {
-            if (slot as usize) >= palette_count {
-                return Err(SkinnedMultiMeshError::PaletteSlotOutOfRange {
-                    instance,
-                    slot,
-                    palette_count,
-                });
+        let remap = self.instance_palette_slots != instance_palette_slots;
+        if remap || palette_count < self.palette_count() {
+            for (instance, &slot) in instance_palette_slots.iter().enumerate() {
+                if (slot as usize) >= palette_count {
+                    return Err(SkinnedMultiMeshError::PaletteSlotOutOfRange {
+                        instance,
+                        slot,
+                        palette_count,
+                    });
+                }
             }
         }
         if !instance_bounds.is_empty() && instance_bounds.len() != instance_palette_slots.len() {
@@ -208,42 +306,79 @@ impl SkinnedPaletteBuffer3d {
                 return Err(SkinnedMultiMeshError::InvalidBounds(index));
             }
         }
-        let revision = next_palette_revision()?;
-        let resized = self.instance_palette_slots.len() != instance_palette_slots.len();
-        let stats = self.history.dirty_stats();
-        let mut history = DirtyRevisionHistory::default();
-        history.inherit_stats(stats, resized);
-        if !instance_palette_slots.is_empty() {
-            history.record(
-                self.revision,
-                std::iter::once(0..instance_palette_slots.len()).collect(),
-            );
+        let bounds_changed = self.instance_bounds != instance_bounds;
+        if !resized && changed.is_empty() && !remap && !bounds_changed {
+            return Ok(());
         }
-        self.matrices = matrices;
-        self.instance_palette_slots = instance_palette_slots;
-        self.instance_bounds = instance_bounds;
-        self.joints_per_instance = joints_per_instance;
+        // All validation precedes publication. A resize severs the old index lineage.
+        let revision = next_palette_revision()?;
+        if resized || !changed.is_empty() {
+            // Shrinking can leave an unchanged prefix (an exact, empty edit).
+            // Discard older histories so no reader can index past the new end.
+            if resized {
+                self.palette_history = DirtyRevisionHistory::default();
+            } else {
+                self.palette_history
+                    .record(self.palette_revision, changed.clone());
+            }
+            self.latest_palette_edit = (self.palette_revision, changed.into());
+            self.palette_revision = revision;
+            self.matrices = matrices;
+            self.joints_per_instance = joints_per_instance;
+        }
+        if remap {
+            record_changes(
+                &mut self.mapping_history,
+                self.mapping_revision,
+                &self.instance_palette_slots,
+                &instance_palette_slots,
+            );
+            self.mapping_revision = revision;
+            self.instance_palette_slots = instance_palette_slots;
+        }
+        if bounds_changed {
+            record_changes(
+                &mut self.bounds_history,
+                self.bounds_revision,
+                &self.instance_bounds,
+                &instance_bounds,
+            );
+            self.bounds_revision = revision;
+            self.instance_bounds = instance_bounds;
+        }
         self.revision = revision;
-        self.history = history;
         Ok(())
     }
 
-    /// Clears the runtime palette data and stamps a new revision if non-empty.
+    /// Clears the runtime palette and mapping, preserving the configured animation envelope.
     pub fn clear(&mut self) -> Result<(), SkinnedMultiMeshError> {
-        if self.matrices.is_empty() && self.instance_palette_slots.is_empty() {
-            return Ok(());
+        if self.joints_per_instance != 0 {
+            let revision = next_palette_revision()?;
+            *self = Self {
+                revision,
+                palette_revision: revision,
+                mapping_revision: revision,
+                bounds_revision: revision,
+                animation_bounds: self.animation_bounds,
+                ..Self::default()
+            };
         }
-        let revision = next_palette_revision()?;
-        let stats = self.history.dirty_stats();
-        let mut history = DirtyRevisionHistory::default();
-        history.inherit_stats(stats, true);
-        self.matrices = Arc::from([]);
-        self.instance_palette_slots = Arc::from([]);
-        self.instance_bounds = Arc::from([]);
-        self.joints_per_instance = 0;
-        self.revision = revision;
-        self.history = history;
         Ok(())
+    }
+}
+
+fn record_changes<T: PartialEq>(
+    history: &mut DirtyRevisionHistory,
+    previous: u64,
+    old: &[T],
+    new: &[T],
+) {
+    if old.len() != new.len() {
+        let stats = history.dirty_stats();
+        *history = DirtyRevisionHistory::default();
+        history.inherit_stats(stats, true);
+    } else {
+        history.record_indices(previous, (0..new.len()).filter(|&i| old[i] != new[i]));
     }
 }
 
@@ -366,8 +501,8 @@ mod tests {
         assert_eq!(buf.instance_palette_slots(), &[0, 1, 0, 1]);
         let r1 = buf.revision();
         assert!(r1 > 0);
-        assert_eq!(buf.dirty_spans_since(r1), Vec::<Range<usize>>::new());
-        assert_eq!(buf.dirty_spans_since(0), vec![0..4]);
+        assert_eq!(buf.mapping_spans_since(r1), Vec::<Range<usize>>::new());
+        assert_eq!(buf.mapping_spans_since(0), vec![0..4]);
 
         assert!(matches!(
             buf.set_shared_palettes(2, vec![Mat4::IDENTITY; 3], vec![0], vec![]),
@@ -385,5 +520,75 @@ mod tests {
             SkinnedMultiMesh3d::new(MAX_SKINNED_MULTI_MESH_JOINTS + 1),
             Err(SkinnedMultiMeshError::InvalidJointCount(_))
         ));
+    }
+
+    #[test]
+    fn independent_snapshots_compare_signed_zero_by_bits() {
+        let snapshot = |zero| {
+            let mut matrix = Mat4::IDENTITY;
+            matrix.x_axis.y = zero;
+            let mut buffer = SkinnedPaletteBuffer3d::empty();
+            buffer.set_unique_palettes(1, [matrix], []).unwrap();
+            buffer
+        };
+        let positive = snapshot(0.0);
+        let same = snapshot(0.0);
+        let negative = snapshot(-0.0);
+        assert_ne!(positive.revision(), same.revision());
+        assert_eq!(positive, same);
+        assert_ne!(positive, negative);
+    }
+
+    #[test]
+    fn publication_tracks_slots_mapping_and_bounds_independently_and_atomically() {
+        use nara_core::Vec3;
+        let mut buf = SkinnedPaletteBuffer3d::default();
+        let mut matrices = vec![Mat4::IDENTITY; 8];
+        let mut slots = vec![0, 1, 2, 3, 1, 2];
+        let publish = |buf: &mut SkinnedPaletteBuffer3d, matrices: &[Mat4], slots: &[u32]| {
+            buf.set_shared_palettes(2, matrices, slots, Vec::new())
+        };
+        publish(&mut buf, &matrices, &slots).unwrap();
+        let (initial, mapping) = (buf.palette_revision(), buf.mapping_revision());
+        publish(&mut buf, &matrices, &slots).unwrap();
+        assert_eq!(buf.revision(), initial);
+        matrices[3] = Mat4::from_translation(Vec3::X);
+        matrices[6].x_axis.y = -0.;
+        publish(&mut buf, &matrices, &slots).unwrap();
+        let changed = buf.palette_revision();
+        assert_ne!(changed, initial);
+        assert_eq!(buf.palette_spans_since(initial), [1..2, 3..4]);
+        assert_eq!(buf.mapping_revision(), mapping);
+        slots[0] = 3;
+        slots[5] = 1;
+        publish(&mut buf, &matrices, &slots).unwrap();
+        assert_eq!(buf.mapping_spans_since(mapping), [0..1, 5..6]);
+        assert_eq!(buf.palette_revision(), changed);
+        let mapped = buf.mapping_revision();
+        let mut bounds = vec![None; slots.len()];
+        buf.set_shared_palettes(2, matrices.clone(), slots.clone(), bounds.clone())
+            .unwrap();
+        let before = buf.bounds_revision();
+        bounds[3] = Aabb3d::new(Vec3::ZERO, Vec3::ONE);
+        buf.set_shared_palettes(2, matrices.clone(), slots.clone(), bounds)
+            .unwrap();
+        assert_eq!(buf.bounds_spans_since(before), vec![3..4]);
+        assert_eq!(
+            (buf.mapping_revision(), buf.palette_revision()),
+            (mapped, changed)
+        );
+        let snapshot = buf.clone();
+        assert!(matches!(
+            publish(&mut buf, &matrices[..6], &slots),
+            Err(SkinnedMultiMeshError::PaletteSlotOutOfRange { .. })
+        ));
+        matrices[7].w_axis.x = f32::NAN;
+        assert_eq!(
+            publish(&mut buf, &matrices, &slots),
+            Err(SkinnedMultiMeshError::NonFiniteMatrix(7))
+        );
+        assert_eq!(snapshot.revision(), buf.revision());
+        assert_eq!(snapshot.matrices(), buf.matrices());
+        assert_eq!(snapshot.instance_bounds(), buf.instance_bounds());
     }
 }
