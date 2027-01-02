@@ -97,6 +97,7 @@ impl DeviceData {
             record.scene,
             driven.cull_limits().map(|_| &driven.pool),
             record.frame,
+            Some(record.view.id),
         );
 
         let instances = &record.scene.instances;
@@ -523,6 +524,7 @@ impl DeviceData {
                         record.scene,
                         Some(&driven.pool),
                         record.frame,
+                        Some(record.view.id),
                     ),
                     sample_draw,
                     DrawPass::Shadow,

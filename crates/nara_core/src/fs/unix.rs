@@ -25,6 +25,8 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK);
 
 pub(super) fn open_root(path: &Path, _list: bool) -> io::Result<File> {
+    let path = super::base::strip_trailing_separators(path);
+    let path = path.as_ref();
     Ok(open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
         .map_err(|error| {
             if error == Errno::NOTDIR
@@ -73,6 +75,10 @@ pub(super) fn publish_dir_noreplace(source: &Path, destination: &Path) -> io::Re
 fn open_error(error: Errno) -> io::Error {
     match error {
         Errno::LOOP => link_error(),
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        Errno::MLINK => link_error(),
+        #[cfg(target_os = "netbsd")]
+        Errno::FTYPE => link_error(),
         Errno::NOTDIR => io::Error::new(
             io::ErrorKind::NotADirectory,
             "expected a directory without links",

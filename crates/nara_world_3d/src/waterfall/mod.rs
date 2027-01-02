@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU64};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Vec3};
@@ -24,6 +24,9 @@ use crate::{
         texture_entry, texture_layout,
     },
     shader::builtin::{WATERFALL_3D, WATERFALL_REACTIVE},
+    shallow_water::gpu::{
+        ScopedBindGroupCache, ScopedViewBindKey, is_cacheable_allocation, push_aligned_bytes,
+    },
 };
 
 const LABEL: &str = "nara_waterfall3d";
@@ -74,7 +77,7 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size_of::<WaterfallUniform>() as u64),
             },
             count: None,
@@ -105,7 +108,7 @@ fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
             visibility: wgpu::ShaderStages::VERTEX,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size_of::<WaterfallUniform>() as u64),
             },
             count: None,
@@ -189,13 +192,14 @@ impl LodMesh {
     }
 }
 
-struct WaterfallInstanceGpu {
-    uniform_buf: wgpu::Buffer,
-    crest_buf: wgpu::Buffer,
-    crest_capacity: usize,
-    reactive_bg: Option<wgpu::BindGroup>,
-    surface_groups: HashMap<Option<GpuAllocationId>, wgpu::BindGroup>,
-}
+type WaterfallSurfaceCacheKey = (
+    ScopedViewBindKey,
+    GpuAllocationId,
+    GpuAllocationId,
+    u64,
+    u64,
+);
+type WaterfallReactiveCacheKey = (GpuAllocationId, GpuAllocationId, u64, u64, GpuAllocationId);
 
 struct WaterfallGpuState {
     epoch: GpuEpoch,
@@ -208,9 +212,9 @@ struct WaterfallGpuState {
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     reactive_pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     lighting: WorldLighting,
-    reactive_view: wgpu::Buffer,
     lods: [LodMesh; 3], // LOD0=32x24, LOD1=16x12, LOD2=8x6
-    instances: HashMap<Entity, WaterfallInstanceGpu>,
+    surface_groups: ScopedBindGroupCache<WaterfallSurfaceCacheKey>,
+    reactive_groups: ScopedBindGroupCache<WaterfallReactiveCacheKey>,
 }
 
 impl WaterfallGpuState {
@@ -259,12 +263,6 @@ impl WaterfallGpuState {
             });
         let shader = shader_module(device, LABEL, WATERFALL_3D());
         let reactive_shader = shader_module(device, REACTIVE_LABEL, WATERFALL_REACTIVE());
-        let reactive_view = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_waterfall_reactive_view"),
-            size: size_of::<ReactiveViewUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let lods = [
             LodMesh::build(gpu, 32, 24)?,
             LodMesh::build(gpu, 16, 12)?,
@@ -281,9 +279,9 @@ impl WaterfallGpuState {
             pipelines: HashMap::new(),
             reactive_pipelines: HashMap::new(),
             lighting,
-            reactive_view,
             lods,
-            instances: HashMap::new(),
+            surface_groups: ScopedBindGroupCache::default(),
+            reactive_groups: ScopedBindGroupCache::default(),
         })
     }
 
@@ -415,11 +413,18 @@ struct PreparedWaterfallDraw {
     pipeline: wgpu::RenderPipeline,
     bindings: wgpu::BindGroup,
     lod_index: usize,
+    uniform_offset: u32,
 }
 
 struct PreparedReactiveDraw {
-    entity: Entity,
     lod_index: usize,
+    uniform_buf: wgpu::Buffer,
+    uniform_id: GpuAllocationId,
+    uniform_offset: u32,
+    crest_buf: wgpu::Buffer,
+    crest_id: GpuAllocationId,
+    crest_offset: u64,
+    crest_size: u64,
     pipeline: Option<wgpu::RenderPipeline>,
     bindings: Option<wgpu::BindGroup>,
 }
@@ -439,6 +444,8 @@ pub struct WaterfallFeature3d {
     draws: Vec<PreparedWaterfallDraw>,
     reactive: HashMap<RenderViewId, Vec<PreparedReactiveDraw>>,
     crest_scratch: Vec<WaterfallCrestGpu>,
+    uniform_bytes: Vec<u8>,
+    crest_bytes: Vec<u8>,
 }
 
 impl RenderFeature3d for WaterfallFeature3d {
@@ -593,7 +600,13 @@ impl RenderFeature3d for WaterfallFeature3d {
             RenderBudgetPreset::Desktop => 0,
         };
         let pipeline = state.surface_pipeline(gpu.device(), gpu.pipeline_cache(), view);
-        let mut reactive_list = Vec::with_capacity(indices.len());
+        let limits = gpu.device().limits();
+        let uniform_align = limits.min_uniform_buffer_offset_alignment.max(16) as usize;
+        let storage_align = limits.min_storage_buffer_offset_alignment.max(16) as usize;
+
+        self.uniform_bytes.clear();
+        self.crest_bytes.clear();
+        let mut slices: Vec<(u32, u64, u64)> = Vec::with_capacity(indices.len());
 
         for &idx in indices {
             let wf = &self.waterfalls[idx];
@@ -641,73 +654,59 @@ impl RenderFeature3d for WaterfallFeature3d {
                 cloud_shadow_bounds: cloud_bounds,
                 cloud_shadow_direction: cloud_dir,
             };
-            let needed = self.crest_scratch.len().max(2);
-            let inst = state.instances.entry(wf.entity).or_insert_with(|| {
-                let uniform_buf = gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_waterfall_uniform"),
-                    size: size_of::<WaterfallUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let cap = needed.next_power_of_two().max(8);
-                let crest_buf = gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_waterfall_crest"),
-                    size: (cap * size_of::<WaterfallCrestGpu>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                WaterfallInstanceGpu {
-                    uniform_buf,
-                    crest_buf,
-                    crest_capacity: cap,
-                    reactive_bg: None,
-                    surface_groups: HashMap::new(),
-                }
-            });
-            if inst.crest_capacity < needed {
-                let cap = needed.next_power_of_two();
-                inst.crest_buf = gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_waterfall_crest"),
-                    size: (cap * size_of::<WaterfallCrestGpu>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                inst.crest_capacity = cap;
-                inst.surface_groups.clear();
-                inst.reactive_bg = None;
-            }
-            let u_src = gpu.upload_buffer(
-                "nara_waterfall_u_upload",
-                wgpu::BufferUsages::COPY_SRC,
+            let (uniform_offset, _) = push_aligned_bytes(
+                &mut self.uniform_bytes,
                 bytemuck::bytes_of(&uniform),
+                uniform_align,
             )?;
-            gpu.encoder().copy_buffer_to_buffer(
-                &u_src,
-                0,
-                &inst.uniform_buf,
-                0,
-                size_of::<WaterfallUniform>() as u64,
-            );
-            let c_bytes: &[u8] = bytemuck::cast_slice(&self.crest_scratch);
-            let c_src = gpu.upload_buffer(
-                "nara_waterfall_c_upload",
-                wgpu::BufferUsages::COPY_SRC,
-                c_bytes,
+            let (crest_offset, crest_size) = push_aligned_bytes(
+                &mut self.crest_bytes,
+                bytemuck::cast_slice(&self.crest_scratch),
+                storage_align,
             )?;
-            gpu.encoder().copy_buffer_to_buffer(
-                &c_src,
-                0,
-                &inst.crest_buf,
-                0,
-                c_bytes.len() as u64,
-            );
+            slices.push((uniform_offset as u32, crest_offset, crest_size));
+        }
+        if slices.is_empty() {
+            return Ok(());
+        }
 
-            inst.surface_groups
-                .retain(|id, _| id.is_none_or(GpuAllocationId::is_live));
-            let bg = inst
-                .surface_groups
-                .entry(view.opaque_depth_residency)
-                .or_insert_with(|| {
+        // 10B-2: suballocate per-view/per-draw uniform & camera-relative crest slices in
+        // submission-scoped upload buffers so concurrent views never clobber each other.
+        let (uniform_buf, uniform_id) = gpu.upload_buffer_with_allocation(
+            "nara_waterfall_uniforms",
+            wgpu::BufferUsages::UNIFORM,
+            &self.uniform_bytes,
+        )?;
+        let (crest_buf, crest_id) = gpu.upload_buffer_with_allocation(
+            "nara_waterfall_crests",
+            wgpu::BufferUsages::STORAGE,
+            &self.crest_bytes,
+        )?;
+
+        state
+            .surface_groups
+            .retain(|(depth_key, u_id, c_id, ..), _| {
+                depth_key.is_cacheable()
+                    && is_cacheable_allocation(Some(*u_id))
+                    && is_cacheable_allocation(Some(*c_id))
+            });
+        let depth_key = ScopedViewBindKey::new(opaque_depth.clone(), view.opaque_depth_residency);
+        let cacheable_base = depth_key.is_cacheable()
+            && is_cacheable_allocation(Some(uniform_id))
+            && is_cacheable_allocation(Some(crest_id));
+
+        let mut reactive_list = Vec::with_capacity(slices.len());
+        for (uniform_offset, crest_offset, crest_size) in slices {
+            let bg = state.surface_groups.get_or_create(
+                (
+                    depth_key.clone(),
+                    uniform_id,
+                    crest_id,
+                    crest_offset,
+                    crest_size,
+                ),
+                cacheable_base,
+                || {
                     bind_group(
                         gpu.device(),
                         LABEL,
@@ -715,25 +714,40 @@ impl RenderFeature3d for WaterfallFeature3d {
                         &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: inst.uniform_buf.as_entire_binding(),
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(size_of::<WaterfallUniform>() as u64),
+                                }),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: inst.crest_buf.as_entire_binding(),
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &crest_buf,
+                                    offset: crest_offset,
+                                    size: NonZeroU64::new(crest_size),
+                                }),
                             },
                             texture_entry(2, opaque_depth),
                         ],
                     )
-                })
-                .clone();
+                },
+            );
             self.draws.push(PreparedWaterfallDraw {
                 pipeline: pipeline.clone(),
                 bindings: bg,
                 lod_index,
+                uniform_offset,
             });
             reactive_list.push(PreparedReactiveDraw {
-                entity: wf.entity,
                 lod_index,
+                uniform_buf: uniform_buf.clone(),
+                uniform_id,
+                uniform_offset,
+                crest_buf: crest_buf.clone(),
+                crest_id,
+                crest_offset,
+                crest_size,
                 pipeline: None,
                 bindings: None,
             });
@@ -766,7 +780,7 @@ impl RenderFeature3d for WaterfallFeature3d {
         for draw in &self.draws {
             let lod = &state.lods[draw.lod_index];
             pass.set_pipeline(&draw.pipeline);
-            pass.set_bind_group(0, &draw.bindings, &[]);
+            pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
             pass.set_vertex_buffer(0, lod.vertices.slice(..));
             pass.set_index_buffer(lod.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..lod.index_count, 0, 0..1);
@@ -797,48 +811,66 @@ impl RenderFeature3d for WaterfallFeature3d {
             sun_direction: view.lighting.sun_direction.extend(0.0).to_array(),
             sun_radiance: view.lighting.sun_radiance.to_vec3().extend(0.0).to_array(),
         };
-        let u_src = gpu.upload_buffer(
+        let (reactive_view_buf, reactive_view_id) = gpu.upload_buffer_with_allocation(
             "nara_waterfall_reactive_u",
-            wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&uniform),
         )?;
-        gpu.encoder().copy_buffer_to_buffer(
-            &u_src,
-            0,
-            &state.reactive_view,
-            0,
-            size_of::<ReactiveViewUniform>() as u64,
-        );
         let pipeline = state.reactive_pipeline(gpu.device(), gpu.pipeline_cache(), view);
+        state.reactive_groups.retain(|&(u, c, _, _, rv), _| {
+            is_cacheable_allocation(Some(u))
+                && is_cacheable_allocation(Some(c))
+                && is_cacheable_allocation(Some(rv))
+        });
         for draw in draws.iter_mut() {
-            if let Some(inst) = state.instances.get_mut(&draw.entity) {
-                let bg = inst
-                    .reactive_bg
-                    .get_or_insert_with(|| {
-                        bind_group(
-                            gpu.device(),
-                            REACTIVE_LABEL,
-                            &state.reactive_layout,
-                            &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: inst.uniform_buf.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: inst.crest_buf.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: state.reactive_view.as_entire_binding(),
-                                },
-                            ],
-                        )
-                    })
-                    .clone();
-                draw.pipeline = Some(pipeline.clone());
-                draw.bindings = Some(bg);
-            }
+            let cacheable = is_cacheable_allocation(Some(draw.uniform_id))
+                && is_cacheable_allocation(Some(draw.crest_id))
+                && is_cacheable_allocation(Some(reactive_view_id));
+            let bg = state.reactive_groups.get_or_create(
+                (
+                    draw.uniform_id,
+                    draw.crest_id,
+                    draw.crest_offset,
+                    draw.crest_size,
+                    reactive_view_id,
+                ),
+                cacheable,
+                || {
+                    bind_group(
+                        gpu.device(),
+                        REACTIVE_LABEL,
+                        &state.reactive_layout,
+                        &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &draw.uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(size_of::<WaterfallUniform>() as u64),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &draw.crest_buf,
+                                    offset: draw.crest_offset,
+                                    size: NonZeroU64::new(draw.crest_size),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &reactive_view_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(size_of::<ReactiveViewUniform>() as u64),
+                                }),
+                            },
+                        ],
+                    )
+                },
+            );
+            draw.pipeline = Some(pipeline.clone());
+            draw.bindings = Some(bg);
         }
         gpu.record_draw_calls(draws.len());
         Ok(())
@@ -863,7 +895,7 @@ impl RenderFeature3d for WaterfallFeature3d {
             if let (Some(pipeline), Some(bg)) = (&draw.pipeline, &draw.bindings) {
                 let lod = &state.lods[draw.lod_index];
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, bg, &[]);
+                pass.set_bind_group(0, bg, &[draw.uniform_offset]);
                 pass.set_vertex_buffer(0, lod.vertices.slice(..));
                 pass.set_index_buffer(lod.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..lod.index_count, 0, 0..1);
@@ -879,8 +911,17 @@ impl RenderFeature3d for WaterfallFeature3d {
         if let Some(state) = self.gpu.as_mut() {
             state.lighting.finish_frame();
             state
-                .instances
-                .retain(|entity, _| self.waterfalls.iter().any(|w| w.entity == *entity));
+                .surface_groups
+                .retain(|(depth_key, u_id, c_id, ..), _| {
+                    depth_key.is_cacheable()
+                        && is_cacheable_allocation(Some(*u_id))
+                        && is_cacheable_allocation(Some(*c_id))
+                });
+            state.reactive_groups.retain(|&(u, c, _, _, rv), _| {
+                is_cacheable_allocation(Some(u))
+                    && is_cacheable_allocation(Some(c))
+                    && is_cacheable_allocation(Some(rv))
+            });
         }
     }
 
@@ -912,5 +953,47 @@ mod tests {
         );
         crate::gpu::assert_visibility(WATERFALL_REACTIVE(), 0, &reactive_entries());
         nara_render_3d::assert_webgpu_core_layout(REACTIVE_LABEL, &[&reactive_entries()]);
+    }
+
+    #[test]
+    fn waterfall_suballocation_aligns_uniform_and_variable_crest_slices() {
+        let mut uniform_buf = Vec::new();
+        let mut crest_buf = Vec::new();
+        let u = WaterfallUniform::zeroed();
+        let crest_2 = [WaterfallCrestGpu::zeroed(); 2];
+        let crest_5 = [WaterfallCrestGpu::zeroed(); 5];
+
+        let (u0, u0_len) =
+            push_aligned_bytes(&mut uniform_buf, bytemuck::bytes_of(&u), 256).unwrap();
+        let (c0, c0_len) =
+            push_aligned_bytes(&mut crest_buf, bytemuck::cast_slice(&crest_2), 256).unwrap();
+        let (u1, u1_len) =
+            push_aligned_bytes(&mut uniform_buf, bytemuck::bytes_of(&u), 256).unwrap();
+        let (c1, c1_len) =
+            push_aligned_bytes(&mut crest_buf, bytemuck::cast_slice(&crest_5), 256).unwrap();
+
+        assert_eq!((u0, u1), (0, 256));
+        assert_eq!(u0_len, size_of::<WaterfallUniform>() as u64);
+        assert_eq!(u1_len, u0_len);
+        assert_eq!((c0, c1), (0, 256));
+        assert_eq!(c0_len, 2 * size_of::<WaterfallCrestGpu>() as u64);
+        assert_eq!(c1_len, 5 * size_of::<WaterfallCrestGpu>() as u64);
+        assert!(c1 + c1_len <= crest_buf.len() as u64);
+    }
+
+    #[test]
+    fn waterfall_shader_has_no_discard_before_derivatives() {
+        let src = include_str!("../../shaders/world3d/waterfall.wesl");
+        let fs_main = src
+            .split_once("fn fs_main(")
+            .expect("fs_main")
+            .1
+            .split("\n}")
+            .next()
+            .expect("fs_main body");
+        assert!(
+            !fs_main.contains("discard;"),
+            "waterfall fs_main should stay in uniform control flow without discard"
+        );
     }
 }

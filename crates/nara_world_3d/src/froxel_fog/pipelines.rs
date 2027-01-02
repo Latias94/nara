@@ -19,7 +19,7 @@ pub(super) struct FogPipelines {
 
 struct FogLayoutEntries {
     inject: [wgpu::BindGroupLayoutEntry; 7],
-    light: [wgpu::BindGroupLayoutEntry; 5],
+    light: [wgpu::BindGroupLayoutEntry; 7],
     integrate: [wgpu::BindGroupLayoutEntry; 6],
 }
 
@@ -56,6 +56,10 @@ fn fog_layout_entries() -> FogLayoutEntries {
             linear(FRAGMENT),
             // Water-2A (P1-2): Optional WorldFieldShared::WATER_CAUSTICS (8/16 sampled tex, Native-6 clean).
             sample(4, FRAGMENT, D2),
+            // Repeat linear sampler for periodic water_caustics (zero edge clamping seam).
+            sampler_layout(5, FRAGMENT, SamplerBindingType::Filtering),
+            // Water-local caustic basis + orthonormal Snell refraction uniform (80 B).
+            buffer_layout(6, FRAGMENT, BufferBindingType::Uniform),
         ],
         integrate: [
             uniform(COMPUTE),

@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use nara_app::{App, PluginId, States};
-use nara_ecs::{Component, Entity, Resource, World};
+use nara_ecs::{Component, Resource, World};
 use nara_reflect::Schema;
 use std::{any::TypeId, collections::HashSet};
 impl RollbackWorldRunner {
@@ -197,7 +197,7 @@ impl RollbackWorldRunner {
     ))]
     pub(in crate::rollback) fn add_scope_source(
         &mut self,
-        source: impl Fn(&World, &mut Vec<Entity>) + 'static,
+        source: impl Fn(&World, &mut Vec<nara_ecs::Entity>) + 'static,
     ) {
         self.scope_sources.push(Box::new(source));
     }

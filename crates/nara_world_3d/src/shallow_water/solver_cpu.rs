@@ -71,25 +71,24 @@ impl AbsAffineF64 {
     }
 }
 
-fn hash_relative_f64(rel_m: Mat3, rel_t: [f64; 3], hasher: &mut DefaultHasher) {
+fn quantize_relative_f64(rel_m: Mat3, rel_t: [f64; 3]) -> ([i64; 9], [i64; 3]) {
     // Quantize linear basis at 1e-4 and translation at 1e-2 (1 cm) to absorb f32 rebase ULP
     // (~5e-4 at 4096 m) while still catching real terrain/barrier motion (P1-7).
-    for v in rel_m.to_cols_array() {
-        let q = if v.is_finite() {
+    let m = rel_m.to_cols_array().map(|v| {
+        if v.is_finite() {
             (f64::from(v) * 1.0e4).round() as i64
         } else {
             0
-        };
-        q.hash(hasher);
-    }
-    for v in rel_t {
-        let q = if v.is_finite() {
+        }
+    });
+    let t = rel_t.map(|v| {
+        if v.is_finite() {
             (v * 1.0e2).round() as i64
         } else {
             0
-        };
-        q.hash(hasher);
-    }
+        }
+    });
+    (m, t)
 }
 
 /// Constructs an absolute `f64` transform from a local `Affine3A` and its entity's world origin offset.
@@ -115,20 +114,38 @@ pub(crate) fn compute_bed_bake_key(
     terrains: &[(u64, u64, AbsAffineF64)],
     barriers: &[(WaterExclusion3d, AbsAffineF64)],
 ) -> BedBakeKey {
+    // Sort per-item quantized keys before hashing so ECS iteration order never causes spurious
+    // cache invalidation or non-deterministic hashes.
+    let mut sorted_terrains: Vec<(u64, u64, [i64; 9], [i64; 3])> = terrains
+        .iter()
+        .map(|&(asset_id, asset_gen, terrain_abs)| {
+            let (rel_m, rel_t) = terrain_abs.relative_to(domain_abs_from_local);
+            let (qm, qt) = quantize_relative_f64(rel_m, rel_t);
+            (asset_id, asset_gen, qm, qt)
+        })
+        .collect();
+    sorted_terrains.sort_unstable();
     let mut th = DefaultHasher::new();
-    terrains.len().hash(&mut th);
-    for &(asset_id, asset_gen, terrain_abs) in terrains {
-        asset_id.hash(&mut th);
-        asset_gen.hash(&mut th);
-        let (rel_m, rel_t) = terrain_abs.relative_to(domain_abs_from_local);
-        hash_relative_f64(rel_m, rel_t, &mut th);
+    sorted_terrains.len().hash(&mut th);
+    for entry in &sorted_terrains {
+        entry.hash(&mut th);
     }
+
+    let mut sorted_barriers: Vec<(u64, [i64; 9], [i64; 3])> = barriers
+        .iter()
+        .map(|&(volume, barrier_abs)| {
+            let mut sh = DefaultHasher::new();
+            crate::hydrology::hash_exclusion_shape(&volume.shape, &mut sh);
+            let (rel_m, rel_t) = barrier_abs.relative_to(domain_abs_from_local);
+            let (qm, qt) = quantize_relative_f64(rel_m, rel_t);
+            (sh.finish(), qm, qt)
+        })
+        .collect();
+    sorted_barriers.sort_unstable();
     let mut bh = DefaultHasher::new();
-    barriers.len().hash(&mut bh);
-    for &(volume, barrier_abs) in barriers {
-        crate::hydrology::hash_exclusion_shape(&volume.shape, &mut bh);
-        let (rel_m, rel_t) = barrier_abs.relative_to(domain_abs_from_local);
-        hash_relative_f64(rel_m, rel_t, &mut bh);
+    sorted_barriers.len().hash(&mut bh);
+    for entry in &sorted_barriers {
+        entry.hash(&mut bh);
     }
     BedBakeKey {
         resolution,
@@ -390,7 +407,7 @@ fn desingularize_vel(h: f32, q: Vec2, eps: f32) -> Vec2 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 struct FaceFlux {
     f_h: f32,
     f_qn: f32,
@@ -439,9 +456,43 @@ fn rusanov_interface(
     }
 }
 
+#[inline]
+fn load_cell_or_ghost_slice(
+    state: &[[f32; 4]],
+    bed: &[f32],
+    resolution: u32,
+    boundary_mode: ShallowWaterBoundary3d,
+    (ix, iz): (isize, isize),
+    inside: (usize, usize),
+    axis_x: bool,
+) -> [f32; 5] {
+    let n = resolution as isize;
+    if ix >= 0 && ix < n && iz >= 0 && iz < n {
+        let idx = iz as usize * resolution as usize + ix as usize;
+        let s = state[idx];
+        return [s[0], s[1], s[2], s[3], bed[idx]];
+    }
+    let idx = inside.1 * resolution as usize + inside.0;
+    let s = state[idx];
+    let b = bed[idx];
+    match boundary_mode {
+        ShallowWaterBoundary3d::ClosedWall => {
+            if axis_x {
+                [s[0], -s[1], s[2], s[3], b]
+            } else {
+                [s[0], s[1], -s[2], s[3], b]
+            }
+        }
+        ShallowWaterBoundary3d::OpenOutflow => [s[0], s[1], s[2], s[3], b],
+        ShallowWaterBoundary3d::ConstantStage { stage_y } => {
+            [(stage_y - b).max(0.0), s[1], s[2], s[3], b]
+        }
+    }
+}
+
 /// Authoritative CPU mirror of `shallow_water_swe.wesl` (Audusse hydrostatic reconstruction +
 /// Rusanov flux + Kurganov-Petrova desingularization + implicit Manning friction).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ShallowWaterCpuSolver {
     pub size: Vec2,
     pub resolution: u32,
@@ -449,9 +500,32 @@ pub struct ShallowWaterCpuSolver {
     pub manning_n: f32,
     pub dry_epsilon: f32,
     pub boundary_mode: ShallowWaterBoundary3d,
-    pub bed: Vec<f32>,
+    bed_arc: Arc<[f32]>,
     pub state: Vec<[f32; 4]>,
     scratch: Vec<[f32; 4]>,
+    fx_faces: Vec<FaceFlux>,
+    fz_faces: Vec<FaceFlux>,
+    theta: Vec<f32>,
+}
+
+impl Clone for ShallowWaterCpuSolver {
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            resolution: self.resolution,
+            gravity: self.gravity,
+            manning_n: self.manning_n,
+            dry_epsilon: self.dry_epsilon,
+            boundary_mode: self.boundary_mode,
+            bed_arc: Arc::clone(&self.bed_arc),
+            state: self.state.clone(),
+            // Scratch buffers are lazily resized on demand so checkpoint cloning stays lean.
+            scratch: Vec::new(),
+            fx_faces: Vec::new(),
+            fz_faces: Vec::new(),
+            theta: Vec::new(),
+        }
+    }
 }
 
 impl ShallowWaterCpuSolver {
@@ -460,6 +534,7 @@ impl ShallowWaterCpuSolver {
         let sanitized = domain.sanitized();
         let n = resolution as usize;
         assert_eq!(bed.len(), n * n);
+        let bed_arc = Arc::from(bed);
         let mut solver = Self {
             size: sanitized.size,
             resolution,
@@ -467,12 +542,27 @@ impl ShallowWaterCpuSolver {
             manning_n: sanitized.manning_n,
             dry_epsilon: sanitized.dry_epsilon,
             boundary_mode: sanitized.boundary_mode,
-            bed,
+            bed_arc,
             state: vec![[0.0; 4]; n * n],
             scratch: vec![[0.0; 4]; n * n],
+            fx_faces: vec![FaceFlux::default(); n * (n + 1)],
+            fz_faces: vec![FaceFlux::default(); (n + 1) * n],
+            theta: vec![1.0; n * n],
         };
         solver.init_fill(sanitized.initial_fill);
         solver
+    }
+
+    /// Returns the authoritative baked bed elevation slice shared with [`Self::snapshot`].
+    #[must_use]
+    pub fn bed(&self) -> &[f32] {
+        &self.bed_arc
+    }
+
+    /// Replaces the baked bed elevation atomically, keeping snapshots and solver state in sync.
+    pub fn set_bed(&mut self, new_bed: Vec<f32>) {
+        assert_eq!(new_bed.len(), self.bed_arc.len());
+        self.bed_arc = Arc::from(new_bed);
     }
 
     /// Synchronizes mutable solver parameters (`gravity`, `manning_n`, `dry_epsilon`,
@@ -488,13 +578,13 @@ impl ShallowWaterCpuSolver {
     /// Replaces the baked bed elevation while preserving live water depths and momenta (P1-7).
     /// Only newly covered solid obstacle cells (`> 1e4`) are cleared.
     pub fn update_bed_preserving_state(&mut self, new_bed: Vec<f32>) {
-        assert_eq!(new_bed.len(), self.bed.len());
+        assert_eq!(new_bed.len(), self.bed_arc.len());
         for (idx, &b) in new_bed.iter().enumerate() {
             if b > 1.0e4 {
                 self.state[idx] = [0.0; 4];
             }
         }
-        self.bed = new_bed;
+        self.bed_arc = Arc::from(new_bed);
     }
 
     pub fn init_fill(&mut self, fill: ShallowWaterInitialFill3d) {
@@ -504,7 +594,7 @@ impl ShallowWaterCpuSolver {
         for iz in 0..n {
             for ix in 0..n {
                 let idx = iz * n + ix;
-                let b = self.bed[idx];
+                let b = self.bed_arc[idx];
                 let h = if b > 1.0e4 {
                     0.0
                 } else {
@@ -537,37 +627,6 @@ impl ShallowWaterCpuSolver {
         }
     }
 
-    fn load_cell_or_ghost(
-        &self,
-        ix: isize,
-        iz: isize,
-        inside: (usize, usize),
-        axis_x: bool,
-    ) -> [f32; 5] {
-        let n = self.resolution as isize;
-        if ix >= 0 && ix < n && iz >= 0 && iz < n {
-            let idx = iz as usize * self.resolution as usize + ix as usize;
-            let s = self.state[idx];
-            return [s[0], s[1], s[2], s[3], self.bed[idx]];
-        }
-        let idx = inside.1 * self.resolution as usize + inside.0;
-        let s = self.state[idx];
-        let b = self.bed[idx];
-        match self.boundary_mode {
-            ShallowWaterBoundary3d::ClosedWall => {
-                if axis_x {
-                    [s[0], -s[1], s[2], s[3], b]
-                } else {
-                    [s[0], s[1], -s[2], s[3], b]
-                }
-            }
-            ShallowWaterBoundary3d::OpenOutflow => [s[0], s[1], s[2], s[3], b],
-            ShallowWaterBoundary3d::ConstantStage { stage_y } => {
-                [(stage_y - b).max(0.0), s[1], s[2], s[3], b]
-            }
-        }
-    }
-
     /// Computes 2D CFL-safe substep count in `1..=8` (clamping `dt_sub <= dt_cfl` when capped)
     /// and advances the simulation with positivity-preserving conservative fluxes (P1-3 / P1-6).
     pub fn step(&mut self, dt_frame: f32, sources: &[SweSourceCpu]) -> u32 {
@@ -595,7 +654,7 @@ impl ShallowWaterCpuSolver {
                     return None;
                 }
                 let (eff_xz, eff_r, inv_w_area) = compute_source_kernel_norm(
-                    &self.bed,
+                    &self.bed_arc,
                     self.resolution,
                     self.size,
                     src.local_xz,
@@ -628,7 +687,7 @@ impl ShallowWaterCpuSolver {
             .map(|&(_, _, flow, vel, _, inv)| (flow, vel, inv))
             .collect();
         let mut max_speed = compute_cfl_speed_floor(
-            &self.bed,
+            &self.bed_arc,
             self.resolution,
             self.boundary_mode,
             g,
@@ -655,6 +714,9 @@ impl ShallowWaterCpuSolver {
     /// Executes a single Audusse/Rusanov substep of duration `dt` with face-conservative
     /// positivity flux limiting and exact discrete-normalized source injection.
     pub fn step_substep(&mut self, dt: f32, sources: &[SweSourceCpu]) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         let prepared: Vec<(Vec2, f32, f32, Vec2, f32, f32)> = sources
             .iter()
             .filter_map(|src| {
@@ -669,7 +731,7 @@ impl ShallowWaterCpuSolver {
                     return None;
                 }
                 let (eff_xz, eff_r, inv_w_area) = compute_source_kernel_norm(
-                    &self.bed,
+                    &self.bed_arc,
                     self.resolution,
                     self.size,
                     src.local_xz,
@@ -689,6 +751,9 @@ impl ShallowWaterCpuSolver {
     }
 
     fn step_substep_prepared(&mut self, dt: f32, sources: &[(Vec2, f32, f32, Vec2, f32, f32)]) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         let n = self.resolution as usize;
         let dx = self.size.x / n as f32;
         let dz = self.size.y / n as f32;
@@ -697,42 +762,74 @@ impl ShallowWaterCpuSolver {
         let g = self.gravity;
         let eps = self.dry_epsilon;
         let manning = self.manning_n;
+        let resolution = self.resolution;
+        let boundary_mode = self.boundary_mode;
+
+        // Reuse resident scratch buffers across substeps and frames (zero per-substep heap churn).
+        if self.scratch.len() != n * n {
+            self.scratch.resize(n * n, [0.0; 4]);
+        }
+        if self.fx_faces.len() != n * (n + 1) {
+            self.fx_faces.resize(n * (n + 1), FaceFlux::default());
+        }
+        if self.fz_faces.len() != (n + 1) * n {
+            self.fz_faces.resize((n + 1) * n, FaceFlux::default());
+        }
+        if self.theta.len() != n * n {
+            self.theta.resize(n * n, 1.0);
+        }
 
         // Precompute all interface fluxes once so face-symmetric positivity scaling is strictly
         // mass-conserving (exact same flux leaves cell L and enters cell R) (P1-3).
-        let mut fx_faces = vec![
-            FaceFlux {
-                f_h: 0.0,
-                f_qn: 0.0,
-                f_qt: 0.0,
-                f_foam: 0.0,
-                h_star_l: 0.0,
-                h_star_r: 0.0,
-            };
-            n * (n + 1)
-        ];
-        let mut fz_faces = vec![
-            FaceFlux {
-                f_h: 0.0,
-                f_qn: 0.0,
-                f_qt: 0.0,
-                f_foam: 0.0,
-                h_star_l: 0.0,
-                h_star_r: 0.0,
-            };
-            (n + 1) * n
-        ];
+        let state = &self.state;
+        let bed = self.bed_arc.as_ref();
+        let fx_faces = &mut self.fx_faces;
+        let fz_faces = &mut self.fz_faces;
+        let theta = &mut self.theta;
+
         for iz in 0..n {
             for ix in 0..=n {
                 let l = if ix == 0 {
-                    self.load_cell_or_ghost(-1, iz as isize, (0, iz), true)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (-1, iz as isize),
+                        (0, iz),
+                        true,
+                    )
                 } else {
-                    self.load_cell_or_ghost(ix as isize - 1, iz as isize, (ix - 1, iz), true)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize - 1, iz as isize),
+                        (ix - 1, iz),
+                        true,
+                    )
                 };
                 let r = if ix == n {
-                    self.load_cell_or_ghost(n as isize, iz as isize, (n - 1, iz), true)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (n as isize, iz as isize),
+                        (n - 1, iz),
+                        true,
+                    )
                 } else {
-                    self.load_cell_or_ghost(ix as isize, iz as isize, (ix, iz), true)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize, iz as isize),
+                        (ix, iz),
+                        true,
+                    )
                 };
                 fx_faces[iz * (n + 1) + ix] = rusanov_interface(l, r, g, eps);
             }
@@ -740,14 +837,46 @@ impl ShallowWaterCpuSolver {
         for iz in 0..=n {
             for ix in 0..n {
                 let s = if iz == 0 {
-                    self.load_cell_or_ghost(ix as isize, -1, (ix, 0), false)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize, -1),
+                        (ix, 0),
+                        false,
+                    )
                 } else {
-                    self.load_cell_or_ghost(ix as isize, iz as isize - 1, (ix, iz - 1), false)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize, iz as isize - 1),
+                        (ix, iz - 1),
+                        false,
+                    )
                 };
                 let nn = if iz == n {
-                    self.load_cell_or_ghost(ix as isize, n as isize, (ix, n - 1), false)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize, n as isize),
+                        (ix, n - 1),
+                        false,
+                    )
                 } else {
-                    self.load_cell_or_ghost(ix as isize, iz as isize, (ix, iz), false)
+                    load_cell_or_ghost_slice(
+                        state,
+                        bed,
+                        resolution,
+                        boundary_mode,
+                        (ix as isize, iz as isize),
+                        (ix, iz),
+                        false,
+                    )
                 };
                 let s_z = [s[0], s[2], s[1], s[3], s[4]];
                 let n_z = [nn[0], nn[2], nn[1], nn[3], nn[4]];
@@ -756,24 +885,25 @@ impl ShallowWaterCpuSolver {
         }
 
         // Compute cell-level positivity scaling theta_i in [0, 1] ensuring h_new >= 0 strictly.
-        let mut theta = vec![1.0_f32; n * n];
         for iz in 0..n {
             for ix in 0..n {
                 let idx = iz * n + ix;
-                if self.bed[idx] > 1.0e4 {
+                if bed[idx] > 1.0e4 {
                     theta[idx] = 0.0;
                     continue;
                 }
-                let h = self.state[idx][0].max(0.0);
+                let h = state[idx][0].max(0.0);
                 let fx_w = fx_faces[iz * (n + 1) + ix].f_h;
                 let fx_e = fx_faces[iz * (n + 1) + ix + 1].f_h;
                 let fz_s = fz_faces[iz * n + ix].f_h;
                 let fz_n = fz_faces[(iz + 1) * n + ix].f_h;
                 let out_mass = inv_dx * (fx_e.max(0.0) + (-fx_w).max(0.0))
                     + inv_dz * (fz_n.max(0.0) + (-fz_s).max(0.0));
-                if out_mass > h {
-                    theta[idx] = (h / out_mass.max(1.0e-12)).clamp(0.0, 1.0);
-                }
+                theta[idx] = if out_mass > h {
+                    (h / out_mass.max(1.0e-12)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
             }
         }
         // Apply conservative face-donor scaling so outgoing flux == neighbor incoming flux.
@@ -814,14 +944,15 @@ impl ShallowWaterCpuSolver {
             }
         }
 
+        let scratch = &mut self.scratch;
         for iz in 0..n {
             for ix in 0..n {
                 let idx = iz * n + ix;
-                if self.bed[idx] > 1.0e4 {
-                    self.scratch[idx] = [0.0; 4];
+                if bed[idx] > 1.0e4 {
+                    scratch[idx] = [0.0; 4];
                     continue;
                 }
-                let c = self.state[idx];
+                let c = state[idx];
                 let fx_w = fx_faces[iz * (n + 1) + ix];
                 let fx_e = fx_faces[iz * (n + 1) + ix + 1];
                 let fz_s = fz_faces[iz * n + ix];
@@ -865,7 +996,7 @@ impl ShallowWaterCpuSolver {
                 }
 
                 if h_new <= eps {
-                    self.scratch[idx] = [h_new.max(0.0), 0.0, 0.0, 0.0];
+                    scratch[idx] = [h_new.max(0.0), 0.0, 0.0, 0.0];
                     continue;
                 }
 
@@ -889,7 +1020,7 @@ impl ShallowWaterCpuSolver {
                 let advected_foam = (foam_h / h_new.max(eps)).clamp(0.0, 1.0) * (-dt * 0.65).exp();
                 let foam_new = advected_foam.max(jump_foam).max(foam_src).clamp(0.0, 1.0);
 
-                self.scratch[idx] = [h_new, qx_new, qz_new, foam_new];
+                scratch[idx] = [h_new, qx_new, qz_new, foam_new];
             }
         }
         std::mem::swap(&mut self.state, &mut self.scratch);
@@ -921,7 +1052,7 @@ impl ShallowWaterCpuSolver {
             resolution: self.resolution,
             dry_epsilon: self.dry_epsilon,
             render_layers,
-            bed: Arc::from(self.bed.as_slice()),
+            bed: Arc::clone(&self.bed_arc),
             state: Arc::from(self.state.as_slice()),
         }
     }
@@ -963,7 +1094,7 @@ mod tests {
         for (idx, &s) in solver.state.iter().enumerate() {
             assert!(s.iter().all(|v| v.is_finite()), "non-finite cell {idx}");
             if s[0] > domain.dry_epsilon {
-                let stage = solver.bed[idx] + s[0];
+                let stage = solver.bed()[idx] + s[0];
                 max_stage_err = max_stage_err.max((stage - 1.5).abs());
                 let v = Vec2::new(s[1] / s[0], s[2] / s[0]).length();
                 max_vel = max_vel.max(v);
@@ -1314,5 +1445,363 @@ mod tests {
             "floater failed to transport downstream: start={start_x} end={}",
             pos[0]
         );
+    }
+
+    #[test]
+    fn dt_zero_preserves_fluid_state_and_gpu_two_pass_theta_conserves_mass() {
+        // 10B-1: Verify dt == 0.0 preserves fluid state untouched on CPU and in exact CPU mirror
+        // of shallow_water_swe.wesl's two-pass (compute_theta -> step_swe) conservative limiter.
+        let n = 16usize;
+        let mut bed = vec![0.0_f32; n * n];
+        // Include a solid sentinel obstacle cell (> 1e4).
+        bed[0] = BED_BARRIER_HEIGHT;
+        let domain = ShallowWaterDomain3d {
+            size: Vec2::splat(0.5),
+            resolution: n as u32,
+            manning_n: 0.0,
+            initial_fill: ShallowWaterInitialFill3d::DamSplit {
+                split_axis_x: true,
+                split_local: 0.0,
+                low_stage_y: 0.0,
+                high_stage_y: 2.0,
+            },
+            boundary_mode: ShallowWaterBoundary3d::ClosedWall,
+            ..Default::default()
+        };
+        let mut solver = ShallowWaterCpuSolver::new(&domain, n as u32, bed.clone());
+        // Seed non-zero foam on the wet side to verify foam flux scaling parity.
+        for s in &mut solver.state {
+            if s[0] > 0.0 {
+                s[3] = 0.75;
+            }
+        }
+        solver.step_substep(0.002, &[]);
+        let before_zero = solver.state.clone();
+        assert_eq!(solver.step(0.0, &[]), 0);
+        assert_eq!(solver.state, before_zero, "step(0.0) must preserve state");
+        solver.step_substep(0.0, &[]);
+        assert_eq!(
+            solver.state, before_zero,
+            "step_substep(0.0) must preserve state"
+        );
+
+        // Exact mirror of shallow_water_swe.wesl::compute_theta + step_swe using an oversized dt
+        // that deliberately triggers theta < 1.0 on wet-dry shock cells.
+        let dx = domain.size.x / n as f32;
+        let dz = domain.size.y / n as f32;
+        let dt = 0.015_f32; // Deliberately aggressive to trigger theta < 1.0!
+        let inv_dx = dt / dx;
+        let inv_dz = dt / dz;
+        let g = solver.gravity;
+        let eps = solver.dry_epsilon;
+
+        let gpu_step = |state: &[[f32; 4]], dt_sub: f32| -> (Vec<[f32; 4]>, f32) {
+            let mut theta_tex = vec![1.0_f32; n * n];
+            let mut min_theta = 1.0_f32;
+            // Pass 1: compute_theta
+            for iz in 0..n {
+                for ix in 0..n {
+                    let idx = iz * n + ix;
+                    let c = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    if c[4] > 1.0e4 {
+                        theta_tex[idx] = 0.0;
+                        continue;
+                    }
+                    if dt_sub <= 0.0 {
+                        theta_tex[idx] = 1.0;
+                        continue;
+                    }
+                    let w = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize - 1, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    let e = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize + 1, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    let s = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize - 1),
+                        (ix, iz),
+                        false,
+                    );
+                    let nn = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize + 1),
+                        (ix, iz),
+                        false,
+                    );
+                    let fx_e = rusanov_interface(c, e, g, eps);
+                    let fx_w = rusanov_interface(w, c, g, eps);
+                    let fz_n = rusanov_interface(
+                        [c[0], c[2], c[1], c[3], c[4]],
+                        [nn[0], nn[2], nn[1], nn[3], nn[4]],
+                        g,
+                        eps,
+                    );
+                    let fz_s = rusanov_interface(
+                        [s[0], s[2], s[1], s[3], s[4]],
+                        [c[0], c[2], c[1], c[3], c[4]],
+                        g,
+                        eps,
+                    );
+                    let out_mass = (dt_sub / dx) * (fx_e.f_h.max(0.0) + (-fx_w.f_h).max(0.0))
+                        + (dt_sub / dz) * (fz_n.f_h.max(0.0) + (-fz_s.f_h).max(0.0));
+                    let h = c[0].max(0.0);
+                    let th = if out_mass > h {
+                        (h / out_mass.max(1.0e-12)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    theta_tex[idx] = th;
+                    min_theta = min_theta.min(th);
+                }
+            }
+            // Pass 2: step_swe
+            let load_theta = |ix: isize, iz: isize| -> f32 {
+                if ix >= 0 && ix < n as isize && iz >= 0 && iz < n as isize {
+                    theta_tex[iz as usize * n + ix as usize]
+                } else {
+                    1.0
+                }
+            };
+            let mut out = vec![[0.0_f32; 4]; n * n];
+            for iz in 0..n {
+                for ix in 0..n {
+                    let idx = iz * n + ix;
+                    let c = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    if c[4] > 1.0e4 {
+                        out[idx] = [0.0; 4];
+                        continue;
+                    }
+                    if dt_sub <= 0.0 {
+                        out[idx] = [c[0], c[1], c[2], c[3]];
+                        continue;
+                    }
+                    let w = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize - 1, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    let e = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize + 1, iz as isize),
+                        (ix, iz),
+                        true,
+                    );
+                    let s = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize - 1),
+                        (ix, iz),
+                        false,
+                    );
+                    let nn = load_cell_or_ghost_slice(
+                        state,
+                        &bed,
+                        n as u32,
+                        domain.boundary_mode,
+                        (ix as isize, iz as isize + 1),
+                        (ix, iz),
+                        false,
+                    );
+                    let fx_e = rusanov_interface(c, e, g, eps);
+                    let fx_w = rusanov_interface(w, c, g, eps);
+                    let fz_n = rusanov_interface(
+                        [c[0], c[2], c[1], c[3], c[4]],
+                        [nn[0], nn[2], nn[1], nn[3], nn[4]],
+                        g,
+                        eps,
+                    );
+                    let fz_s = rusanov_interface(
+                        [s[0], s[2], s[1], s[3], s[4]],
+                        [c[0], c[2], c[1], c[3], c[4]],
+                        g,
+                        eps,
+                    );
+                    let tc = load_theta(ix as isize, iz as isize);
+                    let tw = load_theta(ix as isize - 1, iz as isize);
+                    let te = load_theta(ix as isize + 1, iz as isize);
+                    let ts = load_theta(ix as isize, iz as isize - 1);
+                    let tn = load_theta(ix as isize, iz as isize + 1);
+                    let se = if fx_e.f_h >= 0.0 { tc } else { te };
+                    let sw = if fx_w.f_h >= 0.0 { tw } else { tc };
+                    let sn = if fz_n.f_h >= 0.0 { tc } else { tn };
+                    let ss = if fz_s.f_h >= 0.0 { ts } else { tc };
+                    let h_new = (c[0]
+                        - inv_dx * (fx_e.f_h * se - fx_w.f_h * sw)
+                        - inv_dz * (fz_n.f_h * sn - fz_s.f_h * ss))
+                        .max(0.0);
+                    let foam_h = c[3] * c[0]
+                        - inv_dx * (fx_e.f_foam * se - fx_w.f_foam * sw)
+                        - inv_dz * (fz_n.f_foam * sn - fz_s.f_foam * ss);
+                    let foam_new = if h_new <= eps {
+                        0.0
+                    } else {
+                        (foam_h / h_new.max(eps)).clamp(0.0, 1.0) * (-dt_sub * 0.65).exp()
+                    };
+                    out[idx] = [h_new, c[1], c[2], foam_new];
+                }
+            }
+            (out, min_theta)
+        };
+
+        // dt == 0.0 must preserve every non-obstacle cell bit-for-bit and keep obstacle at 0.
+        let (paused, _) = gpu_step(&solver.state, 0.0);
+        assert_eq!(paused[0], [0.0; 4]);
+        assert_eq!(&paused[1..], &solver.state[1..]);
+
+        // Aggressive dt triggers theta < 1.0 yet strictly conserves total mass and matches solver_cpu.
+        let mass_before: f64 = solver.state.iter().map(|c| f64::from(c[0])).sum();
+        let (gpu_next, min_theta) = gpu_step(&solver.state, dt);
+        assert!(
+            min_theta < 0.9,
+            "test must exercise limiter (theta < 1.0), got min_theta={min_theta}"
+        );
+        let mass_after: f64 = gpu_next.iter().map(|c| f64::from(c[0])).sum();
+        let rel_err = (mass_after - mass_before).abs() / mass_before.max(1e-9);
+        assert!(
+            rel_err < 1.0e-5,
+            "symmetric donor-cell theta must conserve mass: before={mass_before} after={mass_after} rel={rel_err}"
+        );
+        solver.step_substep(dt, &[]);
+        for idx in 0..(n * n) {
+            assert!(
+                (gpu_next[idx][0] - solver.state[idx][0]).abs() < 1.0e-5,
+                "GPU two-pass theta depth diverged from CPU at cell {idx}: gpu={} cpu={}",
+                gpu_next[idx][0],
+                solver.state[idx][0]
+            );
+        }
+    }
+
+    #[test]
+    fn solver_reuses_scratch_buffers_and_cached_bed_arc() {
+        let n = 32u32;
+        let domain = ShallowWaterDomain3d {
+            size: Vec2::splat(16.0),
+            resolution: n,
+            initial_fill: ShallowWaterInitialFill3d::UniformDepth { depth: 1.0 },
+            ..Default::default()
+        };
+        let mut solver = ShallowWaterCpuSolver::new(&domain, n, vec![0.0; (n * n) as usize]);
+        let fx_ptr = solver.fx_faces.as_ptr();
+        let fz_ptr = solver.fz_faces.as_ptr();
+        let theta_ptr = solver.theta.as_ptr();
+        for _ in 0..10 {
+            solver.step_substep(0.01, &[]);
+        }
+        assert_eq!(solver.fx_faces.as_ptr(), fx_ptr);
+        assert_eq!(solver.fz_faces.as_ptr(), fz_ptr);
+        assert_eq!(solver.theta.as_ptr(), theta_ptr);
+
+        let snap_a = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
+        let snap_b = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
+        assert!(
+            Arc::ptr_eq(&snap_a.bed, &snap_b.bed),
+            "unchanged bed must reuse cached Arc<[f32]>"
+        );
+        solver.update_bed_preserving_state(vec![0.1; (n * n) as usize]);
+        let snap_c = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
+        assert!(!Arc::ptr_eq(&snap_a.bed, &snap_c.bed));
+
+        // set_bed keeps bed() and snapshot().bed atomically synchronized.
+        solver.set_bed(vec![0.25; (n * n) as usize]);
+        assert!((solver.bed()[0] - 0.25).abs() < 1e-6);
+        let snap_d = solver.snapshot(Affine3A::IDENTITY, [0.0; 3], RenderLayers::DEFAULT);
+        assert!((snap_d.bed[0] - 0.25).abs() < 1e-6);
+        assert!(!Arc::ptr_eq(&snap_c.bed, &snap_d.bed));
+    }
+
+    #[test]
+    fn compute_bed_bake_key_is_order_independent_for_terrains_and_barriers() {
+        use nara_render_data_3d::WaterExclusionShape3d;
+
+        let dom_abs = AbsAffineF64::IDENTITY;
+        let t1 = (
+            11u64,
+            1u64,
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [3.0, 0.0, -4.0],
+            },
+        );
+        let t2 = (
+            22u64,
+            2u64,
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [-5.0, 1.0, 2.0],
+            },
+        );
+        let b1 = (
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Box {
+                    half_extents: Vec3::new(1.0, 2.0, 3.0),
+                },
+                ..Default::default()
+            },
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [1.0, 0.0, 2.0],
+            },
+        );
+        let b2 = (
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Cylinder {
+                    radius: 1.5,
+                    half_height: 2.0,
+                },
+                ..Default::default()
+            },
+            AbsAffineF64 {
+                matrix3: Mat3::IDENTITY,
+                translation: [-2.0, 0.5, 4.0],
+            },
+        );
+        let k_ab = compute_bed_bake_key(Vec2::splat(16.0), 32, dom_abs, &[t1, t2], &[b1, b2]);
+        let k_ba = compute_bed_bake_key(Vec2::splat(16.0), 32, dom_abs, &[t2, t1], &[b2, b1]);
+        assert_eq!(k_ab, k_ba);
     }
 }

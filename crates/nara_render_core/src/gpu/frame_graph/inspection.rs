@@ -127,6 +127,7 @@ pub(in crate::gpu) struct FrameGraph {
     graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
     intents: HashMap<ResourceId, AttachmentIntent>,
     names: HashMap<ResourceId, (ResourceId, &'static str)>,
+    write_once: std::collections::HashSet<ResourceId>,
 }
 
 // The ordered graph is the structural key. Equality additionally checks the unordered
@@ -153,7 +154,12 @@ impl FrameGraph {
     pub(super) fn import_write_once(&mut self, name: &'static str) -> ResourceId {
         let id = self.graph.import_write_once(name);
         self.names.insert(id, (id, name));
+        self.write_once.insert(id);
         id
+    }
+
+    pub(super) fn is_write_once(&self, id: ResourceId) -> bool {
+        self.write_once.contains(&id)
     }
 
     pub(super) fn import_read_only(&mut self, name: &'static str) -> ResourceId {

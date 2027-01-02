@@ -32,6 +32,8 @@ impl WaterFeature3d {
             self.river_query = None;
             self.rivers.clear();
             self.prev_vessel_positions.clear();
+            self.staged_vessel_positions = None;
+            self.water_bearing_targets.clear();
         }
         if self.river_query.is_none() {
             self.river_query = QueryState::try_new(world);
@@ -405,15 +407,18 @@ impl WaterFeature3d {
             }
         }
         self.world_id = Some(world.id());
-        // Record absolute f64 vessel positions for next frame's swept SWE wake segments.
+        self.water_bearing_targets.clear();
+        // Stage absolute f64 vessel positions; commit only when at least one water-bearing
+        // target submits via finish_target(..., true) so TargetsBusy/aborts never erase the
+        // last committed swept-wake endpoint.
+        let mut staged = self.staged_vessel_positions.take().unwrap_or_default();
+        staged.clear();
         for src in &self.wake_sources {
             if src.kind == 0 {
-                self.prev_vessel_positions
-                    .insert(src.entity, (src.abs_pos, self.elapsed));
+                staged.push((src.entity, src.abs_pos, self.elapsed));
             }
         }
-        self.prev_vessel_positions
-            .retain(|entity, _| self.wake_sources.iter().any(|s| s.entity == *entity));
+        self.staged_vessel_positions = Some(staged);
         self.reflections.clear();
         self.reflection_history = world
             .get_resource::<WaterPlanarReflections>()

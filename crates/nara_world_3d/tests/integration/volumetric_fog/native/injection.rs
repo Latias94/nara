@@ -70,6 +70,105 @@ fn tiled_and_full_scan_injection_are_bit_identical() {
     }
 }
 
+fn pack_fog_params(source: &str, clip: Mat4, exponent: f32) -> (Vec<u8>, [f32; 4]) {
+    let module = naga::front::wgsl::parse_str(source).unwrap();
+    let (_, fog_var) = module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.space == naga::AddressSpace::Uniform
+                && var.binding
+                    == Some(naga::ResourceBinding {
+                        group: 0,
+                        binding: 0,
+                    })
+        })
+        .expect("FogParameters uniform at binding(0)");
+    let naga::TypeInner::Struct { members, span } = &module.types[fog_var.ty].inner else {
+        panic!("expected FogParameters struct");
+    };
+    let field_offset = |name: &str| -> usize {
+        members
+            .iter()
+            .find(|m| m.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing FogParameters::{name}"))
+            .offset as usize
+    };
+    let medium_ty = members
+        .iter()
+        .find(|m| m.name.as_deref() == Some("medium"))
+        .expect("missing FogParameters::medium")
+        .ty;
+    let range_in_medium = match &module.types[medium_ty].inner {
+        naga::TypeInner::Struct { members, .. } => {
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some("range"))
+                .expect("missing Atmosphere::range")
+                .offset as usize
+        }
+        _ => panic!("expected Atmosphere struct"),
+    };
+    let [width, height, slices] = GRID;
+    let range = [0.1, 100.0, exponent, 1000f32.ln()];
+    let mut bytes = vec![0u8; *span as usize];
+    let write = |buf: &mut [u8], offset: usize, data: &[u8]| {
+        buf[offset..offset + data.len()].copy_from_slice(data);
+    };
+    write(
+        &mut bytes,
+        field_offset("clip_to_relative"),
+        bytemuck::cast_slice(&clip.inverse().to_cols_array_2d()),
+    );
+    write(
+        &mut bytes,
+        field_offset("grid"),
+        bytemuck::cast_slice(&[width, height, slices, 64u32]),
+    );
+    write(
+        &mut bytes,
+        field_offset("view_depth_axis"),
+        bytemuck::cast_slice(&[0.0f32, 0.0, -1.0, 0.0]),
+    );
+    write(
+        &mut bytes,
+        field_offset("density"),
+        bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0]),
+    );
+    write(
+        &mut bytes,
+        field_offset("temporal"),
+        bytemuck::cast_slice(&[0.65f32, 0.0, 0.0, 0.0]),
+    );
+    write(
+        &mut bytes,
+        field_offset("medium") + range_in_medium,
+        bytemuck::cast_slice(&range),
+    );
+    (bytes, range)
+}
+
+#[test]
+#[ignore = "froxel GPU suite layout check"]
+fn froxel_injection_test_uniform_matches_current_fog_parameters_layout() {
+    let (bytes, range) = pack_fog_params(builtin::FROXEL_INJECT(), Mat4::IDENTITY, 1.0);
+    assert_eq!(bytes.len(), 944);
+    assert_eq!(&bytes[160..176], bytemuck::bytes_of(&[32u32, 19, 23, 64]));
+    assert_eq!(
+        &bytes[176..192],
+        bytemuck::bytes_of(&[0.0f32, 0.0, -1.0, 0.0])
+    );
+    assert_eq!(
+        &bytes[224..240],
+        bytemuck::bytes_of(&[0.0f32, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        &bytes[320..336],
+        bytemuck::bytes_of(&[0.65f32, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(&bytes[528..544], bytemuck::bytes_of(&range));
+}
+
 fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool) -> Vec<u8> {
     let device = gpu.device();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -85,13 +184,7 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
         cache: None,
     });
     let [width, height, slices] = GRID;
-    let mut params = [[0.0f32; 4]; 576 / 16];
-    params[..4].copy_from_slice(&clip.inverse().to_cols_array_2d());
-    params[9] = [width, height, slices, 64].map(f32::from_bits);
-    params[10][2] = -1.0;
-    params[13] = [0.1, 100.0, exponent, 1000f32.ln()];
-    params[14][3] = 1.0;
-    params[20][0] = 0.65;
+    let (params_bytes, range) = pack_fog_params(source, clip, exponent);
     let mut volumes = Vec::new();
     let boxes: Vec<_> = (0..64)
         .map(|i| {
@@ -124,7 +217,7 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
         GRID,
         clip,
         nara_core::Vec3::NEG_Z,
-        params[13],
+        range,
         boxes.into_iter(),
     );
     let buffer = |contents: &[u8], usage| {
@@ -134,7 +227,7 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
             usage,
         })
     };
-    let params = buffer(bytemuck::cast_slice(&params), wgpu::BufferUsages::UNIFORM);
+    let params = buffer(&params_bytes, wgpu::BufferUsages::UNIFORM);
     let volumes = buffer(bytemuck::cast_slice(&volumes), wgpu::BufferUsages::STORAGE);
     let masks = buffer(bytemuck::cast_slice(&masks), wgpu::BufferUsages::STORAGE);
     let noise = buffer(&[0; 64 * 48], wgpu::BufferUsages::STORAGE);

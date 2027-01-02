@@ -576,6 +576,7 @@ impl RenderViewPass for Gpu3dPass {
             gpu.custom_bindings.begin_frame(world, self.frame);
             gpu.ibl.begin_frame();
             gpu.lightmaps.begin_frame();
+            gpu.pre_skin.begin_frame();
         }
     }
 

@@ -104,7 +104,8 @@ impl SafeDir {
     }
 
     fn open(path: &Path, list: bool) -> io::Result<Self> {
-        let handle = native::open_root(path, list)?;
+        let path = base::strip_trailing_separators(path);
+        let handle = native::open_root(path.as_ref(), list)?;
         Ok(Self { handle, list })
     }
 

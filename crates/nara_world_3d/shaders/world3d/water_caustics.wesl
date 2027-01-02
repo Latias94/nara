@@ -24,7 +24,7 @@ struct CausticsComputeUniform {
     slice_depths: vec4f,
     // Water-local [sun_toward_x, sun_toward_y, sun_toward_z, penumbra_scatter_rad]
     sun_dir: vec4f,
-    // [patch0_inv, patch1_inv, patch2_inv, 0.5 / ocean_resolution]
+    // [harmonic0, harmonic1, harmonic2, 0.5 / ocean_resolution]
     patches: vec4f,
     // Water-anchored cascade UV phases for cascades 0..2
     band_phase: array<vec4f, 3>,
@@ -46,7 +46,7 @@ struct CausticsExclusion {
 struct CausticsProjectUniform {
     clip_to_relative: mat4x4f,
     region: ImageRegionUniform,
-    // [0.0, 0.0, inv_tile_size_x, inv_tile_size_z] in water-local XZ
+    // [tile_phase_u, tile_phase_v, inv_tile_size_x, inv_tile_size_z]
     caustics_bounds: vec4f,
     // [0.75, 2.25, 6.75, 20.25]
     slice_depths: vec4f,
@@ -56,9 +56,9 @@ struct CausticsProjectUniform {
     absorption: vec4f,
     // World-space [sun_toward_x, sun_toward_y, sun_toward_z, is_finite_water]
     sun_toward: vec4f,
-    // Water-local [refracted_x, refracted_y, refracted_z, 0.0]
+    // Orthonormal water-metric [refracted_x, refracted_y, refracted_z, world_meters_per_local_y]
     refracted_light_local: vec4f,
-    // World-space [refracted_x, refracted_y, refracted_z, 0.0]
+    // Orthonormal world-space [refracted_x, refracted_y, refracted_z, inv_neg_cos_t]
     refracted_light_world: vec4f,
     // Source directional light travel direction matching lights[i].direction_outer.xyz
     light_direction: vec4f,
@@ -117,7 +117,12 @@ fn evaluate_gerstner(local_xz: vec2f) -> mat2x3f {
     for (var i = 0u; i < 3u; i += 1u) {
         let raw_k = dirs[i] * (freq * freq_scales[i]);
         let harmonics = round(raw_k / fund);
-        let k_vec = select(harmonics * fund, dirs[i] * fund, all(harmonics == vec2f(0.0)));
+        let fallback_h = select(
+            vec2f(0.0, select(-1.0, 1.0, dirs[i].y >= 0.0)),
+            vec2f(select(-1.0, 1.0, dirs[i].x >= 0.0), 0.0),
+            abs(dirs[i].x) >= abs(dirs[i].y),
+        );
+        let k_vec = select(harmonics * fund, fallback_h * fund, all(harmonics == vec2f(0.0)));
         let k = length(k_vec);
         let d = k_vec / max(k, 1e-5);
         let a = amp * amp_scales[i];
@@ -173,8 +178,8 @@ fn cs_splat(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
     let tile_size = compute_u.tile_gerstner.x;
-    let texel_size = tile_size / f32(res);
-    let local_xz = (vec2f(gid.xy) + 0.5) * texel_size;
+    let tile_uv = (vec2f(gid.xy) + 0.5) / f32(res);
+    let local_xz = tile_uv * tile_size;
 
     var disp = vec3f(0.0);
     var wave_normal = vec3f(0.0, 1.0, 0.0);
@@ -182,10 +187,11 @@ fn cs_splat(@builtin(global_invocation_id) gid: vec3u) {
         let half_texel = compute_u.patches.w;
         var slope = vec2f(0.0);
         for (var c = 0u; c < 3u; c += 1u) {
-            let patch_inv = compute_u.patches[c];
-            if patch_inv > 0.0 {
-                // Match water.wesl::ocean_uv (`xz * inverse_patch + phase + 0.5 / resolution`).
-                let uv = local_xz * patch_inv + compute_u.band_phase[c].xy + vec2f(half_texel);
+            let harmonic = compute_u.patches[c];
+            if harmonic > 0.0 {
+                // Exact integer harmonic wrap across [0, 1) guarantees zero seam on OpenOcean
+                // and cascades 1 & 2 while staying phase-locked with water.wesl::ocean_uv.
+                let uv = tile_uv * harmonic + compute_u.band_phase[c].xy + vec2f(half_texel);
                 disp += textureSampleLevel(ocean_displacement, ocean_sampler, uv, i32(c), 0.0).xyz;
                 let lean = textureSampleLevel(ocean_normal, ocean_sampler, uv, i32(c), 0.0);
                 slope += lean.xy;
@@ -327,29 +333,37 @@ fn unproject_relative(pixel: vec2f, depth: f32) -> vec3f {
     return clip.xyz / max(clip.w, 1e-6);
 }
 
-fn project_sample(position: vec4f, depth: f32) -> vec4f {
-    // Compute derivatives across the full 2x2 quad before any early return.
-    let rel = unproject_relative(position.xy, max(depth, 1e-6));
-    let dx = dpdx(rel);
-    let dy = dpdy(rel);
-
+fn project_sample(
+    position: vec4f,
+    pix: vec2i,
+    depth: f32,
+    pl: vec2i,
+    dl: f32,
+    pr: vec2i,
+    dr: f32,
+    pu: vec2i,
+    du: f32,
+    pd: vec2i,
+    dd: f32,
+) -> vec4f {
     if depth <= 0.0 || proj.water_params.x <= 0.0 {
         discard;
     }
+    let rel = unproject_relative(position.xy, max(depth, 1e-6));
+
     // Transform receiver into water-local space so rotated, scaled, tilted, and origin-rebased
-    // water bodies project accurately.
+    // water bodies project accurately, with perpendicular depth and Snell path length in true
+    // world meters.
     let local_p = to_water_local(rel);
-    let depth_below = -local_p.y;
+    let depth_below = -local_p.y * proj.refracted_light_local.w;
     if depth_below <= 0.0 {
         discard;
     }
 
-    // Project seabed point along refracted sun vector to the water surface entry point.
     let refr_local = proj.refracted_light_local.xyz;
-    let refr_inv_y = 1.0 / max(-refr_local.y, 0.20);
-    let path_len = depth_below * refr_inv_y;
-    let entry_local_xz = local_p.xz - refr_local.xz * path_len;
+    let path_len = depth_below * proj.refracted_light_world.w;
     let entry_rel = rel - proj.refracted_light_world.xyz * path_len;
+    let entry_local_xz = to_water_local(entry_rel).xz;
 
     if proj.sun_toward.w > 0.5 {
         let half = proj.water_half_extents.xy;
@@ -363,13 +377,53 @@ fn project_sample(position: vec4f, depth: f32) -> vec4f {
         discard;
     }
 
-    let raw_n = cross(dy, dx);
-    let n_len = length(raw_n);
-    var n_geo = vec3f(0.0, 1.0, 0.0);
-    if n_len > 1e-8 {
-        n_geo = raw_n / n_len;
-        if dot(n_geo, -rel) < 0.0 {
-            n_geo = -n_geo;
+    // Reconstruct surface tangent vectors via neighbor min-depth-delta finite differences from
+    // opaque_depth so silhouette edges adjacent to cleared sky depth (0.0) never pick up 100 km
+    // sky deltas, and orient n_geo against the true view ray (works for perspective & ortho).
+    let valid_l = dl > 0.0 && any(pl != pix);
+    let valid_r = dr > 0.0 && any(pr != pix);
+    let diff_l = select(1e30, abs(dl - depth), valid_l);
+    let diff_r = select(1e30, abs(dr - depth), valid_r);
+    let has_x = valid_l || valid_r;
+    var dx = vec3f(0.0);
+    if has_x {
+        if diff_r <= diff_l {
+            let pos_r = position.xy + vec2f(f32(pr.x - pix.x), 0.0);
+            dx = unproject_relative(pos_r, dr) - rel;
+        } else {
+            let pos_l = position.xy + vec2f(f32(pl.x - pix.x), 0.0);
+            dx = rel - unproject_relative(pos_l, dl);
+        }
+    }
+
+    let valid_u = du > 0.0 && any(pu != pix);
+    let valid_d = dd > 0.0 && any(pd != pix);
+    let diff_u = select(1e30, abs(du - depth), valid_u);
+    let diff_d = select(1e30, abs(dd - depth), valid_d);
+    let has_y = valid_u || valid_d;
+    var dy = vec3f(0.0);
+    if has_y {
+        if diff_d <= diff_u {
+            let pos_d = position.xy + vec2f(0.0, f32(pd.y - pix.y));
+            dy = unproject_relative(pos_d, dd) - rel;
+        } else {
+            let pos_u = position.xy + vec2f(0.0, f32(pu.y - pix.y));
+            dy = rel - unproject_relative(pos_u, du);
+        }
+    }
+
+    let ray = unproject_relative(position.xy, 1.0) - unproject_relative(position.xy, 0.5);
+    let ray_len = length(ray);
+    let view_dir = select(vec3f(0.0, 1.0, 0.0), ray / max(ray_len, 1e-6), ray_len > 1e-6);
+    var n_geo = view_dir;
+    if has_x && has_y {
+        let raw_n = cross(dy, dx);
+        let n_len = length(raw_n);
+        if n_len > 1e-8 {
+            n_geo = raw_n / n_len;
+            if dot(n_geo, view_dir) < 0.0 {
+                n_geo = -n_geo;
+            }
         }
     }
 
@@ -403,13 +457,25 @@ fn project_sample(position: vec4f, depth: f32) -> vec4f {
         discard;
     }
 
-    let base_uv = (entry_local_xz - proj.caustics_bounds.xy) * proj.caustics_bounds.zw;
+    // Periodic UV using only the 3x3 linear basis on camera-relative entry_rel plus the f64-reduced
+    // tile phase in caustics_bounds.xy (zero 1e6 m quantization jitter).
+    let entry_local_delta_xz = vec2f(
+        dot(proj.water_local_from_rel[0].xyz, entry_rel),
+        dot(proj.water_local_from_rel[2].xyz, entry_rel),
+    );
+    let base_uv = entry_local_delta_xz * proj.caustics_bounds.zw + proj.caustics_bounds.xy;
 
     // 3-tap lateral + longitudinal chromatic dispersion on Desktop/BalancedUma; 1-tap on CompactTbdr.
     var caustic_rgb = vec3f(0.0);
     let disp_scale = proj.water_params.y;
     if disp_scale > 0.0 {
-        let lateral_dir = normalize(vec2f(refr_local.x, refr_local.z) + vec2f(1e-4, 0.0));
+        let lateral_raw = vec2f(refr_local.x, refr_local.z);
+        let lateral_len = length(lateral_raw);
+        let lateral_dir = select(
+            vec2f(1.0, 0.0),
+            lateral_raw / max(lateral_len, 1e-5),
+            lateral_len > 1e-5,
+        );
         let lateral_uv = lateral_dir * (0.012 * disp_scale * min(depth_below, 8.0) * proj.caustics_bounds.z);
         let r = sample_caustics_4slice(base_uv - lateral_uv, depth_below * 0.985);
         let g = sample_caustics_4slice(base_uv, depth_below);
@@ -437,14 +503,53 @@ fn project_sample(position: vec4f, depth: f32) -> vec4f {
 }
 
 @fragment fn fs_project(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let depth = textureLoad(opaque_depth, vec2i(position.xy), 0);
-    return project_sample(position, depth);
+    let lo = vec2i(proj.region.active_rect.xy);
+    let hi = lo + max(vec2i(proj.region.active_rect.zw), vec2i(1)) - vec2i(1);
+    let pix = clamp(vec2i(position.xy), lo, hi);
+    let depth = textureLoad(opaque_depth, pix, 0);
+    let pl = clamp(pix + vec2i(-1, 0), lo, hi);
+    let pr = clamp(pix + vec2i(1, 0), lo, hi);
+    let pu = clamp(pix + vec2i(0, -1), lo, hi);
+    let pd = clamp(pix + vec2i(0, 1), lo, hi);
+    return project_sample(
+        position,
+        pix,
+        depth,
+        pl,
+        textureLoad(opaque_depth, pl, 0),
+        pr,
+        textureLoad(opaque_depth, pr, 0),
+        pu,
+        textureLoad(opaque_depth, pu, 0),
+        pd,
+        textureLoad(opaque_depth, pd, 0),
+    );
 }
 
 @fragment fn fs_project_msaa(
     @builtin(position) position: vec4f,
     @builtin(sample_index) sample_idx: u32,
 ) -> @location(0) vec4f {
-    let depth = textureLoad(opaque_depth_msaa, vec2i(position.xy), i32(sample_idx));
-    return project_sample(position, depth);
+    let lo = vec2i(proj.region.active_rect.xy);
+    let hi = lo + max(vec2i(proj.region.active_rect.zw), vec2i(1)) - vec2i(1);
+    let pix = clamp(vec2i(position.xy), lo, hi);
+    let s = i32(sample_idx);
+    let depth = textureLoad(opaque_depth_msaa, pix, s);
+    let pl = clamp(pix + vec2i(-1, 0), lo, hi);
+    let pr = clamp(pix + vec2i(1, 0), lo, hi);
+    let pu = clamp(pix + vec2i(0, -1), lo, hi);
+    let pd = clamp(pix + vec2i(0, 1), lo, hi);
+    return project_sample(
+        position,
+        pix,
+        depth,
+        pl,
+        textureLoad(opaque_depth_msaa, pl, s),
+        pr,
+        textureLoad(opaque_depth_msaa, pr, s),
+        pu,
+        textureLoad(opaque_depth_msaa, pu, s),
+        pd,
+        textureLoad(opaque_depth_msaa, pd, s),
+    );
 }

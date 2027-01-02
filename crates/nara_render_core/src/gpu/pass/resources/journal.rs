@@ -375,14 +375,39 @@ impl GpuFrameResources {
                         self.temporal.insert(a.view.view_id, camera);
                     }
                 }
-                if self
-                    .target_commits
-                    .get(&a.view.target)
-                    .is_some_and(|c| c.writer == writer)
+                if let Some(commit) = self.target_commits.get_mut(&a.view.target)
+                    && commit.writer == writer
                 {
-                    self.target_commits.remove(&a.view.target);
-                    if let Some(clock) = undo.clock {
-                        self.target_commits.insert(a.view.target, clock);
+                    let seq = commit.sequence;
+                    let survivor =
+                        self.persistent
+                            .iter()
+                            .find_map(|(key, entry)| {
+                                (key.target == a.view.target && entry.last_written >= seq)
+                                    .then_some(if entry.last_written == seq {
+                                        entry.writer
+                                    } else {
+                                        None
+                                    })
+                            })
+                            .or_else(|| {
+                                self.temporal.values().find_map(|state| {
+                                    (state.sample.target == a.view.target
+                                        && state.sample.submission_sequence >= seq)
+                                        .then_some(if state.sample.submission_sequence == seq {
+                                            state.writer
+                                        } else {
+                                            None
+                                        })
+                                })
+                            });
+                    if let Some(next_writer) = survivor {
+                        commit.writer = next_writer;
+                    } else {
+                        self.target_commits.remove(&a.view.target);
+                        if let Some(clock) = undo.clock {
+                            self.target_commits.insert(a.view.target, clock);
+                        }
                     }
                 }
             }

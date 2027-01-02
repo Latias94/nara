@@ -549,7 +549,6 @@ impl QuestTracker {
                                             target: obj.target_count,
                                         });
                                         progress_updated = true;
-                                        changed = true;
                                     }
                                 }
                             }

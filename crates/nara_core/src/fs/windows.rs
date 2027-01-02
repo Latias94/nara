@@ -50,11 +50,12 @@ fn directory_access(list: bool) -> u32 {
 }
 
 pub(super) fn open_root(path: &Path, list: bool) -> io::Result<File> {
+    let path = super::base::strip_trailing_separators(path);
     let file = OpenOptions::new()
         .access_mode(directory_access(list))
         .share_mode(SHARING)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+        .open(path.as_ref())?;
     check_type(&file, true)?;
     Ok(file)
 }

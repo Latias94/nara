@@ -256,6 +256,7 @@ mod tests {
                 &[
                     (Compute, "init_fill"),
                     (Compute, "reduce_cfl"),
+                    (Compute, "compute_theta"),
                     (Compute, "step_swe"),
                 ][..],
             ),

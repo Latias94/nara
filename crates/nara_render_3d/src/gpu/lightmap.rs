@@ -198,16 +198,76 @@ struct LightmapArray {
     regions: HashMap<LightAtlasSource, CookieAtlasRegion>,
 }
 
+type AtlasPackRequest = (
+    (bool, u8, Option<Entity>),
+    LightAtlasSource,
+    nara_asset::image::ImageExtent,
+    packing::Footprint,
+);
+
 #[derive(Default)]
 pub(super) struct LightmapCache {
     prepared: bool,
     resident: Option<LightmapArray>,
     fallback: Option<LightmapArray>,
     regions: HashMap<LightAtlasSource, CookieAtlasRegion>,
+    prev_regions: HashMap<LightAtlasSource, CookieAtlasRegion>,
+    pages: HashMap<LightAtlasSource, ((bool, bool, Entity), usize)>,
+    unresolved: HashSet<Entity>,
+    requests: Vec<AtlasPackRequest>,
+    footprints: Vec<packing::Footprint>,
+    failed: Vec<LightAtlasSource>,
+    dropped: Vec<LightAtlasDrop>,
+    applied_size: wgpu::Extent3d,
+    applied_table_epoch: u64,
     report: LightAtlasAdmission,
     cookie_pixels: Vec<[u16; 4]>,
     idle_frames: u32,
     underused_frames: u32,
+    #[cfg(test)]
+    pub(super) last_draw_updates: usize,
+    #[cfg(test)]
+    pub(super) last_fast_path: bool,
+}
+
+fn apply_lightmap_slot(
+    slot: usize,
+    instances: &mut InstanceTable,
+    regions: &HashMap<LightAtlasSource, CookieAtlasRegion>,
+    inv_extent: Vec2,
+) {
+    let draw = &instances.draws[slot];
+    let data = &mut instances.data[slot];
+    let (uv, meta, lights) = draw.lightmap.as_ref().map_or_else(Default::default, |map| {
+        let source = LightAtlasSource::page(map);
+        let replaces = u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL;
+        if let Some(region) = regions.get(&source) {
+            let [x, y, w, h] = region.rect;
+            let page = Vec2::new(w as f32, h as f32) * inv_extent;
+            let scale = map.uv_rect.scale * page;
+            let offset = map.uv_rect.offset * page + Vec2::new(x as f32, y as f32) * inv_extent;
+            let layout = map.atlas.page_layout();
+            let flags = HAS_LIGHTMAP
+                | (u32::from(map.uv_set == LightmapUvSet::Uv1) * USE_UV1)
+                | (u32::from(layout.directional) * DIRECTIONAL)
+                | (u32::from(!layout.shadowmask_lights.is_empty()) * SHADOWMASK)
+                | replaces;
+            (
+                [scale.x, scale.y, offset.x, offset.y],
+                [region.layer, flags, map.intensity.to_bits()],
+                map.shadowmask_lights,
+            )
+        } else {
+            ([0.0; 4], [0, replaces, 0], [[0; 4]; 4])
+        }
+    });
+    if data.lightmap_uv_rect != uv || data.lightmap_meta != meta || data.shadowmask_lights != lights
+    {
+        data.lightmap_uv_rect = uv;
+        data.lightmap_meta = meta;
+        data.shadowmask_lights = lights;
+        instances.dirty.insert(slot);
+    }
 }
 
 impl LightmapCache {
@@ -228,27 +288,68 @@ impl LightmapCache {
         if std::mem::replace(&mut self.prepared, true) {
             return;
         }
-        let mut pages = HashMap::new();
-        let mut unresolved = HashSet::new();
+        #[cfg(test)]
+        {
+            self.last_draw_updates = 0;
+            self.last_fast_path = false;
+        }
+        if views.draws.is_empty()
+            && views.cookies.is_empty()
+            && views.decals.is_empty()
+            && self.regions.is_empty()
+            && instances.dirty_lightmaps.is_empty()
+            && (self.applied_table_epoch == instances.lightmap_epoch.0
+                || instances.lightmap_slots.is_empty())
+            && self.report.admitted_sources == 0
+            && self.report.dropped.is_empty()
+            && self.report.unresolved_lightmaps == 0
+        {
+            self.applied_table_epoch = instances.lightmap_epoch.0;
+            self.prepare_array(
+                context,
+                wgpu::Extent3d {
+                    width: 0,
+                    height: 0,
+                    depth_or_array_layers: 0,
+                },
+            );
+            self.report.resident_bytes = self
+                .resident
+                .as_ref()
+                .map_or(0, |array| array_bytes(array.texture.size()));
+            #[cfg(test)]
+            {
+                self.last_fast_path = true;
+            }
+            return;
+        }
+
+        self.pages.clear();
+        self.unresolved.clear();
         for (&index, &camera) in &views.draws {
             let draw = &instances.draws[index];
             if draw.unresolved_lightmap {
-                unresolved.insert(draw.entity);
+                self.unresolved.insert(draw.entity);
             }
             let Some(map) = &draw.lightmap else {
                 continue;
             };
             let priority = (!camera, !map.replaces_diffuse_ibl, draw.entity);
             let page = LightAtlasSource::page(map);
-            let entry = pages.entry(page).or_insert((priority, &map.atlas));
+            let entry = self.pages.entry(page).or_insert((priority, index));
             if priority < entry.0 {
-                *entry = (priority, &map.atlas);
+                *entry = (priority, index);
             }
         }
-        let mut requests = Vec::new();
-        for (&page, &((probe, additive, _), atlas)) in &pages {
+        self.requests.clear();
+        for (&page, &((probe, additive, _), index)) in &self.pages {
+            let atlas = &instances.draws[index]
+                .lightmap
+                .as_ref()
+                .expect("indexed lightmap page")
+                .atlas;
             let extent = atlas.extent();
-            requests.push((
+            self.requests.push((
                 (probe, u8::from(additive), None),
                 page,
                 extent,
@@ -260,7 +361,7 @@ impl LightmapCache {
         }
         for (&hash, cookie) in &views.cookies {
             let image = cookie.image.extent();
-            requests.push((
+            self.requests.push((
                 (cookie.priority.0, 2, Some(cookie.priority.1)),
                 LightAtlasSource::Cookie(hash),
                 image,
@@ -270,36 +371,38 @@ impl LightmapCache {
                 },
             ));
         }
-        let primary = requests.len();
+        let primary = self.requests.len();
         for (&source, (image, _, _)) in &views.decals {
             let extent = image.extent();
-            requests.push((
+            self.requests.push((
                 (false, 3, None),
                 source,
                 extent,
                 packing::Footprint { extent, layers: 1 },
             ));
         }
-        requests.sort_unstable_by_key(|&(priority, source, _, size)| {
-            (
-                matches!(source, LightAtlasSource::Decal { .. }),
-                priority,
-                std::cmp::Reverse(size.extent.pixel_count() * u64::from(size.layers)),
-                source.order(),
-            )
-        });
+        self.requests
+            .sort_unstable_by_key(|&(priority, source, _, size)| {
+                (
+                    matches!(source, LightAtlasSource::Decal { .. }),
+                    priority,
+                    std::cmp::Reverse(size.extent.pixel_count() * u64::from(size.layers)),
+                    source.order(),
+                )
+            });
+        self.footprints.clear();
+        self.footprints
+            .extend(self.requests.iter().map(|&(_, _, _, size)| size));
         let limits = context.device.limits();
         let (size, placements) = pack_array(
-            &requests
-                .iter()
-                .map(|&(_, _, _, size)| size)
-                .collect::<Vec<_>>(),
+            &self.footprints,
             primary,
             &limits,
             context.adapter.get_info().backend,
         );
+        std::mem::swap(&mut self.prev_regions, &mut self.regions);
         self.regions.clear();
-        for ((_, source, image, _), placement) in requests.into_iter().zip(placements) {
+        for (&(_, source, image, _), placement) in self.requests.iter().zip(placements) {
             if let Some((layer, [x, y])) = placement {
                 self.regions.insert(
                     source,
@@ -311,7 +414,7 @@ impl LightmapCache {
             }
         }
         self.prepare_array(context, size);
-        let mut failed = Vec::new();
+        self.failed.clear();
         if let Some(array) = &mut self.resident {
             for (&source, &region) in &self.regions {
                 if array.regions.get(&source) == Some(&region) {
@@ -319,7 +422,11 @@ impl LightmapCache {
                 }
                 match source {
                     LightAtlasSource::Lightmap { layer, .. } => {
-                        let atlas = pages[&source].1;
+                        let atlas = &instances.draws[self.pages[&source].1]
+                            .lightmap
+                            .as_ref()
+                            .expect("indexed lightmap page")
+                            .atlas;
                         for relative in 0..atlas.page_layout().pages_per_set() {
                             super::bindings::write_layer(
                                 context,
@@ -333,7 +440,7 @@ impl LightmapCache {
                     LightAtlasSource::Decal { .. } => {
                         let (image, role, _) = &views.decals[&source];
                         let Ok(pixels) = DecalPixels::new(image, *role) else {
-                            failed.push(source);
+                            self.failed.push(source);
                             continue;
                         };
                         super::bindings::write_layer(
@@ -357,100 +464,127 @@ impl LightmapCache {
                     }
                 }
             }
-            for source in failed {
+            for source in self.failed.drain(..) {
                 self.regions.remove(&source);
             }
             array.regions.clone_from(&self.regions);
         }
-        let mut dropped = Vec::new();
         let size = self
             .resident
             .as_ref()
             .map_or(size, |array| array.texture.size());
         let inv_extent = Vec2::new(size.width as f32, size.height as f32).recip();
-        for (slot, (draw, data)) in instances.draws.iter().zip(&mut instances.data).enumerate() {
-            let (uv, meta, lights) = draw.lightmap.as_ref().map_or_else(Default::default, |map| {
-                let source = LightAtlasSource::page(map);
-                let replaces = u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL;
-                if let Some(region) = self.regions.get(&source) {
-                    let [x, y, w, h] = region.rect;
-                    let page = Vec2::new(w as f32, h as f32) * inv_extent;
-                    let scale = map.uv_rect.scale * page;
-                    let offset =
-                        map.uv_rect.offset * page + Vec2::new(x as f32, y as f32) * inv_extent;
-                    let layout = map.atlas.page_layout();
-                    let flags = HAS_LIGHTMAP
-                        | (u32::from(map.uv_set == LightmapUvSet::Uv1) * USE_UV1)
-                        | (u32::from(layout.directional) * DIRECTIONAL)
-                        | (u32::from(!layout.shadowmask_lights.is_empty()) * SHADOWMASK)
-                        | replaces;
-                    let mut lights = [[0; 4]; 4];
-                    for (channel, &uuid) in lights.iter_mut().zip(&layout.shadowmask_lights) {
-                        *channel = shadowmask_key(map.instance, uuid);
-                    }
-                    (
-                        [scale.x, scale.y, offset.x, offset.y],
-                        [region.layer, flags, map.intensity.to_bits()],
-                        lights,
-                    )
-                } else {
-                    if views.draws.contains_key(&slot) {
-                        dropped.push(LightAtlasDrop {
-                            source,
-                            entity: draw.entity,
-                            fallback: if map.replaces_diffuse_ibl {
-                                LightAtlasFallback::MissingBakedIrradiance
-                            } else {
-                                LightAtlasFallback::OmitBakedContribution
-                            },
-                        });
-                    }
-                    ([0.0; 4], [0, replaces, 0], [[0; 4]; 4])
+        let regions_changed = self.regions != self.prev_regions
+            || size != self.applied_size
+            || self.applied_table_epoch != instances.lightmap_epoch.0;
+        if regions_changed {
+            self.applied_size = size;
+            self.applied_table_epoch = instances.lightmap_epoch.0;
+            let lightmap_slots = std::mem::take(&mut instances.lightmap_slots);
+            let mut dirty_lightmaps = std::mem::take(&mut instances.dirty_lightmaps);
+            for &slot in &lightmap_slots {
+                apply_lightmap_slot(slot, instances, &self.regions, inv_extent);
+                #[cfg(test)]
+                {
+                    self.last_draw_updates += 1;
                 }
-            });
-            if data.lightmap_uv_rect != uv
-                || data.lightmap_meta != meta
-                || data.shadowmask_lights != lights
-            {
-                data.lightmap_uv_rect = uv;
-                data.lightmap_meta = meta;
-                data.shadowmask_lights = lights;
-                instances.dirty.insert(slot);
+            }
+            for slot in dirty_lightmaps.iter().copied() {
+                if !lightmap_slots.contains(&slot) && slot < instances.draws.len() {
+                    apply_lightmap_slot(slot, instances, &self.regions, inv_extent);
+                    #[cfg(test)]
+                    {
+                        self.last_draw_updates += 1;
+                    }
+                }
+            }
+            dirty_lightmaps.clear();
+            instances.lightmap_slots = lightmap_slots;
+            instances.dirty_lightmaps = dirty_lightmaps;
+        } else if !instances.dirty_lightmaps.is_empty() {
+            let mut dirty_lightmaps = std::mem::take(&mut instances.dirty_lightmaps);
+            for slot in dirty_lightmaps.iter().copied() {
+                if slot < instances.draws.len() {
+                    apply_lightmap_slot(slot, instances, &self.regions, inv_extent);
+                    #[cfg(test)]
+                    {
+                        self.last_draw_updates += 1;
+                    }
+                }
+            }
+            dirty_lightmaps.clear();
+            instances.dirty_lightmaps = dirty_lightmaps;
+        }
+
+        let (mut admitted_lightmaps, mut admitted_cookies, mut admitted_decals) = (0, 0, 0);
+        for source in self.regions.keys() {
+            match source {
+                LightAtlasSource::Lightmap { .. } => admitted_lightmaps += 1,
+                LightAtlasSource::Cookie(_) => admitted_cookies += 1,
+                LightAtlasSource::Decal { .. } => admitted_decals += 1,
             }
         }
-        for (&hash, cookie) in &views.cookies {
-            let source = LightAtlasSource::Cookie(hash);
-            if !self.regions.contains_key(&source) {
-                dropped.extend(cookie.entities.iter().map(|&entity| LightAtlasDrop {
-                    source,
-                    entity,
-                    fallback: LightAtlasFallback::UnmodulatedLight,
-                }));
+        self.dropped.clear();
+        if admitted_lightmaps < self.pages.len() {
+            for &slot in views.draws.keys() {
+                let draw = &instances.draws[slot];
+                let Some(map) = &draw.lightmap else {
+                    continue;
+                };
+                let source = LightAtlasSource::page(map);
+                if !self.regions.contains_key(&source) {
+                    self.dropped.push(LightAtlasDrop {
+                        source,
+                        entity: draw.entity,
+                        fallback: if map.replaces_diffuse_ibl {
+                            LightAtlasFallback::MissingBakedIrradiance
+                        } else {
+                            LightAtlasFallback::OmitBakedContribution
+                        },
+                    });
+                }
             }
         }
-        for (&source, (_, _, entities)) in &views.decals {
-            if !self.regions.contains_key(&source) {
-                dropped.extend(entities.iter().map(|&entity| LightAtlasDrop {
-                    source,
-                    entity,
-                    fallback: LightAtlasFallback::OmitDecalTexture,
-                }));
+        if admitted_cookies < views.cookies.len() {
+            for (&hash, cookie) in &views.cookies {
+                let source = LightAtlasSource::Cookie(hash);
+                if !self.regions.contains_key(&source) {
+                    self.dropped
+                        .extend(cookie.entities.iter().map(|&entity| LightAtlasDrop {
+                            source,
+                            entity,
+                            fallback: LightAtlasFallback::UnmodulatedLight,
+                        }));
+                }
             }
         }
-        dropped.sort_unstable_by_key(|item| (item.fallback, item.source.order(), item.entity));
-        dropped.dedup();
-        if !dropped.is_empty() && dropped != self.report.dropped {
+        if admitted_decals < views.decals.len() {
+            for (&source, (_, _, entities)) in &views.decals {
+                if !self.regions.contains_key(&source) {
+                    self.dropped
+                        .extend(entities.iter().map(|&entity| LightAtlasDrop {
+                            source,
+                            entity,
+                            fallback: LightAtlasFallback::OmitDecalTexture,
+                        }));
+                }
+            }
+        }
+        self.dropped
+            .sort_unstable_by_key(|item| (item.fallback, item.source.order(), item.entity));
+        self.dropped.dedup();
+        if !self.dropped.is_empty() && self.dropped != self.report.dropped {
             emit_diagnostic_to_tracing(&Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: Some("render3d.light_atlas.admission".into()),
                 message: format!(
                     "Shared light atlas omitted {} mesh, light or decal bindings. Missing decal textures are omitted. Missing IBL-replacing pages contribute zero diffuse irradiance, additive pages omit their baked term, and lights with missing cookies are unmodulated.",
-                    dropped.len()
+                    self.dropped.len()
                 ),
                 location: None,
             });
         }
-        let unresolved_lightmaps = unresolved.len();
+        let unresolved_lightmaps = self.unresolved.len();
         if unresolved_lightmaps > 0 && unresolved_lightmaps != self.report.unresolved_lightmaps {
             emit_diagnostic_to_tracing(&Diagnostic {
                 severity: DiagnosticSeverity::Warning,
@@ -461,23 +595,14 @@ impl LightmapCache {
                 location: None,
             });
         }
-        let (mut admitted_lightmaps, mut admitted_cookies, mut admitted_decals) = (0, 0, 0);
-        for source in self.regions.keys() {
-            match source {
-                LightAtlasSource::Lightmap { .. } => admitted_lightmaps += 1,
-                LightAtlasSource::Cookie(_) => admitted_cookies += 1,
-                LightAtlasSource::Decal { .. } => admitted_decals += 1,
-            }
-        }
-        self.report = LightAtlasAdmission {
-            admitted_sources: self.regions.len(),
-            admitted_lightmaps,
-            admitted_cookies,
-            admitted_decals,
-            resident_bytes: array_bytes(size),
-            dropped,
-            unresolved_lightmaps,
-        };
+        self.report.admitted_sources = self.regions.len();
+        self.report.admitted_lightmaps = admitted_lightmaps;
+        self.report.admitted_cookies = admitted_cookies;
+        self.report.admitted_decals = admitted_decals;
+        self.report.resident_bytes = array_bytes(size);
+        self.report.dropped.clear();
+        self.report.dropped.extend_from_slice(&self.dropped);
+        self.report.unresolved_lightmaps = unresolved_lightmaps;
     }
 
     fn prepare_array(&mut self, context: &mut RenderPassContext<'_>, size: wgpu::Extent3d) {
@@ -669,4 +794,165 @@ fn stale_draw_indices_never_survive_abort_or_uninspected_begin() {
     pass.lightmap_views.get_mut().add_draw(usize::MAX, true);
     pass.begin_frame(&nara_ecs::World::new(), &[]);
     assert!(pass.lightmap_views.borrow().draws.is_empty());
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn lightmap_cache_fast_path_steady_state_and_dirty_invalidation() {
+    use nara_asset::{AssetSlot, image::ImageExtent};
+    use nara_core::Vec2;
+    use nara_ecs::World;
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        gpu::{GpuFrameResources, RenderTargetView, WgpuNativeWorkStats},
+    };
+    use nara_render_data_3d::{Lightmap3d, LightmapAtlas3d, LightmapPageLayout, Mesh3d};
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+
+    let gpu = crate::gpu::gpu_driven::noop_gpu(None);
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let tex = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("lm_test_target"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&Default::default());
+    let empty_views = ExtractedViews::default();
+    let mut builder = nara_render_core::RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &empty_views,
+    );
+    builder.add_image(
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap(),
+    );
+    let packet = builder.build().unwrap().packets()[0].clone();
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let mut ctx = RenderPassContext::new(
+        &gpu,
+        &mut encoder,
+        RenderTargetView {
+            view: &view,
+            extent,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        },
+        &packet,
+        &mut work,
+        &mut resources,
+    );
+
+    let mut world = World::new();
+    let mesh = crate::geometry::quad(Vec2::ONE).unwrap();
+    for _ in 0..16 {
+        world.spawn((
+            Mesh3d(AssetSlot::inline(mesh.clone())),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let lod_views = super::lod::LodViews::default();
+    let mut instances = InstanceTable::default();
+    instances.sync(&world, &lod_views);
+
+    let mut cache = LightmapCache::default();
+    let mut views = LightmapViews::default();
+
+    // (a) Zero lightmaps/cookies/decals takes the O(1) fast path without scanning draws.
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert!(cache.last_fast_path);
+    assert_eq!(cache.last_draw_updates, 0);
+
+    // (b) Add one lightmapped draw with a shadowmask light alongside 16 plain draws.
+    let light_uuid = EntityUuid::try_random().unwrap();
+    let atlas = LightmapAtlas3d::from_gi_pages(
+        ImageExtent::new(4, 4),
+        LightmapPageLayout {
+            directional: false,
+            shadowmask_lights: vec![light_uuid],
+        },
+        vec![
+            vec![[1.0, 1.0, 1.0, 1.0]; 16],
+            vec![[1.0, 1.0, 1.0, 1.0]; 16],
+        ],
+    )
+    .unwrap();
+    let lm_entity = world
+        .spawn((
+            Mesh3d(AssetSlot::inline(mesh.clone())),
+            Lightmap3d::new(atlas, 0),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    world.increment_change_tick();
+    instances.begin_extraction();
+    instances.sync(&world, &lod_views);
+    let lm_slot = instances
+        .draws
+        .iter()
+        .position(|d| d.entity == lm_entity)
+        .unwrap();
+    assert_eq!(instances.lightmap_slots.len(), 1);
+    views.add_draw(lm_slot, true);
+
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert!(!cache.last_fast_path);
+    assert_eq!(cache.last_draw_updates, 1);
+    assert_ne!(instances.data[lm_slot].lightmap_meta[1] & HAS_LIGHTMAP, 0);
+    assert_ne!(instances.data[lm_slot].lightmap_meta[1] & SHADOWMASK, 0);
+    assert_eq!(
+        instances.data[lm_slot].shadowmask_lights[0],
+        shadowmask_key(None, light_uuid)
+    );
+
+    // (c) Steady-state frame: zero draw updates, zero dirty slots.
+    instances.dirty.clear();
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert!(!cache.last_fast_path);
+    assert_eq!(cache.last_draw_updates, 0);
+    assert!(instances.dirty.is_empty());
+
+    // (d) Dirty invalidation: editing Lightmap3d updates ONLY the dirty slot.
+    world.get_mut::<Lightmap3d>(lm_entity).unwrap().intensity = 2.5;
+    world.increment_change_tick();
+    instances.begin_extraction();
+    instances.sync(&world, &lod_views);
+    assert!(instances.dirty_lightmaps.contains(&lm_slot));
+    instances.dirty.clear();
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert_eq!(cache.last_draw_updates, 1);
+    assert_eq!(instances.data[lm_slot].lightmap_meta[2], 2.5f32.to_bits());
+    assert!(instances.dirty.contains(&lm_slot));
+
+    // (e) Removing the lightmap clears slot metadata and returns to O(1) fast path next frame.
+    world.entity_mut(lm_entity).remove::<Lightmap3d>();
+    world.increment_change_tick();
+    instances.begin_extraction();
+    instances.sync(&world, &lod_views);
+    views.clear();
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert_eq!(instances.data[lm_slot].lightmap_meta, [0; 3]);
+    assert!(instances.lightmap_slots.is_empty());
+
+    cache.begin_frame();
+    cache.prepare(&mut ctx, &mut instances, &views);
+    assert!(cache.last_fast_path);
+    assert_eq!(cache.last_draw_updates, 0);
 }

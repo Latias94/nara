@@ -1027,6 +1027,11 @@ fn gpu_particles_use_committed_collision_depth_while_the_producer_is_busy() {
         if index == 6 {
             assert!(red_particle_at(&gpu, &output, observer, 25));
         }
+        drop(output);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.poll_gpu().unwrap();
     }
     renderer
         .passes_mut()
@@ -1227,6 +1232,11 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
                 }
             }
         }
+        drop(output);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.poll_gpu().unwrap();
     }
     renderer.check_errors().unwrap();
 }
@@ -1634,6 +1644,11 @@ fn analytical_and_scaled_sdf_planes_bounce_particles_without_depth() {
                     &pixels,
                 );
             }
+            drop(out);
+            gpu.device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            renderer.poll_gpu().unwrap();
         }
     }
 }
@@ -2593,6 +2608,11 @@ fn gpu_particles_alpha_camera_flip_and_dynamic_residency() {
             }
             assert_eq!(work.issued_texture_write_calls, u64::from(i < 4));
         }
+        drop(out);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.poll_gpu().unwrap();
     }
     let w = scene.app.world_mut().unwrap();
     let id = scene.bounce;

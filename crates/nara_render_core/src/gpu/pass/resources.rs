@@ -274,6 +274,7 @@ pub struct GpuFrameResources {
     pending_temporal: HashMap<RenderViewId, TemporalState>,
     in_flight_history: VecDeque<(u64, GpuSubmission)>,
     pub(super) view_exposure: HashMap<RenderViewId, wgpu::TextureView>,
+    pub(super) view_pre_exposure: HashMap<RenderViewId, f32>,
 }
 
 impl GpuFrameResources {
@@ -316,6 +317,7 @@ impl GpuFrameResources {
             pending_temporal: HashMap::new(),
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
+            view_pre_exposure: HashMap::new(),
         };
         resources.apply_budget(resources.budget);
         resources
@@ -326,6 +328,7 @@ impl GpuFrameResources {
         self.staged_targets.clear();
         self.view_frame_context_3d.clear();
         self.view_exposure.clear();
+        self.view_pre_exposure.clear();
         self.pending_temporal.clear();
         self.pending_persistent.clear();
         self.retained.clear();
@@ -406,7 +409,7 @@ impl GpuFrameResources {
         let mut bytes = 0u64;
         let mut pixels = 0;
         for commit in self.target_commits.values() {
-            if self.committed_frames - commit.sequence
+            if self.committed_frames.saturating_sub(commit.sequence)
                 < crate::gpu::texture_cache::IDLE_EVICTION_FRAMES
             {
                 bytes = bytes.saturating_add(commit.demand.bytes);
@@ -480,6 +483,7 @@ impl GpuFrameResources {
         self.staged_pairs.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
+        self.view_pre_exposure.clear();
         self.staged_targets.clear();
         self.view_frame_context_3d.clear();
         self.committed_frames = 0;
@@ -510,6 +514,7 @@ impl GpuFrameResources {
         for view in frame.views() {
             self.pending_temporal.remove(&view.id);
             self.view_exposure.remove(&view.id);
+            self.view_pre_exposure.remove(&view.id);
             self.view_frame_context_3d.remove(&view.id);
         }
     }
@@ -609,11 +614,19 @@ impl GpuFrameResources {
         }
         self.temporal.extend(self.pending_temporal.drain());
         self.persistent.retain(|key, entry| {
-            self.target_commits[&key.target].sequence - entry.last_written <= HISTORY_IDLE_FRAMES
+            self.target_commits.get(&key.target).is_some_and(|commit| {
+                commit.sequence.saturating_sub(entry.last_written) <= HISTORY_IDLE_FRAMES
+            })
         });
         self.temporal.retain(|_, entry| {
-            self.target_commits[&entry.sample.target].sequence - entry.sample.submission_sequence
-                <= HISTORY_IDLE_FRAMES
+            self.target_commits
+                .get(&entry.sample.target)
+                .is_some_and(|commit| {
+                    commit
+                        .sequence
+                        .saturating_sub(entry.sample.submission_sequence)
+                        <= HISTORY_IDLE_FRAMES
+                })
         });
     }
 

@@ -369,6 +369,7 @@ impl Renderer {
                 if self.resources.images.has_pending_queue_writes
                     || !self.resources.queue_charges.is_empty()
                     || self.resources.uploads.recording_staging().next().is_some()
+                    || self.resources.uploads.has_recording_ranges()
                 {
                     retired_submission = context
                         .submit_owned(owner, [], std::mem::take(&mut self.resources.queue_charges))

@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use nara_core::{Affine3A, Mat4, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::query::QueryState};
 use nara_render_3d::{
     ActiveWaterCausticSource3d, EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind,
@@ -34,19 +34,19 @@ use nara_render_core::{
 };
 use nara_render_data_3d::{
     OceanSpectrumConfig, Water3d, WaterWaveModel,
-    world3d::{Gerstner, ocean_time, wave_speed},
+    world3d::{CASCADE_COUNT, Gerstner, ocean_time, wave_speed},
 };
-use nara_scene::{
-    WorldOriginOffset3d,
-    spatial::{is_origin_exempt, wind3d::EnvironmentSnapshot3d},
-};
+use nara_scene::spatial::{is_origin_exempt, wind3d::EnvironmentSnapshot3d};
 
 use crate::{
     gpu::{
-        PipelineKey, Surface, SurfaceExtraction, finite, sampler_entry, texture_entry,
-        uniform_buffer,
+        PipelineKey, Surface, SurfaceExtraction, SurfaceFrustum, finite, sampler_entry,
+        texture_entry, uniform_buffer,
     },
-    hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS, exclusion_distance_sq},
+    hydrology::{
+        ExclusionQuery, Exclusions, HullExclusionQuery, MAX_WATER_EXCLUSIONS, exclusion_distance_sq,
+    },
+    interactors::{MAX_WORLD_INTERACTORS, world_interactor_samples},
     shader::builtin::{
         WATER_CAUSTICS, WATER_CAUSTICS_CS_RESOLVE_WORKGROUP_SIZE,
         WATER_CAUSTICS_CS_SPLAT_WORKGROUP_SIZE, dispatch,
@@ -59,9 +59,24 @@ use pipelines::{
     CausticsPipelines, PROJECT_VARIANT, RESOLVE_VARIANT, SPLAT_VARIANT, admit_caustics,
 };
 
+/// Water-local coordinate basis published alongside [`WaterCausticsMetadata3d`] on
+/// `ViewBlackboard` so `VolumetricFogFeature3d` aligns volumetric godrays identically with
+/// seabed caustics for rotated, scaled, tilted, and `1e6 m` origin-rebased water bodies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WaterCausticsFrame3d {
+    pub(crate) water_entity: Entity,
+    pub(crate) local_from_world: Affine3A,
+    pub(crate) water_origin_exempt: bool,
+    pub(crate) global_offset: [f64; 3],
+    pub(crate) tile_size_m: f32,
+    pub(crate) world_meters_per_local_y: f32,
+    pub(crate) refracted_light_world: Vec3,
+    pub(crate) inv_neg_cos_t: f32,
+}
 const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.water_caustics");
 const COMPACT_RES: u32 = 128;
 const DESKTOP_RES: u32 = 256;
+const MAX_CAUSTIC_DEPTH_M: f32 = 26.0;
 
 /// Optional world resource counting bind groups created by `WaterCausticsFeature3d`.
 #[derive(nara_ecs::Resource, Default, Clone)]
@@ -78,7 +93,6 @@ struct CausticViewPlan {
     surface_index: usize,
     resolution: u32,
     dispersion_scale: f32,
-    camera_origin_exempt: bool,
 }
 
 struct CausticsBuffers {
@@ -114,9 +128,9 @@ impl CausticsBuffers {
             accum_buffer,
             flat_ocean,
             white,
-            compute_groups: ResidencyBindGroupCache::new(8, 4),
-            project_groups: ResidencyBindGroupCache::new(8, 4),
-            project_groups_msaa: ResidencyBindGroupCache::new(8, 4),
+            compute_groups: ResidencyBindGroupCache::rotating(8),
+            project_groups: ResidencyBindGroupCache::rotating(8),
+            project_groups_msaa: ResidencyBindGroupCache::rotating(8),
             active_project: None,
         })
     }
@@ -165,10 +179,10 @@ pub struct WaterCausticsFeature3d {
     compute_unavailable: bool,
     extraction: SurfaceExtraction<Water3d>,
     exclusion_query: Option<QueryState<ExclusionQuery<'static>>>,
+    hull_exclusion_query: Option<QueryState<HullExclusionQuery<'static>>>,
     exclusions: Exclusions,
     exclusion_exempt: Vec<bool>,
     exclusion_scratch: Vec<(f64, Entity, usize)>,
-    global_offset: [f64; 3],
     environment: EnvironmentSnapshot3d,
     elapsed: f64,
     world_id: Option<nara_ecs::bevy_ecs::world::WorldId>,
@@ -206,17 +220,30 @@ impl WaterCausticsFeature3d {
     }
 }
 
-fn refracted_light_dir(sun_toward_local: Vec3) -> Vec3 {
-    // Snell refraction from air (n=1.0) into water (n=1.333, eta=0.75) against water-local +Y.
-    let incident = -sun_toward_local.normalize_or(Vec3::Y);
+/// Snell refraction from air (`n = 1.0`) into water (`n = 1.333`, `eta = 0.75`) evaluated in
+/// orthonormal world-metric space against the true surface normal (`normal_from_local.y_axis`).
+pub(crate) fn refract_world_metric(incident_world: Vec3, normal_world: Vec3) -> Vec3 {
+    let n = normal_world.normalize_or(Vec3::Y);
+    let i = incident_world.normalize_or(-n);
     let eta = 0.75f32;
-    let cos_i = (-incident.y).clamp(0.0, 1.0);
+    let cos_i = (-i.dot(n)).clamp(0.0, 1.0);
     let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
     if k <= 0.0 {
-        return Vec3::NEG_Y;
+        return -n;
     }
-    let dir = Vec3::new(incident.x * eta, -(k.sqrt()), incident.z * eta);
-    dir.normalize_or(Vec3::NEG_Y)
+    (eta * i + (eta * cos_i - k.sqrt()) * n).normalize_or(-n)
+}
+
+/// Computes the orthonormal world-space surface normal and `world_meters_per_local_y` from
+/// `local_from_world` (`normal_from_local = local_from_world.matrix3.transpose()`).
+pub(crate) fn water_surface_normal_and_y_scale(local_from_world: Affine3A) -> Option<(Vec3, f32)> {
+    let normal_from_local = local_from_world.matrix3.transpose();
+    let y_axis = Vec3::from(normal_from_local.y_axis);
+    let inv_y_len = y_axis.length();
+    if !y_axis.is_finite() || !inv_y_len.is_finite() || inv_y_len <= 1e-7 {
+        return None;
+    }
+    Some((y_axis / inv_y_len, inv_y_len.recip()))
 }
 
 fn refract_strength_for_water(_water: &Water3d, spectrum: Option<OceanSpectrumConfig>) -> f32 {
@@ -224,28 +251,98 @@ fn refract_strength_for_water(_water: &Water3d, spectrum: Option<OceanSpectrumCo
     base.clamp(0.0, 4.0)
 }
 
-/// Computes the fixed periodic tile size in water-local meters for zero camera-snap drift.
-/// For FFT water, matches the primary cascade patch (or an exact integer divisor <= 64 m)
-/// anchored strictly at the water origin so moving cameras or multi-camera rigs sample identical
-/// world-space caustics.
-fn periodic_tile_size_m(spectrum: Option<OceanSpectrumConfig>) -> f32 {
-    let Some(cfg) = spectrum else {
-        return CAUSTIC_TILE_SIZE_M;
-    };
-    let patch = finite(cfg.bands()[0][0], CAUSTIC_TILE_SIZE_M).max(4.0);
-    let divs = (patch / 64.0).ceil().max(1.0);
-    (patch / divs).clamp(4.0, 64.0)
+/// Computes the fixed periodic caustic tile size in water-local meters and exact integer harmonic
+/// repeat counts `[n0, n1, n2]` for all three FFT cascades so `local_xz = 0` and
+/// `local_xz = tile_size_m` wrap bit-identically with zero tiling seam (including `OpenOcean`
+/// `patch_size = 96.0 m` and cascades 1 & 2).
+pub(crate) fn periodic_fft_tile_and_harmonics(spectrum: OceanSpectrumConfig) -> (f32, [f32; 3]) {
+    let bands = spectrum.sanitized().bands();
+    let p0 = finite(bands[0][0], CAUSTIC_TILE_SIZE_M).max(4.0);
+    let tile_size_m = p0.clamp(4.0, 128.0);
+    let harmonics = std::array::from_fn(|c| {
+        let patch = finite(bands[c][0], tile_size_m).max(0.25);
+        (tile_size_m / patch).round().max(1.0)
+    });
+    (tile_size_m, harmonics)
+}
+
+fn water_caustics_visible(
+    world: &World,
+    frustum: &SurfaceFrustum,
+    surface: &Surface<Water3d>,
+    environment: EnvironmentSnapshot3d,
+    wakes: usize,
+) -> bool {
+    let water = &surface.component;
+    if water.infinite_ocean {
+        return true;
+    }
+    let amplitude = Gerstner::new(water, 0.0).amplitude;
+    let fft = water
+        .effective_spectrum(surface.world_from_local, environment.authored_wind())
+        .map_or(0.0, |config| {
+            let config = config.sanitized();
+            let limit = ((0.08 * config.wind_speed * config.wind_speed
+                + 2.0 * config.swell_strength)
+                * config.amplitude_scale
+                * config.choppiness.max(1.0))
+            .min(nara_core::MAX_HALF_FLOAT);
+            limit.mul_add(1.001, 0.000_001) * CASCADE_COUNT as f32
+        });
+    let vertical = amplitude.max(fft) * 1.6;
+    let horizontal = (amplitude * 0.5).max(fft) * 1.25;
+    let max_depth_local = water_surface_normal_and_y_scale(surface.local_from_world)
+        .map_or(MAX_CAUSTIC_DEPTH_M, |(_, y_scale)| {
+            (MAX_CAUSTIC_DEPTH_M / y_scale.max(1e-4)).min(1_000.0)
+        });
+    let min = Vec3::new(
+        -(water.size.x * 0.5 + horizontal),
+        -(max_depth_local + vertical),
+        -(water.size.y * 0.5 + horizontal),
+    );
+    let max = Vec3::new(
+        water.size.x * 0.5 + horizontal,
+        vertical,
+        water.size.y * 0.5 + horizontal,
+    );
+    let swe_margin = world
+        .get::<crate::WaterWakeField3d>(surface.entity)
+        .copied()
+        .filter(|w| w.enabled)
+        .map_or(0.0, |cfg| cfg.sanitized().max_displacement);
+    let wake_margin = 1.2 * wakes as f32 + swe_margin;
+    Aabb3d::new(min, max)
+        .is_none_or(|bounds| frustum.intersects(bounds, surface.world_from_local, wake_margin))
+}
+
+/// Returns `true` when the active wave surface has zero wave displacement/slope so
+/// wave-coupled caustics produce a flat `1.0` flux map (`focus_excess == 0.0`).
+pub(crate) fn is_flat_caustic_surface(
+    use_fft: bool,
+    spectrum: Option<OceanSpectrumConfig>,
+    gerstner: &Gerstner,
+) -> bool {
+    if use_fft {
+        spectrum.is_none_or(|cfg| {
+            let cfg = cfg.sanitized();
+            cfg.amplitude_scale <= 1e-6 || (cfg.wind_speed <= 1e-6 && cfg.swell_strength <= 1e-6)
+        })
+    } else {
+        gerstner.amplitude <= 1e-6 || gerstner.frequency <= 1e-6
+    }
 }
 
 /// Builds a 3×4 row-major matrix mapping camera-relative world coordinates into entity-local
-/// coordinates while respecting mixed `OriginExempt` + `WorldOriginOffset3d` frames in `f64`.
-fn relative_to_local_rows_f64(
+/// coordinates while respecting mixed `OriginExempt` + `WorldOriginOffset3d` frames in `f64`,
+/// plus optional periodic tile phase reduced mod `tile_size_m` in `f64` before casting to `f32`.
+pub(crate) fn relative_to_local_with_tile_phase_f64(
     entity_local_from_scene: Affine3A,
     entity_origin_exempt: bool,
     cam_scene_origin: Vec3,
     cam_origin_exempt: bool,
     global_offset: [f64; 3],
-) -> [[f32; 4]; 3] {
+    tile_size_m: f32,
+) -> ([[f32; 4]; 3], [f32; 2]) {
     let inv = Mat4::from(entity_local_from_scene).as_dmat4();
     let mut cam_offset = Vec3::ZERO.as_dvec3();
     if !cam_origin_exempt {
@@ -263,8 +360,29 @@ fn relative_to_local_rows_f64(
     let origin_in_entity_scene = cam_scene_origin.as_dvec3() + (cam_offset - entity_offset);
     let mut relative = inv;
     relative.w_axis = inv * origin_in_entity_scene.extend(1.0);
+    let tile_d = f64::from(tile_size_m).max(1e-6);
+    let phase_u = (relative.w_axis.x.rem_euclid(tile_d) / tile_d) as f32;
+    let phase_v = (relative.w_axis.z.rem_euclid(tile_d) / tile_d) as f32;
     let cols = relative.as_mat4().transpose().to_cols_array_2d();
-    [cols[0], cols[1], cols[2]]
+    ([cols[0], cols[1], cols[2]], [phase_u, phase_v])
+}
+
+fn relative_to_local_rows_f64(
+    entity_local_from_scene: Affine3A,
+    entity_origin_exempt: bool,
+    cam_scene_origin: Vec3,
+    cam_origin_exempt: bool,
+    global_offset: [f64; 3],
+) -> [[f32; 4]; 3] {
+    relative_to_local_with_tile_phase_f64(
+        entity_local_from_scene,
+        entity_origin_exempt,
+        cam_scene_origin,
+        cam_origin_exempt,
+        global_offset,
+        1.0,
+    )
+    .0
 }
 
 impl RenderFeature3d for WaterCausticsFeature3d {
@@ -420,29 +538,38 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             world,
             frames.first().and_then(|frame| frame.captured_time()),
         );
-        self.global_offset = world
-            .get_resource::<WorldOriginOffset3d>()
-            .map_or([0.0; 3], |o| o.accumulated_offset);
         if self.world_id != Some(world.id()) {
             self.exclusion_query = None;
+            self.hull_exclusion_query = None;
             self.world_id = Some(world.id());
         }
         self.exclusions.active.clear();
         self.exclusion_exempt.clear();
+        let poses = world.get_resource::<nara_render_data::CameraPresentationPoses>();
         if self.exclusion_query.is_none() {
             self.exclusion_query = QueryState::try_new(world);
         }
         if let Some(ex_query) = &mut self.exclusion_query {
             ex_query.update_archetypes(world);
-            self.exclusions.capture_all(
-                ex_query.iter_manual(world),
-                world.get_resource::<nara_render_data::CameraPresentationPoses>(),
-            );
-            for &(entity, _, _, _) in &self.exclusions.active {
-                self.exclusion_exempt.push(is_origin_exempt(world, entity));
-            }
+            self.exclusions
+                .capture_all(ex_query.iter_manual(world), poses);
+        }
+        if self.hull_exclusion_query.is_none() {
+            self.hull_exclusion_query = QueryState::try_new(world);
+        }
+        if let Some(hull_query) = &mut self.hull_exclusion_query {
+            hull_query.update_archetypes(world);
+            self.exclusions
+                .extend_hulls(hull_query.iter_manual(world), poses);
+        }
+        for &(entity, _, _, _) in &self.exclusions.active {
+            self.exclusion_exempt.push(is_origin_exempt(world, entity));
         }
 
+        let wakes = world_interactor_samples(world)
+            .filter(|sample| sample.row.params[1] > 0.0)
+            .take(MAX_WORLD_INTERACTORS)
+            .count();
         let (resolution, dispersion_scale) = Self::resolution_and_dispersion(world);
         for view in frames.iter().flat_map(|frame| frame.views()) {
             if crate::gpu::is_debug_view(world, view) {
@@ -457,11 +584,12 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             let Some(visibility) = self.extraction.view_layers.get(&view.id) else {
                 continue;
             };
+            let frustum = SurfaceFrustum::new(view);
             let eye = view
                 .mapping_3d()
                 .and_then(|m| m.camera_world_position())
                 .unwrap_or(Vec3::ZERO);
-            // Select the closest visible water surface with non-zero caustic strength.
+            // Select the closest visible frustum-intersecting water surface with non-zero caustic strength.
             let chosen = self
                 .extraction
                 .surfaces
@@ -470,6 +598,9 @@ impl RenderFeature3d for WaterCausticsFeature3d {
                 .filter(|(_, surface)| {
                     surface.component.has_surface()
                         && visibility.sees(surface.entity, surface.component.render_layers)
+                        && frustum.as_ref().is_none_or(|f| {
+                            water_caustics_visible(world, f, surface, self.environment, wakes)
+                        })
                         && match surface.component.wave_model {
                             WaterWaveModel::FftSpectrum(cfg) => {
                                 finite(cfg.caustic_strength, 0.0) > 0.0
@@ -501,7 +632,6 @@ impl RenderFeature3d for WaterCausticsFeature3d {
                         surface_index,
                         resolution,
                         dispersion_scale,
-                        camera_origin_exempt: is_origin_exempt(world, view.camera_entity),
                     },
                 );
             }
@@ -536,7 +666,8 @@ impl RenderFeature3d for WaterCausticsFeature3d {
 
         let resolution = plan.resolution;
         let dispersion_scale = plan.dispersion_scale;
-        let camera_origin_exempt = plan.camera_origin_exempt;
+        let camera_origin_exempt = view.camera_origin_exempt;
+        let global_offset = view.temporal.world_origin_offset;
         let surface_index = plan.surface_index;
 
         // P1-1: Prefer WaterFeature3d's frustum-culled active source when available so both
@@ -597,13 +728,27 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             return Ok(());
         }
 
-        // P2-5: Reject below-horizon sun cleanly relative to the water's local surface normal.
+        // P2-5: Validate projection matrix before touching GPU state.
+        let clip_to_relative = view.raster_relative_world_to_clip.inverse();
+        if !clip_to_relative.is_finite() {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid caustics projection",
+            ));
+        }
+
+        // P1-3 & P2-5: Compute true world-space surface normal via normal_from_local.y_axis and
+        // reject below-horizon sun in orthonormal world-metric space.
+        let Some((surface_normal_world, world_meters_per_local_y)) =
+            water_surface_normal_and_y_scale(local_from_world)
+        else {
+            if let Some(buffers) = &mut self.buffers {
+                buffers.active_project = None;
+            }
+            return Ok(());
+        };
         let sun_light_dir = view.lighting.sun_direction.normalize_or(Vec3::NEG_Y);
         let sun_toward_world = -sun_light_dir;
-        let sun_toward_local = local_from_world
-            .transform_vector3(sun_toward_world)
-            .normalize_or(Vec3::ZERO);
-        if sun_toward_local.y <= 0.0 || !sun_toward_local.is_finite() {
+        if !sun_toward_world.is_finite() || sun_toward_world.dot(surface_normal_world) <= 0.0 {
             if let Some(buffers) = &mut self.buffers {
                 buffers.active_project = None;
             }
@@ -654,7 +799,7 @@ impl RenderFeature3d for WaterCausticsFeature3d {
         let water_offset = if water_origin_exempt {
             [0.0; 3]
         } else {
-            self.global_offset
+            global_offset
         };
         let water_origin_world = [
             f64::from(world_from_local.translation.x) + water_offset[0],
@@ -662,29 +807,57 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             f64::from(world_from_local.translation.z) + water_offset[2],
         ];
 
-        // P1-3: Fixed water-origin periodic tile -> zero phase snap when camera crosses grid
-        // boundaries and identical world-space caustics across multiple cameras.
-        let tile_size_m = periodic_tile_size_m(spectrum);
+        // P1-2 & P1-3: Fixed water-origin periodic tile with exact integer FFT cascade harmonics
+        // (zero tiling seam on OpenOcean 96 m and cascades 1 & 2, zero camera-snap drift).
+        let (tile_size_m, fft_harmonics) = match spectrum {
+            Some(cfg) => periodic_fft_tile_and_harmonics(cfg),
+            None => (CAUSTIC_TILE_SIZE_M, [0.0; 3]),
+        };
         let tile_bounds = WorldFieldBounds3d {
             min_xz: [water_origin_world[0], water_origin_world[2]],
             extent_xz: [tile_size_m, tile_size_m],
             height_origin_y: water_origin_world[1],
         };
 
-        let refr_local = refracted_light_dir(sun_toward_local);
-        let refr_world = world_from_local
-            .transform_vector3(refr_local)
-            .normalize_or(Vec3::NEG_Y);
+        // P1-3: Compute Snell refraction and path-length scaling in orthonormal world-metric space.
+        let refr_world = refract_world_metric(sun_light_dir, surface_normal_world);
+        let inv_neg_cos_t = 1.0 / (-refr_world.dot(surface_normal_world)).max(0.20);
+        let tangent_x = Vec3::from(world_from_local.matrix3.x_axis);
+        let ortho_x = (tangent_x - surface_normal_world * tangent_x.dot(surface_normal_world))
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let fallback = if surface_normal_world.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                surface_normal_world.cross(fallback).normalize_or(Vec3::X)
+            });
+        let mut ortho_z = ortho_x.cross(surface_normal_world).normalize_or(Vec3::Z);
+        if ortho_z.dot(Vec3::from(world_from_local.matrix3.z_axis)) < 0.0 {
+            ortho_z = -ortho_z;
+        }
+        let sun_toward_metric = Vec3::new(
+            sun_toward_world.dot(ortho_x),
+            sun_toward_world.dot(surface_normal_world),
+            sun_toward_world.dot(ortho_z),
+        )
+        .normalize_or(Vec3::Y);
+        let refr_metric = Vec3::new(
+            refr_world.dot(ortho_x),
+            refr_world.dot(surface_normal_world),
+            refr_world.dot(ortho_z),
+        )
+        .normalize_or(Vec3::NEG_Y);
 
         let (ocean_resolution, patches) = if use_fft && let Some(cfg) = spectrum {
-            let b = cfg.bands();
             let o_res = cfg.resolution.max(1);
             (
                 o_res,
                 [
-                    b[0][0].recip(),
-                    b[1][0].recip(),
-                    b[2][0].recip(),
+                    fft_harmonics[0],
+                    fft_harmonics[1],
+                    fft_harmonics[2],
                     0.5 / o_res as f32,
                 ],
             )
@@ -693,6 +866,7 @@ impl RenderFeature3d for WaterCausticsFeature3d {
         };
 
         let gerstner = Gerstner::new(&water, elapsed);
+        let flat_surface = is_flat_caustic_surface(use_fft, spectrum, &gerstner);
         let _time = ocean_time(wave_speed(&water), elapsed);
         let tau = std::f64::consts::TAU;
         let gerstner_phase = [
@@ -712,9 +886,9 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             ],
             slice_depths: CAUSTIC_SLICE_DEPTHS,
             sun_dir: [
-                sun_toward_local.x,
-                sun_toward_local.y,
-                sun_toward_local.z,
+                sun_toward_metric.x,
+                sun_toward_metric.y,
+                sun_toward_metric.z,
                 0.008,
             ],
             patches,
@@ -723,7 +897,6 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             tile_origin: [0.0; 4],
         };
 
-        let clip_to_relative = view.raster_relative_world_to_clip.inverse();
         let (cloud_bounds, cloud_direction) = board
             .get::<nara_render_3d::ProjectedLightMask>()
             .copied()
@@ -739,13 +912,15 @@ impl RenderFeature3d for WaterCausticsFeature3d {
         let absorption = water.absorption.map(|v| finite(v, 0.0).clamp(0.0, 64.0));
         let half = water.size * 0.5;
 
-        // P1-4: Full 3x4 affine camera-relative -> water-local transform in f64.
-        let water_local_from_rel = relative_to_local_rows_f64(
+        // P1-3 & P1-4: Full 3x4 affine camera-relative -> water-local transform in f64 plus
+        // periodic tile phase reduced mod tile_size_m in f64 (zero 1e6 m quantization jitter).
+        let (water_local_from_rel, tile_phase_uv) = relative_to_local_with_tile_phase_f64(
             local_from_world,
             water_origin_exempt,
             origin,
             camera_origin_exempt,
-            self.global_offset,
+            global_offset,
+            tile_size_m,
         );
 
         let mut exclusions = [[[0.0; 4]; 6]; MAX_WATER_EXCLUSIONS];
@@ -753,9 +928,9 @@ impl RenderFeature3d for WaterCausticsFeature3d {
         self.exclusion_scratch.clear();
         let mut cam_offset_d = Vec3::ZERO.as_dvec3();
         if !camera_origin_exempt {
-            cam_offset_d.x = self.global_offset[0];
-            cam_offset_d.y = self.global_offset[1];
-            cam_offset_d.z = self.global_offset[2];
+            cam_offset_d.x = global_offset[0];
+            cam_offset_d.y = global_offset[1];
+            cam_offset_d.z = global_offset[2];
         }
         for (idx, &(entity, volume, inverse, world_from_local_ex)) in
             self.exclusions.active.iter().enumerate()
@@ -766,9 +941,9 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             let ex_exempt = self.exclusion_exempt.get(idx).copied().unwrap_or(false);
             let mut ex_offset_d = Vec3::ZERO.as_dvec3();
             if !ex_exempt {
-                ex_offset_d.x = self.global_offset[0];
-                ex_offset_d.y = self.global_offset[1];
-                ex_offset_d.z = self.global_offset[2];
+                ex_offset_d.x = global_offset[0];
+                ex_offset_d.y = global_offset[1];
+                ex_offset_d.z = global_offset[2];
             }
             let cam_in_ex_scene = (origin.as_dvec3() + (cam_offset_d - ex_offset_d)).as_vec3();
             let dist_sq =
@@ -794,7 +969,7 @@ impl RenderFeature3d for WaterCausticsFeature3d {
                 ex_exempt,
                 origin,
                 camera_origin_exempt,
-                self.global_offset,
+                global_offset,
             );
             let (shape_flag, hull_a, hull_b) = match volume.shape {
                 nara_render_data_3d::WaterExclusionShape3d::Box { .. } => (0.0, [0.0; 4], [0.0; 4]),
@@ -830,9 +1005,14 @@ impl RenderFeature3d for WaterCausticsFeature3d {
         let project_uniform = CausticsProjectUniform {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
             region: view.render_region(),
-            caustics_bounds: [0.0, 0.0, tile_size_m.recip(), tile_size_m.recip()],
+            caustics_bounds: [
+                tile_phase_uv[0],
+                tile_phase_uv[1],
+                tile_size_m.recip(),
+                tile_size_m.recip(),
+            ],
             slice_depths: CAUSTIC_SLICE_DEPTHS,
-            water_params: [strength, dispersion_scale, exposure, 26.0],
+            water_params: [strength, dispersion_scale, exposure, MAX_CAUSTIC_DEPTH_M],
             absorption: [absorption.x, absorption.y, absorption.z, ex_count as f32],
             sun_toward: [
                 sun_toward_world.x,
@@ -840,8 +1020,13 @@ impl RenderFeature3d for WaterCausticsFeature3d {
                 sun_toward_world.z,
                 if water.infinite_ocean { 0.0 } else { 1.0 },
             ],
-            refracted_light_local: [refr_local.x, refr_local.y, refr_local.z, 0.0],
-            refracted_light_world: [refr_world.x, refr_world.y, refr_world.z, 0.0],
+            refracted_light_local: [
+                refr_metric.x,
+                refr_metric.y,
+                refr_metric.z,
+                world_meters_per_local_y,
+            ],
+            refracted_light_world: [refr_world.x, refr_world.y, refr_world.z, inv_neg_cos_t],
             light_direction: [sun_light_dir.x, sun_light_dir.y, sun_light_dir.z, 0.0],
             cloud_bounds,
             cloud_direction,
@@ -938,6 +1123,15 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             pass.dispatch_workgroups(resolve_wg[0], resolve_wg[1], resolve_wg[2]);
         });
 
+        // Zero-amplitude flat water produces a uniform 1.0 flux map (`focus_excess == 0.0`).
+        // Keep the compute pass above so `WATER_CAUSTICS` remains populated for photon-conservation
+        // consumers, but skip the empty projection pass and withhold `WaterCausticsMetadata3d` so
+        // `WaterFeature3d` retains procedural shallow-water caustics on stylized flat water bodies.
+        if flat_surface {
+            buffers.active_project = None;
+            return Ok(());
+        }
+
         let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
         let (cloud_tex, cloud_residency): (wgpu::TextureView, Option<GpuAllocationId>) = match cloud
         {
@@ -1008,6 +1202,16 @@ impl RenderFeature3d for WaterCausticsFeature3d {
             light_direction: sun_light_dir.to_array(),
             resolution,
         });
+        board.insert(WaterCausticsFrame3d {
+            water_entity,
+            local_from_world,
+            water_origin_exempt,
+            global_offset,
+            tile_size_m,
+            world_meters_per_local_y,
+            refracted_light_world: refr_world,
+            inv_neg_cos_t,
+        });
         Ok(())
     }
 
@@ -1043,5 +1247,362 @@ impl RenderFeature3d for WaterCausticsFeature3d {
     fn clear_caches(&mut self) {
         self.pipelines = None;
         self.buffers = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::{Quat, Vec2};
+    use nara_render_core::ViewportRect;
+    use nara_render_data::CameraProjection;
+    use nara_render_data_3d::{HullProfile3d, WaterExclusionShape3d};
+    use nara_scene::spatial::{
+        GlobalTransform, InheritedVisibility, OriginExempt, Transform, Visibility,
+    };
+
+    #[test]
+    fn inspect_demand_captures_hull_exclusions_and_culls_offscreen_finite_water() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        // Finite pool far behind the camera (z = +200, camera looking toward -Z from origin).
+        let offscreen_pool = world
+            .spawn((
+                Water3d {
+                    infinite_ocean: false,
+                    size: Vec2::splat(20.0),
+                    ..Default::default()
+                },
+                GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, 200.0))),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mapping = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(100.0),
+        }
+        .view_mapping(Mat4::IDENTITY, ViewportRect::new(0, 0, 64, 64).unwrap())
+        .unwrap();
+        let frame = crate::gpu::test_frame(&world, [(cam, mapping)]);
+        let mut feature = WaterCausticsFeature3d::default();
+        feature.inspect_demand(&world, &[&frame]);
+        assert!(
+            !feature.is_active_for_view(&frame.views()[0]),
+            "offscreen finite water body must be frustum-culled in WaterCausticsFeature3d"
+        );
+
+        // Move pool into view and spawn a HullProfile3d vessel with OriginExempt.
+        *world.get_mut::<GlobalTransform>(offscreen_pool).unwrap() =
+            GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, -15.0)));
+        let vessel = world
+            .spawn((
+                HullProfile3d {
+                    half_length: 4.0,
+                    half_beam: 1.5,
+                    keel_y: -1.0,
+                    deck_y: 1.0,
+                    exclude_interior: true,
+                    enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, -15.0))),
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+                OriginExempt,
+            ))
+            .id();
+
+        feature.inspect_demand(&world, &[&frame]);
+        assert!(feature.is_active_for_view(&frame.views()[0]));
+        assert_eq!(feature.exclusions.active.len(), 1);
+        assert_eq!(feature.exclusions.active[0].0, vessel);
+        assert!(matches!(
+            feature.exclusions.active[0].1.shape,
+            WaterExclusionShape3d::Hull { .. }
+        ));
+        assert_eq!(
+            feature.exclusion_exempt,
+            vec![true],
+            "OriginExempt flag must stay aligned with captured HullProfile3d exclusions"
+        );
+    }
+
+    #[test]
+    fn fft_periodic_tile_and_harmonics_guarantee_zero_seam_for_open_ocean_and_all_cascades() {
+        let open_ocean = crate::WaterPreset3d::OpenOcean
+            .ocean_spectrum()
+            .expect("OpenOcean defines FFT spectrum");
+        assert_eq!(open_ocean.patch_size, 96.0);
+        let (tile_m, harmonics) = periodic_fft_tile_and_harmonics(open_ocean);
+        assert_eq!(
+            tile_m, 96.0,
+            "OpenOcean must tile at its full 96 m primary patch (not clipped to 48 m)"
+        );
+        for (c, &h) in harmonics.iter().enumerate() {
+            assert!(
+                h >= 1.0 && h.fract() == 0.0,
+                "cascade {c} harmonic {h} must be an exact positive integer"
+            );
+        }
+
+        // Verify continuity across local_xz = 0 vs local_xz = tile_m for all 3 cascades on a
+        // synthetic periodic wave field across multiple patch sizes including extreme scales.
+        for patch_size in [16.0f32, 48.0, 64.0, 96.0, 512.0] {
+            let cfg = OceanSpectrumConfig {
+                patch_size,
+                ..Default::default()
+            };
+            let (tile, h) = periodic_fft_tile_and_harmonics(cfg);
+            let eval = |x: f32, z: f32| -> f32 {
+                let u = x / tile;
+                let v = z / tile;
+                let mut sum = 0.0f32;
+                for &n in &h {
+                    let ax = (u * n) * std::f32::consts::TAU;
+                    let az = (v * n) * std::f32::consts::TAU;
+                    sum += ax.sin() * az.cos() + 0.5 * (2.0 * ax - az).cos();
+                }
+                sum
+            };
+            for step in 0..8 {
+                let z = (step as f32 + 0.37) * (tile / 8.0);
+                assert!(
+                    (eval(0.0, z) - eval(tile, z)).abs() < 1e-4,
+                    "X seam discontinuity for patch_size={patch_size}"
+                );
+                assert!(
+                    (eval(z, 0.0) - eval(z, tile)).abs() < 1e-4,
+                    "Z seam discontinuity for patch_size={patch_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn orthonormal_world_metric_refraction_and_f64_tile_phase_at_1e6_are_exact() {
+        // Non-uniformly scaled & rotated water: scale = (2.0, 3.0, 1.0), 45 deg yaw.
+        let world_from_local = Affine3A::from_scale_rotation_translation(
+            Vec3::new(2.0, 3.0, 1.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+            Vec3::ZERO,
+        );
+        let local_from_world = world_from_local.inverse();
+        let (n_world, world_m_per_local_y) =
+            water_surface_normal_and_y_scale(local_from_world).unwrap();
+        assert!((n_world - Vec3::Y).length() < 1e-5);
+        assert!(
+            (world_m_per_local_y - 3.0).abs() < 1e-5,
+            "1 local Y unit must equal 3.0 world meters under scale.y = 3.0, got {world_m_per_local_y}"
+        );
+
+        let sun_dir = Vec3::new(0.5, -0.866_025_4, 0.0).normalize();
+        let refr = refract_world_metric(sun_dir, n_world);
+        // Snell's law: sin(theta_t) = 0.75 * sin(theta_i) = 0.75 * 0.5 = 0.375
+        assert!((refr.x - 0.375).abs() < 1e-5);
+        assert!((refr.length() - 1.0).abs() < 1e-5);
+
+        // At 1e6 m world origin + 0.125 m sub-meter offset with tile_size = 24.0 m:
+        // 1_000_000.125 mod 24.0 = 16.125; 16.125 / 24.0 = 0.671875 exact!
+        let (_, phase) = relative_to_local_with_tile_phase_f64(
+            Affine3A::IDENTITY,
+            true,
+            Vec3::ZERO,
+            false,
+            [1_000_000.125, 0.0, -1_000_000.375],
+            24.0,
+        );
+        let expected_u = (1_000_000.125_f64.rem_euclid(24.0) / 24.0) as f32;
+        let expected_v = ((-1_000_000.375_f64).rem_euclid(24.0) / 24.0) as f32;
+        assert!(
+            (phase[0] - expected_u).abs() < 1e-6 && (phase[1] - expected_v).abs() < 1e-6,
+            "f64 periodic tile phase lost precision at 1e6 m: got {phase:?} expected [{expected_u}, {expected_v}]"
+        );
+    }
+
+    #[test]
+    fn flat_caustic_surface_detection_and_projection_math_match_shader() {
+        // 1. Flat-surface gating: zero-amplitude Gerstner / FFT withhold metadata so flat-water
+        //    procedural shallow caustics survive while non-zero waves drive wave-coupled caustics.
+        let flat_gerstner = Water3d {
+            wave_amplitude: 0.0,
+            ..Default::default()
+        };
+        let active_gerstner = Water3d {
+            wave_amplitude: 0.12,
+            ..Default::default()
+        };
+        assert!(is_flat_caustic_surface(
+            false,
+            None,
+            &Gerstner::new(&flat_gerstner, 0.0)
+        ));
+        assert!(!is_flat_caustic_surface(
+            false,
+            None,
+            &Gerstner::new(&active_gerstner, 0.0)
+        ));
+        let flat_fft = OceanSpectrumConfig {
+            amplitude_scale: 0.0,
+            caustic_strength: 0.85,
+            ..Default::default()
+        };
+        let active_fft = OceanSpectrumConfig {
+            amplitude_scale: 1.0,
+            caustic_strength: 0.85,
+            ..Default::default()
+        };
+        assert!(is_flat_caustic_surface(
+            true,
+            Some(flat_fft),
+            &Gerstner::new(&flat_gerstner, 0.0)
+        ));
+        assert!(!is_flat_caustic_surface(
+            true,
+            Some(active_fft),
+            &Gerstner::new(&flat_gerstner, 0.0)
+        ));
+
+        // 2. Trace exact water_caustics.wesl unproject/normal/refraction/UV math on a flat seabed
+        //    at y = -2 under water at y = 0 for both Perspective and Orthographic cameras.
+        let viewport = ViewportRect::new(0, 0, 256, 144).unwrap();
+        let eye = Vec3::new(0.0, 4.0, 8.0);
+        let pose = nara_scene::spatial::Transform::from_translation(eye)
+            .try_looking_at(Vec3::ZERO, Vec3::Y)
+            .unwrap();
+        let sun_light_dir = Vec3::new(0.15, -0.95, -0.25).normalize();
+        let sun_toward = -sun_light_dir;
+        let (n_world, y_scale) = water_surface_normal_and_y_scale(Affine3A::IDENTITY).unwrap();
+        let refr_world = refract_world_metric(sun_light_dir, n_world);
+        let inv_neg_cos_t = 1.0 / (-refr_world.dot(n_world)).max(0.20);
+        let (rows, tile_phase) = relative_to_local_with_tile_phase_f64(
+            Affine3A::IDENTITY,
+            false,
+            eye,
+            false,
+            [0.0; 3],
+            CAUSTIC_TILE_SIZE_M,
+        );
+        let to_local = |p: Vec3| -> Vec3 {
+            let v = p.extend(1.0);
+            Vec3::new(
+                nara_core::Vec4::from_array(rows[0]).dot(v),
+                nara_core::Vec4::from_array(rows[1]).dot(v),
+                nara_core::Vec4::from_array(rows[2]).dot(v),
+            )
+        };
+
+        for projection in [
+            CameraProjection::Perspective {
+                fov_y: 1.0,
+                near: 0.1,
+                far: Some(100.0),
+            },
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 12.0,
+                near: 0.1,
+                far: 100.0,
+            },
+        ] {
+            let mapping = projection
+                .view_mapping(pose.affine().into(), viewport)
+                .unwrap();
+            let rel_to_clip = mapping.relative_world_to_clip_matrix().unwrap();
+            let clip_to_rel = rel_to_clip.inverse();
+            let unproject = |px: Vec2, depth: f32| -> Vec3 {
+                let uv = px / Vec2::new(256.0, 144.0);
+                let ndc = uv * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
+                let clip = clip_to_rel * nara_core::Vec4::new(ndc.x, ndc.y, depth, 1.0);
+                clip.truncate() / clip.w.max(1e-6)
+            };
+            let seabed_rel = Vec3::new(0.0, -2.0, 0.0) - eye;
+            let clip_p = rel_to_clip * seabed_rel.extend(1.0);
+            let ndc_p = clip_p.truncate() / clip_p.w;
+            let px = (ndc_p.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5))
+                * Vec2::new(256.0, 144.0);
+            let rel = unproject(px, ndc_p.z);
+            assert!((rel - seabed_rel).length() < 1e-3);
+
+            // Reconstruct tangent plane from pixel-offset neighbors on y = -2 seabed.
+            let depth_for_px = |q: Vec2| -> f32 {
+                let r0 = unproject(q, 1.0);
+                let r1 = unproject(q, 0.5);
+                let t = (-2.0 - eye.y - r0.y) / (r1.y - r0.y);
+                let hit = r0 + (r1 - r0) * t;
+                let c = rel_to_clip * hit.extend(1.0);
+                c.z / c.w
+            };
+            let dx = unproject(px + Vec2::X, depth_for_px(px + Vec2::X)) - rel;
+            let dy = unproject(px + Vec2::Y, depth_for_px(px + Vec2::Y)) - rel;
+            // Exact view ray `unproject(pos, 1.0) - unproject(pos, 0.5)` works at every depth.
+            let ray = unproject(px, 1.0) - unproject(px, 0.5);
+            assert!(ray.length() > 1e-3);
+            let view_dir = ray.normalize();
+            let mut n_geo = dy.cross(dx).normalize();
+            if n_geo.dot(view_dir) < 0.0 {
+                n_geo = -n_geo;
+            }
+            assert!(
+                (n_geo - Vec3::Y).length() < 1e-2,
+                "expected upward seabed normal, got {n_geo:?}"
+            );
+            assert!(n_geo.dot(sun_toward) > 0.8);
+
+            let local_p = to_local(rel);
+            let depth_below = -local_p.y * y_scale;
+            assert!((depth_below - 2.0).abs() < 1e-3);
+            let path_len = depth_below * inv_neg_cos_t;
+            assert!(path_len >= depth_below);
+            let entry_rel = rel - refr_world * path_len;
+            let entry_local = to_local(entry_rel);
+            assert!(
+                entry_local.y.abs() < 1e-3,
+                "refracted entry point must land on water plane y=0, got {entry_local:?}"
+            );
+            let caustic_uv = Vec2::new(
+                Vec3::from_slice(&rows[0]).dot(entry_rel) / CAUSTIC_TILE_SIZE_M + tile_phase[0],
+                Vec3::from_slice(&rows[2]).dot(entry_rel) / CAUSTIC_TILE_SIZE_M + tile_phase[1],
+            );
+            let expected_uv = Vec2::new(
+                entry_local.x.rem_euclid(CAUSTIC_TILE_SIZE_M) / CAUSTIC_TILE_SIZE_M,
+                entry_local.z.rem_euclid(CAUSTIC_TILE_SIZE_M) / CAUSTIC_TILE_SIZE_M,
+            );
+            assert!(
+                (caustic_uv.x.rem_euclid(1.0) - expected_uv.x).abs() < 1e-4
+                    && (caustic_uv.y.rem_euclid(1.0) - expected_uv.y).abs() < 1e-4
+            );
+        }
+
+        // 3. Underwater camera looking straight down inside a finite pool must NOT cull the pool.
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.spawn((
+            Water3d {
+                infinite_ocean: false,
+                size: Vec2::splat(20.0),
+                wave_amplitude: 0.1,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let down_pose = nara_scene::spatial::Transform::from_translation(Vec3::new(0.0, -1.5, 0.0))
+            .try_looking_at(Vec3::new(0.0, -5.0, -0.01), Vec3::NEG_Z)
+            .unwrap();
+        let down_mapping = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(100.0),
+        }
+        .view_mapping(down_pose.affine().into(), viewport)
+        .unwrap();
+        let down_frame = crate::gpu::test_frame(&world, [(cam, down_mapping)]);
+        let mut feature = WaterCausticsFeature3d::default();
+        feature.inspect_demand(&world, &[&down_frame]);
+        assert!(
+            feature.is_active_for_view(&down_frame.views()[0]),
+            "underwater camera looking down at a finite pool's seabed must keep caustics active"
+        );
     }
 }

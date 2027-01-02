@@ -841,3 +841,344 @@ fn model_swap_and_rig_only_patches_respect_authored_springs() {
     assert!(world.get::<ModelAutoSpringState3d>(root).is_none());
     assert_eq!(world.get::<ModelInstance3d>(root).unwrap().nodes(), nodes);
 }
+
+#[test]
+fn disabled_root_propagates_to_springs_colliders_and_tracks_edits_and_double_removal() {
+    use nara_ecs::{Disabled, bevy_ecs::query::Allow};
+
+    let (mut app, model, _) = fixture();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn((ModelAutoSpring3d::default(), Disabled)).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+
+    // Active default queries see 0 springs/colliders because every spawned entity inherited Disabled.
+    bindings(world, 0, 0);
+    let all_ids = |world: &mut World| -> (Vec<Entity>, Vec<Entity>) {
+        let springs = world
+            .query_filtered::<Entity, (
+                nara_ecs::bevy_ecs::query::With<SpringBone3d>,
+                Allow<Disabled>,
+            )>()
+            .iter(world)
+            .collect();
+        let colliders = world
+            .query_filtered::<Entity, (
+                nara_ecs::bevy_ecs::query::With<SpringCollider3d>,
+                Allow<Disabled>,
+            )>()
+            .iter(world)
+            .collect();
+        (springs, colliders)
+    };
+    let (springs, colliders) = all_ids(world);
+    assert_eq!((springs.len(), colliders.len()), (2, 4));
+    for &entity in springs.iter().chain(&colliders) {
+        assert!(world.get::<Disabled>(entity).is_some());
+    }
+
+    // Channel edits and rule edits while Disabled must still apply cleanly!
+    world.entity_mut(root).insert(TimeScaleChannel::Custom(3));
+    let mut cape_only = ModelAutoSpring3d::default();
+    cape_only.0.springs.retain(|r| r.prefix == "cape_");
+    world.entity_mut(root).insert(cape_only);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    bindings(world, 0, 0);
+    let (springs, colliders) = all_ids(world);
+    assert_eq!((springs.len(), colliders.len()), (1, 4));
+    assert_eq!(
+        world.get::<TimeScaleChannel>(springs[0]).copied(),
+        Some(TimeScaleChannel::Custom(3))
+    );
+    for &entity in springs.iter().chain(&colliders) {
+        assert!(world.get::<Disabled>(entity).is_some());
+    }
+
+    // Removing Disabled from root re-enables every auto-spring and collider entity!
+    world.entity_mut(root).remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let live_ids = bindings(world, 1, 4);
+    for &entity in &live_ids {
+        assert!(world.get::<Disabled>(entity).is_none());
+    }
+
+    // Re-inserting Disabled on root disables them again in-place without respawning!
+    world.entity_mut(root).insert(Disabled);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    bindings(world, 0, 0);
+    let (s_after, c_after) = all_ids(world);
+    assert_eq!((s_after.len(), c_after.len()), (1, 4));
+    for &entity in &live_ids {
+        assert!(world.get::<Disabled>(entity).is_some());
+    }
+
+    // Removing BOTH ModelAutoSpring3d and ModelAutoSpringState3d simultaneously (even while Disabled!)
+    // must tear down every spawned entity with zero leaks.
+    world
+        .entity_mut(root)
+        .remove::<(ModelAutoSpring3d, ModelAutoSpringState3d)>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    retired(world, &live_ids);
+    let (s_end, c_end) = all_ids(world);
+    assert!(s_end.is_empty() && c_end.is_empty());
+}
+
+#[test]
+fn sub_palette_hat_sphere_never_shadows_full_palette_body_capsule() {
+    let (mut app, model, _) = fixture();
+    let world = app.world_mut().unwrap();
+    let source = AssetId::try_from_bytes([77; 16]).unwrap();
+    let mesh = AssetProductRef::named(source, "hat_body").unwrap();
+    let triangle = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes {
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [0, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+                3
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    nara_asset::add_asset_product(world, mesh, triangle).unwrap();
+
+    let bones = [
+        ("hips", None, Vec3::Y),
+        ("spine", Some(0), Vec3::Y * 0.3),
+        ("chest", Some(1), Vec3::Y * 0.3),
+        ("head", Some(2), Vec3::Y * 0.25),
+        ("head_end", Some(3), Vec3::Y * 0.2),
+        ("cape_0", Some(2), Vec3::Z * 0.4),
+        ("cape_1", Some(5), -Vec3::Y * 0.3),
+    ];
+    let mut nodes: Vec<_> = bones
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, parent, offset))| ModelNode {
+            id: EntityUuid::try_from_bytes([i as u8 + 40; 16]).unwrap(),
+            name: name.into(),
+            parent,
+            local_transform: Affine3A::from_translation(offset),
+            primitives: vec![],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        })
+        .collect();
+
+    // Slot 0: hat sub-palette with ONLY [head] -> generates Sphere fallback for head.
+    // Slot 1: full body palette [hips..cape_1] -> generates Capsule (head -> head_end).
+    for (slot, indices) in [(&[3u32][..],), (&[0, 1, 2, 3, 4, 5, 6][..],)]
+        .into_iter()
+        .enumerate()
+    {
+        let indices = indices.0;
+        let skel = AssetProductRef::named(source, &format!("skel:{slot}")).unwrap();
+        let joints = indices
+            .iter()
+            .map(|&idx| {
+                let n = &nodes[idx as usize];
+                SkeletonJoint {
+                    name: n.name.clone(),
+                    parent: n
+                        .parent
+                        .and_then(|p| indices.iter().position(|&j| j == p))
+                        .map(|p| p as u32),
+                    local_transform: n.local_transform,
+                    inverse_bind: Affine3A::IDENTITY,
+                }
+            })
+            .collect();
+        nara_asset::add_asset_product(world, skel, SkeletonAsset::new(joints).unwrap()).unwrap();
+        nodes[slot].primitives.push(ModelPrimitive {
+            mesh,
+            material: None,
+        });
+        nodes[slot].skin = Some(ModelSkin {
+            skeleton: skel,
+            joints: indices.to_vec(),
+        });
+    }
+    reload(world, model, ModelAsset::new(nodes).unwrap());
+    let root = world.spawn(ModelAutoSpring3d::default()).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+
+    let head = world.get::<ModelInstance3d>(root).unwrap().nodes()[3];
+    let head_colliders: Vec<_> = world
+        .query::<(&ChildOf, &SpringCollider3d)>()
+        .iter(world)
+        .filter(|(parent, _)| parent.parent() == head)
+        .map(|(_, shape)| *shape)
+        .collect();
+    assert_eq!(head_colliders.len(), 1);
+    assert!(
+        matches!(head_colliders[0], SpringCollider3d::Capsule { .. }),
+        "full-palette head capsule must win over sub-palette hat sphere fallback: {:?}",
+        head_colliders[0]
+    );
+}
+
+#[test]
+fn cross_armature_spring_chain_is_rejected_and_does_not_shadow_valid_chain() {
+    let (mut app, model, _) = fixture();
+    let world = app.world_mut().unwrap();
+    let source = AssetId::try_from_bytes([66; 16]).unwrap();
+    let mesh = AssetProductRef::named(source, "cross_rig").unwrap();
+    let triangle = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes {
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [0, 1, 0, 0],
+                    weights: [0.5, 0.5, 0.0, 0.0],
+                };
+                3
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    nara_asset::add_asset_product(world, mesh, triangle).unwrap();
+
+    // Two disjoint armatures: Rig A (nodes 0..3) and Rig B (nodes 3..5).
+    let nodes_spec = [
+        ("hips_a", None, Vec3::Y),
+        ("cape_0", Some(0), Vec3::Z * 0.4),
+        ("cape_1", Some(1), -Vec3::Y * 0.3),
+        ("hips_b", None, Vec3::new(3.0, 1.0, 0.0)),
+        ("cape_2", Some(3), -Vec3::Y * 0.3),
+    ];
+    let mut nodes: Vec<_> = nodes_spec
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, parent, offset))| ModelNode {
+            id: EntityUuid::try_from_bytes([i as u8 + 70; 16]).unwrap(),
+            name: name.into(),
+            parent,
+            local_transform: Affine3A::from_translation(offset),
+            primitives: vec![],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        })
+        .collect();
+
+    // Slot 0: broken 3-joint skin pretending cape_2 (on Rig B!) is a child of cape_1 (on Rig A!).
+    // It has length 3 > 2, so without cross-armature rejection it would shadow Slot 1!
+    let cross_skel = AssetProductRef::named(source, "skel:cross").unwrap();
+    let cross_joints = vec![
+        SkeletonJoint {
+            name: "cape_0".into(),
+            parent: None,
+            local_transform: Affine3A::from_translation(Vec3::Z * 0.4),
+            inverse_bind: Affine3A::IDENTITY,
+        },
+        SkeletonJoint {
+            name: "cape_1".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(-Vec3::Y * 0.3),
+            inverse_bind: Affine3A::IDENTITY,
+        },
+        SkeletonJoint {
+            name: "cape_2".into(),
+            parent: Some(1),
+            local_transform: Affine3A::from_translation(-Vec3::Y * 0.3),
+            inverse_bind: Affine3A::IDENTITY,
+        },
+    ];
+    nara_asset::add_asset_product(world, cross_skel, SkeletonAsset::new(cross_joints).unwrap())
+        .unwrap();
+    nodes[0].primitives.push(ModelPrimitive {
+        mesh,
+        material: None,
+    });
+    nodes[0].skin = Some(ModelSkin {
+        skeleton: cross_skel,
+        joints: vec![1, 2, 4], // joints 1 & 2 on Rig A, joint 4 on Rig B!
+    });
+
+    // Slot 1: valid 2-joint skin entirely inside Rig A (nodes 1, 2).
+    let valid_skel = AssetProductRef::named(source, "skel:valid").unwrap();
+    let valid_joints = vec![
+        SkeletonJoint {
+            name: "cape_0".into(),
+            parent: None,
+            local_transform: Affine3A::from_translation(Vec3::Z * 0.4),
+            inverse_bind: Affine3A::IDENTITY,
+        },
+        SkeletonJoint {
+            name: "cape_1".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(-Vec3::Y * 0.3),
+            inverse_bind: Affine3A::IDENTITY,
+        },
+    ];
+    nara_asset::add_asset_product(world, valid_skel, SkeletonAsset::new(valid_joints).unwrap())
+        .unwrap();
+    nodes[3].primitives.push(ModelPrimitive {
+        mesh,
+        material: None,
+    });
+    nodes[3].skin = Some(ModelSkin {
+        skeleton: valid_skel,
+        joints: vec![1, 2],
+    });
+
+    reload(world, model, ModelAsset::new(nodes).unwrap());
+    let root = world.spawn(ModelAutoSpring3d::default()).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+
+    let state = world.get::<ModelAutoSpringState3d>(root).unwrap();
+    assert_eq!(state.bound_chains, 1);
+    let ids = bindings(world, 1, 0);
+    let spring = world.get::<SpringBone3d>(ids[0]).unwrap();
+    let live_nodes = world.get::<ModelInstance3d>(root).unwrap().nodes();
+    assert_eq!(
+        spring.joints,
+        [live_nodes[1].into(), live_nodes[2].into()],
+        "valid intra-armature chain must bind after rejecting cross-armature chain"
+    );
+}
+
+#[test]
+fn collider_rule_index_and_external_child_despawn_during_rebind_are_safe() {
+    let (mut app, model, _) = fixture();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(ModelAutoSpring3d::default()).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+
+    let state = world.get::<ModelAutoSpringState3d>(root).unwrap();
+    assert!(!state.reports.is_empty());
+    let (_, report) = &state.reports[0];
+    assert_eq!(report.rig().colliders.len(), 4);
+    for idx in 0..report.rig().colliders.len() {
+        let rule_idx = report
+            .collider_rule_index(idx)
+            .expect("every generated collider must record its matching rule index");
+        assert!(rule_idx < ModelAutoSpring3d::default().0.colliders.len());
+    }
+    assert_eq!(
+        report.collider_rule_index(report.rig().colliders.len()),
+        None
+    );
+
+    // Externally despawn one of the owned auto-spring children before removing ModelAutoSpring3d;
+    // teardown must guard `world.despawn(child)` without panicking.
+    let spawned = bindings(world, 2, 4);
+    world.despawn(spawned[0]);
+    world.entity_mut(root).remove::<ModelAutoSpring3d>();
+    app.update().unwrap();
+    let world = app.world();
+    assert!(world.get::<ModelAutoSpringState3d>(root).is_none());
+    retired(world, &spawned);
+}

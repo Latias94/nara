@@ -1,17 +1,19 @@
 use std::collections::BTreeSet;
 
 use nara_app::{App, PluginError};
-use nara_asset::{Asset, AssetResolver, AssetServer, AssetSlot, image::ImageAsset};
+use nara_asset::{
+    Asset, AssetProductRef, AssetResolver, AssetServer, AssetSlot, image::ImageAsset,
+};
 use nara_ecs::{
     Changed, Component, Entity, Local, Query, RemovedComponents, World,
-    bevy_ecs::query::{Or, With},
+    bevy_ecs::query::{Or, QueryState, With},
     bevy_ecs::system::SystemState,
 };
 use nara_render_data_3d::render_assets3d::image_slot;
 use nara_scene::{
     components::{
-        EnvironmentMapSource, ModelScene3dSource, ReflectionProbe3dSource, SceneAssetLinks,
-        SkyboxSource,
+        EnvironmentMapSource, Fog3dSource, ModelScene3dSource, ReflectionProbe3dSource,
+        SceneAssetLinks, SkyboxSource,
     },
     register_scene_dependency_kinds,
 };
@@ -37,10 +39,61 @@ struct Hydrated<S: Component, R: Send + Sync + 'static> {
     owns_component: bool,
 }
 
-pub(crate) fn hydrate(world: &mut World) {
-    sync_source(world, |_, _| (), |source, (), _| Fog3d::from_source(source));
+type SyncSourceQuery<S, R> = QueryState<
+    (Entity, Option<&'static S>, Option<&'static Hydrated<S, R>>),
+    Or<(With<S>, With<Hydrated<S, R>>)>,
+>;
+
+struct HydrateQueries {
+    world_id: nara_ecs::bevy_ecs::world::WorldId,
+    fog: SyncSourceQuery<Fog3dSource, ()>,
+    skybox_source: SyncSourceQuery<SkyboxSource, ()>,
+    env_source: QueryState<&'static EnvironmentMapSource>,
+    probe_source: QueryState<&'static ReflectionProbe3dSource>,
+    cookie: QueryState<&'static LightCookie3d>,
+    env: QueryState<&'static EnvironmentMap>,
+    probe: QueryState<&'static ReflectionProbe3d>,
+    skybox: QueryState<&'static Skybox>,
+}
+
+impl HydrateQueries {
+    fn new(world: &mut World) -> Self {
+        Self {
+            world_id: world.id(),
+            fog: world.query_filtered(),
+            skybox_source: world.query_filtered(),
+            env_source: world.query(),
+            probe_source: world.query(),
+            cookie: world.query(),
+            env: world.query(),
+            probe: world.query(),
+            skybox: world.query(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HydrateState {
+    queries: Option<HydrateQueries>,
+    environments: Vec<AssetSlot<ImageAsset>>,
+    seen: BTreeSet<AssetProductRef>,
+}
+
+pub(crate) fn hydrate(world: &mut World, mut state: Local<HydrateState>) {
+    let state = &mut *state;
+    let queries = match &mut state.queries {
+        Some(queries) if queries.world_id == world.id() => queries,
+        slot => slot.insert(HydrateQueries::new(world)),
+    };
     sync_source(
         world,
+        &mut queries.fog,
+        |_, _| (),
+        |source, (), _| Fog3d::from_source(source),
+    );
+    sync_source(
+        world,
+        &mut queries.skybox_source,
         |_, _| (),
         |source: &SkyboxSource, (), _| {
             Some(Skybox {
@@ -54,42 +107,44 @@ pub(crate) fn hydrate(world: &mut World) {
             })
         },
     );
-    let mut environments: Vec<AssetSlot<ImageAsset>> = world
-        .query::<&EnvironmentMapSource>()
-        .iter(world)
-        .map(|source| AssetSlot::Product(source.image))
-        .collect();
-    environments.extend(
-        world
-            .query::<&ReflectionProbe3dSource>()
+    state.environments.clear();
+    state.environments.extend(
+        queries
+            .env_source
             .iter(world)
             .map(|source| AssetSlot::Product(source.image)),
     );
-    environments.extend(
-        world
-            .query::<&LightCookie3d>()
+    state.environments.extend(
+        queries
+            .probe_source
+            .iter(world)
+            .map(|source| AssetSlot::Product(source.image)),
+    );
+    state.environments.extend(
+        queries
+            .cookie
             .iter(world)
             .filter_map(|cookie| cookie.texture.clone()),
     );
-    environments.extend(
-        world
-            .query::<&EnvironmentMap>()
+    state.environments.extend(
+        queries
+            .env
             .iter(world)
             .filter_map(|map| map.image_slot().cloned()),
     );
-    environments.extend(
-        world
-            .query::<&ReflectionProbe3d>()
+    state.environments.extend(
+        queries
+            .probe
             .iter(world)
             .filter_map(|probe| probe.environment.as_ref()?.image_slot().cloned()),
     );
-    environments.extend(
-        world
-            .query::<&Skybox>()
+    state.environments.extend(
+        queries
+            .skybox
             .iter(world)
             .filter_map(|sky| image_slot(sky.image.as_ref()?)),
     );
-    request_slots(world, environments);
+    request_slots(world, &mut state.environments, &mut state.seen);
 }
 
 type Dirty = Or<(
@@ -209,9 +264,13 @@ pub(super) fn request_material(
     }
 }
 
-fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
-    let mut seen = BTreeSet::new();
-    for slot in slots {
+fn request_slots<T: Asset>(
+    world: &mut World,
+    slots: &mut Vec<AssetSlot<T>>,
+    seen: &mut BTreeSet<AssetProductRef>,
+) {
+    seen.clear();
+    for slot in slots.drain(..) {
         if let Some(product) = world
             .get_resource::<AssetServer>()
             .and_then(|server| AssetResolver::product_reference(&slot, server))
@@ -224,6 +283,7 @@ fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
 
 fn sync_source<S, T, R>(
     world: &mut World,
+    query: &mut SyncSourceQuery<S, R>,
     revision: impl Fn(&World, Entity) -> R,
     bind: impl Fn(&S, R, Option<&T>) -> Option<T>,
 ) where
@@ -231,12 +291,6 @@ fn sync_source<S, T, R>(
     T: Component + PartialEq,
     R: Copy + PartialEq + Send + Sync + 'static,
 {
-    // This exclusive system also runs outside a schedule. Track removals independently
-    // of the lifetime of the removal event buffer.
-    let mut query = world.query_filtered::<
-        (Entity, Option<&S>, Option<&Hydrated<S, R>>),
-        Or<(With<S>, With<Hydrated<S, R>>)>,
-    >();
     let mut changes = Vec::new();
     for (entity, source, applied) in query.iter(world) {
         let owned = applied.is_some_and(|state| state.owns_component);
@@ -276,5 +330,52 @@ fn sync_source<S, T, R>(
             revision,
             owns_component,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Color;
+    use nara_ecs::bevy_ecs::schedule::Schedule;
+
+    #[test]
+    fn hydrate_reuses_cached_queries_across_updates_and_removals() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(hydrate);
+
+        let fog_entity = world
+            .spawn(Fog3dSource {
+                mode: "linear".into(),
+                color: Color::rgb(0.2, 0.3, 0.4),
+                start: 1.0,
+                end: 10.0,
+                ..Default::default()
+            })
+            .id();
+        let sky_entity = world
+            .spawn(SkyboxSource {
+                color: Color::rgb(0.1, 0.2, 0.5),
+                ..Default::default()
+            })
+            .id();
+
+        schedule.run(&mut world);
+        assert!(world.get::<Fog3d>(fog_entity).is_some());
+        assert_eq!(
+            world.get::<Skybox>(sky_entity).unwrap().color,
+            Color::rgb(0.1, 0.2, 0.5)
+        );
+
+        // Mutate and run again through cached queries.
+        world.get_mut::<SkyboxSource>(sky_entity).unwrap().color = Color::WHITE;
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Skybox>(sky_entity).unwrap().color, Color::WHITE);
+
+        // Removing the source removes the owned hydrated component.
+        world.entity_mut(fog_entity).remove::<Fog3dSource>();
+        schedule.run(&mut world);
+        assert!(world.get::<Fog3d>(fog_entity).is_none());
     }
 }

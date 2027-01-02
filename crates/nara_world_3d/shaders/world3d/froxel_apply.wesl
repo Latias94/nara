@@ -47,21 +47,25 @@ fn composite(position: vec4f, depth: f32) -> nara_surface_Medium {
     var sample_uv = uv;
     var pixel_medium = fog.medium;
     if mode == 1u {
-        // Water-2A (P1-1): Branch per pixel on phi(uv) with anti-bleed guard so wet
-        // froxels never leak into air and air froxels never leak into water across phi == 0.
+        // Water-2A (P1-1 & P1-5): Measure signed waterline distance in isotropic froxel-cell space
+        // and shift along the isotropic cell normal strictly when abs(d_cells) < 1.5 so bilinear
+        // froxel sampling never bleeds across phi == 0 while leaving the rest of the screen unshifted.
+        let grid_xy = max(vec2f(fog.grid.xy), vec2f(1.0));
         let phi = evaluate_waterline_phi(fog, uv);
-        let grad = evaluate_waterline_grad(fog, uv);
-        let grad_len = length(grad);
-        let grad_dir = select(vec2f(0.0, -1.0), grad / grad_len, grad_len > 1e-5);
-        let guard = fog.waterline_flags.z;
-        let near_line = 1.0 - smoothstep(0.0, 0.35, abs(phi));
+        let grad_uv = evaluate_waterline_grad(fog, uv);
+        let grad_cell = grad_uv / grid_xy;
+        let grad_cell_len = length(grad_cell);
+        let normal_cell = select(vec2f(0.0, -1.0), grad_cell / max(grad_cell_len, 1e-5), grad_cell_len > 1e-5);
+        let d_cells = phi / max(grad_cell_len, 1e-5);
+        let shift_cells = max(1.5 - abs(d_cells), 0.0);
+        let uv_offset = select(vec2f(0.0), (normal_cell * shift_cells) / grid_xy, abs(d_cells) < 1.5);
         if phi < 0.0 {
-            sample_uv = clamp(uv - grad_dir * (guard * near_line), vec2f(0.0), vec2f(1.0));
+            sample_uv = clamp(uv - uv_offset, vec2f(0.0), vec2f(1.0));
             pixel_medium.extinction = vec4f(fog.origin_exposure.xyz, 0.0);
             pixel_medium.water.w = max(fog.water_optics.w, 0.01);
             pixel_medium.horizon.w = 1.0;
         } else {
-            sample_uv = clamp(uv + grad_dir * (guard * near_line), vec2f(0.0), vec2f(1.0));
+            sample_uv = clamp(uv + uv_offset, vec2f(0.0), vec2f(1.0));
             pixel_medium.water.w = 0.0;
             pixel_medium.horizon.w = fog.waterline_flags.w;
         }

@@ -52,9 +52,68 @@ impl std::ops::Deref for CanonicalPath {
     }
 }
 
+/// Strips redundant trailing path separators while preserving filesystem roots (`/`)
+/// and Windows drive or UNC roots (`C:\`, `\\?\C:\`, `\\server\share\`).
+///
+/// Prevents POSIX `open(..., O_NOFOLLOW | O_DIRECTORY)` and `lstat`/`symlink_metadata`
+/// from following a trailing-slash symlink such as `/tmp/` or `link/`.
+pub(crate) fn strip_trailing_separators(path: &Path) -> Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() <= 1 || !bytes.ends_with(b"/") {
+            return Cow::Borrowed(path);
+        }
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        Cow::Borrowed(Path::new(OsStr::from_bytes(&bytes[..end])))
+    }
+    #[cfg(windows)]
+    {
+        use std::{
+            ffi::OsString,
+            os::windows::ffi::{OsStrExt as _, OsStringExt as _},
+            path::Component,
+        };
+        let mut is_verbatim = false;
+        let mut has_non_root = false;
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => is_verbatim = prefix.kind().is_verbatim(),
+                Component::RootDir => {}
+                Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                    has_non_root = true;
+                    break;
+                }
+            }
+        }
+        if !has_non_root {
+            return Cow::Borrowed(path);
+        }
+        let encoded = path.as_os_str().as_encoded_bytes();
+        let ends_with_sep = encoded
+            .last()
+            .is_some_and(|&byte| byte == b'\\' || (!is_verbatim && byte == b'/'));
+        if !ends_with_sep {
+            return Cow::Borrowed(path);
+        }
+        let is_sep =
+            |unit: u16| unit == u16::from(b'\\') || (!is_verbatim && unit == u16::from(b'/'));
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        while wide.last().copied().is_some_and(is_sep) {
+            wide.pop();
+        }
+        Cow::Owned(PathBuf::from(OsString::from_wide(&wide)))
+    }
+}
+
 /// Includes dangling symlinks and Windows junctions. Missing entries return NotFound.
 pub fn is_link_at(path: &Path) -> io::Result<bool> {
-    fs::symlink_metadata(path).map(|metadata| is_link(&metadata))
+    let path = strip_trailing_separators(path);
+    fs::symlink_metadata(path.as_ref()).map(|metadata| is_link(&metadata))
 }
 
 /// Inspect metadata obtained without following links. Junctions and other reparse
@@ -122,5 +181,53 @@ fn optional_directory_sync_only_tolerates_unsupported_operations() {
     }
     for kind in [PermissionDenied, StorageFull, Other] {
         assert_eq!(best_effort(Err(kind.into())).unwrap_err().kind(), kind);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strip_trailing_separators_preserves_unix_root_and_strips_non_root() {
+    for (input, expected) in [
+        ("", ""),
+        ("/", "/"),
+        ("///", "/"),
+        ("/tmp/", "/tmp"),
+        ("/tmp///", "/tmp"),
+        ("/a/b/", "/a/b"),
+        ("rel/", "rel"),
+        ("a///", "a"),
+        ("/plain", "/plain"),
+    ] {
+        assert_eq!(
+            strip_trailing_separators(Path::new(input)).as_ref(),
+            Path::new(expected),
+            "{input}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn strip_trailing_separators_preserves_windows_roots_and_strips_non_root() {
+    for (input, expected) in [
+        ("", ""),
+        (r"\", r"\"),
+        (r"C:\", r"C:\"),
+        (r"\\?\C:\", r"\\?\C:\"),
+        (r"\\server\share\", r"\\server\share\"),
+        (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+        (r"C:\dir\", r"C:\dir"),
+        (r"C:\dir/\\", r"C:\dir"),
+        (r"\\?\C:\dir\", r"\\?\C:\dir"),
+        (r"\\server\share\dir\", r"\\server\share\dir"),
+        (r"\\?\UNC\server\share\dir\", r"\\?\UNC\server\share\dir"),
+        (r"rel\", r"rel"),
+        (r"rel/", r"rel"),
+    ] {
+        assert_eq!(
+            strip_trailing_separators(Path::new(input)).as_ref(),
+            Path::new(expected),
+            "{input}"
+        );
     }
 }

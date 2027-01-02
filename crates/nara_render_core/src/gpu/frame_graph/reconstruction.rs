@@ -205,6 +205,9 @@ impl ViewGraph<'_> {
         } else {
             let mut desc = PooledTextureDescriptor::target(region.allocation, req.output);
             desc.usage |= req.usage;
+            if self.copy_reconstruct_output {
+                desc.usage |= wgpu::TextureUsages::COPY_DST;
+            }
             let texture = self.transient(
                 GraphResourceKey::new("nara.reconstruct", "reconstructed"),
                 desc,

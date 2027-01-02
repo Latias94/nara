@@ -849,7 +849,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "059602e181fba5e02452bec4cc647ff3112e8fe2c16fedeb2f832b7bcf027c89"
 dependencies = [
  "bytemuck",
- "glam 0.34.3",
+ "glam 0.34.4",
  "verim",
 ]
 
@@ -4231,7 +4231,7 @@ dependencies = [
  "nara_render_host",
  "nara_scene",
  "nara_scene_data",
- "thiserror 2.0.24",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 

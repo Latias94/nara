@@ -35,7 +35,7 @@ pub use csv::parse_csv_localization;
 pub use locale::{LocaleId, LocaleIdError, PluralCategory};
 pub use lookup::{FormPlaceholderMismatch, LocaleAudit, Localization, LocalizationAuditReport};
 #[cfg(feature = "authoring")]
-pub use po::parse_po_localization;
+pub use po::{PoEntry, PoTranslation, parse_po_entries, parse_po_localization};
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LOCALIZATION_PLUGIN_ID, LocaleChanged, LocalizationCatalogLoader,
