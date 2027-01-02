@@ -72,7 +72,7 @@ pub(super) fn admit(
     )
 }
 
-fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+pub(in crate::water) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     let compute = wgpu::ShaderStages::COMPUTE;
     let image = |binding| texture_layout(binding, compute, FILTERED, ARRAY_VIEW);
     [

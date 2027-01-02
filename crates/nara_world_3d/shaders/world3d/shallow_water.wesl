@@ -159,10 +159,15 @@ struct VertexOut {
 
 @if(!SHALLOW_REACTIVE)
 @fragment fn fs_main(input: VertexOut) -> @location(0) vec4f {
+    // Hoist implicit screen-space derivatives (scene_lighting_surface -> dpdx/dpdy) into
+    // uniform control flow before any non-uniform fragment discard.
+    let up = unit(sw.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
+    let pixel = input.position.xy;
+    let receiver = scene_lighting_surface(pixel, input.relative, up);
+
     if input.wet_depth_foam.x <= 0.015 {
         discard;
     }
-    let up = unit(sw.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let eye = relative_eye(pbr_view.clip_to_world);
     let v = select(-pbr_view.forward.xyz, unit(eye.xyz - input.relative, -pbr_view.forward.xyz), eye.w != 0.0);
     let n_base = unit(sw.normal_from_local * input.local_normal, up);
@@ -170,7 +175,6 @@ struct VertexOut {
     let ripple = sin(input.uv.x * 90.0 + t * 2.8) * cos(input.uv.y * 90.0 - t * 2.2) * 0.025 * saturate(input.wet_depth_foam.w * 0.4 + 0.25);
     let n = unit(n_base + vec3f(ripple, 0.0, -ripple), up);
 
-    let pixel = input.position.xy;
     let texel = region_clamp_texel(sw.region, vec2i(pixel));
     let scene_depth = textureLoad(opaque_depth, texel, 0);
     let background = textureLoad(opaque_color, texel, 0).rgb;
@@ -195,7 +199,6 @@ struct VertexOut {
     let front_scattering = fog_scattering(camera_path, fog) * exposure;
     let radiance_scale = camera_path.w * exposure;
 
-    let receiver = scene_lighting_surface(pixel, input.relative, up);
     var direct_diff = vec3f(0.0);
     var direct_spec = vec3f(0.0);
     let roughness = clamp(sw.shallow_color.w, 0.045, 1.0);
