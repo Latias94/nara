@@ -478,8 +478,13 @@ fn equal_obstacles_bind_once_each_across_motion_and_a_simultaneous_rebase() {
     let mut next = q.footprints.clone();
     next.truncate(1);
     next[0].center.x -= 10.;
+    let scratch_capacity = next.capacity();
     q.sync_origin(-DVec2::X * 10.);
     q.set_ecs_carves(&mut next);
+    assert!(
+        next.capacity() >= scratch_capacity,
+        "set_ecs_carves must preserve caller scratch capacity"
+    );
     assert_eq!(q.runtime.obstacles, [first]);
     assert!(!q.contains_point(Vec2::new(-7.375, 0.125), q.filter()));
 }

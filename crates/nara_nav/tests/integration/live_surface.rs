@@ -889,3 +889,326 @@ fn shared_portal_carves_round_trip_after_one_update() {
     assert_eq!(export_2d(world, &restored).unwrap(), a);
     assert_eq!(export_3d(world, &restored).unwrap(), b);
 }
+
+#[test]
+fn transform_external_displacement_across_portal_with_tightened_filter_advances_3d_corridor() {
+    let vertices = vec![xz(0., 0.), xz(8., 0.), xz(8., 4.), xz(0., 4.)];
+    let asset =
+        NavMesh3dAsset::new_tiled(vertices, vec![[0, 1, 2], [0, 2, 3]], Vec2::ZERO, 4.).unwrap();
+    let mut nav = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
+    assert!(
+        nav.set_area_in_bounds(xz(0.1, 0.1), xz(3.9, 3.9), NavAreaId(1))
+            .unwrap()
+            > 0
+    );
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+    app.insert_resource(nav).unwrap();
+    let start = xz(1.0, 2.0);
+    let goal = xz(7.0, 2.0);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::from_translation(start),
+            NavAgent3d::autonomous(goal)
+                .with_radius(0.25)
+                .with_speed(2.0)
+                .with_acceleration(0.0)
+                .with_auto_repath(false),
+        ))
+        .id();
+    let dt = Duration::from_millis(50);
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<NavStepMetrics3d>()
+            .searches_performed,
+        1
+    );
+    let before_faces: Vec<_> = app
+        .world()
+        .get::<NavAgent3d>(entity)
+        .unwrap()
+        .corridor_surfaces()
+        .collect();
+    assert_eq!(before_faces[0].tile, TileCoord(0, 0));
+    assert!(before_faces.iter().any(|k| k.tile == TileCoord(1, 0)));
+
+    // Externally move the Transform agent across the tile portal onto Tile(1, 0)
+    // and disallow the departed area (NavAreaId(1)) on the very same tick.
+    let pushed = xz(5.0, 2.0);
+    {
+        let world = app.world_mut().unwrap();
+        world.get_mut::<Transform>(entity).unwrap().translation = pushed;
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+        world.resource_mut::<NavMesh3dQuery>().set_filter(filter);
+    }
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<NavStepMetrics3d>()
+            .searches_performed,
+        0
+    );
+    let agent = app.world().get::<NavAgent3d>(entity).unwrap();
+    assert_eq!(agent.path_status(), NavPathStatus::Following);
+    assert!(agent.velocity().x > 0.0);
+    let after_faces: Vec<_> = agent.corridor_surfaces().collect();
+    assert!(!after_faces.is_empty());
+    assert!(after_faces.iter().all(|k| k.tile == TileCoord(1, 0)));
+    assert!(app.world().get::<Transform>(entity).unwrap().translation.x > pushed.x);
+
+    for _ in 0..40 {
+        app.step_fixed(dt).unwrap();
+    }
+    let agent = app.world().get::<NavAgent3d>(entity).unwrap();
+    let final_pos = app.world().get::<Transform>(entity).unwrap().translation;
+    assert!(
+        agent.is_finished(),
+        "status={:?} pos={final_pos:?} rem={:?}",
+        agent.path_status(),
+        agent.remaining(),
+    );
+    assert!(final_pos.abs_diff_eq(goal, 1e-4));
+}
+
+#[test]
+fn transform_external_displacement_across_multi_sheet_ramp_with_tightened_filter_advances_corridor()
+{
+    // Two vertically overlapping sheets in Tile(0, 0):
+    // - Lower floor (y = 0, x in [0, 2], z in [0, 2]) + 45 deg ramp (x in [2, 5], z in [0, 2])
+    // - Upper landing (y = 3, x in [5, 7], z in [0, 4]), upper walkway (z in [2.5, 4]),
+    //   and upper balcony (y = 3, x in [0, 2], z in [0, 2.5]) directly above the lower floor.
+    let vertices = vec![
+        Vec3::new(0.0, 0.0, 0.0), // 0: lower floor
+        Vec3::new(2.0, 0.0, 0.0), // 1
+        Vec3::new(2.0, 0.0, 2.0), // 2
+        Vec3::new(0.0, 0.0, 2.0), // 3
+        Vec3::new(5.0, 3.0, 0.0), // 4: ramp top / landing
+        Vec3::new(5.0, 3.0, 2.0), // 5
+        Vec3::new(7.0, 3.0, 0.0), // 6
+        Vec3::new(7.0, 3.0, 2.0), // 7
+        Vec3::new(5.0, 3.0, 2.5), // 8: landing / walkway gap
+        Vec3::new(7.0, 3.0, 2.5), // 9
+        Vec3::new(7.0, 3.0, 4.0), // 10
+        Vec3::new(5.0, 3.0, 4.0), // 11
+        Vec3::new(2.0, 3.0, 2.5), // 12: upper walkway / balcony
+        Vec3::new(2.0, 3.0, 4.0), // 13
+        Vec3::new(0.0, 3.0, 4.0), // 14
+        Vec3::new(0.0, 3.0, 2.5), // 15
+        Vec3::new(0.0, 3.0, 0.0), // 16: upper balcony over lower floor
+        Vec3::new(2.0, 3.0, 0.0), // 17
+    ];
+    let faces: Vec<_> = [
+        [0, 1, 2, 3],
+        [1, 4, 5, 2],
+        [4, 6, 7, 5],
+        [5, 7, 9, 8],
+        [8, 9, 10, 11],
+        [12, 8, 11, 13],
+        [15, 12, 13, 14],
+        [16, 17, 12, 15],
+    ]
+    .into_iter()
+    .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+    .collect();
+    let asset = NavMesh3dAsset::new_tiled(vertices, faces, Vec2::ZERO, 4.0).unwrap();
+    let mut nav = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
+    // Mark Tile(0, 0) lower floor + lower ramp (below upper sheet y = 3) as NavAreaId(1).
+    assert!(
+        nav.set_area_in_bounds(
+            Vec3::new(0.1, -0.5, 0.1),
+            Vec3::new(3.9, 2.5, 1.9),
+            NavAreaId(1),
+        )
+        .unwrap()
+            > 0
+    );
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+    app.insert_resource(nav).unwrap();
+    let start = Vec3::new(2.5, 0.5, 1.0);
+    let goal = Vec3::new(1.0, 3.0, 1.0);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::from_translation(start),
+            NavAgent3d::autonomous(goal)
+                .with_radius(0.25)
+                .with_speed(2.0)
+                .with_acceleration(0.0)
+                .with_auto_repath(false),
+        ))
+        .id();
+    let dt = Duration::from_millis(50);
+    app.step_fixed(dt).unwrap();
+    let before_faces: Vec<_> = app
+        .world()
+        .get::<NavAgent3d>(entity)
+        .unwrap()
+        .corridor_surfaces()
+        .collect();
+    assert_eq!(before_faces[0].tile, TileCoord(0, 0));
+    assert!(before_faces.iter().any(|k| k.tile == TileCoord(1, 0)));
+
+    // Push the Transform agent up the coplanar ramp across the Tile(0, 0) -> Tile(1, 0) portal
+    // onto Tile(1, 0) (NavAreaId(0)) while disallowing NavAreaId(1) on the same tick.
+    let landing = Vec3::new(4.5, 2.5, 1.0);
+    {
+        let world = app.world_mut().unwrap();
+        world.get_mut::<Transform>(entity).unwrap().translation = landing;
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+        world.resource_mut::<NavMesh3dQuery>().set_filter(filter);
+    }
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<NavStepMetrics3d>()
+            .searches_performed,
+        0
+    );
+    let agent = app.world().get::<NavAgent3d>(entity).unwrap();
+    assert_eq!(agent.path_status(), NavPathStatus::Following);
+    let after_faces: Vec<_> = agent.corridor_surfaces().collect();
+    assert!(!after_faces.is_empty());
+    assert_eq!(after_faces[0].tile, TileCoord(1, 0));
+    assert!(after_faces.len() < before_faces.len());
+    assert!(agent.velocity().length() > 0.0);
+    assert!(app.world().get::<Transform>(entity).unwrap().translation.y > landing.y);
+
+    // Continue all the way onto the upper sheet directly above the closed lower floor.
+    for _ in 0..100 {
+        app.step_fixed(dt).unwrap();
+        if app.world().get::<NavAgent3d>(entity).unwrap().is_finished() {
+            break;
+        }
+    }
+    assert_eq!(
+        app.world()
+            .resource::<NavStepMetrics3d>()
+            .searches_performed,
+        0
+    );
+    let agent = app.world().get::<NavAgent3d>(entity).unwrap();
+    let final_pos = app.world().get::<Transform>(entity).unwrap().translation;
+    assert!(
+        agent.is_finished(),
+        "status={:?} pos={final_pos:?} rem={:?}",
+        agent.path_status(),
+        agent.remaining(),
+    );
+    assert!(final_pos.abs_diff_eq(goal, 1e-4));
+}
+
+#[test]
+fn moving_island_external_push_advances_corridor_in_transform_and_velocity_modes() {
+    const DECK: IslandId = IslandId(3);
+    // Multi-cell single-tile deck so all internal portals stay live when mounted on the island.
+    let (_, deck_mesh) = grid(8, 4);
+    let deck_tile = deck_mesh.view().tile(TileCoord(0, 0)).unwrap().clone();
+    let initial_pose = IslandPose3d::new(DVec3::new(20., 0., 0.), 0.).unwrap();
+    let moved_pose =
+        IslandPose3d::new(DVec3::new(30., 0., 5.), std::f64::consts::FRAC_PI_2).unwrap();
+    let to_vec3 = |p: DVec3| Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+
+    for mode in [MotionMode::Transform, MotionMode::Velocity] {
+        let (_, mut nav) = grid(4, 4);
+        nav.mount_island(DECK, initial_pose).unwrap();
+        nav.mount_tile_on_island(DECK, TileCoord(0, 0), deck_tile.clone())
+            .unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+        app.insert_resource(nav).unwrap();
+        let start = to_vec3(initial_pose.local_to_world(DVec3::new(0.5, 0.0, 2.0)));
+        let goal = to_vec3(initial_pose.local_to_world(DVec3::new(7.5, 0.0, 2.0)));
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform::from_translation(start),
+                NavAgent3d::autonomous(goal)
+                    .with_motion_mode(mode)
+                    .with_radius(0.0)
+                    .with_speed(2.0)
+                    .with_acceleration(0.0)
+                    .with_auto_repath(false),
+            ))
+            .id();
+        let dt = Duration::from_millis(50);
+        app.step_fixed(dt).unwrap();
+        let before: Vec<_> = app
+            .world()
+            .get::<NavAgent3d>(entity)
+            .unwrap()
+            .corridor_surfaces()
+            .collect();
+        assert_eq!(before[0].island, DECK);
+        assert!(
+            before.len() >= 8,
+            "expected multi-face deck corridor: {before:?}"
+        );
+
+        // Move and rotate the deck while pushing the agent across several internal
+        // portals from local x = 0.5 to local x = 5.5.
+        let pushed_local = DVec3::new(5.5, 0.0, 2.0);
+        let expected_after_push = to_vec3(moved_pose.local_to_world(pushed_local));
+        let expected_goal = to_vec3(moved_pose.local_to_world(DVec3::new(7.5, 0.0, 2.0)));
+        {
+            let world = app.world_mut().unwrap();
+            world
+                .resource_mut::<NavMesh3dQuery>()
+                .set_island_pose(DECK, moved_pose)
+                .unwrap();
+            world.get_mut::<Transform>(entity).unwrap().translation = match mode {
+                // Transform mode receives impulses in the prior deck frame before carry().
+                MotionMode::Transform => to_vec3(initial_pose.local_to_world(pushed_local)),
+                // Velocity mode's external controller owns the world pose in the new deck frame.
+                MotionMode::Velocity => expected_after_push,
+                MotionMode::Manual => unreachable!(),
+            };
+        }
+
+        app.step_fixed(dt).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<NavStepMetrics3d>()
+                .searches_performed,
+            0,
+            "mode={mode:?}"
+        );
+        let agent = app.world().get::<NavAgent3d>(entity).unwrap();
+        assert_eq!(
+            agent.path_status(),
+            NavPathStatus::Following,
+            "mode={mode:?}"
+        );
+        let after: Vec<_> = agent.corridor_surfaces().collect();
+        assert!(!after.is_empty(), "mode={mode:?}");
+        assert!(
+            after.len() < before.len() && after[0].island == DECK && after[0] != before[0],
+            "mode={mode:?} before_len={} after={after:?}",
+            before.len()
+        );
+        let expected_dir = (expected_goal - expected_after_push).normalize();
+        if mode == MotionMode::Transform {
+            let moved_pos = app.world().get::<Transform>(entity).unwrap().translation;
+            let step = moved_pos - expected_after_push;
+            assert!(
+                step.dot(expected_dir) > 0.05,
+                "expected forward step along rotated deck, got {step:?} vs {expected_dir:?}"
+            );
+        } else {
+            assert!(
+                agent.desired_velocity().length() > 0.0,
+                "Velocity mode should publish steering velocity after moving-deck Observe"
+            );
+        }
+    }
+}
