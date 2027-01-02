@@ -181,6 +181,7 @@ impl TerrainFeature3d {
             snapshots: &self.snapshots,
             visibility: mask,
             view: view.view.id,
+            excluded_layers: OnceLock::new(),
         };
         for (index, tiles) in surfaces {
             let index = *index;
