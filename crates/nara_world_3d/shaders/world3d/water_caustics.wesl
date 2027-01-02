@@ -335,6 +335,7 @@ fn unproject_relative(pixel: vec2f, depth: f32) -> vec3f {
 
 fn project_sample(
     position: vec4f,
+    pix: vec2i,
     depth: f32,
     pl: vec2i,
     dl: f32,
@@ -379,7 +380,6 @@ fn project_sample(
     // Reconstruct surface tangent vectors via neighbor min-depth-delta finite differences from
     // opaque_depth so silhouette edges adjacent to cleared sky depth (0.0) never pick up 100 km
     // sky deltas, and orient n_geo against the true view ray (works for perspective & ortho).
-    let pix = vec2i(position.xy);
     let valid_l = dl > 0.0 && any(pl != pix);
     let valid_r = dr > 0.0 && any(pr != pix);
     let diff_l = select(1e30, abs(dl - depth), valid_l);
@@ -388,9 +388,11 @@ fn project_sample(
     var dx = vec3f(0.0);
     if has_x {
         if diff_r <= diff_l {
-            dx = unproject_relative(vec2f(pr) + 0.5, dr) - rel;
+            let pos_r = position.xy + vec2f(f32(pr.x - pix.x), 0.0);
+            dx = unproject_relative(pos_r, dr) - rel;
         } else {
-            dx = rel - unproject_relative(vec2f(pl) + 0.5, dl);
+            let pos_l = position.xy + vec2f(f32(pl.x - pix.x), 0.0);
+            dx = rel - unproject_relative(pos_l, dl);
         }
     }
 
@@ -402,19 +404,17 @@ fn project_sample(
     var dy = vec3f(0.0);
     if has_y {
         if diff_d <= diff_u {
-            dy = unproject_relative(vec2f(pd) + 0.5, dd) - rel;
+            let pos_d = position.xy + vec2f(0.0, f32(pd.y - pix.y));
+            dy = unproject_relative(pos_d, dd) - rel;
         } else {
-            dy = rel - unproject_relative(vec2f(pu) + 0.5, du);
+            let pos_u = position.xy + vec2f(0.0, f32(pu.y - pix.y));
+            dy = rel - unproject_relative(pos_u, du);
         }
     }
 
-    let to_near = unproject_relative(position.xy, 1.0) - rel;
-    let to_near_len = length(to_near);
-    let view_dir = select(
-        normalize(select(vec3f(0.0, 1.0, 0.0), -rel, dot(rel, rel) > 1e-12)),
-        to_near / to_near_len,
-        to_near_len > 1e-6,
-    );
+    let ray = unproject_relative(position.xy, 1.0) - unproject_relative(position.xy, 0.5);
+    let ray_len = length(ray);
+    let view_dir = select(vec3f(0.0, 1.0, 0.0), ray / max(ray_len, 1e-6), ray_len > 1e-6);
     var n_geo = view_dir;
     if has_x && has_y {
         let raw_n = cross(dy, dx);
@@ -469,7 +469,13 @@ fn project_sample(
     var caustic_rgb = vec3f(0.0);
     let disp_scale = proj.water_params.y;
     if disp_scale > 0.0 {
-        let lateral_dir = normalize(vec2f(refr_local.x, refr_local.z) + vec2f(1e-4, 0.0));
+        let lateral_raw = vec2f(refr_local.x, refr_local.z);
+        let lateral_len = length(lateral_raw);
+        let lateral_dir = select(
+            vec2f(1.0, 0.0),
+            lateral_raw / max(lateral_len, 1e-5),
+            lateral_len > 1e-5,
+        );
         let lateral_uv = lateral_dir * (0.012 * disp_scale * min(depth_below, 8.0) * proj.caustics_bounds.z);
         let r = sample_caustics_4slice(base_uv - lateral_uv, depth_below * 0.985);
         let g = sample_caustics_4slice(base_uv, depth_below);
@@ -507,6 +513,7 @@ fn project_sample(
     let pd = clamp(pix + vec2i(0, 1), lo, hi);
     return project_sample(
         position,
+        pix,
         depth,
         pl,
         textureLoad(opaque_depth, pl, 0),
@@ -534,6 +541,7 @@ fn project_sample(
     let pd = clamp(pix + vec2i(0, 1), lo, hi);
     return project_sample(
         position,
+        pix,
         depth,
         pl,
         textureLoad(opaque_depth_msaa, pl, s),

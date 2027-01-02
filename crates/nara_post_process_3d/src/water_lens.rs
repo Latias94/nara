@@ -13,11 +13,14 @@ use std::sync::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
-use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
+use nara_ecs::{
+    Entity, World,
+    bevy_ecs::{change_detection::Tick, world::WorldId},
+};
 use nara_render_3d::{FeatureDescriptor, RenderFeature3d, RenderFeature3dStage};
 use nara_render_core::{
-    PostProcessMode, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
-    ViewDimension,
+    PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration, RenderPresentationStamp,
+    RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         GpuContext, GraphPass, PooledTextureDescriptor, RenderBudgetPreset, RenderDomain,
         RenderPassContext, ResidencyBindGroupCache, ResolvedRenderConfig, WgpuRenderError,
@@ -39,7 +42,7 @@ use nara_scene::{
 
 const TELEPORT_RESET_DIST_M: f64 = 25.0;
 const WETNESS_EPSILON: f32 = 1e-3;
-const MAX_BACKUP_STAMPS_PER_TARGET: usize = 8;
+const MAX_BACKUP_STAMPS_PER_TARGET: usize = 16;
 
 /// Optional world resource counting bind groups created by [`WaterLensPass3d`].
 #[derive(nara_ecs::Resource, Default, Clone)]
@@ -306,17 +309,40 @@ impl WetLensTracker {
     pub fn discard_presentation(&mut self, target: RenderTarget, stamp: RenderPresentationStamp) {
         self.staged
             .retain(|s| !(s.target == target && s.stamp == stamp));
-        if let Some(queue) = self.backup_order.get_mut(&target) {
-            queue.retain(|&s| s != stamp);
-            if queue.is_empty() {
-                self.backup_order.remove(&target);
-            }
-        }
+        let subsequent: Vec<RenderPresentationStamp> =
+            if let Some(queue) = self.backup_order.get_mut(&target) {
+                if let Some(pos) = queue.iter().position(|&s| s == stamp) {
+                    let tail = queue.iter().skip(pos + 1).copied().collect();
+                    queue.remove(pos);
+                    if queue.is_empty() {
+                        self.backup_order.remove(&target);
+                    }
+                    tail
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
         let Some(entries) = self.backups.remove(&(target, stamp)) else {
             return;
         };
         for backup in entries {
             let key = (target, backup.view_id);
+            let mut patched_newer = false;
+            for &next_stamp in &subsequent {
+                if let Some(next_list) = self.backups.get_mut(&(target, next_stamp))
+                    && let Some(next_backup) =
+                        next_list.iter_mut().find(|b| b.view_id == backup.view_id)
+                {
+                    next_backup.previous = backup.previous;
+                    patched_newer = true;
+                    break;
+                }
+            }
+            if patched_newer {
+                continue;
+            }
             let matches_current = if backup.inserted {
                 self.committed
                     .get(&key)
@@ -329,22 +355,6 @@ impl WetLensTracker {
                     self.committed.insert(key, prev);
                 } else {
                     self.committed.remove(&key);
-                }
-            }
-            // Chain-patch any newer in-flight backup whose baseline pointed at this discarded stamp.
-            if let Some(queue) = self.backup_order.get(&target) {
-                for &other_stamp in queue {
-                    if let Some(other_list) = self.backups.get_mut(&(target, other_stamp)) {
-                        for other in other_list.iter_mut() {
-                            if other.view_id == backup.view_id
-                                && other
-                                    .previous
-                                    .is_some_and(|prev| prev.last_stamp == Some(stamp))
-                            {
-                                other.previous = backup.previous;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -384,6 +394,7 @@ impl WetLensTracker {
         &mut self,
         retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool,
     ) {
+        self.staged.retain(|s| !retired(s.target, s.stamp));
         self.committed.retain(|&(target, _), state| {
             state.last_stamp.is_none_or(|stamp| !retired(target, stamp))
         });
@@ -608,13 +619,21 @@ fn water_lens_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     ]
 }
 
-type ProbeCacheKey = (RenderTarget, RenderTarget, RenderViewId);
+type ProbeCacheKey = (
+    RenderTarget,
+    RenderTarget,
+    RenderTarget,
+    RenderFrameSourceGeneration,
+    u64,
+    RenderViewId,
+    Entity,
+);
 type ProbeCacheSample = (WaterlineProfile3d, [f64; 3], f64);
 
 #[derive(Default)]
 struct WaterlineProbeCache {
     evaluator: CameraWaterlineEvaluator,
-    captured: Option<(WorldId, u64)>,
+    captured: Option<(WorldId, Tick, u64)>,
     origin_offset: [f64; 3],
     probes: HashMap<ProbeCacheKey, Option<ProbeCacheSample>>,
     #[cfg(test)]
@@ -707,8 +726,31 @@ impl WaterLensPass3d {
         {
             return None;
         }
-        let key = (frame.temporal_target(), frame.logical_target(), view.id);
+        let elapsed = nara_render_core::water_elapsed_from_time(world, frame.captured_time());
+        let capture_key = (world.id(), world.read_change_tick(), elapsed.to_bits());
+        let key = (
+            frame.temporal_target(),
+            frame.logical_target(),
+            frame.target().logical_id(),
+            frame.source_generation(),
+            frame.frame_index(),
+            view.id,
+            view.camera_entity,
+        );
         let mut cache = lock(&self.probe_cache);
+        if cache.captured != Some(capture_key) {
+            cache.probes.clear();
+            let env = EnvironmentSnapshot3d::capture(world);
+            cache.evaluator.capture(world, env, elapsed);
+            cache.origin_offset = world
+                .get_resource::<WorldOriginOffset3d>()
+                .map_or([0.0; 3], |o| o.accumulated_offset);
+            cache.captured = Some(capture_key);
+            #[cfg(test)]
+            {
+                cache.capture_count += 1;
+            }
+        }
         if let Some(&cached) = cache.probes.get(&key) {
             return cached;
         }
@@ -732,21 +774,10 @@ impl WaterLensPass3d {
             cache.probes.insert(key, None);
             return None;
         };
-        let elapsed = nara_render_core::water_elapsed_from_time(world, frame.captured_time());
-        let capture_key = (world.id(), elapsed.to_bits());
-        if cache.captured != Some(capture_key) {
-            let env = EnvironmentSnapshot3d::capture(world);
-            cache.evaluator.capture(world, env, elapsed);
-            cache.origin_offset = world
-                .get_resource::<WorldOriginOffset3d>()
-                .map_or([0.0; 3], |o| o.accumulated_offset);
-            cache.captured = Some(capture_key);
-            #[cfg(test)]
-            {
-                cache.capture_count += 1;
-            }
-        }
-        let cam_offset = if is_origin_exempt(world, view.camera_entity) {
+        let origin_camera = world
+            .get::<nara_render_3d::PbrViewInheritance>(view.camera_entity)
+            .map_or(view.camera_entity, |parent| parent.camera);
+        let cam_offset = if is_origin_exempt(world, origin_camera) {
             [0.0; 3]
         } else {
             cache.origin_offset
@@ -1724,5 +1755,207 @@ mod tests {
             PostProcessViewScope::Views(vec![view_id]),
             "emergence frame must preserve wet-lens decay via temporal_target()"
         );
+    }
+
+    #[test]
+    fn discard_presentation_prevents_stale_wetness_resurrection_and_chain_patches_across_dry_frame()
+    {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        let target = RenderTarget::Window(nara_core::WindowId::PRIMARY);
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let source_gen = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let stamp = |frame_index, sub: u64| RenderPresentationStamp {
+            source_generation: source_gen,
+            frame_index,
+            submission_id: std::num::NonZeroU64::new(sub),
+        };
+        let make_input = |sub: SubmersionState3d, elapsed: f64| WetLensStepInput {
+            world_id: world.id(),
+            camera: cam,
+            submersion: sub,
+            world_pos: [0.0, 0.0, 0.0],
+            elapsed,
+            cut_rev: None,
+            lighting_cut_rev: None,
+            reset_geometry: false,
+            reset_lighting: false,
+            settings: WaterLensSettings3d::default(),
+            compact_budget: false,
+            explicit_settings: false,
+        };
+        let publish = |tracker: &mut WetLensTracker,
+                       s: RenderPresentationStamp,
+                       sub: SubmersionState3d,
+                       elapsed: f64| {
+            let next = tracker.evaluate(target, view_id, make_input(sub, elapsed));
+            tracker.stage(target, s, view_id, next);
+            tracker.finish_target(target, s, true);
+            tracker.finish_target_publication(target, s, true);
+            next
+        };
+
+        // Case 1: Stale wetness resurrection (s1=Wet, s2=Dry, s3=Dry; discard s2 -> must stay Dry!).
+        let mut tracker = WetLensTracker::default();
+        let s1 = stamp(1, 1);
+        let s2 = stamp(2, 2);
+        let s3 = stamp(3, 3);
+        publish(&mut tracker, s1, SubmersionState3d::FullySubmerged, 1.0);
+        assert!(tracker.current(target, view_id).is_some());
+        publish(&mut tracker, s2, SubmersionState3d::Dry, 10.0);
+        assert!(tracker.current(target, view_id).is_none());
+        publish(&mut tracker, s3, SubmersionState3d::Dry, 11.0);
+        assert!(tracker.current(target, view_id).is_none());
+
+        tracker.discard_presentation(target, s2);
+        assert!(
+            tracker.current(target, view_id).is_none(),
+            "discarding middle dry s2 must not resurrect stale s1 wetness while newer dry s3 stands"
+        );
+        // Now discarding s3 as well restores s1 via the patched backup chain.
+        tracker.discard_presentation(target, s3);
+        let restored = tracker
+            .current(target, view_id)
+            .expect("discarding both s2 and s3 must restore s1 wet baseline");
+        assert_eq!(restored.last_stamp, Some(s1));
+
+        // Case 2: Chain-patch across dry frame (s1=Wet, s2=Dry, s3=Wet; discard s2 then s3 -> restores Wet(s1)!).
+        let mut tracker2 = WetLensTracker::default();
+        let a1 = stamp(10, 10);
+        let a2 = stamp(11, 11);
+        let a3 = stamp(12, 12);
+        publish(&mut tracker2, a1, SubmersionState3d::FullySubmerged, 1.0);
+        publish(&mut tracker2, a2, SubmersionState3d::Dry, 10.0);
+        publish(&mut tracker2, a3, SubmersionState3d::FullySubmerged, 12.0);
+        assert_eq!(
+            tracker2.current(target, view_id).unwrap().last_stamp,
+            Some(a3)
+        );
+        tracker2.discard_presentation(target, a2);
+        assert_eq!(
+            tracker2.current(target, view_id).unwrap().last_stamp,
+            Some(a3),
+            "discarding intermediate s2 must keep current s3 active"
+        );
+        tracker2.discard_presentation(target, a3);
+        let restored2 = tracker2
+            .current(target, view_id)
+            .expect("discarding s2 then s3 across dry frame must restore Wet(s1)");
+        assert!(restored2.was_submerged);
+        assert_eq!(restored2.last_stamp, Some(a1));
+
+        // Case 3: retire_targets must prune staged entries for retired targets/stamps.
+        let s_staged = stamp(20, 20);
+        let next = tracker2.evaluate(
+            target,
+            view_id,
+            make_input(SubmersionState3d::FullySubmerged, 20.0),
+        );
+        tracker2.stage(target, s_staged, view_id, next);
+        assert_eq!(tracker2.staged_len(), 1);
+        tracker2.retire_targets(&|t, st| t == target && st == s_staged);
+        assert_eq!(
+            tracker2.staged_len(),
+            0,
+            "retire_targets must prune staged entries belonging to retired stamps"
+        );
+    }
+
+    #[test]
+    fn probe_cache_invalidates_on_world_tick_and_inherits_origin_exemption() {
+        use nara_core::{Color, Mat4};
+        use nara_render_core::{
+            Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, ViewLoadOp,
+            ViewportRect, build_image_render_frame_packet,
+        };
+        use nara_render_data::{Camera, CameraProjection, RenderLayers};
+        use nara_render_data_3d::Water3d;
+        use nara_scene::spatial::{GlobalTransform, InheritedVisibility, OriginExempt};
+
+        let mut world = World::new();
+        world.insert_resource(WorldOriginOffset3d {
+            accumulated_offset: [500.0, 0.0, -300.0],
+            generation: 1,
+            ..Default::default()
+        });
+        let water = world
+            .spawn((
+                Water3d {
+                    infinite_ocean: true,
+                    wave_amplitude: 0.0,
+                    ..Default::default()
+                },
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let parent_cam = world.spawn((Camera::pbr_3d(), OriginExempt)).id();
+        let child_cam = world
+            .spawn((
+                Camera::pbr_3d(),
+                HdrSettings::default(),
+                nara_render_3d::PbrViewInheritance {
+                    consumer: view_id,
+                    camera: parent_cam,
+                    override_fog: false,
+                },
+            ))
+            .id();
+
+        let extent = Extent2d::new(64, 64).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let image_handle = RenderImage2d::allocate_handle().unwrap();
+        let image_pkt = RenderImagePacket::new(image_handle, extent).unwrap();
+        let target = RenderTarget::Image(image_handle);
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(100.0),
+        };
+        let source_gen = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: view_id,
+            camera_entity: child_cam,
+            order: 0,
+            viewport,
+            mapping: proj
+                .view_mapping(Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)), viewport)
+                .unwrap()
+                .into(),
+            target,
+            load: ViewLoadOp::Clear(Color::BLACK),
+            view_layers: RenderLayers::DEFAULT.mask(),
+        });
+        let pkt = build_image_render_frame_packet(source_gen, 1, &views, image_pkt)
+            .unwrap()
+            .unwrap();
+
+        let pass = WaterLensPass3d::new(WaterLensCommits::default());
+        let (profile1, world_pos1, _) = pass.probe_view(&world, &pkt, &pkt.views()[0]).unwrap();
+        assert_eq!(profile1.state, SubmersionState3d::Dry);
+        assert_eq!(
+            world_pos1,
+            [1.0, 2.0, 3.0],
+            "child camera with PbrViewInheritance to OriginExempt parent must not add global origin offset"
+        );
+        // Same world tick & frame -> hits probe cache.
+        let _ = pass.probe_view(&world, &pkt, &pkt.views()[0]).unwrap();
+        assert_eq!(lock(&pass.probe_cache).capture_count, 1);
+        assert_eq!(lock(&pass.probe_cache).probe_count, 1);
+
+        // Mutate water height in ECS without calling begin_planning() -> change tick invalidates cache!
+        world.increment_change_tick();
+        *world.get_mut::<GlobalTransform>(water).unwrap() =
+            GlobalTransform::from(nara_scene::spatial::Transform::from_xyz(0.0, 5.0, 0.0));
+        let (profile2, _, _) = pass.probe_view(&world, &pkt, &pkt.views()[0]).unwrap();
+        assert_eq!(
+            profile2.state,
+            SubmersionState3d::FullySubmerged,
+            "mutating world must invalidate WaterlineProbeCache even without begin_planning()"
+        );
+        assert_eq!(lock(&pass.probe_cache).capture_count, 2);
+        assert_eq!(lock(&pass.probe_cache).probe_count, 2);
     }
 }

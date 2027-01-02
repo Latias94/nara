@@ -1227,6 +1227,11 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
                 }
             }
         }
+        drop(output);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.poll_gpu().unwrap();
     }
     renderer.check_errors().unwrap();
 }

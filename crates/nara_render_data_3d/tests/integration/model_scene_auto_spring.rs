@@ -1149,3 +1149,36 @@ fn cross_armature_spring_chain_is_rejected_and_does_not_shadow_valid_chain() {
         "valid intra-armature chain must bind after rejecting cross-armature chain"
     );
 }
+
+#[test]
+fn collider_rule_index_and_external_child_despawn_during_rebind_are_safe() {
+    let (mut app, model, _) = fixture();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(ModelAutoSpring3d::default()).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+
+    let state = world.get::<ModelAutoSpringState3d>(root).unwrap();
+    assert!(!state.reports.is_empty());
+    let (_, report) = &state.reports[0];
+    assert_eq!(report.rig().colliders.len(), 4);
+    for idx in 0..report.rig().colliders.len() {
+        let rule_idx = report
+            .collider_rule_index(idx)
+            .expect("every generated collider must record its matching rule index");
+        assert!(rule_idx < ModelAutoSpring3d::default().0.colliders.len());
+    }
+    assert_eq!(
+        report.collider_rule_index(report.rig().colliders.len()),
+        None
+    );
+
+    // Externally despawn one of the owned auto-spring children before removing ModelAutoSpring3d;
+    // teardown must guard `world.despawn(child)` without panicking.
+    let spawned = bindings(world, 2, 4);
+    world.despawn(spawned[0]);
+    world.entity_mut(root).remove::<ModelAutoSpring3d>();
+    app.update().unwrap();
+    let world = app.world();
+    assert!(world.get::<ModelAutoSpringState3d>(root).is_none());
+    retired(world, &spawned);
+}
