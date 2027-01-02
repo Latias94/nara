@@ -474,16 +474,7 @@ mod gpu_native {
             mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
             load: ViewLoadOp::ClearViewport(Color::BLACK),
         });
-        let packet = build_render_frame_packet_with_world_canvas(
-            runtime.generation(),
-            1,
-            Some(window.id),
-            [&window],
-            &views,
-            None,
-        )
-        .unwrap()
-        .unwrap();
+        let generation = runtime.generation();
         runtime.finish().unwrap();
 
         renderer
@@ -494,12 +485,26 @@ mod gpu_native {
             )
             .unwrap();
 
-        for frame in 0..6 {
-            let (pixels, report) = target.draw_with_world(
+        for frame in 0..6u64 {
+            let packet = build_render_frame_packet_with_world_canvas(
+                generation,
+                frame + 1,
+                Some(window.id),
+                [&window],
+                &views,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let (pixels, mut report) = target.draw_with_world(
                 &mut renderer,
                 &world,
                 &RenderInput::capture(&world, packet.clone()),
             );
+            renderer
+                .present_window(&mut world, &mut report, packet.target())
+                .unwrap();
+            renderer.poll_gpu().unwrap();
             assert!(report.pass_ids(packet.target()).contains(&EFFECT));
             let expected = [
                 linear_to_srgb_u8(0.125),
