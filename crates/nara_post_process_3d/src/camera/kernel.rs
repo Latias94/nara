@@ -428,7 +428,7 @@ impl DeviceKernel {
                 })
             }),
             bindings: TextureBindings::default(),
-            ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device, pipeline_cache)),
+            ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(context)),
         })
     }
 }
@@ -450,7 +450,7 @@ impl UniformSlice<'_> {
     ) -> wgpu::BindGroup {
         texture_group(cache, self.id, textures, || {
             use wgpu::BindingResource::{Buffer, Sampler, TextureView};
-            let entries = std::array::from_fn::<_, 9, _>(|i| {
+            let entries = std::array::from_fn::<_, 10, _>(|i| {
                 binding(
                     i as u32,
                     match i {
