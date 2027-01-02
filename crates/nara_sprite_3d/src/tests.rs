@@ -68,6 +68,7 @@ fn directional_slices_and_mirrored_sockets_are_view_local() {
                     }],
                 })
                 .collect(),
+            grid: None,
         };
         for i in 0..count {
             let angle = std::f32::consts::TAU * (i as f32 / count as f32);
@@ -558,4 +559,222 @@ fn frame_layout_pivot_drives_foot_y_flip_trim_invariance_and_sort_parity() {
         )
         .unwrap();
     assert!(pick_lower.sort_key > pick_anim.sort_key);
+}
+
+#[test]
+fn directional_grid_resolves_four_way_eight_way_and_mirrored_five_rows_across_frames_and_offsets() {
+    let transform = GlobalTransform::IDENTITY;
+    let base = sprite().with_facing_mode(Sprite3dFacingMode::Fixed);
+
+    // 4-way grid with 4 columns and 8 rows (two 4-row actions).
+    let mut dirs4 = Sprite3dDirectionalSet::four_way_grid(4, 8).with_logical_facing(Vec3::Z);
+    for (dir_idx, toward) in [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X]
+        .into_iter()
+        .enumerate()
+    {
+        for frame_index in 0..6u32 {
+            let frame = SpriteFrameState {
+                region: Some(TextureRegion::new(Vec2::new(0.5, 0.5), Vec2::splat(0.5))),
+                layout: None,
+                frame_index,
+            };
+            let card = base.resolve(&transform, Vec2::ONE, toward, Some(&dirs4), Some(&frame));
+            let expected_col = (frame_index % 4) as f32 * 0.25;
+            let expected_row = dir_idx as f32 * 0.125;
+            assert!(
+                card.region
+                    .min
+                    .abs_diff_eq(Vec2::new(expected_col, expected_row), 1e-6)
+            );
+            assert!(card.region.size.abs_diff_eq(Vec2::new(0.25, 0.125), 1e-6));
+            assert!(!card.flip_x);
+        }
+    }
+    // Switching action via row_offset and col_range works in O(1) without rebuilding.
+    if let Some(grid) = dirs4.grid.as_mut() {
+        grid.row_offset = 4;
+        grid.col_start = 1;
+        grid.col_count = 2;
+        grid.frame_col = 1;
+    }
+    let no_frame = base.resolve(&transform, Vec2::ONE, Vec3::X, Some(&dirs4), None);
+    assert!(
+        no_frame
+            .region
+            .min
+            .abs_diff_eq(Vec2::new(0.5, 5.0 / 8.0), 1e-6)
+    );
+
+    // 5-row mirrored 8-way grid with sockets.
+    let mut dirs8 =
+        Sprite3dDirectionalSet::eight_way_mirrored_five_rows(4, 10).with_logical_facing(Vec3::Z);
+    if let Some(grid) = dirs8.grid.as_mut() {
+        for row in &mut grid.direction_rows {
+            row.sockets.push(Sprite3dSocket {
+                name: "hand".into(),
+                offset: Vec2::new(0.25, 0.0),
+            });
+        }
+    }
+    let expected = [
+        (0u32, false),
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, false),
+        (3, true),
+        (2, true),
+        (1, true),
+    ];
+    let frame = SpriteFrameState {
+        region: None,
+        layout: None,
+        frame_index: 3,
+    };
+    for (i, (exp_row, exp_flip)) in expected.into_iter().enumerate() {
+        let angle = std::f32::consts::TAU * (i as f32 / 8.0);
+        let toward = Vec3::new(angle.sin(), 0.0, angle.cos());
+        let card = base.resolve(&transform, Vec2::ONE, toward, Some(&dirs8), Some(&frame));
+        assert!(
+            card.region
+                .min
+                .abs_diff_eq(Vec2::new(0.75, exp_row as f32 / 10.0), 1e-6)
+        );
+        assert_eq!(card.flip_x, exp_flip, "dir {i}");
+        let hand = base
+            .resolve_socket_world_position("hand", &transform, toward, Some(&dirs8), Some(&frame))
+            .unwrap();
+        assert_eq!(hand.x, if exp_flip { -0.25 } else { 0.25 });
+        let pick = base
+            .pick_quad(
+                nara_ecs::Entity::PLACEHOLDER,
+                &transform,
+                toward,
+                Some(&dirs8),
+                Some(&frame),
+                base.render_layers,
+                None,
+            )
+            .unwrap();
+        assert!(pick.uv_min.abs_diff_eq(card.region.min, 1e-6));
+        assert_eq!(pick.flip_x, exp_flip);
+    }
+}
+
+#[test]
+fn headless_simulation_composites_layered_pick_alpha_union_and_fallback() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Sprite3dSimulationPlugin))
+        .unwrap();
+    let left_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 0, 0, 255, 0, 0, 0, 0],
+        )
+        .unwrap(),
+    );
+    let right_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 0, 0, 0, 0, 255, 0, 255],
+        )
+        .unwrap(),
+    );
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Sprite3d::new(Arc::clone(&left_img))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest),
+            Sprite3dLayers::new(vec![
+                Sprite3dLayer::new(Arc::clone(&left_img)),
+                Sprite3dLayer::new(Arc::clone(&right_img)),
+            ]),
+            Transform::IDENTITY,
+        ))
+        .id();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let q = app
+        .world()
+        .resource::<Sprite3dPickSnapshot>()
+        .quads_for_view(None)[0]
+        .clone();
+    assert_eq!(q.entity, entity);
+    assert_eq!(q.layer_images.len(), 2);
+    let left_ray = nara_core::Ray3d::new(Vec3::new(-0.25, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    let right_ray = nara_core::Ray3d::new(Vec3::new(0.25, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(q.intersect_ray(left_ray, 5.0).is_some());
+    assert!(q.intersect_ray(right_ray, 5.0).is_some());
+
+    // Hiding the right layer removes right-side hits.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Sprite3dLayers>(entity)
+        .unwrap()
+        .layers[1]
+        .visible = false;
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let q2 = app
+        .world()
+        .resource::<Sprite3dPickSnapshot>()
+        .quads_for_view(None)[0]
+        .clone();
+    assert!(q2.intersect_ray(left_ray, 5.0).is_some());
+    assert!(q2.intersect_ray(right_ray, 5.0).is_none());
+
+    // Hiding all layers falls back cleanly to Sprite3d::image (left_img).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Sprite3dLayers>(entity)
+        .unwrap()
+        .layers[0]
+        .visible = false;
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let q3 = app
+        .world()
+        .resource::<Sprite3dPickSnapshot>()
+        .quads_for_view(None)[0]
+        .clone();
+    assert!(q3.layer_images.is_empty());
+    assert!(q3.intersect_ray(left_ray, 5.0).is_some());
+    assert!(q3.intersect_ray(right_ray, 5.0).is_none());
+}
+
+#[test]
+fn depth_map_and_bloom_contribution_sanitize_non_finite_values() {
+    let base = sprite();
+    let depth_img = base.image.clone();
+    let s = base
+        .with_bloom_contribution(f32::NAN)
+        .with_depth_map(
+            Sprite3dDepthMap::new(depth_img, f32::INFINITY, f32::NEG_INFINITY)
+                .with_axis(Sprite3dDepthMapAxis::ViewRay),
+        )
+        .sanitized();
+    assert_eq!(s.bloom_contribution, 1.0);
+    let dm = s.depth_map.as_ref().unwrap();
+    assert_eq!(dm.near_offset, 0.0);
+    assert_eq!(dm.far_offset, 0.0);
+    assert_eq!(dm.axis, Sprite3dDepthMapAxis::ViewRay);
+
+    assert_eq!(
+        sprite()
+            .with_bloom_contribution(-0.5)
+            .sanitized()
+            .bloom_contribution,
+        0.0
+    );
+    assert_eq!(
+        sprite()
+            .with_bloom_contribution(2.5)
+            .sanitized()
+            .bloom_contribution,
+        1.0
+    );
 }

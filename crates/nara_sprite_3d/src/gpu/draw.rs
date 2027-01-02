@@ -1,4 +1,5 @@
 use super::*;
+use layers::LayerCompositeCache;
 use nara_core::{Mat4, Vec4};
 use nara_render_core::gpu::{
     GpuAllocationId, GpuEpoch, ImageMipDemand, PhysicalImageRevision, ResidencyBindGroupCache,
@@ -72,13 +73,14 @@ impl Buffers {
 pub(super) struct Draws {
     buffers: Option<Buffers>,
     pipeline: Option<wgpu::RenderPipeline>,
+    depth_map_pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
-    batches: Vec<(Range<u32>, wgpu::BindGroup)>,
+    batches: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
     silhouettes: Vec<(Range<u32>, wgpu::BindGroup)>,
     last_used: u64,
     ready: bool,
 }
-type SpriteImageKey = ([wgpu::TextureView; 2], [PhysicalImageRevision; 2]);
+type SpriteImageKey = ([wgpu::TextureView; 3], [PhysicalImageRevision; 3]);
 
 #[derive(Default)]
 pub(super) struct Resources {
@@ -87,6 +89,7 @@ pub(super) struct Resources {
     pipes: Option<Pipelines>,
     pub(super) slots: HashMap<(RenderViewId, Slot), Draws>,
     images: ResidencyBindGroupCache<SpriteImageKey>,
+    layer_cache: LayerCompositeCache,
     frame: u64,
     upload: Upload,
 }
@@ -205,14 +208,17 @@ impl Resources {
         let pipeline = self.pipes.as_mut()?.pipeline(
             gpu.device(),
             gpu.pipeline_cache(),
-            if view.color_format == wgpu::TextureFormat::R8Unorm {
-                Pass::ReactiveSilhouette
-            } else {
-                Pass::OccludedSilhouette
+            PipelineSpec {
+                kind: if view.color_format == wgpu::TextureFormat::R8Unorm {
+                    Pass::ReactiveSilhouette
+                } else {
+                    Pass::OccludedSilhouette
+                },
+                attachment: view.color_format,
+                samples: view.sample_count,
+                mirrored: reflected(view),
+                has_depth_map: false,
             },
-            view.color_format,
-            view.sample_count,
-            reflected(view),
         );
         gpu.record_draw_calls(batches.len());
         Some(SilhouetteDraw {
@@ -244,6 +250,7 @@ impl Resources {
             *slot == Slot::Camera || !idle
         });
         self.images.begin_frame();
+        self.layer_cache.begin_frame();
         if let Some(pipes) = &mut self.pipes {
             pipes.lighting_groups.begin_frame();
         }
@@ -252,18 +259,30 @@ impl Resources {
         let Some(draws) = self.slots.get(&(id, slot)) else {
             return;
         };
-        let (Some(pipeline), Some(buffers)) = (&draws.pipeline, &draws.buffers) else {
+        let Some(buffers) = &draws.buffers else {
             return;
         };
         if !draws.ready || draws.batches.is_empty() {
             return;
         }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &buffers.group, &[]);
-        if let Some(lighting) = &draws.lighting {
-            pass.set_bind_group(2, lighting, &[]);
-        }
-        for (range, group) in &draws.batches {
+        let mut active_depth_map: Option<bool> = None;
+        for (range, group, has_depth_map) in &draws.batches {
+            if active_depth_map != Some(*has_depth_map) {
+                let pipeline = if *has_depth_map {
+                    draws.depth_map_pipeline.as_ref()
+                } else {
+                    draws.pipeline.as_ref()
+                };
+                let Some(pipeline) = pipeline else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &buffers.group, &[]);
+                if let Some(lighting) = &draws.lighting {
+                    pass.set_bind_group(2, lighting, &[]);
+                }
+                active_depth_map = Some(*has_depth_map);
+            }
             pass.set_bind_group(1, group, &[]);
             pass.draw(0..6, range.clone());
         }
@@ -317,14 +336,7 @@ impl Resources {
         } else {
             view.sample_count
         };
-        draws.pipeline = Some(pipes.pipeline(
-            gpu.device(),
-            gpu.pipeline_cache(),
-            kind,
-            view.color_format,
-            samples,
-            shadow.is_none() && reflected(view),
-        ));
+        let mirrored = shadow.is_none() && reflected(view);
         draws.lighting = board.map(|b| pipes.lighting(gpu, view, b)).transpose()?;
         let uniform = Uniform::new(
             view,
@@ -341,7 +353,7 @@ impl Resources {
         } else {
             for (range, index) in &self.upload.runs {
                 let item = &items[*index];
-                let group = image_group(&mut self.images, gpu, pipes, item)?;
+                let group = image_group(&mut self.images, &mut self.layer_cache, gpu, pipes, item)?;
                 if slot == Slot::Camera {
                     let mut start = range.start;
                     for run in self.upload.instances[range.start as usize..range.end as usize]
@@ -354,7 +366,7 @@ impl Resources {
                         start = end;
                     }
                 }
-                batches.push((range.clone(), group));
+                batches.push((range.clone(), group, item.has_depth_map()));
             }
             if !self.upload.instances.is_empty() {
                 let bytes = bytemuck::cast_slice(&self.upload.instances);
@@ -373,6 +385,32 @@ impl Resources {
                 gpu.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
             }
         }
+        draws.pipeline = batches.iter().any(|(_, _, dm)| !*dm).then(|| {
+            pipes.pipeline(
+                gpu.device(),
+                gpu.pipeline_cache(),
+                PipelineSpec {
+                    kind,
+                    attachment: view.color_format,
+                    samples,
+                    mirrored,
+                    has_depth_map: false,
+                },
+            )
+        });
+        draws.depth_map_pipeline = batches.iter().any(|(_, _, dm)| *dm).then(|| {
+            pipes.pipeline(
+                gpu.device(),
+                gpu.pipeline_cache(),
+                PipelineSpec {
+                    kind,
+                    attachment: view.color_format,
+                    samples,
+                    mirrored,
+                    has_depth_map: true,
+                },
+            )
+        });
         draws.batches = batches;
         draws.silhouettes = silhouettes;
         if !draws.batches.is_empty() {
@@ -384,42 +422,70 @@ impl Resources {
     }
 }
 
+fn sample_optional_image(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    image: &Option<Arc<ImageAsset>>,
+) -> Result<
+    (
+        wgpu::TextureView,
+        Option<GpuAllocationId>,
+        PhysicalImageRevision,
+    ),
+    WgpuRenderError,
+> {
+    match image {
+        Some(i) => {
+            // Pin small or single-mip sprites. Larger sheets request mip zero
+            // at fixed priority and may temporarily sample a coarser resident mip.
+            if i.mip_level_count() <= 1 || i.extent().width.max(i.extent().height) <= 128 {
+                gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
+            } else {
+                gpu.submit_mip_demand(ImageMipDemand::new(i.content_hash(), 0, 64));
+            }
+            let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
+            Ok((view, tracked(alloc), rev))
+        }
+        None => Ok((gpu.white_image()?, None, PhysicalImageRevision::ZERO)),
+    }
+}
+
 fn image_group(
     images: &mut ResidencyBindGroupCache<SpriteImageKey>,
+    layer_cache: &mut LayerCompositeCache,
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     pipes: &Pipelines,
     item: &Item,
 ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-    let mut sampled = |image: &Option<Arc<ImageAsset>>| -> Result<
-        (
-            wgpu::TextureView,
-            Option<GpuAllocationId>,
-            PhysicalImageRevision,
-        ),
-        WgpuRenderError,
-    > {
-        match image {
-            Some(i) => {
-                // Pin small or single-mip sprites. Larger sheets request mip zero
-                // at fixed priority and may temporarily sample a coarser resident mip.
-                if i.mip_level_count() <= 1 || i.extent().width.max(i.extent().height) <= 128 {
-                    gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
-                } else {
-                    gpu.submit_mip_demand(ImageMipDemand::new(i.content_hash(), 0, 64));
-                }
-                let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
-                Ok((view, tracked(alloc), rev))
-            }
-            None => Ok((gpu.white_image()?, None, PhysicalImageRevision::ZERO)),
-        }
+    let (albedo_view, albedo_id, albedo_rev, normal_view, normal_id, normal_rev) =
+        if !item.layers.is_empty() {
+            let composited = layer_cache.resolve(gpu, &item.layers)?;
+            let normal_view = match composited.normal_view {
+                Some(view) => view,
+                None => gpu.white_image()?,
+            };
+            (
+                composited.albedo_view,
+                composited.allocation_id,
+                PhysicalImageRevision::ZERO,
+                normal_view,
+                composited.allocation_id,
+                PhysicalImageRevision::ZERO,
+            )
+        } else {
+            let (av, aid, arev) = sample_optional_image(gpu, &item.quad.image)?;
+            let (nv, nid, nrev) = sample_optional_image(gpu, &item.normal)?;
+            (av, aid, arev, nv, nid, nrev)
+        };
+    let (depth_view, depth_id, depth_rev) = if item.has_depth_map() {
+        sample_optional_image(gpu, &item.depth_map)?
+    } else {
+        (gpu.white_image()?, None, PhysicalImageRevision::ZERO)
     };
-    let (albedo_view, albedo_id, albedo_rev) = sampled(&item.quad.image)?;
-    let (normal_view, normal_id, normal_rev) = sampled(&item.normal)?;
     let key = (
-        [albedo_view.clone(), normal_view.clone()],
-        [albedo_rev, normal_rev],
+        [albedo_view.clone(), normal_view.clone(), depth_view.clone()],
+        [albedo_rev, normal_rev, depth_rev],
     );
-    Ok(images.optional(key, [albedo_id, normal_id], || {
+    Ok(images.optional(key, [albedo_id, normal_id, depth_id], || {
         bind_group(
             gpu.device(),
             "sprite images",
@@ -428,6 +494,7 @@ fn image_group(
                 texture_binding(0, &albedo_view),
                 texture_binding(1, &normal_view),
                 sampler_binding(2, &pipes.linear),
+                texture_binding(3, &depth_view),
             ],
         )
     }))

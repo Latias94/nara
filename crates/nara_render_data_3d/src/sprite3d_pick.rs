@@ -6,6 +6,7 @@ use nara_ecs::{Entity, Resource};
 use nara_render_frame::{RenderTarget, RenderViewId};
 
 use nara_render_data::RenderLayers;
+pub use nara_scene::components::Sprite3dFilterMode;
 
 /// GPU-free committed world-space quad for one rendered `Sprite3d` instance.
 ///
@@ -29,9 +30,9 @@ pub struct Sprite3dPickQuad {
     pub flip_y: bool,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
-    /// Mirrors GPU `sharp_bilinear` sampling: `true` uses nearest texel centers, `false` uses
-    /// bilinear alpha interpolation clamped inside `[uv_min, uv_max]`.
-    pub sharp_bilinear: bool,
+    /// Mirrors GPU filtering mode: `SharpBilinear` and `Nearest` snap to texel centers,
+    /// `Linear` uses bilinear alpha interpolation clamped inside `[uv_min, uv_max]`.
+    pub filter_mode: Sprite3dFilterMode,
     /// Outline opacity (`<= 0.0` disables outline coverage in CPU picking).
     pub outline_alpha: f32,
     /// Outline sample offset in texture texels (`<= 0.0` disables outline coverage).
@@ -39,6 +40,9 @@ pub struct Sprite3dPickQuad {
     /// Deterministic tie-breaker for equal-depth overlapping sprites (larger wins in front).
     pub sort_key: f32,
     pub image: Option<Arc<ImageAsset>>,
+    /// Ordered visible `(image, tint_alpha)` stack when the sprite uses `Sprite3dLayers`.
+    /// Empty for single-image sprites.
+    pub layer_images: Vec<(Arc<ImageAsset>, f32)>,
 }
 
 /// Result of intersecting a 3D ray against a committed [`Sprite3dPickQuad`].
@@ -160,7 +164,11 @@ impl Sprite3dPickQuad {
             return None;
         }
         if self.alpha_cutoff.is_finite() && self.alpha_cutoff > 0.0 {
-            if let Some(image) = self.image.as_deref() {
+            if !self.layer_images.is_empty() {
+                if !self.sample_layered_coverage_passes(uv) {
+                    return None;
+                }
+            } else if let Some(image) = self.image.as_deref() {
                 if !self.sample_coverage_passes(image, uv) {
                     return None;
                 }
@@ -200,16 +208,21 @@ impl Sprite3dPickQuad {
         }
         let format = image.format();
         let cutoff = self.alpha_cutoff;
+        let uses_nearest = matches!(
+            self.filter_mode,
+            Sprite3dFilterMode::SharpBilinear | Sprite3dFilterMode::Nearest
+        );
+        let neighbor_nearest = self.filter_mode == Sprite3dFilterMode::Nearest;
         let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
-        // Match GPU `pixel_uv`: sharp bilinear snaps to texel centers before both base and outline taps.
-        let center = if self.sharp_bilinear {
+        // Match GPU `pixel_uv`: sharp bilinear and nearest snap to texel centers.
+        let center = if uses_nearest {
             let extent = Vec2::new(mip.extent.width as f32, mip.extent.height as f32);
             let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
             clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, mip.extent)
         } else {
             raw_clamped
         };
-        let alpha = sample_uncompressed_alpha(format, mip, center, self.sharp_bilinear);
+        let alpha = sample_uncompressed_alpha(format, mip, center, uses_nearest);
         if alpha >= cutoff {
             return true;
         }
@@ -236,7 +249,88 @@ impl Sprite3dPickQuad {
                 }
                 let sample_uv =
                     clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, mip.extent);
-                if sample_uncompressed_alpha(format, mip, sample_uv, false) >= cutoff {
+                if sample_uncompressed_alpha(format, mip, sample_uv, neighbor_nearest) >= cutoff {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn composite_layer_alpha(&self, uv: Vec2, nearest: bool) -> f32 {
+        let mut acc = 0.0_f32;
+        for (image, tint_alpha) in &self.layer_images {
+            let tint_a = if tint_alpha.is_finite() {
+                tint_alpha.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if tint_a <= 0.0 {
+                continue;
+            }
+            let layer_a = if !image.format().is_uncompressed() {
+                tint_a
+            } else {
+                let mip = image.resident_base_mip();
+                if mip.extent.width == 0 || mip.extent.height == 0 {
+                    0.0
+                } else {
+                    let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
+                    sample_uncompressed_alpha(image.format(), mip, clamped, nearest) * tint_a
+                }
+            };
+            acc = layer_a + acc * (1.0 - layer_a);
+        }
+        acc
+    }
+
+    fn sample_layered_coverage_passes(&self, uv: Vec2) -> bool {
+        let Some((base_image, _)) = self.layer_images.first() else {
+            return false;
+        };
+        let logical_extent = base_image.extent();
+        if logical_extent.width == 0 || logical_extent.height == 0 {
+            return false;
+        }
+        let cutoff = self.alpha_cutoff;
+        let uses_nearest = matches!(
+            self.filter_mode,
+            Sprite3dFilterMode::SharpBilinear | Sprite3dFilterMode::Nearest
+        );
+        let neighbor_nearest = self.filter_mode == Sprite3dFilterMode::Nearest;
+        let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, logical_extent);
+        let center = if uses_nearest {
+            let extent = Vec2::new(logical_extent.width as f32, logical_extent.height as f32);
+            let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
+            clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, logical_extent)
+        } else {
+            raw_clamped
+        };
+        if self.composite_layer_alpha(center, uses_nearest) >= cutoff {
+            return true;
+        }
+        if self.outline_alpha.is_finite()
+            && self.outline_alpha > 0.0
+            && self.outline_width_texels.is_finite()
+            && self.outline_width_texels > 0.0
+        {
+            let dx = self.outline_width_texels / logical_extent.width as f32;
+            let dy = self.outline_width_texels / logical_extent.height as f32;
+            for offset in [
+                Vec2::new(dx, 0.0),
+                Vec2::new(-dx, 0.0),
+                Vec2::new(0.0, dy),
+                Vec2::new(0.0, -dy),
+            ] {
+                let candidate = center + offset;
+                if candidate.x < self.uv_min.x
+                    || candidate.y < self.uv_min.y
+                    || candidate.x >= self.uv_max.x
+                    || candidate.y >= self.uv_max.y
+                {
+                    continue;
+                }
+                if self.composite_layer_alpha(candidate, neighbor_nearest) >= cutoff {
                     return true;
                 }
             }

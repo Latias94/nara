@@ -162,7 +162,7 @@ pub use skinned_multi_mesh::{
 };
 pub use software_occluder::{SoftwareDepthBuffer, SoftwareOccluder3d, SoftwareOccluderConfig};
 pub use sprite3d_pick::{
-    PresentedSpriteQuads, Sprite3dPickBatch, Sprite3dPickHit, Sprite3dPickQuad,
+    PresentedSpriteQuads, Sprite3dFilterMode, Sprite3dPickBatch, Sprite3dPickHit, Sprite3dPickQuad,
     Sprite3dPickSnapshot,
 };
 pub use surface_accumulation::{

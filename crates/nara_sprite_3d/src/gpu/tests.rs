@@ -947,3 +947,107 @@ fn sprite_shadow_demand_does_not_request_pbr_view_bindings() {
     assert!(!flags.contains(FeatureFlags::SCENE_LIGHTING));
     assert!(flags.contains(FeatureFlags::CAST_LOCAL_SHADOWS | FeatureFlags::SHADOW_CASCADES));
 }
+
+#[test]
+fn filter_mode_batches_together_while_depth_map_and_layer_loadouts_partition_cleanly() {
+    use crate::{
+        Sprite3dDepthMap, Sprite3dDepthMapAxis, Sprite3dFilterMode, Sprite3dLayer, Sprite3dLayers,
+    };
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_core::Color;
+
+    let shared_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 64],
+        )
+        .unwrap(),
+    );
+    let depth_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![128; 64],
+        )
+        .unwrap(),
+    );
+    let hat_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            [0, 255, 0, 255].repeat(16),
+        )
+        .unwrap(),
+    );
+
+    // 1. All 3 filter modes sharing an atlas produce the exact same BatchKey (zero batch split).
+    let filter_items = extracted_items([
+        Sprite3d::new(Arc::clone(&shared_img)).with_filter_mode(Sprite3dFilterMode::Linear),
+        Sprite3d::new(Arc::clone(&shared_img)).with_filter_mode(Sprite3dFilterMode::SharpBilinear),
+        Sprite3d::new(Arc::clone(&shared_img)).with_filter_mode(Sprite3dFilterMode::Nearest),
+    ]);
+    assert_eq!(filter_items.len(), 3);
+    assert_eq!(filter_items[0].key(), filter_items[1].key());
+    assert_eq!(filter_items[1].key(), filter_items[2].key());
+    assert!(!filter_items[0].has_depth_map());
+
+    // 2. Depth map sprite splits cleanly from non-depth-map sprite.
+    let dm_items = extracted_items([
+        Sprite3d::new(Arc::clone(&shared_img)),
+        Sprite3d::new(Arc::clone(&shared_img))
+            .with_bloom_contribution(0.4)
+            .with_depth_map(
+                Sprite3dDepthMap::new(Arc::clone(&depth_img), 1.5, -1.5)
+                    .with_axis(Sprite3dDepthMapAxis::ViewRay),
+            ),
+    ]);
+    assert_ne!(dm_items[0].key(), dm_items[1].key());
+    assert!(dm_items.iter().any(Item::has_depth_map));
+
+    // 3. Identical Sprite3dLayers loadouts produce identical BatchKeys (instanced batching),
+    // while tint changes produce distinct keys.
+    let mut world = World::new();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    let loadout = |hat_tint: Color| {
+        Sprite3dLayers::new(vec![
+            Sprite3dLayer::new(Arc::clone(&shared_img)).with_tint(Color::WHITE),
+            Sprite3dLayer::new(Arc::clone(&hat_img)).with_tint(hat_tint),
+        ])
+    };
+    let npc_a = world
+        .spawn((
+            Sprite3d::new(Arc::clone(&shared_img)),
+            loadout(Color::rgba(0.2, 0.8, 0.2, 1.0)),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let npc_b = world
+        .spawn((
+            Sprite3d::new(Arc::clone(&shared_img)),
+            loadout(Color::rgba(0.2, 0.8, 0.2, 1.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(1.0, 0.0, 0.0)),
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let npc_c = world
+        .spawn((
+            Sprite3d::new(Arc::clone(&shared_img)),
+            loadout(Color::rgba(0.8, 0.2, 0.2, 1.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(2.0, 0.0, 0.0)),
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let mut feature = Sprite3dFeature::default();
+    feature.extract(&world, &[&frame]);
+    let items = &feature.views[&id];
+    let item_for = |e: Entity| items.iter().find(|i| i.quad.entity == e).unwrap();
+    assert_eq!(item_for(npc_a).key(), item_for(npc_b).key());
+    assert_ne!(item_for(npc_a).key(), item_for(npc_c).key());
+    assert_eq!(item_for(npc_a).quad.layer_images.len(), 2);
+}
