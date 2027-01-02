@@ -332,8 +332,11 @@ fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
 #[ignore = "requires a native Vulkan adapter"]
 fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let (mut runner, image, camera) = ochre_workshop();
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    // Converge TAA across full Halton jitter cycles so raw, painted, and inked compare the same phase.
+    let phase_count = nara_render_core::temporal_phase_count(CAPTURE.width, CAPTURE.width);
+    let warmup = phase_count - 1;
+    for _ in 0..phase_count * 5 + warmup {
+        frame(&mut runner);
     }
     let (output, raw) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -353,8 +356,8 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
         settings.enabled = true;
         settings.brush_radius = 5.0;
     });
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    for _ in 0..warmup {
+        frame(&mut runner);
     }
     let (output, painted) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -384,8 +387,8 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
             .unwrap()
             .enabled = true
     });
-    for _ in 0..5 {
-        screenshot(&mut runner, image);
+    for _ in 0..warmup {
+        frame(&mut runner);
     }
     let (output, inked) = screenshot(&mut runner, image);
     zero_gpu_work(&output);
@@ -410,6 +413,9 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
             .unwrap()
             .depth_weight = 0.0
     });
+    for _ in 0..warmup {
+        frame(&mut runner);
+    }
     let (_, crease_only) = screenshot(&mut runner, image);
     let mut sky_pixels = 0;
     let mut creases = 0;

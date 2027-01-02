@@ -50,6 +50,11 @@ struct SurfaceView { normal: mat3x3f, atmosphere: nara_surface_Atmosphere, viewp
 
 fn volumetric_fog_enabled() -> bool { return surface.atmosphere.range.w > 0.; }
 
+// Match `nara_surface_medium` and the froxel producer along the camera view axis.
+fn vfx_fog_depth(world_to_view_normal: mat3x3f, relative: vec3f) -> f32 {
+    return -(world_to_view_normal * relative).z;
+}
+
 fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
     return nara_surface_froxel_bilerp(
         textureLoad(scene_froxels, vec3i(low, slice)),
@@ -94,6 +99,6 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         }
     }
     let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
-    let fog = vfx_sample_froxel_fog(uv,-(surface.normal * relative).z,surface.atmosphere);
+    let fog = vfx_sample_froxel_fog(uv, vfx_fog_depth(surface.normal, relative), surface.atmosphere);
     return rgb * irradiance * fog.transmission + select(fog.scatter,vec3f(0.),additive);
 }

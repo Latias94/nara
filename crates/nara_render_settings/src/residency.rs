@@ -30,6 +30,11 @@ impl GpuAllocationId {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&self)
     }
+
+    /// Monotonic counter incremented whenever any [`GpuAllocation`] is dropped.
+    pub fn retirement_epoch() -> u64 {
+        RETIREMENTS.load(Ordering::Acquire)
+    }
 }
 
 /// Owns an identity for as long as the renderer retains the corresponding resource.
@@ -130,6 +135,10 @@ impl<K, V> ResidencyCache<K, V> {
     pub fn begin_frame(&mut self) {
         self.clock.advance();
         self.prune(true);
+    }
+    /// Evicts entries backed by retired allocations without advancing this cache's frame clock.
+    pub fn prune_retired(&mut self) {
+        self.prune(false);
     }
     fn prune(&mut self, age: bool) {
         let retired = RETIREMENTS.load(Ordering::Acquire);

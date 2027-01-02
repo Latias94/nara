@@ -8,15 +8,37 @@ struct GradeKey {
     buffer: wgpu::Buffer,
     views: [wgpu::TextureView; 5],
     allocations: [Option<crate::gpu::GpuAllocationId>; 4],
-    untracked_exposure: bool,
+    has_untracked: bool,
 }
 #[derive(Default)]
-struct GradeGroups(HashMap<GradeKey, (wgpu::BindGroup, u64)>);
+struct GradeGroups {
+    entries: HashMap<GradeKey, (wgpu::BindGroup, u64)>,
+    retirements: u64,
+}
 impl GradeGroups {
     const MAX_ENTRIES: usize = 256;
 
     fn retain(&mut self, keep: impl FnMut(&GradeKey, &mut (wgpu::BindGroup, u64)) -> bool) {
-        self.0.retain(keep);
+        self.entries.retain(keep);
+    }
+
+    fn begin_frame(&mut self, frame: u64) {
+        let retired = crate::gpu::GpuAllocationId::retirement_epoch();
+        let check_live = retired != self.retirements;
+        self.entries.retain(|key, (_, used)| {
+            (!key.has_untracked || frame.saturating_sub(*used) <= 4)
+                && (!check_live || key.allocations.iter().flatten().all(|id| id.is_live()))
+        });
+        self.retirements = retired;
+    }
+
+    fn prune_retired(&mut self) {
+        let retired = crate::gpu::GpuAllocationId::retirement_epoch();
+        if retired != self.retirements {
+            self.entries
+                .retain(|key, _| key.allocations.iter().flatten().all(|id| id.is_live()));
+            self.retirements = retired;
+        }
     }
 
     fn get_or_create(
@@ -24,25 +46,27 @@ impl GradeGroups {
         key: GradeKey,
         frame: u64,
         create: impl FnOnce(&GradeKey) -> wgpu::BindGroup,
-    ) -> &wgpu::BindGroup {
-        if !self.0.contains_key(&key) {
-            while self.0.len() >= Self::MAX_ENTRIES {
+    ) -> wgpu::BindGroup {
+        self.prune_retired();
+        if let Some((group, used)) = self.entries.get_mut(&key) {
+            *used = frame;
+            return group.clone();
+        }
+        let group = create(&key);
+        if key.allocations.iter().flatten().all(|id| id.is_live()) {
+            while self.entries.len() >= Self::MAX_ENTRIES {
                 let Some(oldest) = self
-                    .0
+                    .entries
                     .iter()
                     .min_by_key(|(_, (_, used))| *used)
                     .map(|(key, _)| key.clone())
                 else {
                     break;
                 };
-                self.0.remove(&oldest);
+                self.entries.remove(&oldest);
             }
+            self.entries.insert(key, (group.clone(), frame));
         }
-        let (group, used) = self
-            .0
-            .entry(key)
-            .or_insert_with_key(|key| (create(key), frame));
-        *used = frame;
         group
     }
 }
@@ -100,11 +124,7 @@ impl Graded {
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.trim_luts(Self::MAX_CACHED_LUTS);
-        let frame = self.frame;
-        self.groups.retain(|key, (_, used)| {
-            key.allocations.iter().flatten().all(|id| id.is_live())
-                && (!key.untracked_exposure || frame.saturating_sub(*used) <= 4)
-        });
+        self.groups.begin_frame(self.frame);
     }
     fn trim_luts(&mut self, max: usize) {
         while self.luts.len() > max {
@@ -245,22 +265,24 @@ impl Graded {
                 }
             )
         });
+        let source_residency = pass.read_residency(0);
         let bloom_residency = bloom.is_some().then(|| pass.read_residency(1)).flatten();
-        let (exposure, exposure_residency, untracked_exposure) = if explicit {
+        let (exposure, exposure_residency) = if explicit {
             let slot = 1 + usize::from(bloom.is_some());
             (
                 Some(pass.read(slot)?.target.view.clone()),
                 pass.read_residency(slot),
-                false,
             )
         } else {
             let view = context
                 .active_view_id()
                 .and_then(|id| context.view_exposure(id))
                 .cloned();
-            let untracked = view.is_some();
-            (view, None, untracked)
+            (view, None)
         };
+        let has_untracked = source_residency.is_none()
+            || (bloom.is_some() && bloom_residency.is_none())
+            || (exposure.is_some() && exposure_residency.is_none());
         if exposure.is_some() {
             run.uniform.stages[0] |= 2;
         }
@@ -282,11 +304,11 @@ impl Graded {
             ],
             allocations: [
                 Some(uniform_id),
-                pass.read_residency(0),
+                source_residency,
                 bloom_residency,
                 exposure_residency,
             ],
-            untracked_exposure,
+            has_untracked,
         };
         let group = self.groups.get_or_create(key, self.frame, |key| {
             crate::gpu::bind_group_with_kind(
@@ -337,7 +359,7 @@ impl Graded {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
         draw.set_pipeline(pipeline);
-        draw.set_bind_group(0, group, &[]);
+        draw.set_bind_group(0, &group, &[]);
         let [x, y, width, height] = run.uniform.view;
         draw.set_scissor_rect(x, y, width, height);
         draw.draw(0..3, 0..1);
@@ -454,7 +476,7 @@ mod tests {
                 None,
                 None,
             ],
-            untracked_exposure: untracked,
+            has_untracked: untracked,
         };
 
         // Warm 4 LUT pairs on frame 1.
@@ -468,7 +490,7 @@ mod tests {
                     test_bind_group(&device, &graded.layout, &sampler, key)
                 });
         }
-        // Also warm one entry backed by an untracked view_exposure texture.
+        // Also warm one entry backed by an untracked texture.
         graded.groups.get_or_create(
             make_key(&lut_pairs[0].0, &lut_pairs[0].1, true),
             graded.frame,
@@ -477,14 +499,27 @@ mod tests {
                 test_bind_group(&device, &graded.layout, &sampler, key)
             },
         );
-        assert_eq!(builds, 5);
+        // Dead allocations (e.g. already-retired ephemeral upload buffers) must not be cached.
+        let dead_alloc = GpuAllocation::default();
+        let dead_id = dead_alloc.id();
+        drop(dead_alloc);
+        let dead_key = GradeKey {
+            allocations: [Some(dead_id), Some(source_alloc.id()), None, None],
+            ..make_key(&lut_pairs[0].0, &lut_pairs[0].1, false)
+        };
+        graded.groups.get_or_create(dead_key, graded.frame, |key| {
+            builds += 1;
+            test_bind_group(&device, &graded.layout, &sampler, key)
+        });
+        assert_eq!(builds, 6);
+        assert_eq!(graded.groups.entries.len(), 5);
 
         // Advance more than 4 scrub frames while resident allocations remain live.
         for _ in 0..8 {
             graded.begin_frame();
         }
-        // Untracked non-graph view_exposure aged out safely after >4 idle frames.
-        assert_eq!(graded.groups.0.len(), 4);
+        // Untracked resource entry aged out safely after >4 idle frames.
+        assert_eq!(graded.groups.entries.len(), 4);
 
         // Rotating across all 4 LUT pairs hits cache with 0 rebuilds.
         builds = 0;
@@ -501,7 +536,7 @@ mod tests {
         // Dropping a live residency token immediately retires cached groups on begin_frame.
         drop(source_alloc);
         graded.begin_frame();
-        assert!(graded.groups.0.is_empty());
+        assert!(graded.groups.entries.is_empty());
 
         // trim_luts must never evict a LUT loaded in the current frame even at capacity.
         let callbacks = GpuCallbackHub::new(GpuEpoch::next().unwrap());

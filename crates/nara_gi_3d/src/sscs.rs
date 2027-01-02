@@ -168,9 +168,13 @@ impl RenderFeature3d for ContactShadows {
         let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
         self.views
             .begin_retaining(ViewTarget::Output, frames, complete, |_| true, retained);
-        crate::ddgi::prune_active_targets(&mut self.views, ViewTarget::Output, frames, |view| {
-            view.groups.begin_frame();
-        });
+        crate::ddgi::prune_targets(
+            &mut self.views,
+            ViewTarget::Output,
+            frames,
+            |view| view.groups.begin_frame(),
+            |view| view.groups.prune_retired(),
+        );
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {

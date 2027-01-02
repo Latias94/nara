@@ -63,6 +63,14 @@ impl ViewGpu {
             }
         }
     }
+    pub(super) fn prune_retired_bindings(&mut self) {
+        self.resolve_groups.prune_retired();
+        if let Some(probes) = &mut self.probes {
+            for groups in &mut probes.update_groups {
+                groups.prune_retired();
+            }
+        }
+    }
 }
 impl ProbeUpdateGpu {
     pub(super) fn new(
@@ -236,6 +244,9 @@ impl Default for Groups {
 impl Groups {
     fn prune(&mut self) {
         self.0.begin_frame();
+    }
+    fn prune_retired(&mut self) {
+        self.0.prune_retired();
     }
     fn get(
         &mut self,

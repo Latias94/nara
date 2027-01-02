@@ -286,9 +286,13 @@ impl RenderFeature3d for DiffuseProbes {
             |view| world.get_entity(view.camera).is_ok(),
             retained,
         );
-        prune_active_targets(&mut self.gpu_views, ViewTarget::Temporal, frames, |view| {
-            view.prune_bindings();
-        });
+        prune_targets(
+            &mut self.gpu_views,
+            ViewTarget::Temporal,
+            frames,
+            ViewGpu::prune_bindings,
+            ViewGpu::prune_retired_bindings,
+        );
         self.committed.begin_retaining(
             ViewTarget::Temporal,
             frames,
@@ -732,18 +736,21 @@ fn should_read_scene_history(
     !reset_lighting && mode == GiDebugViewMode::Off && previous_mode == Some(mode)
 }
 
-pub(crate) fn prune_active_targets<T>(
+pub(crate) fn prune_targets<T>(
     views: &mut ViewResourceMap<(RenderTarget, RenderViewId), T>,
     scope: ViewTarget,
     frames: &[&RenderFramePacket],
-    mut prune: impl FnMut(&mut T),
+    mut prune_active: impl FnMut(&mut T),
+    mut prune_idle: impl FnMut(&mut T),
 ) {
-    if frames.is_empty() || views.is_empty() {
+    if views.is_empty() {
         return;
     }
     views.retain(|&(target, _), view| {
         if frames.iter().any(|frame| scope.of(frame) == target) {
-            prune(view);
+            prune_active(view);
+        } else {
+            prune_idle(view);
         }
         true
     });

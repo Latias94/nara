@@ -172,9 +172,8 @@ impl EventQueue {
             }
             if self.owner == Some(target) {
                 self.owner = None;
-                self.reset = false;
-                self.reset_by = None;
-            } else if self.reset_by == Some(target) {
+            }
+            if self.reset_by == Some(target) {
                 self.reset = false;
                 self.reset_by = None;
             }
@@ -433,6 +432,10 @@ impl EmissionCursors {
             .filter(|(id, _)| id.as_ptr() == Arc::as_ptr(generation))
             .map_or(0, |(_, total)| *total)
     }
+    pub(super) fn set(&mut self, world: WorldId, entity: Entity, generation: &Arc<()>, total: u32) {
+        self.0
+            .insert((world, entity), (Arc::downgrade(generation), total));
+    }
     pub(super) fn commit(
         &mut self,
         world: WorldId,
@@ -442,8 +445,7 @@ impl EmissionCursors {
         action: SimulationCommit,
     ) {
         if action.stepped() {
-            self.0
-                .insert((world, entity), (Arc::downgrade(generation), total));
+            self.set(world, entity, generation, total);
         } else if action.reset() {
             self.0.remove(&(world, entity));
         }
@@ -461,7 +463,7 @@ impl EmitterGpu {
             .is_some_and(|(_, elapsed)| clock.elapsed_seconds < elapsed)
             || self
                 .committed_total
-                .is_some_and(|total| clock.total < total)
+                .is_some_and(|total| clock.total.wrapping_sub(total) > u32::MAX / 2)
     }
 
     pub(super) fn stage_storage<'a>(
@@ -484,23 +486,31 @@ impl EmitterGpu {
             }
         };
         if state.capacity != capacity {
-            let previous = (Arc::ptr_eq(&state.identity, &emitter.identity)
-                && state.pending_reset.is_none()
-                && !state.needs_rewind_reset(&emitter.clock))
-            .then(|| {
-                state.previous_indirect.clone().or_else(|| {
-                    state
-                        .clock
-                        .committed
-                        .is_some()
-                        .then(|| state.storage.indirect.clone())
+            let same_identity = Arc::ptr_eq(&state.identity, &emitter.identity);
+            let rewind = same_identity && state.needs_rewind_reset(&emitter.clock);
+            let previous = (same_identity && state.pending_reset.is_none() && !rewind)
+                .then(|| {
+                    state.previous_indirect.clone().or_else(|| {
+                        state
+                            .clock
+                            .committed
+                            .is_some()
+                            .then(|| state.storage.indirect.clone())
+                    })
                 })
-            })
-            .flatten();
+                .flatten();
+            let preserved_total = (same_identity && !rewind)
+                .then_some(state.committed_total)
+                .flatten();
             let new = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity), budget)?;
             let old = std::mem::replace(state, new);
             state.previous = Some((target, Box::new(old)));
             state.previous_indirect = previous;
+            state.committed_total = preserved_total;
+            if rewind {
+                state.rewind_reset = true;
+                state.pending_reset = Some((target, Arc::clone(&emitter.identity)));
+            }
         } else {
             let identity_changed = !Arc::ptr_eq(&state.identity, &emitter.identity)
                 && !state
@@ -587,6 +597,9 @@ impl GpuParticles {
             self.finish_recording(None, false);
             return;
         }
+        self.device.draws.clear();
+        self.device.dispatches.clear();
+        self.device.resolved_meshes.clear();
         if let Some(gpu) = &mut self.device.gpu {
             gpu.events.retain(|_, queue| queue.finish_submission(true));
         }
@@ -637,6 +650,7 @@ impl GpuParticles {
                     .pending_reset
                     .as_ref()
                     .is_some_and(|(target, _)| matches(*target));
+                let was_rewind = reset && state.rewind_reset;
                 if reset {
                     state.rewind_reset = false;
                     if let Some((_, identity)) = state.pending_reset.take()
@@ -648,17 +662,32 @@ impl GpuParticles {
                 let commit = state.clock.finish(target, submitted, reset);
                 if commit.stepped() {
                     state.committed_total = Some(state.pending_total);
+                    if let Some(world) = self.world {
+                        self.cursors.commit(
+                            world,
+                            entity,
+                            &state.identity,
+                            state.pending_total,
+                            commit,
+                        );
+                    }
+                } else if was_rewind && commit == SimulationCommit::ResetOnly {
+                    state.committed_total = Some(state.pending_total);
+                    if let Some(world) = self.world {
+                        self.cursors
+                            .set(world, entity, &state.identity, state.pending_total);
+                    }
                 } else if commit.reset() {
                     state.committed_total = None;
-                }
-                if let Some(world) = self.world {
-                    self.cursors.commit(
-                        world,
-                        entity,
-                        &state.identity,
-                        state.pending_total,
-                        commit,
-                    );
+                    if let Some(world) = self.world {
+                        self.cursors.commit(
+                            world,
+                            entity,
+                            &state.identity,
+                            state.pending_total,
+                            commit,
+                        );
+                    }
                 }
                 if commit.stepped() || commit.reset() {
                     state.previous_indirect = None;
