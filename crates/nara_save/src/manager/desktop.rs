@@ -8,7 +8,8 @@ use nara_ecs::Resource;
 use nara_reflect::Schema;
 
 use super::{
-    RETRY_INTERVAL, SaveManagerConfig, SaveRequestState, SaveSlotStatus, SaveStorageIdentity,
+    ManagedImportStatus, RETRY_INTERVAL, SaveManagerConfig, SaveRequestState, SaveSlotStatus,
+    SaveStorageIdentity,
     session::{SaveView, Session},
 };
 use crate::{
@@ -27,11 +28,13 @@ struct DesktopWork<T, B> {
 }
 
 /// Guards an active background task while it is being polled or awaited.
-/// On panic unwind, discards the poisoned task and transitions the slot to `session_lost`;
-/// on normal drop (such as cancelling `flush()`), reattaches the task to the slot.
+/// If polling, waiting, or unwrapping the task unwinds (`poisoned_on_drop`), discards the
+/// poisoned task and transitions the slot to `session_lost`; otherwise (such as cancelling
+/// `flush()`, even during an unrelated outer panic unwind), reattaches the task to the slot.
 struct ActiveWorkGuard<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> {
     slot: &'a mut DesktopSaveSlot<T, B>,
     work: Option<DesktopWork<T, B>>,
+    poisoned_on_drop: bool,
 }
 
 impl<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> ActiveWorkGuard<'a, T, B> {
@@ -39,11 +42,44 @@ impl<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> ActiveWorkGuard<'a, 
         Self {
             slot,
             work: Some(work),
+            poisoned_on_drop: false,
         }
     }
 
     fn work_mut(&mut self) -> &mut DesktopWork<T, B> {
         self.work.as_mut().expect("active work guard holds task")
+    }
+
+    fn poll_once(&mut self) -> Option<Completed<T, B>> {
+        self.poisoned_on_drop = true;
+        let Some(completed) = block_on(poll_once(&mut self.work_mut().task)) else {
+            self.poisoned_on_drop = false;
+            return None;
+        };
+        let completed = completed.expect("worker owns session");
+        self.poisoned_on_drop = false;
+        Some(completed)
+    }
+
+    fn wait_blocking(&mut self) -> Completed<T, B> {
+        self.poisoned_on_drop = true;
+        let completed = crate::wait_for_io(&mut self.work_mut().task).expect("worker owns session");
+        self.poisoned_on_drop = false;
+        completed
+    }
+
+    async fn await_completed(&mut self) -> Completed<T, B> {
+        let completed = std::future::poll_fn(|cx| {
+            self.poisoned_on_drop = true;
+            let poll = std::future::Future::poll(std::pin::Pin::new(&mut self.work_mut().task), cx);
+            self.poisoned_on_drop = false;
+            poll
+        })
+        .await;
+        self.poisoned_on_drop = true;
+        let completed = completed.expect("worker owns session");
+        self.poisoned_on_drop = false;
+        completed
     }
 
     fn restore(mut self) {
@@ -62,11 +98,37 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> Drop for ActiveWorkGuard
         let Some(work) = self.work.take() else {
             return;
         };
-        if std::thread::panicking() {
+        if self.poisoned_on_drop {
             drop(work);
             self.slot.mark_session_lost();
         } else {
             self.slot.task = Some(work);
+        }
+    }
+}
+
+/// Marks the slot as `session_lost` if dropped before being disarmed.
+/// Protects post-worker publication where `self.idle` is temporarily `None` and
+/// a custom `SaveBackend::capabilities()` could panic before `self.idle` is restored.
+struct SessionLostGuard<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> {
+    slot: &'a mut DesktopSaveSlot<T, B>,
+    armed: bool,
+}
+
+impl<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> SessionLostGuard<'a, T, B> {
+    fn new(slot: &'a mut DesktopSaveSlot<T, B>) -> Self {
+        Self { slot, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T: Schema, B: SaveBackend + Send + Sync + 'static> Drop for SessionLostGuard<'_, T, B> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.mark_session_lost();
         }
     }
 }
@@ -200,17 +262,17 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         if let Some(work) = self.task.take() {
             let ((session, result), write_request) = {
                 let mut guard = ActiveWorkGuard::new(self, work);
-                let Some(completed) = block_on(poll_once(&mut guard.work_mut().task)) else {
+                let Some(completed) = guard.poll_once() else {
                     guard.restore();
                     return;
                 };
-                let completed = completed.expect("worker owns session");
                 let write_request = guard.take_completed().write_request;
                 (completed, write_request)
             };
-            let write_request = write_request
-                || self.queued.is_some() && !session.store.backend().capabilities().writable;
-            if let Err(error) = self.finish_result(session, result)
+            let had_queued = self.queued.is_some();
+            let result = self.finish_result(session, result);
+            let write_request = write_request || (had_queued && !self.writable);
+            if let Err(error) = result
                 && write_request
                 && matches!(self.request_state(), SaveRequestState::Rejected(_))
             {
@@ -388,14 +450,18 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     fn finish_work(&mut self, mut session: Session<T, B>) -> bool {
-        self.task = None;
-        self.retry_in = RETRY_INTERVAL;
-        self.writable = session.store.backend().capabilities().writable;
+        let guard = SessionLostGuard::new(self);
+        let writable = session.store.backend().capabilities().writable;
+        let slot = &mut *guard.slot;
+        slot.task = None;
+        slot.retry_in = RETRY_INTERVAL;
+        slot.writable = writable;
         let reject_queued =
-            !self.writable && session.pending_operation().is_none() && self.queued.take().is_some();
-        self.view
-            .publish(&self.key, &mut session.view, reject_queued);
-        self.idle = Some(session);
+            !writable && session.pending_operation().is_none() && slot.queued.take().is_some();
+        slot.view
+            .publish(&slot.key, &mut session.view, reject_queued);
+        slot.idle = Some(session);
+        guard.disarm();
         reject_queued
     }
 
@@ -415,8 +481,15 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     fn mark_session_lost(&mut self) {
         self.task = None;
         self.queued = None;
+        self.unreported_rejection = None;
         self.session_lost = true;
         let message = SaveError::Aborted.to_string();
+        self.view.quota = None;
+        if let Some((_, status)) = &mut self.view.import
+            && status.active()
+        {
+            *status = ManagedImportStatus::Rejected(message.clone());
+        }
         self.view.request_state = SaveRequestState::Rejected(message.clone());
         self.view
             .transition(&self.key, SaveSlotStatus::Error(message));
@@ -466,11 +539,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             None => {
                 let mut guard = ActiveWorkGuard::new(self, work);
                 let completed = if blocking {
-                    crate::wait_for_io(&mut guard.work_mut().task)
+                    guard.wait_blocking()
                 } else {
-                    (&mut guard.work_mut().task).await
+                    guard.await_completed().await
                 };
-                let completed = completed.expect("worker owns session");
                 drop(guard.take_completed());
                 completed
             }
@@ -791,4 +863,428 @@ fn dropping_pending_flush_future_preserves_active_work_for_poll() {
     assert_eq!(slot.snapshot(), Some(&Progress { checkpoint: 13 }));
     assert!(!slot.has_pending_write());
     assert!(slot.last_receipt().is_some());
+}
+
+#[test]
+fn dropping_pending_flush_future_during_unrelated_unwind_preserves_active_work() {
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    use std::{
+        future::Future,
+        sync::mpsc,
+        task::{Context, Poll, Waker},
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    let config = SaveManagerConfig::<Progress>::for_app("demo", "progress")
+        .unwrap()
+        .with_merge(move |local: &Progress, remote: &Progress| {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test should release merge");
+            Progress {
+                checkpoint: local.checkpoint.max(remote.checkpoint) + 10,
+            }
+        });
+    let backend = MemorySaveBackend::default();
+    let store = SaveStore::with_backend(backend.clone());
+    store.save("progress", &Progress { checkpoint: 1 }).unwrap();
+    let mut slot = DesktopSaveSlot::with_store_blocking(config, store);
+    SaveStore::with_backend(backend)
+        .overwrite("progress", &Progress { checkpoint: 2 })
+        .unwrap();
+    slot.checkpoint(Progress { checkpoint: 3 }).unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background worker should enter merge");
+
+    // Dropping a pending `flush()` future during an unrelated outer panic unwind must not
+    // poison or discard the healthy in-flight background task.
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut flush_future = std::pin::pin!(slot.flush());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(flush_future.as_mut().poll(&mut cx), Poll::Pending));
+        panic!("unrelated outer panic");
+    }));
+    assert!(unwind.is_err());
+    assert!(slot.has_active_task());
+    assert!(!slot.session_lost);
+    assert!(slot.has_pending_write());
+
+    // Polling a healthy pending task inside a Drop hook while unwinding must also keep it intact.
+    struct PollOnDrop<'a>(&'a mut DesktopSaveSlot<Progress, MemorySaveBackend>);
+    impl Drop for PollOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.poll(Duration::ZERO);
+        }
+    }
+    let drop_poll_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = PollOnDrop(&mut slot);
+        panic!("unrelated outer panic before Drop::poll");
+    }));
+    assert!(drop_poll_unwind.is_err());
+    assert!(slot.has_active_task());
+    assert!(!slot.session_lost);
+    assert!(slot.has_pending_write());
+
+    release_tx.send(()).unwrap();
+    slot.flush_blocking().unwrap();
+    assert!(!slot.has_active_task());
+    assert!(!slot.session_lost);
+    assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+    assert_eq!(slot.snapshot(), Some(&Progress { checkpoint: 13 }));
+    assert!(!slot.has_pending_write());
+    assert!(slot.last_receipt().is_some());
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct FaultingSaveBackend {
+    inner: crate::MemorySaveBackend,
+    next_commit: Arc<Mutex<Option<FaultingCommit>>>,
+    panic_capabilities_after: Arc<std::sync::atomic::AtomicUsize>,
+    panic_capabilities_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+}
+
+#[cfg(test)]
+enum FaultingCommit {
+    QuotaExceeded {
+        required_bytes: Option<u64>,
+        available_bytes: Option<u64>,
+    },
+    Panic,
+    ArmCapabilitiesCountdown(usize),
+}
+
+#[cfg(test)]
+impl SaveBackend for FaultingSaveBackend {
+    fn set_limits(&mut self, limits: crate::SaveLimits) {
+        self.inner.set_limits(limits);
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "faulting-memory"
+    }
+
+    fn capabilities(&self) -> crate::SaveCapabilities {
+        if self
+            .panic_capabilities_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|tid| tid == std::thread::current().id())
+        {
+            panic!("custom SaveBackend::capabilities panicked on caller thread");
+        }
+        let mut current = self
+            .panic_capabilities_after
+            .load(std::sync::atomic::Ordering::SeqCst);
+        while current > 0 {
+            match self.panic_capabilities_after.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(1) => panic!("custom SaveBackend::capabilities panicked in finish_work"),
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.inner.capabilities()
+    }
+
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> crate::SaveFuture<'a, Result<Option<crate::LoadedSaveSlot>, SaveError>> {
+        self.inner.load_slot(key)
+    }
+
+    fn commit(
+        &self,
+        request: crate::SaveCommitRequest,
+    ) -> crate::SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        let fault = self
+            .next_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match fault {
+            Some(FaultingCommit::QuotaExceeded {
+                required_bytes,
+                available_bytes,
+            }) => Box::pin(async move {
+                Err(SaveError::QuotaExceeded {
+                    required_bytes,
+                    available_bytes,
+                })
+            }),
+            Some(FaultingCommit::Panic) => {
+                Box::pin(async move { panic!("backend commit panicked during import") })
+            }
+            Some(FaultingCommit::ArmCapabilitiesCountdown(calls)) => {
+                let countdown = Arc::clone(&self.panic_capabilities_after);
+                let inner = self.inner.clone();
+                Box::pin(async move {
+                    let receipt = inner.commit(request).await?;
+                    countdown.store(calls, std::sync::atomic::Ordering::SeqCst);
+                    Ok(receipt)
+                })
+            }
+            None => self.inner.commit(request),
+        }
+    }
+
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> crate::SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        self.inner.inspect_operation(key, operation_id)
+    }
+}
+
+#[test]
+fn worker_panic_during_import_after_quota_clears_stale_state() {
+    use super::{ManagedImportPolicy, ManagedImportRequest, SaveFailure, SaveLifecycleEvent};
+    use crate::{MemorySaveBackend, VerifiedExport, memory_tests::Progress};
+
+    let export_store = SaveStore::with_backend(MemorySaveBackend::default());
+    export_store
+        .save("progress", &Progress { checkpoint: 99 })
+        .unwrap();
+    let export_key = SaveSlotKey::new("progress").unwrap();
+    let import_bytes = match export_store
+        .export_verified_blocking::<Progress>(&export_key)
+        .unwrap()
+    {
+        VerifiedExport::Snapshot { bytes, .. } => bytes,
+        other => panic!("expected verified snapshot export, got {other:?}"),
+    };
+
+    let config = SaveManagerConfig::<Progress>::for_app("demo", "progress").unwrap();
+    let backend = FaultingSaveBackend::default();
+    let mut slot =
+        DesktopSaveSlot::with_store_blocking(config, SaveStore::with_backend(backend.clone()));
+    assert_eq!(slot.drain_events().count(), 1);
+
+    // First induce a background QuotaExceeded rejection observed via `poll()`, populating
+    // `unreported_rejection` and `view.quota`.
+    *backend.next_commit.lock().unwrap() = Some(FaultingCommit::QuotaExceeded {
+        required_bytes: Some(4096),
+        available_bytes: Some(1024),
+    });
+    slot.checkpoint(Progress { checkpoint: 1 }).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while slot.has_active_task() {
+        slot.poll(Duration::ZERO);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for quota rejection"
+        );
+        std::thread::yield_now();
+    }
+    assert!(slot.unreported_rejection.is_some());
+    assert_eq!(slot.view.quota, Some((Some(4096), Some(1024))));
+    let quota_events: Vec<_> = slot.drain_events().collect();
+    assert!(matches!(
+        quota_events.as_slice(),
+        [SaveLifecycleEvent::Failed(
+            _,
+            SaveFailure {
+                quota_exceeded: true,
+                required_bytes: Some(4096),
+                available_bytes: Some(1024),
+                ..
+            }
+        )]
+    ));
+
+    // Next admit a verified import whose background worker panics.
+    *backend.next_commit.lock().unwrap() = Some(FaultingCommit::Panic);
+    let import_id = SaveOperationId(42);
+    slot.try_import_verified(ManagedImportRequest {
+        expected_revision: slot.observed_revision(),
+        operation_id: import_id,
+        bytes: import_bytes,
+        policy: ManagedImportPolicy::RequireUnchanged,
+    })
+    .unwrap();
+    assert_eq!(
+        slot.import_status(import_id),
+        Some(&ManagedImportStatus::Import)
+    );
+
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(slot.flush()))).is_err();
+    assert!(panicked);
+
+    let expected_message = SaveError::Aborted.to_string();
+    assert!(slot.session_lost);
+    assert!(!slot.has_active_task());
+    assert!(!slot.has_pending_write());
+    assert!(slot.unreported_rejection.is_none());
+    assert!(!slot.acknowledge_quota_rejection());
+    assert!(slot.view.quota.is_none());
+
+    let import_status = slot
+        .import_status(import_id)
+        .expect("aborted import status should remain observable");
+    assert!(!import_status.active());
+    assert_eq!(
+        import_status,
+        &ManagedImportStatus::Rejected(expected_message.clone())
+    );
+
+    let events: Vec<_> = slot.drain_events().collect();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [SaveLifecycleEvent::Failed(
+                key,
+                SaveFailure {
+                    quota_exceeded: false,
+                    required_bytes: None,
+                    available_bytes: None,
+                    status: SaveSlotStatus::Error(status_msg),
+                    request_state: SaveRequestState::Rejected(req_msg),
+                }
+            )] if key.as_str() == "progress"
+                && status_msg == &expected_message
+                && req_msg == &expected_message
+        ),
+        "unexpected lifecycle events after worker panic: {events:?}"
+    );
+    assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+    assert!(matches!(
+        slot.checkpoint(Progress { checkpoint: 2 }),
+        Err(SaveError::Aborted)
+    ));
+}
+
+#[test]
+fn panicking_capabilities_in_finish_work_marks_session_lost() {
+    use super::{SaveFailure, SaveLifecycleEvent};
+    use crate::memory_tests::Progress;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Poll,
+        FlushBlocking,
+        AsyncFlush,
+    }
+
+    for mode in [Mode::Poll, Mode::FlushBlocking, Mode::AsyncFlush] {
+        for queued in [false, true] {
+            let config = SaveManagerConfig::<Progress>::for_app("demo", "progress").unwrap();
+            let backend = FaultingSaveBackend::default();
+            let mut slot = DesktopSaveSlot::with_store_blocking(
+                config,
+                SaveStore::with_backend(backend.clone()),
+            );
+            assert_eq!(slot.drain_events().count(), 1);
+
+            match mode {
+                Mode::Poll | Mode::AsyncFlush => {
+                    // The worker executes on `io_pool` (a different thread), so `Session::advance`
+                    // succeeds and only `finish_work()` on the calling thread panics.
+                    *backend.panic_capabilities_thread.lock().unwrap() =
+                        Some(std::thread::current().id());
+                }
+                Mode::FlushBlocking => {
+                    // After `commit()` succeeds, `Session::advance` queries `capabilities()` twice
+                    // and `finish_work()` performs the 3rd query right before restoring `self.idle`.
+                    *backend.next_commit.lock().unwrap() =
+                        Some(FaultingCommit::ArmCapabilitiesCountdown(3));
+                }
+            }
+
+            slot.checkpoint(Progress { checkpoint: 1 }).unwrap();
+            if queued {
+                slot.checkpoint(Progress { checkpoint: 2 }).unwrap();
+            }
+
+            let panicked = match mode {
+                Mode::Poll => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            slot.poll(Duration::ZERO);
+                        }));
+                        if res.is_err() {
+                            break true;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for capabilities panic via poll"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+                Mode::FlushBlocking => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.flush_blocking()))
+                        .is_err()
+                }
+                Mode::AsyncFlush => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    block_on(slot.flush())
+                }))
+                .is_err(),
+            };
+            assert!(panicked);
+
+            // Disarm faults before asserting post-panic recovery behavior.
+            *backend.panic_capabilities_thread.lock().unwrap() = None;
+            backend
+                .panic_capabilities_after
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+
+            // Confirm the worker/inline commit actually completed and the panic occurred in
+            // `finish_work()` before `self.idle = Some(session)`.
+            assert_eq!(
+                SaveStore::with_backend(backend.inner.clone())
+                    .load::<Progress>("progress")
+                    .unwrap(),
+                Progress { checkpoint: 1 }
+            );
+
+            assert!(slot.session_lost);
+            assert!(slot.idle.is_none());
+            assert!(!slot.has_active_task());
+            assert!(!slot.has_pending_write());
+            slot.poll(Duration::MAX);
+            assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+            assert!(matches!(
+                slot.request_state(),
+                SaveRequestState::Rejected(_)
+            ));
+            assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+            assert!(matches!(block_on(slot.flush()), Err(SaveError::Aborted)));
+            assert!(matches!(slot.delete(), Err(SaveError::Aborted)));
+
+            let events: Vec<_> = slot.drain_events().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [SaveLifecycleEvent::Failed(
+                        _,
+                        SaveFailure {
+                            quota_exceeded: false,
+                            status: SaveSlotStatus::Error(_),
+                            request_state: SaveRequestState::Rejected(_),
+                            ..
+                        }
+                    )]
+                ),
+                "expected clean Failed lifecycle event after capabilities panic, got {events:?}"
+            );
+        }
+    }
 }
