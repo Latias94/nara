@@ -14,18 +14,32 @@ fn screen_motion(pixel: vec2i) -> vec2f {
     return velocity * min(1.0, camera.parameters.y / speed);
 }
 
-fn tile_motion(tile: vec2i) -> vec2f {
+fn tile_motion_h(coord: vec2i) -> vec2f {
     let stride = i32(camera.extra.x);
-    let start = tile * stride;
-    let end = min(start + stride, vec2i(camera.viewport.zw));
+    let start_x = coord.x * stride;
+    let end_x = min(start_x + stride, i32(camera.viewport.z));
     let origin = vec2i(camera.viewport.xy);
+    let y = origin.y + coord.y;
     var fastest = vec2f(0.0);
-    for (var y = start.y; y < end.y; y++) {
-        for (var x = start.x; x < end.x; x++) {
-            let velocity = screen_motion(origin + vec2i(x, y));
-            if dot(velocity, velocity) > dot(fastest, fastest) {
-                fastest = velocity;
-            }
+    for (var x = start_x; x < end_x; x++) {
+        let velocity = screen_motion(vec2i(origin.x + x, y));
+        if dot(velocity, velocity) > dot(fastest, fastest) {
+            fastest = velocity;
+        }
+    }
+    return fastest;
+}
+
+fn tile_motion_v(tile: vec2i) -> vec2f {
+    let stride = i32(camera.extra.x);
+    let start_y = tile.y * stride;
+    let end_y = min(start_y + stride, i32(camera.viewport.w));
+    var fastest = vec2f(0.0);
+    for (var y = start_y; y < end_y; y++) {
+        let velocity = textureLoad(scratch, vec2i(tile.x, y), 0).xy;
+        if !finite_pair(velocity) { continue; }
+        if dot(velocity, velocity) > dot(fastest, fastest) {
+            fastest = velocity;
         }
     }
     return fastest;

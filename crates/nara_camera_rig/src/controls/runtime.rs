@@ -165,6 +165,7 @@ fn prepare_overrides(
     )>,
     mut overrides: ResMut<CameraShotOverrides>,
 ) {
+    eyes.prune_confiners();
     for (entity, camera, global, binding, visible) in &cameras {
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visible), false) {
             continue;
@@ -398,6 +399,7 @@ fn rig_is_active(rig: &RigCameraItem<'_, '_>) -> bool {
 }
 
 fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
+    frame.constraints.prune(|e| frame.cameras.contains(e));
     let primary = frame.primary.as_ref().map(|primary| primary.0);
     frame.writes.0.clear();
     if !resample {
@@ -613,7 +615,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
         {
             spring.target_exempt = frame.constraints.roots.is_exempt(target);
         }
-        if active && let Some(bounds) = bounds.as_ref() {
+        if active && let Some(bounds) = bounds.as_deref() {
             if let Some((_, mut spring)) = arm {
                 if let Some((eye, conflict)) = spring.confine(bounds) {
                     next.translation = eye;

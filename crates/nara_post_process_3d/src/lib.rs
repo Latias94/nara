@@ -7,6 +7,7 @@ mod camera;
 pub mod external_upscaler;
 pub mod multi_pass;
 mod stylized;
+mod uniform_pages;
 
 pub use camera::{
     BuiltinReconstruction, DepthOfFieldPass, MotionBlurPass, RcasPass, SsrPass, SsrRuntimeStatus,

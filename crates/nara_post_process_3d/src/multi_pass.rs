@@ -13,6 +13,8 @@ use nara_render_core::{
 };
 use wgpu::{TextureFormat, TextureSampleType};
 
+use crate::uniform_pages::UniformPages;
+
 const MAX_TEXTURES: usize = 16; // WebGPU Core sampled textures per stage.
 
 /// Keep the physical view and its lifetime token together through graph and history selection.
@@ -111,7 +113,7 @@ impl MultiPassStage {
                 visibility,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(uniform_size),
                 },
                 count: None,
@@ -152,6 +154,7 @@ pub struct MultiPassEffect {
     scratch: &'static [MultiPassScratchSpec],
     stages: Vec<StageLayout>,
     gpu: Option<EffectGpu>,
+    uniforms: UniformPages,
 }
 
 struct StageLayout {
@@ -240,6 +243,7 @@ impl MultiPassEffect {
                 })
                 .collect(),
             gpu: None,
+            uniforms: UniformPages::EMPTY,
         })
     }
 
@@ -275,6 +279,7 @@ impl MultiPassEffect {
     }
 
     pub fn begin_frame(&mut self) {
+        self.uniforms.reset();
         if let Some(gpu) = &mut self.gpu {
             for stage in &mut gpu.stages {
                 stage.bindings.begin_frame();
@@ -283,6 +288,7 @@ impl MultiPassEffect {
     }
 
     pub fn abort_frame(&mut self) {
+        self.uniforms.reset();
         if let Some(gpu) = &mut self.gpu {
             for stage in &mut gpu.stages {
                 stage.bindings.clear();
@@ -292,6 +298,7 @@ impl MultiPassEffect {
 
     pub fn clear_caches(&mut self) {
         self.gpu = None;
+        self.uniforms = UniformPages::EMPTY;
     }
 
     /// Uploads one uniform for this invocation and encodes the ordered fullscreen draws.
@@ -337,10 +344,16 @@ impl MultiPassEffect {
             }
         }
         let gpu = self.gpu.get_or_insert_with(|| {
-            EffectGpu::new(device, context.epoch, label, self.shader, &self.stages)
+            EffectGpu::new(
+                device,
+                context.epoch,
+                label,
+                self.shader,
+                self.uniform_size,
+                &self.stages,
+            )
         });
-        let (uniform, uniform_id) =
-            context.upload_buffer_with_allocation(label, wgpu::BufferUsages::UNIFORM, uniform)?;
+        let slice = self.uniforms.upload(context, label, gpu.stride, uniform)?;
         for (layout, native) in self.stages.iter().zip(&mut gpu.stages) {
             let stage = layout.stage;
             let output = graph.write(stage.output.map_or(0, |slot| 1 + slot))?.target;
@@ -383,7 +396,7 @@ impl MultiPassEffect {
             });
             let group = texture_group(
                 &mut native.bindings,
-                uniform_id,
+                slice.id,
                 &textures[..stage.inputs.len()],
                 || {
                     let entries = std::array::from_fn::<_, { MAX_TEXTURES + 2 }, _>(|i| {
@@ -392,7 +405,7 @@ impl MultiPassEffect {
                             i as u32,
                             match i {
                                 0 => Buffer(wgpu::BufferBinding {
-                                    buffer: &uniform,
+                                    buffer: slice.buffer,
                                     offset: 0,
                                     size: wgpu::BufferSize::new(self.uniform_size),
                                 }),
@@ -420,7 +433,7 @@ impl MultiPassEffect {
                 nara_render_core::gpu::set_viewport(&mut pass, viewport);
             }
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &group, &[slice.dynamic_offset]);
             pass.draw(0..3, 0..1);
             drop(pass);
             context.record_draw_calls(1);
@@ -438,6 +451,7 @@ struct StageGpu {
 
 struct EffectGpu {
     epoch: GpuEpoch,
+    stride: u64,
     shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
     stages: Vec<StageGpu>,
@@ -449,10 +463,12 @@ impl EffectGpu {
         epoch: GpuEpoch,
         label: &'static str,
         shader: &'static str,
+        uniform_size: u64,
         stages: &[StageLayout],
     ) -> Self {
         Self {
             epoch,
+            stride: UniformPages::aligned_stride(device, uniform_size),
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(shader.into()),

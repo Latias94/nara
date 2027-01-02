@@ -378,7 +378,6 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
         )?;
         kernel.draw(
             context,
-            false,
             (
                 graph.write(0)?.target.view,
                 uniform.scissor(),

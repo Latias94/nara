@@ -1,6 +1,6 @@
 import package::post::fullscreen::fullscreen_position;
 import package::post::rcas::sharpen;
-import package::post::motion_blur::{blur_motion, tile_motion};
+import package::post::motion_blur::{blur_motion, tile_motion_h, tile_motion_v};
 import package::post::depth_of_field::{Prefilter, Layers, prefilter, gather_bokeh, composite};
 import package::post::camera_inputs::{camera, scratch, scene_at, depth_at, aux_at, specular_environment_buffer,
     view_incident, view_position};
@@ -21,8 +21,13 @@ fn fs_sharpen(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 
 @fragment
-fn fs_motion_tiles(@builtin(position) position: vec4f) -> @location(0) vec2f {
-    return tile_motion(vec2i(position.xy));
+fn fs_motion_tiles_h(@builtin(position) position: vec4f) -> @location(0) vec2f {
+    return tile_motion_h(vec2i(position.xy));
+}
+
+@fragment
+fn fs_motion_tiles_v(@builtin(position) position: vec4f) -> @location(0) vec2f {
+    return tile_motion_v(vec2i(position.xy));
 }
 
 @fragment
