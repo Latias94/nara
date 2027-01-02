@@ -22,6 +22,7 @@ use super::{
 };
 
 const SLOT_SUFFIX: &str = ".slot.nsav";
+mod rolling;
 const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const READ_ATTEMPTS: usize = 3;
 
@@ -30,6 +31,7 @@ pub(super) const READ_ATTEMPTS: usize = 3;
 /// The directory and its ancestors must stay under the caller's control during access.
 #[derive(Debug, Clone)]
 pub struct FileSaveBackend {
+    backup_policy: crate::RollingBackupPolicy,
     limits: crate::SaveLimits,
     last_unconfirmed: std::sync::Arc<std::sync::Mutex<Option<(SaveOperationId, SaveError)>>>,
     directory: PathBuf,
@@ -50,6 +52,8 @@ pub struct FileSaveBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WriteFault {
     Space(Option<u64>),
+    BackupPartial(usize),
+    BackupPublish,
     Create,
     Partial,
     Sync,
@@ -145,7 +149,7 @@ impl SaveStore<FileSaveBackend> {
 
     /// Uses the original saves directory for game data and a separate subdirectory per role.
     pub fn for_app_role(app_id: &str, role: &str) -> Result<Self, SaveError> {
-        let role = SaveSlotKey::new(role)?;
+        let role = SaveSlotKey::component(role)?;
         let app_id = normalize_app_id(app_id)?;
         let app_directory = nara_core::paths::user_data_dir()
             .ok_or(SaveError::UserDataDirectoryUnavailable)?
@@ -215,6 +219,7 @@ impl FileSaveBackend {
 
     fn new(directory: PathBuf, storage_root: Option<PathBuf>) -> Self {
         Self {
+            backup_policy: Default::default(),
             #[cfg(unix)]
             storage_root: Some(storage_root.unwrap_or_else(|| assumed_durable_parent(&directory))),
             #[cfg(not(unix))]
@@ -384,6 +389,18 @@ impl FileSaveBackend {
                 id as u64 ^ (id >> 64) as u64
             }
         };
+        // Keep the embedded replica and generation one in agreement, including
+        // raw imports. The embedded copy becomes visible first on publication.
+        let verified = verified.or_else(|| {
+            record
+                .as_ref()
+                .filter(|_| self.backup_policy.max_backups != 0)
+                .and_then(|record| request.raw_file_history(record))
+        });
+        let rotate = request.rotates_file_primary(verified.as_ref());
+        let reset = record
+            .as_ref()
+            .is_none_or(|record| record.copies().0.is_none());
         let receipt = SaveSlotRecord::apply_verified(
             &mut record,
             incarnation,
@@ -437,6 +454,7 @@ impl FileSaveBackend {
         #[cfg(test)]
         fail_at(WriteFault::Sync)?;
         staged.file().sync_all().map_err(failure)?;
+        drop(bytes);
         let indeterminate = |source| {
             let operation_id = receipt.operation_id;
             // An IO error may own an arbitrary payload. Release it after unlocking.
@@ -448,6 +466,14 @@ impl FileSaveBackend {
             drop(previous);
             SaveError::Indeterminate { operation_id }
         };
+        let (primary, backup) = record.copies();
+        let backups = self.stage_backups(
+            directory,
+            path,
+            reset || primary.is_none(),
+            backup.filter(|_| rotate),
+        )?;
+        verify_opened(parent, directory)?;
         #[cfg(test)]
         fail_at(WriteFault::Publish)?;
         staged.publish(entry_name(path)?, true).map_err(|error| {
@@ -461,15 +487,32 @@ impl FileSaveBackend {
                 failure(error)
             }
         })?;
+        self.commit_backups(directory, path, backups)
+            .map_err(indeterminate)?;
         #[cfg(test)]
         fail_at(WriteFault::Directory).map_err(indeterminate)?;
-        self.sync_verified_directory(parent, directory)
-            .map_err(indeterminate)?;
         Ok(receipt)
     }
 }
 
 impl SaveBackend for FileSaveBackend {
+    fn rolling_backup_policy(&self) -> crate::RollingBackupPolicy {
+        self.backup_policy
+    }
+
+    fn load_backup<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        index: usize,
+    ) -> SaveFuture<'a, Result<Option<Vec<u8>>, SaveError>> {
+        let backend = self.clone();
+        let path = self.path(key, SLOT_SUFFIX);
+        Box::pin(async move {
+            nara_app::tasks::io_pool()
+                .spawn(async move { backend.read_backup(&path, index) })
+                .await
+        })
+    }
     fn supports_direct_blocking(&self) -> bool {
         true
     }
@@ -630,6 +673,27 @@ impl FileSaveBackend {
         directory: &SafeDir,
         path: &Path,
     ) -> Result<Option<SaveSlotRecord>, SaveError> {
+        self.read_bytes(
+            directory,
+            path,
+            SaveSlotRecord::max_encoded_bytes(self.limits),
+        )?
+        .map(|bytes| {
+            SaveSlotRecord::decode_with_limits(
+                &bytes,
+                SaveLocation::File(path.to_owned()),
+                self.limits,
+            )
+        })
+        .transpose()
+    }
+
+    fn read_bytes(
+        &self,
+        directory: &SafeDir,
+        path: &Path,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, SaveError> {
         for _ in 0..READ_ATTEMPTS {
             check_file_entry(path)?;
             let file = match directory.open_file(entry_name(path)?) {
@@ -642,13 +706,7 @@ impl FileSaveBackend {
                 pause.pause_at(path);
             }
             if is_current(directory, path, &file)? {
-                let bytes = read_regular_file(path, file, self.limits)?;
-                return SaveSlotRecord::decode_with_limits(
-                    &bytes,
-                    SaveLocation::File(path.to_owned()),
-                    self.limits,
-                )
-                .map(Some);
+                return read_regular_file(path, file, max).map(Some);
             }
         }
         Err(path_error(
@@ -679,11 +737,7 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn read_regular_file(
-    path: &Path,
-    mut file: File,
-    limits: crate::SaveLimits,
-) -> Result<Vec<u8>, SaveError> {
+fn read_regular_file(path: &Path, mut file: File, max: usize) -> Result<Vec<u8>, SaveError> {
     let corrupt = |reason| SaveError::Corrupt {
         path: SaveLocation::File(path.to_owned()),
         reason,
@@ -692,7 +746,6 @@ fn read_regular_file(
         .metadata()
         .map_err(|error| path_error(path, error))?
         .len();
-    let max = SaveSlotRecord::max_encoded_bytes(limits);
     if size > max as u64 {
         return Err(SaveError::ContainerTooLarge(SaveLocation::File(
             path.to_owned(),

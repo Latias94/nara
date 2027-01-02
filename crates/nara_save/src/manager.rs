@@ -184,6 +184,12 @@ type PrepareMigration = dyn Fn(
     + Send
     + Sync;
 
+#[derive(Clone)]
+enum MigrationPolicy {
+    Typed(Arc<PrepareMigration>),
+    Chain(Arc<crate::SaveMigrationChain>),
+}
+
 pub struct SaveManagerConfig<T> {
     namespace: Arc<str>,
     role: Arc<str>,
@@ -192,7 +198,7 @@ pub struct SaveManagerConfig<T> {
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
     merge: Option<Arc<dyn SaveMerge<T>>>,
-    migration: Option<Arc<PrepareMigration>>,
+    migration: Option<MigrationPolicy>,
 }
 
 impl<T> Clone for SaveManagerConfig<T> {
@@ -238,6 +244,14 @@ impl<T> SaveManagerConfig<T> {
 }
 
 impl<T: Schema> SaveManagerConfig<T> {
+    /// Upgrade an older game payload in one CAS commit. The chain runs on the
+    /// session worker and the verified source is retained as migration evidence.
+    #[must_use]
+    pub fn with_migration_chain(mut self, chain: crate::SaveMigrationChain) -> Self {
+        self.migration = Some(MigrationPolicy::Chain(Arc::new(chain)));
+        self
+    }
+
     /// Converts a verified older schema and commits it with the original snapshot as backup.
     /// As in [`crate::SaveStore::commit_migration_async`], `Old` must match the stored version,
     /// wire hash, and typed codec. The hook should be deterministic and free of side effects.
@@ -246,9 +260,11 @@ impl<T: Schema> SaveManagerConfig<T> {
         mut self,
         migrate: impl Fn(Old) -> Result<T, SaveError> + Send + Sync + 'static,
     ) -> Self {
-        self.migration = Some(Arc::new(move |loaded, slot, operation, schema| {
-            loaded.migration_request_with_schema(slot, operation, &migrate, schema)
-        }));
+        self.migration = Some(MigrationPolicy::Typed(Arc::new(
+            move |loaded, slot, operation, schema| {
+                loaded.migration_request_with_schema(slot, operation, &migrate, schema)
+            },
+        )));
         self
     }
 }
@@ -499,6 +515,29 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
         self.get(name)?.snapshot()
     }
 
+    /// Inspect storage for an idle registered slot, even after a failed opening
+    /// read. This does not replace the session's snapshot or write baseline.
+    pub async fn load_with_recovery(
+        &self,
+        name: &str,
+    ) -> Result<crate::RecoveredSave<T>, SaveError> {
+        let slot = self
+            .get(name)
+            .ok_or_else(|| SaveError::NotFound(SaveLocation::Slot(name.into())))?;
+        #[cfg(any(unix, windows))]
+        slot.check_coordinates()?;
+        let session = slot.idle.as_ref().ok_or(SaveError::SlotBusy)?;
+        match &session.migration {
+            Some(MigrationPolicy::Chain(chain)) => {
+                session
+                    .store
+                    .load_with_recovery_and_chain_async(slot.key(), chain)
+                    .await
+            }
+            _ => session.store.load_with_recovery_async(slot.key()).await,
+        }
+    }
+
     #[must_use]
     pub fn status(&self, name: &str) -> Option<&SaveSlotStatus> {
         self.get(name).map(ManagedSaveSlot::status)
@@ -516,6 +555,13 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
 
     pub fn slot_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.slots.keys().map(String::as_str)
+    }
+
+    /// Registered keys in canonical name order. Flat slots have no class.
+    pub fn list_by_class(&self, class: crate::SaveSlotClass) -> impl Iterator<Item = &str> {
+        self.slot_names().filter(move |key| {
+            crate::SaveSlotClass::split(key).is_some_and(|(found, _)| found == class)
+        })
     }
 
     pub fn poll(&mut self, real_delta: Duration) {

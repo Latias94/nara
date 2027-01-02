@@ -64,7 +64,7 @@ fn damaged_primary_preserves_the_last_usable_backup() {
         Err(SaveError::Corrupt { .. })
     ));
     let raw = block_on(store.backend().load_slot(&key)).unwrap().unwrap();
-    assert_eq!(raw.recovery_source(), Some(SaveRecoverySource::Backup));
+    assert_eq!(raw.recovery_source(), Some(SaveRecoverySource::Backup(1)));
     assert_eq!(raw.backup(), Some(first_bytes.as_slice()));
     let recovered = block_on(store.load_async::<Progress>(&key)).unwrap();
     assert!(recovered.recovered);
@@ -90,7 +90,11 @@ fn damaged_primary_preserves_the_last_usable_backup() {
         block_on(reopened.inspect_operation_async(&key, receipt.operation_id)).unwrap(),
         Some(receipt)
     );
-    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    assert_eq!(
+        fs::read(slot_path(&store, "slot", ".slot.nsav.bak1")).unwrap(),
+        first_bytes
+    );
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
 }
 
 #[test]
@@ -1395,6 +1399,52 @@ fn typed_put_import_and_migration_obey_the_final_backend_budget() {
 }
 
 #[test]
+fn backup_disk_full_discards_all_stages_before_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(dir.path());
+    let key = SaveSlotKey::new("main").unwrap();
+    for checkpoint in 1..=3 {
+        store.save("main", &Progress { checkpoint }).unwrap();
+    }
+    let primary = slot_path(&store, "main", ".slot.nsav");
+    let files = [
+        primary.clone(),
+        primary.with_added_extension("bak1"),
+        primary.with_added_extension("bak2"),
+    ];
+    let snapshot = || files.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    let revision = store
+        .backend()
+        .load_slot_blocking(&key)
+        .unwrap()
+        .unwrap()
+        .revision;
+    let id = SaveOperationId(42);
+    for generation in 1..=3 {
+        let mut backend = store.backend().clone();
+        backend.fault = Some(file::WriteFault::BackupPartial(generation));
+        let request =
+            SaveCommitRequest::put(key.clone(), Some(revision), id, &Progress { checkpoint: 4 })
+                .unwrap();
+        assert!(matches!(
+            backend.commit_blocking(request),
+            Err(SaveError::QuotaExceeded { .. })
+        ));
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_eq!(backend.inspect_operation_blocking(&key, id).unwrap(), None);
+    }
+    store
+        .commit(&key, Some(revision), id, &Progress { checkpoint: 4 })
+        .unwrap();
+    assert_eq!(
+        fs::read(primary.with_added_extension("bak3")).unwrap(),
+        before[2]
+    );
+}
+
+#[test]
 fn full_record_quota_and_staging_faults_preserve_generation() {
     use file::WriteFault::*;
     let temp = tempfile::tempdir().unwrap();
@@ -1513,3 +1563,5 @@ fn managed_file_quota_event_carries_the_exact_shortfall() {
     }) if bytes==required)
     ));
 }
+
+mod rolling;
