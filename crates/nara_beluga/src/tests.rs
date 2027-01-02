@@ -1,8 +1,9 @@
 use crate::*;
 use beluga_core::{
-    Affine2d, AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData, Curve1D,
-    CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits, LocalBonePose, MixBlend, ParamData,
-    RigData, SkinData, SkinEntry, SlotData, SocketPose2d, SpringChainData, TrackData, encode_blg1,
+    Affine2d, AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData,
+    ClipScope, Curve1D, CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits, LocalBonePose,
+    MixBlend, ParamData, RigData, SkinData, SkinEntry, SlotData, SocketPose2d, SpringChainData,
+    TrackData, encode_blg1,
 };
 use nara_app::{App, FixedEventLog, FixedTime};
 use nara_asset::{
@@ -82,6 +83,7 @@ fn build_rich_rig() -> RigData {
                 color: [1.0, 0.9, 0.8, 1.0],
                 dark_color: [0.25, 0.1, 0.05],
                 blend: BlendMode::Normal,
+                clip_scope: ClipScope::None,
             },
             // Slot 1: Additive + Premultiplied
             SlotData {
@@ -91,6 +93,7 @@ fn build_rich_rig() -> RigData {
                 color: [1.0, 1.0, 1.0, 0.75],
                 dark_color: [0.0, 0.0, 0.0],
                 blend: BlendMode::Additive,
+                clip_scope: ClipScope::None,
             },
             // Slot 2: Multiply + Straight
             SlotData {
@@ -100,6 +103,7 @@ fn build_rich_rig() -> RigData {
                 color: [0.5, 0.5, 0.5, 1.0],
                 dark_color: [0.0, 0.0, 0.0],
                 blend: BlendMode::Multiply,
+                clip_scope: ClipScope::None,
             },
             // Slot 3: Screen + Premultiplied (mounted on spring bone cape_tip)
             SlotData {
@@ -109,6 +113,7 @@ fn build_rich_rig() -> RigData {
                 color: [0.8, 0.9, 1.0, 1.0],
                 dark_color: [0.0, 0.0, 0.0],
                 blend: BlendMode::Screen,
+                clip_scope: ClipScope::None,
             },
             // Slot 4: Point socket attachment on arm
             SlotData {
@@ -118,6 +123,7 @@ fn build_rich_rig() -> RigData {
                 color: [1.0, 1.0, 1.0, 1.0],
                 dark_color: [0.0, 0.0, 0.0],
                 blend: BlendMode::Normal,
+                clip_scope: ClipScope::None,
             },
             // Slot 5: BoundingBox attachment on root
             SlotData {
@@ -127,6 +133,7 @@ fn build_rich_rig() -> RigData {
                 color: [1.0, 1.0, 1.0, 1.0],
                 dark_color: [0.0, 0.0, 0.0],
                 blend: BlendMode::Normal,
+                clip_scope: ClipScope::None,
             },
         ],
         atlas_pages: vec![
@@ -150,6 +157,7 @@ fn build_rich_rig() -> RigData {
                 normal_page: Some(0),
                 corners: [[-10.0, 10.0], [10.0, 10.0], [10.0, -10.0], [-10.0, -10.0]],
                 uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                sequence: None,
             },
             AttachmentData::Region {
                 name: "glow_quad".into(),
@@ -157,6 +165,7 @@ fn build_rich_rig() -> RigData {
                 normal_page: None,
                 corners: [[0.0, 4.0], [8.0, 4.0], [8.0, -4.0], [0.0, -4.0]],
                 uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                sequence: None,
             },
             AttachmentData::Region {
                 name: "shadow_quad".into(),
@@ -164,6 +173,7 @@ fn build_rich_rig() -> RigData {
                 normal_page: None,
                 corners: [[-6.0, 2.0], [6.0, 2.0], [6.0, -2.0], [-6.0, -2.0]],
                 uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                sequence: None,
             },
             AttachmentData::Region {
                 name: "cape_quad".into(),
@@ -171,6 +181,7 @@ fn build_rich_rig() -> RigData {
                 normal_page: None,
                 corners: [[-4.0, 0.0], [4.0, 0.0], [4.0, -16.0], [-4.0, -16.0]],
                 uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                sequence: None,
             },
             AttachmentData::Point {
                 name: "muzzle_point".into(),
@@ -275,6 +286,8 @@ fn build_rich_rig() -> RigData {
             limit: 1.2,
             wind_weight: 1.0,
             gravity_weight: 1.0,
+            target_param: None,
+            param_scale: 1.0,
         }],
         skins: vec![SkinData {
             name: "alt".into(),
@@ -286,6 +299,9 @@ fn build_rich_rig() -> RigData {
             required_bones: vec![],
             required_constraints: vec![],
         }],
+        mix_table: Default::default(),
+        param_drivers: vec![],
+        clip_masks: vec![],
     }
 }
 
@@ -311,6 +327,7 @@ fn build_simple_rig(quad_count: usize) -> BelugaAsset {
             color: [1.0, 1.0, 1.0, 1.0],
             dark_color: [0.0, 0.0, 0.0],
             blend: BlendMode::Normal,
+            clip_scope: ClipScope::None,
         });
         attachments.push(AttachmentData::Region {
             name: format!("q{i}"),
@@ -318,6 +335,7 @@ fn build_simple_rig(quad_count: usize) -> BelugaAsset {
             normal_page: None,
             corners: [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]],
             uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            sequence: None,
         });
     }
     let rig = RigData {
@@ -800,8 +818,8 @@ fn end_to_end_app_mesh_blends_sockets_bounds_and_rollback_isolation() {
     // Verify Tier 2 spring deflection is strictly isolated from Tier 1 authoritative rig
     // and visible via BelugaPresentation::socket_pose!
     let pres_ref = app.world().get::<BelugaPresentation>(entity).unwrap();
-    let auth_cape_rot = sim_ref.rig().local_bones[2].rotation_rad;
-    let pres_cape_rot = pres_ref.pres_rig().local_bones[2].rotation_rad;
+    let auth_cape_rot = sim_ref.rig().eval_bones[2].rotation_rad;
+    let pres_cape_rot = pres_ref.pres_rig().eval_bones[2].rotation_rad;
     assert_eq!(auth_cape_rot, 0.0);
     assert!(
         pres_cape_rot.abs() > 1e-3,

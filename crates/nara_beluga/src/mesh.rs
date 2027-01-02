@@ -122,9 +122,10 @@ fn preflight_capacity(rig: &RigInstance) -> Result<(), BelugaError> {
     let mut total_indices: usize = 0;
     let data = &rig.data;
 
-    for &slot_idx in &rig.draw_order {
+    for &slot_idx in rig.effective_draw_order() {
         let s_idx = slot_idx as usize;
-        let (Some(slot_state), Some(slot_data)) = (rig.slots.get(s_idx), data.slots.get(s_idx))
+        let (Some(slot_state), Some(slot_data)) =
+            (rig.effective_slots().get(s_idx), data.slots.get(s_idx))
         else {
             continue;
         };
