@@ -3,11 +3,11 @@ use nara_ecs::Component;
 use nara_reflect::Schema;
 #[cfg(feature = "runtime")]
 use {
-    super::runtime::{clamp_pitch, view_rotation},
+    super::runtime::{MAX_PITCH, clamp_pitch, view_rotation},
     crate::input::{CameraInput, CameraInputTarget, RoutedInput},
     nara_core::Vec2,
     nara_scene::spatial::Transform,
-    std::f32::consts::{PI, TAU},
+    std::f32::consts::TAU,
 };
 
 #[cfg(feature = "runtime")]
@@ -64,10 +64,10 @@ pub struct FlyCamera3d {
     velocity: Vec3,
     #[schema(skip)]
     #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
-    target_angles: Option<(f32, f32)>,
+    target_angles: Option<(f64, f64)>,
     #[schema(skip)]
     #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
-    current_angles: Option<(f32, f32)>,
+    current_angles: Option<(f64, f64)>,
     #[schema(skip)]
     #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
     last_rotation: Option<Quat>,
@@ -188,7 +188,7 @@ impl FlyCamera3d {
         {
             let (yaw, pitch) = extract_yaw_pitch(rotation);
             let pitch = clamp_pitch(pitch + command.look_delta.y, self.pitch_limit);
-            let yaw = (yaw + command.look_delta.x.rem_euclid(TAU)).rem_euclid(TAU);
+            let yaw = normalize_yaw(f64::from(yaw) + f64::from(command.look_delta.x % TAU)) as f32;
             let next = view_rotation(yaw, pitch);
             if next.is_finite() {
                 rotation = next;
@@ -248,26 +248,29 @@ impl FlyCamera3d {
                 .is_none_or(|prev| prev.dot(rotation).abs() < 1.0 - 1e-5);
             if externally_changed || self.target_angles.is_none() || self.current_angles.is_none() {
                 let (yaw, pitch) = extract_yaw_pitch(rotation);
-                let angles = (yaw.rem_euclid(TAU), pitch);
+                let angles = (normalize_yaw(f64::from(yaw)), f64::from(pitch));
                 self.target_angles = Some(angles);
                 self.current_angles = Some(angles);
             }
             let (mut target_yaw, mut target_pitch) = self.target_angles.unwrap();
             let (mut current_yaw, mut current_pitch) = self.current_angles.unwrap();
             if has_look_delta {
-                target_yaw = (target_yaw + command.look_delta.x.rem_euclid(TAU)).rem_euclid(TAU);
-                target_pitch = clamp_pitch(target_pitch + command.look_delta.y, self.pitch_limit);
+                target_yaw = normalize_yaw(target_yaw + f64::from(command.look_delta.x % TAU));
+                target_pitch = clamp_pitch_f64(
+                    target_pitch + f64::from(command.look_delta.y),
+                    self.pitch_limit,
+                );
                 self.target_angles = Some((target_yaw, target_pitch));
             }
             if look_damping > 0.0 {
-                let alpha = crate::exp_decay_weight(look_damping, delta_seconds);
-                let yaw_diff = (target_yaw - current_yaw + PI).rem_euclid(TAU) - PI;
-                current_yaw = (current_yaw + yaw_diff * alpha).rem_euclid(TAU);
-                current_pitch = clamp_pitch(
+                let alpha = f64::from(crate::exp_decay_weight(look_damping, delta_seconds));
+                let yaw_diff = normalize_yaw(target_yaw - current_yaw);
+                current_yaw = normalize_yaw(current_yaw + yaw_diff * alpha);
+                current_pitch = clamp_pitch_f64(
                     current_pitch + (target_pitch - current_pitch) * alpha,
                     self.pitch_limit,
                 );
-                if (yaw_diff * (1.0 - alpha)).abs() < 1e-5
+                if normalize_yaw(target_yaw - current_yaw).abs() < 1e-5
                     && (target_pitch - current_pitch).abs() < 1e-5
                 {
                     current_yaw = target_yaw;
@@ -277,7 +280,7 @@ impl FlyCamera3d {
                 current_yaw = target_yaw;
                 current_pitch = target_pitch;
             }
-            let next = view_rotation(current_yaw, current_pitch);
+            let next = view_rotation(current_yaw as f32, current_pitch as f32);
             if next.is_finite() {
                 rotation = next;
                 pose.rotation = rotation;
@@ -358,6 +361,33 @@ impl FlyCamera3d {
 }
 
 #[cfg(feature = "runtime")]
+fn normalize_yaw(yaw: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    if (-PI..PI).contains(&yaw) {
+        return if yaw == 0.0 { 0.0 } else { yaw };
+    }
+    let mut wrapped = yaw % TAU;
+    if wrapped >= PI {
+        wrapped -= TAU;
+    } else if wrapped < -PI {
+        wrapped += TAU;
+    }
+    if wrapped >= PI {
+        -PI
+    } else if wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn clamp_pitch_f64(pitch: f64, limit: f32) -> f64 {
+    let limit = f64::from(limit.clamp(0.0, MAX_PITCH));
+    pitch.clamp(-limit, limit)
+}
+
+#[cfg(feature = "runtime")]
 fn extract_yaw_pitch(rotation: Quat) -> (f32, f32) {
     let forward = rotation * Vec3::NEG_Z;
     let horizontal = forward.x.hypot(forward.z);
@@ -435,10 +465,12 @@ fn wide_fly_displacement_commits_position_and_velocity_together() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn look_damping_checks_post_step_residual_symmetrically_and_normalizes_yaw() {
+    use std::f64::consts::PI as PI_F64;
+
     let mut fly = FlyCamera3d::default().with_look_damping(10.0);
     let mut pose = Transform::default();
 
-    // Negative yaw delta normalizes cleanly into [0, TAU) and damps smoothly.
+    // Negative yaw delta normalizes cleanly into [-PI, PI) and damps smoothly.
     fly.advance(
         &mut pose,
         FlyCameraCommand3d {
@@ -450,7 +482,8 @@ fn look_damping_checks_post_step_residual_symmetrically_and_normalizes_yaw() {
     );
     let (cur_yaw, cur_pitch) = fly.current_angles.unwrap();
     let (tgt_yaw, tgt_pitch) = fly.target_angles.unwrap();
-    assert!((0.0..=TAU).contains(&cur_yaw) && (0.0..=TAU).contains(&tgt_yaw));
+    assert!((-PI_F64..PI_F64).contains(&cur_yaw) && (-PI_F64..PI_F64).contains(&tgt_yaw));
+    assert!(tgt_yaw < cur_yaw && cur_yaw < 0.0);
     assert!(cur_yaw != tgt_yaw && cur_pitch != tgt_pitch);
 
     // At large step where post-step residual drops below 1e-5, yaw and pitch snap cleanly even
@@ -479,4 +512,85 @@ fn look_damping_checks_post_step_residual_symmetrically_and_normalizes_yaw() {
     // Step with alpha ~ 0.63 so post-step residual 2e-5 * 0.37 = 7.4e-6 < 1e-5 snaps symmetrically!
     small.advance(&mut small_pose, FlyCameraCommand3d::default(), 0.0, 0.1);
     assert_eq!(small.current_angles, small.target_angles);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn look_damping_at_identity_yaw_converges_without_zero_tau_oscillation() {
+    let mut fly = FlyCamera3d::default().with_look_damping(1.0);
+    let mut pose = Transform::IDENTITY;
+    let dt = 1.0 / 120.0;
+
+    fly.advance(
+        &mut pose,
+        FlyCameraCommand3d {
+            look_delta: Vec2::new(-2e-5, 0.0),
+            ..Default::default()
+        },
+        0.0,
+        dt,
+    );
+    let mut prev_yaw = fly.current_angles.unwrap().0;
+    assert!(
+        prev_yaw < 0.0 && prev_yaw > -2e-5,
+        "first damped negative step must stay negative without wrapping: {prev_yaw}"
+    );
+
+    let mut converged_step = None;
+    for step in 1..200 {
+        fly.advance(&mut pose, FlyCameraCommand3d::default(), 0.0, dt);
+        let cur_yaw = fly.current_angles.unwrap().0;
+        assert!(
+            cur_yaw <= prev_yaw && cur_yaw >= -2e-5 - 1e-12,
+            "yaw must decrease monotonically without 0 <-> TAU oscillation at step {step}: {cur_yaw} vs {prev_yaw}"
+        );
+        prev_yaw = cur_yaw;
+        if fly.current_angles == fly.target_angles {
+            converged_step = Some(step);
+            break;
+        }
+    }
+    assert!(
+        converged_step.is_some(),
+        "damped tiny negative look delta must converge within 200 frames at 120 FPS"
+    );
+    let final_yaw = extract_yaw_pitch(pose.orientation()).0;
+    assert!(
+        (final_yaw + 2e-5).abs() < 1e-6,
+        "unexpected final yaw: {final_yaw}"
+    );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn tiny_negative_yaw_delta_rotates_strictly_negative_at_zero_and_three_rad() {
+    let command = FlyCameraCommand3d {
+        look_delta: Vec2::new(-2e-7, 0.0),
+        ..Default::default()
+    };
+    for initial_yaw in [0.0_f32, 3.0_f32] {
+        // Stateless apply.
+        let fly = FlyCamera3d::default();
+        let mut pose = Transform::from_rotation(Quat::from_rotation_y(initial_yaw));
+        let before = extract_yaw_pitch(pose.orientation()).0;
+        fly.apply(&mut pose, command, 0.0);
+        let after = extract_yaw_pitch(pose.orientation()).0;
+        assert!(
+            after < before && before - after < 1e-5,
+            "apply at yaw={initial_yaw} must rotate strictly negative: before={before}, after={after}"
+        );
+
+        // Stateful advance (both undamped and damped).
+        for damping in [0.0_f32, 1.0_f32] {
+            let mut fly = FlyCamera3d::default().with_look_damping(damping);
+            let mut pose = Transform::from_rotation(Quat::from_rotation_y(initial_yaw));
+            let before = extract_yaw_pitch(pose.orientation()).0;
+            fly.advance(&mut pose, command, 0.0, 1.0 / 120.0);
+            let after = extract_yaw_pitch(pose.orientation()).0;
+            assert!(
+                after < before && before - after < 1e-5,
+                "advance(damping={damping}) at yaw={initial_yaw} must rotate strictly negative: before={before}, after={after}"
+            );
+        }
+    }
 }
