@@ -332,10 +332,11 @@ fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
 #[ignore = "requires a native Vulkan adapter"]
 fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let (mut runner, image, camera) = ochre_workshop();
-    // Converge TAA across full Halton jitter cycles so raw, painted, and inked compare the same phase.
+    // Converge TAA across enough Halton jitter cycles to reach steady state (0.90^104 < 2e-5)
+    // so raw, painted, and inked compare identical temporal reconstruction at the same phase.
     let phase_count = nara_render_core::temporal_phase_count(CAPTURE.width, CAPTURE.width);
     let warmup = phase_count - 1;
-    for _ in 0..phase_count * 5 + warmup {
+    for _ in 0..phase_count * 12 + warmup {
         frame(&mut runner);
     }
     let (output, raw) = screenshot(&mut runner, image);
@@ -366,7 +367,10 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let mut changed = 0;
     let mut highlights = 0;
     for (before, after) in rgba(&raw).iter().zip(rgba(&painted)) {
-        if before[0] >= 240 && before[1] >= 220 && before[2] < 220 {
+        // Select true HDR lantern core pixels (linear luma well above the default 1.25
+        // highlight_threshold), excluding 1-px TAA-antialiased trim-bar edge pixels that sit
+        // inside the [0.75 * threshold, threshold] smoothstep ramp.
+        if before[0] >= 248 && before[1] >= 225 && before[2] < 220 {
             highlights += 1;
             assert!(
                 difference(before, after) <= 5,

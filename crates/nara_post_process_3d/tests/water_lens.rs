@@ -49,6 +49,8 @@ fn request_gpu() -> GpuContext {
     let backends = match std::env::var("WGPU_BACKEND").as_deref() {
         Ok("dx12") => wgpu::Backends::DX12,
         Ok("metal") => wgpu::Backends::METAL,
+        Ok("vulkan") => wgpu::Backends::VULKAN,
+        _ if cfg!(target_os = "macos") => wgpu::Backends::METAL,
         _ => wgpu::Backends::VULKAN,
     };
     OffscreenRunner::request_gpu(Some(backends), None).expect("native GPU adapter")
