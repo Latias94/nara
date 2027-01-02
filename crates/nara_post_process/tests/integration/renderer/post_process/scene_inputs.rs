@@ -356,6 +356,45 @@ fn two_dimensional_stack_reads_view_uniforms_and_runs_in_vector_order() {
     write_readback_proof("custom-post-process-2d-stack.png", extent, &[&pixels]);
 }
 
+const SCENE_AND_USER_TEXTURES_WESL: &str = r"
+    import nara::post::{PostProcessView, post_pixel, post_viewport_uv};
+    @group(0) @binding(0) var source: texture_2d<f32>;
+    @group(0) @binding(1) var linear_sampler: sampler;
+    @group(0) @binding(3) var depth_image: texture_depth_2d;
+    @group(0) @binding(4) var normal_image: texture_2d<f32>;
+    @group(0) @binding(6) var<uniform> view: PostProcessView;
+    @group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+    @group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+    @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+        let pixel = post_pixel(position);
+        let uv = post_viewport_uv(view, position);
+        let depth = textureLoad(depth_image, pixel, 0);
+        let normal = textureLoad(normal_image, pixel, 0);
+        let u0 = textureSample(user_tex_0, linear_sampler, uv);
+        let u1 = textureSample(user_tex_1, linear_sampler, uv);
+        _ = textureLoad(source, pixel, 0);
+        // depth = 0.125, normal.g = 0.25, view.time_seconds = 0.125
+        // u0 = (0.5, 1.0, 1.0, 1.0), u1 = white fallback (1.0, 1.0, 1.0, 1.0)
+        return vec4f(
+            depth * 4.0 * u0.r,
+            normal.g * 2.0 * u0.g,
+            view.time_seconds * 4.0 * u1.b,
+            1.0,
+        );
+    }
+";
+
+#[test]
+fn scene_and_user_textures_wesl_compiles_with_naga() {
+    let shader = PostProcessShaderAsset::from_wesl(WeslSource::new(
+        "scene_and_user_textures.post.wesl",
+        SCENE_AND_USER_TEXTURES_WESL,
+    ))
+    .unwrap();
+    assert_eq!(shader.scene_inputs().user_textures, [true, true]);
+    assert!(shader.scene_inputs().view_uniform);
+}
+
 mod gpu_native {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     use nara_post_process::PostBlendMode;
@@ -372,6 +411,16 @@ mod gpu_native {
         .unwrap()
     }
 
+    fn linear_to_srgb_u8(linear: f32) -> u8 {
+        let c = linear.clamp(0.0, 1.0);
+        let encoded = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    }
+
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
     fn custom_post_process_3d_combines_scene_inputs_with_user_textures_and_blend_mode() {
@@ -380,33 +429,7 @@ mod gpu_native {
 
         let shader = PostProcessShaderAsset::from_wesl(WeslSource::new(
             "scene_and_user_textures.post.wesl",
-            r"
-                import nara::post::{PostProcessView, post_pixel, post_viewport_uv};
-                @group(0) @binding(0) var source: texture_2d<f32>;
-                @group(0) @binding(1) var linear_sampler: sampler;
-                @group(0) @binding(3) var depth_image: texture_depth_2d;
-                @group(0) @binding(4) var normal_image: texture_2d<f32>;
-                @group(0) @binding(6) var<uniform> view: PostProcessView;
-                @group(0) @binding(7) var user_tex_0: texture_2d<f32>;
-                @group(0) @binding(8) var user_tex_1: texture_2d<f32>;
-                @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-                    let pixel = post_pixel(position);
-                    let uv = post_viewport_uv(view, position);
-                    let depth = textureLoad(depth_image, pixel, 0);
-                    let normal = textureLoad(normal_image, pixel, 0);
-                    let u0 = textureSample(user_tex_0, linear_sampler, uv);
-                    let u1 = textureSample(user_tex_1, linear_sampler, uv);
-                    let _ = textureLoad(source, pixel, 0);
-                    // depth = 0.125, normal.g = 0.25, view.time_seconds = 0.125
-                    // u0 = (0.5, 1.0, 1.0, 1.0), u1 = white fallback (1.0, 1.0, 1.0, 1.0)
-                    return vec4f(
-                        depth * 4.0 * u0.r,
-                        normal.g * 2.0 * u0.g,
-                        view.time_seconds * 4.0 * u1.b,
-                        1.0,
-                    );
-                }
-            ",
+            SCENE_AND_USER_TEXTURES_WESL,
         ))
         .unwrap();
         let shader_handle = allocate_anonymous_handle().unwrap();
@@ -427,6 +450,7 @@ mod gpu_native {
                 HdrSettings::linear(),
                 // Blend Add @ 0.5 onto SceneAttachments' black clear (0, 0, 0, 1):
                 // effect = (0.25, 0.5, 0.5, 1.0) -> Add @ 0.5 -> (0.125, 0.25, 0.25, 1.0)
+                // Window UNORM target applies sRGB presentation transfer: [99, 137, 137, 255].
                 CustomPostProcess::new(shader_handle, PostProcessStage::AfterView)
                     .with_texture(0, img0)
                     .with_blend_mode(PostBlendMode::Add)
@@ -477,7 +501,12 @@ mod gpu_native {
                 &RenderInput::capture(&world, packet.clone()),
             );
             assert!(report.pass_ids(packet.target()).contains(&EFFECT));
-            let expected = [32u8, 64, 64, 255];
+            let expected = [
+                linear_to_srgb_u8(0.125),
+                linear_to_srgb_u8(0.25),
+                linear_to_srgb_u8(0.25),
+                255,
+            ];
             assert!(
                 pixels[0]
                     .iter()

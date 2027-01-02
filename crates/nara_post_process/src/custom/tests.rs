@@ -714,3 +714,122 @@ fn blend_shader_wgsl_parses_and_validates_with_naga() {
     nara_render_core::shader::wgsl::validate_authored(&module, blend::BLEND_WGSL, |_| None)
         .unwrap();
 }
+
+#[test]
+fn blend_layout_uses_dynamic_uniform_offset_and_pages_reset_cleanly() {
+    let entries = blend::layout_entries();
+    assert_eq!(entries[2].binding, 2);
+    assert!(matches!(
+        entries[2].ty,
+        wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: Some(size),
+        } if size.get() == 16
+    ));
+
+    let mut pages = blend::BlendUniformPages::<u32>::default();
+    assert_eq!(pages.offset(), 0);
+    assert!(pages.current().is_none());
+    assert_eq!(pages.earlier_len(), 0);
+
+    pages.grow(10);
+    pages.set_offset_for_test(256);
+    pages.grow(20);
+    pages.set_offset_for_test(512);
+    assert_eq!(pages.current(), Some(&20));
+    assert_eq!(pages.earlier_len(), 1);
+    assert_eq!(pages.offset(), 512);
+
+    pages.reset();
+    assert_eq!(pages.current(), Some(&20));
+    assert_eq!(pages.earlier_len(), 0);
+    assert_eq!(pages.offset(), 0);
+}
+
+#[test]
+fn material_pass_abort_frame_clears_prepared_bytes_and_blend_cursor() {
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let target = RenderTarget::Window(nara_window::WindowId::PRIMARY);
+    let view = RenderViewId::try_acquire().unwrap();
+    let shader: Handle<PostProcessShaderAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    pass.prepared.insert(
+        (target, view, 0),
+        PreparedInvocation {
+            key: ProgramKey {
+                shader: ShaderSource::Asset(shader),
+                camera: Some(view),
+                invocation: 0,
+            },
+            bytes: vec![1, 2, 3, 4],
+            textures: [None, None],
+            blend: BlendPlan::Direct,
+        },
+    );
+    pass.bytes.extend_from_slice(&[5, 6, 7, 8]);
+    pass.blend.uniforms.set_offset_for_test(512);
+
+    pass.abort_frame();
+
+    assert!(pass.prepared.is_empty());
+    assert!(pass.bytes.is_empty());
+    assert_eq!(pass.blend.uniforms.offset(), 0);
+}
+
+#[test]
+fn sparse_user_texture_slot_1_without_slot_0_reflects_layout_and_resolves_cleanly() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+
+    let sparse_wgsl = r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+        @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let uv = pixel.xy / vec2f(textureDimensions(source));
+            return textureLoad(source, vec2i(pixel.xy), 0) * textureSample(user_tex_1, linear_sampler, uv);
+        }
+    ";
+    let shader = PostProcessShaderAsset::from_wgsl(sparse_wgsl).unwrap();
+    let inputs = shader.scene_inputs();
+    assert_eq!(inputs.user_textures, [false, true]);
+    assert!(compatible(ViewDimension::TwoD, inputs));
+    assert!(compatible(ViewDimension::ThreeD, inputs));
+
+    let mut entries = Vec::new();
+    scene::append_layout(&mut entries, inputs);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].binding, 8);
+
+    let mut world = World::new();
+    let h0: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let h1: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let red = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255, 0, 0, 255],
+    )
+    .unwrap();
+    let blue = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0, 0, 255, 255],
+    )
+    .unwrap();
+    {
+        let mut images = world.get_resource_or_init::<Assets<ImageAsset>>();
+        images.insert(h0, red);
+        images.insert(h1, blue.clone());
+    }
+    let resolved = pass::resolve_user_textures(
+        &world,
+        [Some(AssetSlot::from(h0)), Some(AssetSlot::from(h1))],
+        inputs,
+    );
+    assert!(resolved[0].is_none());
+    assert_eq!(
+        resolved[1].as_ref().map(ImageAsset::content_hash),
+        Some(blue.content_hash())
+    );
+}

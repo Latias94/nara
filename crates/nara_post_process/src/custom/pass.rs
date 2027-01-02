@@ -502,7 +502,6 @@ impl PostProcessPass for MaterialPass {
         self.prepared.clear();
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
-        self.blend.begin_frame();
         let programs = self.programs.get_mut();
         self.compiled.get_mut().retain(|_, p| {
             self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
@@ -514,6 +513,11 @@ impl PostProcessPass for MaterialPass {
                     .as_ref()
                     .is_none_or(|a| !a.program.gpu.is_poisoned())
         });
+    }
+
+    fn begin_frame(&mut self) {
+        self.prepared.clear();
+        self.blend.begin_frame();
     }
 
     fn prepare_view(
@@ -683,6 +687,12 @@ impl PostProcessPass for MaterialPass {
 
     fn collect_diagnostics(&self, errors: &mut Vec<PostProcessShaderDiagnostic>) {
         errors.extend(self.errors.borrow().iter().cloned());
+    }
+
+    fn abort_frame(&mut self) {
+        self.prepared.clear();
+        self.bytes.clear();
+        self.blend.abort_frame();
     }
 
     fn clear_caches(&mut self) {

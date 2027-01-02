@@ -3,10 +3,9 @@ use std::{collections::HashMap, mem::size_of};
 use nara_render_core::{
     Extent2d,
     gpu::{
-        BindGroupKind, GpuAllocationId, GpuContext, GraphTexture, PipelineTarget,
-        PooledTextureDescriptor, RenderPassContext, ResidencyBindGroupCache, WgpuRenderError,
-        bind_group_with_kind, binding,
-        post_process::{buffer_layout, create_fullscreen_pipeline},
+        BindGroupKind, GpuAllocationId, GpuContext, GpuEpoch, GraphTexture, MeteredAllocation,
+        PipelineTarget, PooledTextureDescriptor, RenderPassContext, ResidencyBindGroupCache,
+        WgpuRenderError, bind_group_with_kind, binding, post_process::create_fullscreen_pipeline,
     },
     shader::builtin,
 };
@@ -109,6 +108,22 @@ struct BlendParams {
 
 @group(0) @binding(2) var<uniform> params: BlendParams;
 
+const BLEND_HALF_FLOAT_MAX: f32 = 65504.0;
+const BLEND_ALPHA_EPS: f32 = 1e-5;
+
+fn sanitize_finite(v: vec4<f32>) -> vec4<f32> {
+    let finite = (bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
+    return select(vec4<f32>(0.0), v, finite);
+}
+
+fn sanitize_color(v: vec4<f32>) -> vec4<f32> {
+    let finite = sanitize_finite(v);
+    return vec4<f32>(
+        clamp(finite.rgb, vec3<f32>(0.0), vec3<f32>(BLEND_HALF_FLOAT_MAX)),
+        clamp(finite.a, 0.0, 1.0),
+    );
+}
+
 fn blend_overlay_channel(d: f32, s: f32) -> f32 {
     if (d <= 0.5) {
         return 2.0 * d * s;
@@ -154,37 +169,48 @@ fn blend_soft_light(d: vec3f, s: vec3f) -> vec3f {
 @fragment
 fn fs_blend(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
-    let dst = textureLoad(source_tex, pixel, 0);
-    let src = textureLoad(effect_tex, pixel, 0);
-    let t = clamp(params.opacity, 0.0, 1.0);
+    let dst = sanitize_color(textureLoad(source_tex, pixel, 0));
+    let src = sanitize_color(textureLoad(effect_tex, pixel, 0));
+    let t = clamp(sanitize_finite(vec4<f32>(params.opacity, 0.0, 0.0, 0.0)).x, 0.0, 1.0);
 
     switch params.mode {
         case 0u: {
-            return mix(dst, src, t);
+            let out = mix(dst, src, t);
+            return vec4f(
+                clamp(out.rgb, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX)),
+                clamp(out.a, 0.0, 1.0),
+            );
         }
         case 1u: {
-            let s = src * t;
-            return s + dst * (1.0 - clamp(s.a, 0.0, 1.0));
+            let s_rgb = src.rgb * t;
+            let s_a = clamp(src.a * t, 0.0, 1.0);
+            let inv = 1.0 - s_a;
+            return vec4f(
+                clamp(s_rgb + dst.rgb * inv, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX)),
+                clamp(s_a + dst.a * inv, 0.0, 1.0),
+            );
         }
         case 2u: {
             return vec4f(
-                dst.rgb + src.rgb * t,
-                clamp(dst.a + src.a * t * (1.0 - clamp(dst.a, 0.0, 1.0)), 0.0, 1.0),
+                clamp(dst.rgb + src.rgb * t, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX)),
+                clamp(dst.a + src.a * t * (1.0 - dst.a), 0.0, 1.0),
             );
         }
         default: {
-            if (dst.a <= 0.0) {
-                return vec4f(0.0);
-            }
-            if (src.a <= 0.0) {
+            // Check src alpha before dst alpha so pure-additive dst (rgb > 0, a == 0)
+            // stays intact when the effect is transparent, and guard against subnormal division.
+            if (src.a <= BLEND_ALPHA_EPS) {
                 return dst;
             }
-            let d = dst.rgb / dst.a;
-            let s = src.rgb / src.a;
+            if (dst.a <= BLEND_ALPHA_EPS) {
+                return vec4f(0.0);
+            }
+            let d = clamp(dst.rgb / dst.a, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX));
+            let s = clamp(src.rgb / src.a, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX));
             var blended: vec3f;
             switch params.mode {
                 case 3u: {
-                    blended = d + s * max(vec3f(1.0) - d, vec3f(0.0));
+                    blended = d + s * clamp(vec3f(1.0) - d, vec3f(0.0), vec3f(1.0));
                 }
                 case 4u: {
                     blended = d * s;
@@ -196,15 +222,16 @@ fn fs_blend(@builtin(position) position: vec4f) -> @location(0) vec4f {
                     blended = blend_soft_light(d, s);
                 }
             }
-            let w = t * clamp(src.a, 0.0, 1.0);
-            let out_rgb = mix(d, blended, w);
-            return vec4f(out_rgb * dst.a, dst.a);
+            blended = clamp(blended, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX));
+            let w = t * src.a;
+            let out_rgb = clamp(mix(d, blended, w) * dst.a, vec3f(0.0), vec3f(BLEND_HALF_FLOAT_MAX));
+            return vec4f(out_rgb, dst.a);
         }
     }
 }
 ";
 
-fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub(super) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     let unfiltered_texture = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -218,13 +245,122 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     [
         unfiltered_texture(0),
         unfiltered_texture(1),
-        buffer_layout(2, wgpu::BufferBindingType::Uniform, BLEND_PARAMS_SIZE),
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: BLEND_PARAMS_SIZE,
+            },
+            count: None,
+        },
     ]
+}
+
+// Queue writes precede every encoded pass. Each blend invocation claims a distinct
+// alignment-padded slice so multiple views and stack entries never overwrite each other,
+// and growth keeps earlier page owners alive until frame settlement.
+pub(super) struct BlendUniformPages<T = MeteredAllocation<wgpu::Buffer>> {
+    current: Option<T>,
+    earlier: Vec<T>,
+    offset: u64,
+}
+
+impl<T> Default for BlendUniformPages<T> {
+    fn default() -> Self {
+        Self {
+            current: None,
+            earlier: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl<T> BlendUniformPages<T> {
+    pub(super) fn grow(&mut self, page: T) {
+        if let Some(old) = self.current.replace(page) {
+            self.earlier.push(old);
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.earlier.clear();
+        self.offset = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_offset_for_test(&mut self, offset: u64) {
+        self.offset = offset;
+    }
+
+    #[cfg(test)]
+    pub(super) fn earlier_len(&self) -> usize {
+        self.earlier.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn current(&self) -> Option<&T> {
+        self.current.as_ref()
+    }
+}
+
+impl BlendUniformPages {
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        stride: u64,
+        params: &BlendParams,
+    ) -> Result<(&wgpu::Buffer, GpuAllocationId, u32), WgpuRenderError> {
+        let dynamic_offset = u32::try_from(self.offset)
+            .map_err(|_| WgpuRenderError::Capacity("fullscreen blend uniform offsets"))?;
+        let end = self
+            .offset
+            .checked_add(stride)
+            .ok_or(WgpuRenderError::Capacity("fullscreen blend uniform buffer"))?;
+        let limit = context.device.limits().max_buffer_size;
+        if end > limit {
+            return Err(WgpuRenderError::Capacity("fullscreen blend uniform buffer"));
+        }
+        if self.current.as_ref().is_none_or(|page| page.bytes() < end) {
+            let requested = end.max(stride.saturating_mul(4));
+            let size = requested
+                .checked_next_power_of_two()
+                .unwrap_or(limit)
+                .min(limit);
+            let page = context.uploads().create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(BLEND_LABEL),
+                    size,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?;
+            self.grow(page);
+        }
+        let page = self
+            .current
+            .as_ref()
+            .ok_or(WgpuRenderError::Capacity("fullscreen blend uniform buffer"))?;
+        let buffer = page.get(context.epoch)?;
+        context
+            .uploads()
+            .write_buffer(buffer, self.offset, bytemuck::bytes_of(params));
+        self.offset = end;
+        Ok((buffer, page.id(), dynamic_offset))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct BlendPass {
     gpu: Option<BlendGpu>,
+    pub(super) uniforms: BlendUniformPages,
 }
 
 impl BlendPass {
@@ -243,13 +379,19 @@ impl BlendPass {
     }
 
     pub(super) fn begin_frame(&mut self) {
+        self.uniforms.reset();
         if let Some(gpu) = &mut self.gpu {
             gpu.bindings.begin_frame();
         }
     }
 
+    pub(super) fn abort_frame(&mut self) {
+        self.uniforms.reset();
+    }
+
     pub(super) fn clear(&mut self) {
         self.gpu = None;
+        self.uniforms = BlendUniformPages::default();
     }
 
     pub(super) fn record(
@@ -272,19 +414,21 @@ impl BlendPass {
             _pad0: 0,
             _pad1: 0,
         };
-        let (uniform_buffer, uniform_id) = context.upload_buffer_with_allocation(
-            BLEND_LABEL,
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&params),
-        )?;
-        let device = context.device;
-        if self.gpu.as_ref().is_some_and(|gpu| &gpu.device != device) {
-            self.gpu = None;
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.epoch != context.epoch || &gpu.device != context.device)
+        {
+            self.clear();
         }
         let format = context.target.format;
         let pipeline_cache = context.pipeline_cache();
-        let gpu = self.gpu.get_or_insert_with(|| BlendGpu::new(device));
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| BlendGpu::new(context.device, context.epoch));
         let pipeline = gpu.pipeline(format, pipeline_cache).clone();
+        let (uniform_buffer, uniform_id, dynamic_offset) =
+            self.uniforms.upload(context, gpu.stride, &params)?;
         let key = [source_id, effect_id, uniform_id];
         let group = gpu.bindings.get(key, &key, || {
             let entries = [
@@ -293,32 +437,23 @@ impl BlendPass {
                 binding(
                     2,
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform_buffer,
+                        buffer: uniform_buffer,
                         offset: 0,
                         size: BLEND_PARAMS_SIZE,
                     }),
                 ),
             ];
             bind_group_with_kind(
-                device,
+                context.device,
                 BindGroupKind::PostProcess,
                 BLEND_LABEL,
                 &gpu.layout,
                 &entries,
             )
         });
-        let viewport = context.active_viewport();
         let mut render_pass = context.begin_color_pass(BLEND_LABEL, wgpu::LoadOp::Load);
-        if let Some(viewport) = viewport {
-            render_pass.set_scissor_rect(
-                viewport.physical_x,
-                viewport.physical_y,
-                viewport.physical_width,
-                viewport.physical_height,
-            );
-        }
         render_pass.set_pipeline(&pipeline);
-        render_pass.set_bind_group(0, &group, &[]);
+        render_pass.set_bind_group(0, &group, &[dynamic_offset]);
         render_pass.draw(0..3, 0..1);
         drop(render_pass);
         context.record_draw_calls(1);
@@ -327,7 +462,9 @@ impl BlendPass {
 }
 
 struct BlendGpu {
+    epoch: GpuEpoch,
     device: wgpu::Device,
+    stride: u64,
     vertex: wgpu::ShaderModule,
     fragment: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
@@ -337,7 +474,9 @@ struct BlendGpu {
 }
 
 impl BlendGpu {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let stride = (size_of::<BlendParams>() as u64).next_multiple_of(alignment);
         let entries = layout_entries();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(BLEND_LABEL),
@@ -357,7 +496,9 @@ impl BlendGpu {
             source: wgpu::ShaderSource::Wgsl(BLEND_WGSL.into()),
         });
         Self {
+            epoch,
             device: device.clone(),
+            stride,
             vertex,
             fragment,
             layout,

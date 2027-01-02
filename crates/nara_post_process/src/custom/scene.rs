@@ -7,8 +7,8 @@ use nara_core::{Mat4, Vec4};
 use nara_render_core::{
     ViewMapping2d, ViewportRect,
     gpu::{
-        GpuAllocationId, GraphPass, PhysicalImageRevision, RenderPassContext, ViewFrameContext3d,
-        WgpuRenderError,
+        GpuAllocationId, GraphPass, ImageMipDemand, PhysicalImageRevision, RenderPassContext,
+        ViewFrameContext3d, WgpuRenderError,
         post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL},
         texture_layout_entry,
     },
@@ -122,9 +122,12 @@ pub(super) fn bindings(
         bindings.textures[texture as usize] = Some((resource.target.view.clone(), allocation));
     }
     for (slot, _) in inputs.user_texture_slots() {
-        let image = user_images[slot]
-            .as_ref()
-            .unwrap_or_else(|| fallback_white_image());
+        let image = if let Some(image) = user_images[slot].as_ref() {
+            context.submit_mip_demand(ImageMipDemand::pinned(image.content_hash()));
+            image
+        } else {
+            fallback_white_image()
+        };
         bindings.user_textures[slot] = Some(context.sampled_image_with_residency(image)?);
     }
     Ok(bindings)
