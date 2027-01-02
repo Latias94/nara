@@ -3,13 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs, io,
-    iter::Peekable,
     path::{Path, PathBuf},
 };
 
 use nara_asset_formats::font::FontFace;
+use nara_core::fs::{SafeDir, SafeDirEntry};
 
 use crate::{
     DeliveryImporters,
@@ -18,6 +18,9 @@ use crate::{
 
 /// Default per-source size cap (32 MiB) enforced before allocating full file contents.
 pub const DEFAULT_MAX_CORPUS_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum subdirectory nesting depth allowed during [`FontCorpusCollector::scan_directory`].
+pub const DEFAULT_MAX_SCAN_DEPTH: usize = 64;
 
 /// Common East Asian / CJK punctuation recommended alongside narrative corpora.
 pub const CJK_COMMON_PUNCTUATION: &str = "，。、；：？！「」『』《》〈〉【】（）〔〕—–…·・～　“”‘’";
@@ -76,6 +79,8 @@ pub enum FontCorpusError {
     },
     #[error("refused to follow symlink or reparse point at '{path}'")]
     LinkRejected { path: PathBuf },
+    #[error("corpus directory scan depth at '{path}' exceeds limit of {limit}")]
+    DepthLimitExceeded { path: PathBuf, limit: usize },
     #[error("corpus source '{path}' is not valid UTF-8: {source}")]
     InvalidUtf8 {
         path: PathBuf,
@@ -336,6 +341,7 @@ impl FontCorpusReport {
 #[derive(Clone, Debug)]
 pub struct FontCorpusCollector {
     max_source_bytes: usize,
+    max_scan_depth: usize,
     scalars: BTreeSet<char>,
     runs: BTreeSet<String>,
     sources: Vec<FontCorpusSourceSummary>,
@@ -353,6 +359,7 @@ impl FontCorpusCollector {
     pub fn new() -> Self {
         Self {
             max_source_bytes: DEFAULT_MAX_CORPUS_SOURCE_BYTES,
+            max_scan_depth: DEFAULT_MAX_SCAN_DEPTH,
             scalars: BTreeSet::new(),
             runs: BTreeSet::new(),
             sources: Vec::new(),
@@ -364,6 +371,13 @@ impl FontCorpusCollector {
     #[must_use]
     pub fn with_max_source_bytes(mut self, limit: usize) -> Self {
         self.max_source_bytes = limit.max(1);
+        self
+    }
+
+    /// Overrides the maximum subdirectory depth traversed by [`Self::scan_directory`].
+    #[must_use]
+    pub fn with_max_scan_depth(mut self, limit: usize) -> Self {
+        self.max_scan_depth = limit;
         self
     }
 
@@ -456,7 +470,8 @@ impl FontCorpusCollector {
         Ok(self)
     }
 
-    /// Ingests a `.dialogue.md` Markdown dialogue script.
+    /// Ingests a canonical Nara `.dialogue.md` Markdown dialogue script through
+    /// [`nara_narrative::compile_dialogue_markdown`].
     pub fn add_dialogue_md(
         &mut self,
         label: impl Into<String>,
@@ -465,7 +480,11 @@ impl FontCorpusCollector {
         let label = label.into();
         self.check_limit(&label, source.len())?;
         let source = strip_bom(source);
-        let runs = extract_dialogue_markdown(source);
+        let runs = extract_dialogue_markdown(source).map_err(|message| FontCorpusError::Parse {
+            label: label.clone(),
+            kind: FontCorpusSourceKind::DialogueMarkdown,
+            message,
+        })?;
         self.ingest_runs(
             &label,
             FontCorpusSourceKind::DialogueMarkdown,
@@ -536,7 +555,7 @@ impl FontCorpusCollector {
         self.add_file_with_kind(path, kind)
     }
 
-    /// Reads and ingests one regular corpus file with bounded reads (`open_and_read_bounded`),
+    /// Reads and ingests one regular corpus file with bounded reads (`open_regular` + `read_bounded`),
     /// rejecting symlinks/reparse points and files exceeding `max_source_bytes` before allocation.
     pub fn add_file_with_kind(
         &mut self,
@@ -554,14 +573,102 @@ impl FontCorpusCollector {
             });
         }
         let label = normalize_label(path);
-        let bytes = nara_core::vfs::open_and_read_bounded(path, self.max_source_bytes).map_err(
-            |source| {
+        let mut file = nara_core::vfs::open_regular(path).map_err(|source| {
+            if fs::symlink_metadata(path).is_ok_and(|m| nara_core::fs::is_link(&m)) {
+                FontCorpusError::LinkRejected {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                FontCorpusError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })?;
+        self.ingest_open_file(path, &label, kind, &mut file)?;
+        Ok(self)
+    }
+
+    /// Deterministically walks `root` iteratively through confined [`SafeDir`] handles in sorted
+    /// entry order and ingests every recognized corpus file.
+    ///
+    /// Rejects symlinks and Windows junctions/reparse points at `root` and anywhere encountered
+    /// during traversal, skips `.git`, `.nara`, `target`, and `node_modules` directories, and
+    /// enforces [`Self::with_max_scan_depth`]. Returns the number of ingested files.
+    pub fn scan_directory(&mut self, root: impl AsRef<Path>) -> Result<usize, FontCorpusError> {
+        let root = root.as_ref();
+        let root_dir = SafeDir::open_root(root).map_err(|error| map_safe_dir_error(root, error))?;
+        let mut stack = vec![ScanFrame::new(root.to_path_buf(), root_dir, 0)?];
+        let mut ingested = 0usize;
+
+        while let Some(frame) = stack.last_mut() {
+            let Some(entry) = frame.entries.next() else {
+                stack.pop();
+                continue;
+            };
+            let child_path = frame.path.join(&entry.name);
+            if entry.is_link {
+                return Err(FontCorpusError::LinkRejected { path: child_path });
+            }
+            if entry.is_dir {
+                if entry.name.to_str().is_some_and(|name| {
+                    matches!(name, ".git" | ".nara" | "target" | "node_modules")
+                }) {
+                    continue;
+                }
+                let next_depth = frame.depth.saturating_add(1);
+                if next_depth > self.max_scan_depth {
+                    return Err(FontCorpusError::DepthLimitExceeded {
+                        path: child_path,
+                        limit: self.max_scan_depth,
+                    });
+                }
+                let name = entry.name.to_str().ok_or_else(|| FontCorpusError::Io {
+                    path: child_path.clone(),
+                    source: io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 directory name"),
+                })?;
+                let child_dir = frame
+                    .dir
+                    .open_dir(name)
+                    .map_err(|error| map_safe_dir_error(&child_path, error))?;
+                stack.push(ScanFrame::new(child_path, child_dir, next_depth)?);
+                continue;
+            }
+            let Some(kind) = FontCorpusSourceKind::from_path(&child_path) else {
+                continue;
+            };
+            let name = entry.name.to_str().ok_or_else(|| FontCorpusError::Io {
+                path: child_path.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 file name"),
+            })?;
+            let mut file = frame
+                .dir
+                .open_file(name)
+                .map_err(|error| map_safe_dir_error(&child_path, error))?;
+            let label = normalize_label(&child_path);
+            self.ingest_open_file(&child_path, &label, kind, &mut file)?;
+            ingested += 1;
+        }
+        Ok(ingested)
+    }
+
+    fn ingest_open_file(
+        &mut self,
+        path: &Path,
+        label: &str,
+        kind: FontCorpusSourceKind,
+        file: &mut fs::File,
+    ) -> Result<(), FontCorpusError> {
+        let file_len = file.metadata().ok().map(|meta| meta.len());
+        let bytes =
+            nara_core::vfs::read_bounded(file, self.max_source_bytes).map_err(|source| {
                 if source.kind() == io::ErrorKind::FileTooLarge {
-                    let reported = usize::try_from(meta.len())
+                    let reported = file_len
+                        .and_then(|len| usize::try_from(len).ok())
                         .unwrap_or(usize::MAX)
                         .max(self.max_source_bytes.saturating_add(1));
                     FontCorpusError::SourceTooLarge {
-                        label: label.clone(),
+                        label: label.to_owned(),
                         bytes: reported,
                         limit: self.max_source_bytes,
                     }
@@ -571,37 +678,13 @@ impl FontCorpusCollector {
                         source,
                     }
                 }
-            },
-        )?;
+            })?;
         let text = std::str::from_utf8(&bytes).map_err(|source| FontCorpusError::InvalidUtf8 {
             path: path.to_path_buf(),
             source,
         })?;
-        self.add_source(label, kind, text)
-    }
-
-    /// Deterministically walks `root` in sorted path order and ingests every recognized corpus file.
-    ///
-    /// Rejects symlinks and Windows junctions/reparse points at `root` and skips them during
-    /// traversal. Returns the number of ingested files.
-    pub fn scan_directory(&mut self, root: impl AsRef<Path>) -> Result<usize, FontCorpusError> {
-        let root = root.as_ref();
-        let meta = fs::symlink_metadata(root).map_err(|source| FontCorpusError::Io {
-            path: root.to_path_buf(),
-            source,
-        })?;
-        if nara_core::fs::is_link(&meta) {
-            return Err(FontCorpusError::LinkRejected {
-                path: root.to_path_buf(),
-            });
-        }
-        let mut files = Vec::new();
-        collect_supported_files(root, &mut files)?;
-        files.sort_by_cached_key(|(a, _)| normalize_label(a));
-        for (path, kind) in &files {
-            self.add_file_with_kind(path, *kind)?;
-        }
-        Ok(files.len())
+        self.add_source(label, kind, text)?;
+        Ok(())
     }
 
     /// Finalizes the collected corpus into a deterministic [`FontCorpusReport`].
@@ -691,52 +774,58 @@ fn normalize_label(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn collect_supported_files(
-    dir: &Path,
-    out: &mut Vec<(PathBuf, FontCorpusSourceKind)>,
-) -> Result<(), FontCorpusError> {
-    let entries = fs::read_dir(dir).map_err(|source| FontCorpusError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    let mut children = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| FontCorpusError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        children.push(entry.path());
+struct ScanFrame {
+    path: PathBuf,
+    dir: SafeDir,
+    entries: std::vec::IntoIter<SafeDirEntry>,
+    depth: usize,
+}
+
+impl ScanFrame {
+    fn new(path: PathBuf, mut dir: SafeDir, depth: usize) -> Result<Self, FontCorpusError> {
+        let mut entries = dir
+            .read_dir()
+            .map_err(|error| map_safe_dir_error(&path, error))?;
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(Self {
+            path,
+            dir,
+            entries: entries.into_iter(),
+            depth,
+        })
     }
-    children.sort_by_cached_key(|a| normalize_label(a));
-    for path in children {
-        let meta = fs::symlink_metadata(&path).map_err(|source| FontCorpusError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if nara_core::fs::is_link(&meta) {
-            continue;
+}
+
+fn map_safe_dir_error(path: &Path, error: io::Error) -> FontCorpusError {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<nara_core::fs::LinkedEntry>())
+    {
+        FontCorpusError::LinkRejected {
+            path: path.to_path_buf(),
         }
-        if meta.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && matches!(name, ".git" | "target" | "node_modules")
-            {
-                continue;
-            }
-            collect_supported_files(&path, out)?;
-        } else if meta.is_file()
-            && let Some(kind) = FontCorpusSourceKind::from_path(&path)
-        {
-            out.push((path, kind));
+    } else {
+        FontCorpusError::Io {
+            path: path.to_path_buf(),
+            source: error,
         }
     }
-    Ok(())
 }
 
 fn extract_formal_dialogue_ron(source: &str) -> Result<Vec<String>, String> {
     let parsed =
         nara_narrative::DialogueGraphSource::from_ron(source).map_err(|error| error.to_string())?;
     let mut runs = Vec::new();
-    for node in parsed.asset().nodes() {
+    collect_dialogue_graph_runs(parsed.asset().nodes(), true, &mut runs);
+    Ok(runs)
+}
+
+fn collect_dialogue_graph_runs(
+    nodes: &[nara_narrative::DialogueNode],
+    include_text_keys: bool,
+    runs: &mut Vec<String>,
+) {
+    for node in nodes {
         match &node.kind {
             nara_narrative::DialogueNodeKind::Line {
                 speaker_key,
@@ -747,8 +836,10 @@ fn extract_formal_dialogue_ron(source: &str) -> Result<Vec<String>, String> {
                 if let Some(speaker) = speaker_key {
                     runs.push(speaker.clone());
                 }
-                runs.push(text_key.clone());
-                collect_narrative_arg_strings(args, &mut runs);
+                if include_text_keys {
+                    runs.push(text_key.clone());
+                }
+                collect_narrative_arg_strings(args, runs);
             }
             nara_narrative::DialogueNodeKind::Choice {
                 prompt_key,
@@ -756,13 +847,15 @@ fn extract_formal_dialogue_ron(source: &str) -> Result<Vec<String>, String> {
                 options,
                 ..
             } => {
-                if let Some(prompt) = prompt_key {
+                if include_text_keys && let Some(prompt) = prompt_key {
                     runs.push(prompt.clone());
                 }
-                collect_narrative_arg_strings(prompt_args, &mut runs);
+                collect_narrative_arg_strings(prompt_args, runs);
                 for option in options {
-                    runs.push(option.text_key.clone());
-                    collect_narrative_arg_strings(&option.args, &mut runs);
+                    if include_text_keys {
+                        runs.push(option.text_key.clone());
+                    }
+                    collect_narrative_arg_strings(&option.args, runs);
                 }
             }
             nara_narrative::DialogueNodeKind::Mutate { mutations, .. } => {
@@ -788,7 +881,6 @@ fn extract_formal_dialogue_ron(source: &str) -> Result<Vec<String>, String> {
             | nara_narrative::DialogueNodeKind::End => {}
         }
     }
-    Ok(runs)
 }
 
 fn collect_narrative_arg_strings(
@@ -987,478 +1079,911 @@ fn skip_ron_char_literal(mut rest: &str) -> Result<&str, String> {
         .ok_or_else(|| "unterminated or multi-character literal in RON source".to_owned())
 }
 
-fn extract_dialogue_markdown(source: &str) -> Vec<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut start_line = 0usize;
-    // Skip leading YAML frontmatter ONLY when a matching closing `---` or `...` exists.
-    if lines.first().is_some_and(|line| line.trim() == "---")
-        && let Some(close_idx) = lines
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(idx, line)| matches!(line.trim(), "---" | "...").then_some(idx))
-    {
-        start_line = close_idx + 1;
-    }
-
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    let mut in_html_comment = false;
-
-    for raw_line in &lines[start_line..] {
-        let stripped_comments = strip_markdown_html_comments(raw_line, &mut in_html_comment);
-        let trimmed = stripped_comments.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || trimmed.is_empty() {
-            continue;
-        }
-        // Skip thematic breaks.
-        if trimmed.chars().all(|c| matches!(c, '-' | '*' | '_' | ' ')) && trimmed.len() >= 3 {
-            continue;
-        }
-        let mut line = trimmed;
-        while let Some(rest) = line.strip_prefix('>') {
-            line = rest.trim_start();
-        }
-        if line.starts_with('#') {
-            line = line.trim_start_matches('#').trim();
-        }
-        if let Some(rest) = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .or_else(|| line.strip_prefix("+ "))
-        {
-            line = rest.trim_start();
-        }
-        let cleaned = strip_markdown_inline(line);
-        if !cleaned.is_empty() {
-            out.push(cleaned);
+fn extract_dialogue_markdown(source: &str) -> Result<Vec<String>, String> {
+    let script =
+        nara_narrative::compile_dialogue_markdown(source).map_err(|error| error.to_string())?;
+    let mut runs = Vec::new();
+    for text in script.texts.values() {
+        for line in text.lines() {
+            let cleaned = strip_markdown_inline(line);
+            if !cleaned.is_empty() {
+                runs.push(cleaned);
+            }
         }
     }
-    out
+    collect_dialogue_graph_runs(script.asset.nodes(), false, &mut runs);
+    Ok(runs)
 }
 
-fn strip_markdown_html_comments(line: &str, in_comment: &mut bool) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while !rest.is_empty() {
-        if *in_comment {
-            if let Some(end) = rest.find("-->") {
-                *in_comment = false;
-                rest = &rest[end + 3..];
-            } else {
-                return out;
+#[derive(Clone, Copy)]
+struct CodeSpan {
+    open_start: usize,
+    tick_len: usize,
+    close_start: usize,
+}
+
+impl CodeSpan {
+    fn end(self) -> usize {
+        self.close_start + self.tick_len
+    }
+}
+
+/// Computes all matched Markdown inline code spans in a single O(N) pass while respecting
+/// backslash escapes outside code spans.
+fn collect_code_spans(input: &str) -> Vec<CodeSpan> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'`') {
+        return Vec::new();
+    }
+    let mut runs_by_len: HashMap<usize, VecDeque<usize>> = HashMap::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] == b'`' {
+                pos += 1;
             }
-        } else if let Some(start) = rest.find("<!--") {
-            out.push_str(&rest[..start]);
-            *in_comment = true;
-            rest = &rest[start + 4..];
+            runs_by_len.entry(pos - start).or_default().push_back(start);
         } else {
-            out.push_str(rest);
-            break;
+            pos += 1;
         }
     }
-    out
+
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            if let Some(queue) = runs_by_len.get_mut(&tick_len) {
+                while queue.front().is_some_and(|&p| p < i) {
+                    queue.pop_front();
+                }
+                if let Some(close_start) = queue.pop_front() {
+                    spans.push(CodeSpan {
+                        open_start: start,
+                        tick_len,
+                        close_start,
+                    });
+                    i = close_start + tick_len;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    spans
 }
 
+/// Monotonically advancing delimiter lookahead cursor with permanent exhaustion tracking.
+/// Each scanner visits every byte of `input` at most once across the entire parse -> strict O(N).
+#[derive(Default)]
+struct MonotonicScanner {
+    scan_idx: usize,
+    code_span_idx: usize,
+    found: Option<usize>,
+    exhausted: bool,
+}
+
+impl MonotonicScanner {
+    fn next_at_or_after(
+        &mut self,
+        input: &str,
+        code_spans: &[CodeSpan],
+        min_pos: usize,
+        mut matches: impl FnMut(&str, &[u8], usize) -> bool,
+    ) -> Option<usize> {
+        if self.found.is_some_and(|pos| pos >= min_pos) {
+            return self.found;
+        }
+        if self.exhausted {
+            return None;
+        }
+        self.found = None;
+        let bytes = input.as_bytes();
+        while self.scan_idx < bytes.len() {
+            while self.code_span_idx < code_spans.len()
+                && code_spans[self.code_span_idx].end() <= self.scan_idx
+            {
+                self.code_span_idx += 1;
+            }
+            if let Some(&span) = code_spans.get(self.code_span_idx)
+                && self.scan_idx >= span.open_start
+                && self.scan_idx < span.end()
+            {
+                self.scan_idx = span.end();
+                self.code_span_idx += 1;
+                continue;
+            }
+            if bytes[self.scan_idx] == b'\\'
+                && bytes
+                    .get(self.scan_idx + 1)
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                self.scan_idx += 2;
+                continue;
+            }
+            let pos = self.scan_idx;
+            self.scan_idx += 1;
+            if pos >= min_pos && matches(input, bytes, pos) {
+                self.found = Some(pos);
+                return Some(pos);
+            }
+        }
+        self.exhausted = true;
+        None
+    }
+}
+
+#[derive(Default)]
+struct InlineScanners {
+    wiki_close: MonotonicScanner,
+    bracket: MonotonicScanner,
+    open_bracket: MonotonicScanner,
+    close_bracket: MonotonicScanner,
+    close_paren: MonotonicScanner,
+    bold_star: MonotonicScanner,
+    em_star: MonotonicScanner,
+    bold_under: MonotonicScanner,
+    em_under: MonotonicScanner,
+    strike: MonotonicScanner,
+}
+
+fn prev_char(input: &str, byte_idx: usize) -> Option<char> {
+    input[..byte_idx].chars().next_back()
+}
+
+fn next_char(input: &str, byte_idx: usize) -> Option<char> {
+    input[byte_idx..].chars().next()
+}
+
+fn is_exact_double(bytes: &[u8], pos: usize, ch: u8) -> bool {
+    let prev = pos.checked_sub(1).and_then(|idx| bytes.get(idx).copied());
+    let prev2 = pos.checked_sub(2).and_then(|idx| bytes.get(idx).copied());
+    let next = bytes.get(pos + 1).copied();
+    let next2 = bytes.get(pos + 2).copied();
+    (prev != Some(ch) && next == Some(ch) && next2 != Some(ch))
+        || (prev2 != Some(ch) && prev == Some(ch) && next != Some(ch))
+}
+
+fn trim_code_span_padding(inner: &str) -> &str {
+    if inner.len() >= 2
+        && inner.starts_with(' ')
+        && inner.ends_with(' ')
+        && !inner.bytes().all(|b| b == b' ')
+    {
+        &inner[1..inner.len() - 1]
+    } else {
+        inner
+    }
+}
+
+/// Strips Markdown inline markup (escapes, code spans, wiki/glossary links, standard links,
+/// emphasis, strikethrough) in strict O(N) time using monotonic delimiter-exhaustion tracking.
 fn strip_markdown_inline(input: &str) -> String {
+    strip_markdown_inline_depth(input, 0)
+}
+
+fn strip_markdown_inline_depth(input: &str, depth: usize) -> String {
+    const MAX_INLINE_DEPTH: usize = 2;
+    let code_spans = collect_code_spans(input);
+    let mut scanners = InlineScanners::default();
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    let mut prev_char: Option<char> = None;
+    let mut i = 0usize;
+    let mut code_span_idx = 0usize;
+    let mut in_bold_star = false;
+    let mut in_em_star = false;
+    let mut in_bold_under = false;
+    let mut in_em_under = false;
+    let mut in_strike = false;
 
-    while !rest.is_empty() {
-        // Wiki / glossary link: `[[id|label]]` or `[[term]]` -> keep visible label.
-        if let Some(after) = rest.strip_prefix("[[")
-            && !after.starts_with('[')
-            && let Some(close) = after.find("]]")
+    while i < bytes.len() {
+        while code_span_idx < code_spans.len() && code_spans[code_span_idx].end() <= i {
+            code_span_idx += 1;
+        }
+        // Matched inline code span: emit inner text verbatim without interpreting markup.
+        if let Some(&span) = code_spans.get(code_span_idx)
+            && i == span.open_start
         {
-            let inner = &after[..close];
-            if !inner.contains('[') && !inner.contains(']') {
-                let visible = match inner.split_once('|') {
-                    Some((_, label)) if !label.trim().is_empty() => label.trim(),
-                    _ => inner.trim(),
-                };
-                out.push_str(visible);
-                prev_char = visible.chars().last();
-                rest = &after[close + 2..];
+            let inner =
+                trim_code_span_padding(&input[span.open_start + span.tick_len..span.close_start]);
+            out.push_str(inner);
+            i = span.end();
+            code_span_idx += 1;
+            continue;
+        }
+
+        // Backslash escape for ASCII punctuation: unescape literal character.
+        if bytes[i] == b'\\'
+            && let Some(&escaped) = bytes.get(i + 1)
+            && escaped.is_ascii_punctuation()
+        {
+            out.push(escaped as char);
+            i += 2;
+            continue;
+        }
+
+        // Wiki / glossary link: `[[id|display]]` or `[[term]]` -> keep visible display text.
+        if depth < MAX_INLINE_DEPTH
+            && bytes.get(i..i + 2) == Some(b"[[")
+            && bytes.get(i + 2) != Some(&b'[')
+            && let Some(close) =
+                scanners
+                    .wiki_close
+                    .next_at_or_after(input, &code_spans, i + 2, |_, b, p| {
+                        b.get(p..p + 2) == Some(b"]]")
+                    })
+            && scanners
+                .bracket
+                .next_at_or_after(input, &code_spans, i + 2, |_, b, p| {
+                    matches!(b[p], b'[' | b']')
+                })
+                == Some(close)
+        {
+            let inner = &input[i + 2..close];
+            let visible = match inner.split_once('|') {
+                Some((_, label)) => (!label.trim().is_empty()).then_some(label.trim()),
+                None => (!inner.trim().is_empty()).then_some(inner.trim()),
+            };
+            if let Some(visible) = visible {
+                let cleaned = strip_markdown_inline_depth(visible, depth + 1);
+                out.push_str(&cleaned);
+                i = close + 2;
                 continue;
             }
         }
-        // Standard Markdown link `[label](url)` -> keep visible label.
-        if let Some(after) = rest.strip_prefix('[')
-            && let Some(close_bracket) = after.find(']')
-            && after[close_bracket + 1..].starts_with('(')
-            && let Some(close_paren) = after[close_bracket + 2..].find(')')
+
+        // Standard Markdown link `[label](url)` -> keep visible stripped label.
+        if depth < MAX_INLINE_DEPTH
+            && bytes[i] == b'['
+            && let Some(cb) =
+                scanners
+                    .close_bracket
+                    .next_at_or_after(input, &code_spans, i + 1, |_, b, p| b[p] == b']')
+            && bytes.get(cb + 1) == Some(&b'(')
+            && scanners
+                .open_bracket
+                .next_at_or_after(input, &code_spans, i + 1, |_, b, p| b[p] == b'[')
+                .is_none_or(|ob| ob > cb)
+            && let Some(cp) =
+                scanners
+                    .close_paren
+                    .next_at_or_after(input, &code_spans, cb + 2, |_, b, p| b[p] == b')')
         {
-            let label = strip_markdown_inline(&after[..close_bracket]);
+            let label = strip_markdown_inline_depth(&input[i + 1..cb], depth + 1);
             out.push_str(&label);
-            prev_char = label.chars().last();
-            rest = &after[close_bracket + 2 + close_paren + 1..];
+            i = cp + 1;
             continue;
         }
-        // Bold / strong emphasis delimiters (`**` / `__`)
-        if let Some(after) = rest.strip_prefix("**").or_else(|| rest.strip_prefix("__")) {
-            rest = after;
-            continue;
-        }
-        let ch = rest.chars().next().expect("non-empty str");
-        let next_rest = &rest[ch.len_utf8()..];
-        let next_char = next_rest.chars().next();
-        rest = next_rest;
 
-        if matches!(ch, '*' | '`') {
-            continue;
-        }
-        // Preserve intra-word underscores (e.g. `A_B`, `unit_id`) while stripping boundary `_em_`.
-        if ch == '_' {
-            let intra_word = prev_char.is_some_and(char::is_alphanumeric)
-                && next_char.is_some_and(char::is_alphanumeric);
-            if !intra_word {
+        // Strikethrough `~~...~~`
+        if bytes.get(i..i + 2) == Some(b"~~") {
+            if in_strike && prev_char(input, i).is_some_and(|c| !c.is_whitespace()) {
+                in_strike = false;
+                i += 2;
+                continue;
+            }
+            if !in_strike
+                && next_char(input, i + 2).is_some_and(|c| !c.is_whitespace())
+                && scanners
+                    .strike
+                    .next_at_or_after(input, &code_spans, i + 2, |s, b, p| {
+                        b.get(p..p + 2) == Some(b"~~")
+                            && prev_char(s, p).is_some_and(|c| !c.is_whitespace())
+                    })
+                    .is_some()
+            {
+                in_strike = true;
+                i += 2;
                 continue;
             }
         }
+
+        // Strong emphasis `**...**`
+        if bytes.get(i..i + 2) == Some(b"**") {
+            if in_bold_star && prev_char(input, i).is_some_and(|c| !c.is_whitespace()) {
+                in_bold_star = false;
+                i += 2;
+                continue;
+            }
+            if !in_bold_star
+                && next_char(input, i + 2).is_some_and(|c| !c.is_whitespace())
+                && scanners
+                    .bold_star
+                    .next_at_or_after(input, &code_spans, i + 2, |s, b, p| {
+                        b.get(p..p + 2) == Some(b"**")
+                            && prev_char(s, p).is_some_and(|c| !c.is_whitespace())
+                    })
+                    .is_some()
+            {
+                in_bold_star = true;
+                i += 2;
+                continue;
+            }
+        }
+
+        // Emphasis `*...*`
+        if bytes[i] == b'*' {
+            if in_em_star && prev_char(input, i).is_some_and(|c| !c.is_whitespace()) {
+                in_em_star = false;
+                i += 1;
+                continue;
+            }
+            if !in_em_star
+                && next_char(input, i + 1).is_some_and(|c| !c.is_whitespace())
+                && scanners
+                    .em_star
+                    .next_at_or_after(input, &code_spans, i + 1, |s, b, p| {
+                        b[p] == b'*'
+                            && !is_exact_double(b, p, b'*')
+                            && prev_char(s, p).is_some_and(|c| !c.is_whitespace())
+                    })
+                    .is_some()
+            {
+                in_em_star = true;
+                i += 1;
+                continue;
+            }
+        }
+
+        // Strong emphasis `__...__` (boundary-only so intra-word `A__B` is preserved)
+        if bytes.get(i..i + 2) == Some(b"__") {
+            if in_bold_under
+                && prev_char(input, i).is_some_and(|c| !c.is_whitespace())
+                && !next_char(input, i + 2).is_some_and(char::is_alphanumeric)
+            {
+                in_bold_under = false;
+                i += 2;
+                continue;
+            }
+            if !in_bold_under
+                && !prev_char(input, i).is_some_and(char::is_alphanumeric)
+                && next_char(input, i + 2).is_some_and(|c| !c.is_whitespace())
+                && scanners
+                    .bold_under
+                    .next_at_or_after(input, &code_spans, i + 2, |s, b, p| {
+                        b.get(p..p + 2) == Some(b"__")
+                            && prev_char(s, p).is_some_and(|c| !c.is_whitespace())
+                            && !next_char(s, p + 2).is_some_and(char::is_alphanumeric)
+                    })
+                    .is_some()
+            {
+                in_bold_under = true;
+                i += 2;
+                continue;
+            }
+        }
+
+        // Emphasis `_..._` (boundary-only so intra-word `A_B` is preserved)
+        if bytes[i] == b'_' {
+            if in_em_under
+                && prev_char(input, i).is_some_and(|c| !c.is_whitespace())
+                && !next_char(input, i + 1).is_some_and(char::is_alphanumeric)
+            {
+                in_em_under = false;
+                i += 1;
+                continue;
+            }
+            if !in_em_under
+                && !prev_char(input, i).is_some_and(char::is_alphanumeric)
+                && next_char(input, i + 1).is_some_and(|c| !c.is_whitespace())
+                && scanners
+                    .em_under
+                    .next_at_or_after(input, &code_spans, i + 1, |s, b, p| {
+                        b[p] == b'_'
+                            && !is_exact_double(b, p, b'_')
+                            && prev_char(s, p).is_some_and(|c| !c.is_whitespace())
+                            && !next_char(s, p + 1).is_some_and(char::is_alphanumeric)
+                    })
+                    .is_some()
+            {
+                in_em_under = true;
+                i += 1;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("non-empty slice");
         out.push(ch);
-        prev_char = Some(ch);
+        i += ch.len_utf8();
     }
     out.trim().to_owned()
 }
 
 fn extract_po_strings(source: &str) -> Result<Vec<String>, String> {
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum PoField {
-        Context,
-        MsgId,
-        PluralId,
-        MsgStr,
-        PluralStr(u8),
-    }
-
-    #[derive(Default)]
-    struct PoMessage {
-        fuzzy: bool,
-        active: Option<PoField>,
-        fields: BTreeMap<PoField, Vec<u8>>,
-    }
-
-    impl PoMessage {
-        fn has_translation(&self) -> bool {
-            matches!(self.active, Some(PoField::MsgStr | PoField::PluralStr(_)))
-        }
-
-        fn flush(&mut self, out: &mut Vec<String>) -> Result<(), String> {
-            let message = std::mem::take(self);
-            if message.fields.is_empty() {
-                return Ok(());
-            }
-            let is_header = message
-                .fields
-                .get(&PoField::MsgId)
-                .is_some_and(Vec::is_empty)
-                && !message.fields.contains_key(&PoField::Context)
-                && !message.fields.contains_key(&PoField::PluralId);
-            if is_header || message.fuzzy {
-                return Ok(());
-            }
-            let has_plural = message.fields.contains_key(&PoField::PluralId);
-            if has_plural {
-                let mut forms = Vec::new();
-                for (field, bytes) in message.fields {
-                    if matches!(field, PoField::PluralStr(_)) {
-                        let text = String::from_utf8(bytes)
-                            .map_err(|_| "PO string escapes do not form valid UTF-8".to_owned())?;
-                        forms.push(text);
-                    }
-                }
-                // Match `nara_content/src/loc/po.rs`: skip the ENTIRE plural message if any
-                // plural translation form is empty.
-                if forms.is_empty() || forms.iter().any(String::is_empty) {
-                    return Ok(());
-                }
-                out.extend(forms);
-            } else if let Some(bytes) = message.fields.get(&PoField::MsgStr) {
-                if bytes.is_empty() {
-                    return Ok(());
-                }
-                let text = String::from_utf8(bytes.clone())
-                    .map_err(|_| "PO string escapes do not form valid UTF-8".to_owned())?;
-                out.push(text);
-            }
-            Ok(())
-        }
-    }
-
-    let parse_directive = |directive: &str| -> Option<PoField> {
-        match directive {
-            "msgctxt" => Some(PoField::Context),
-            "msgid" => Some(PoField::MsgId),
-            "msgid_plural" => Some(PoField::PluralId),
-            "msgstr" => Some(PoField::MsgStr),
-            _ => {
-                let index = directive.strip_prefix("msgstr[")?.strip_suffix(']')?;
-                if !index.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                Some(PoField::PluralStr(index.parse().ok()?))
-            }
-        }
-    };
-
+    let entries = nara_content::loc::parse_po_entries(source).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
-    let mut pending = PoMessage::default();
-
-    for (line_idx, raw_line) in source.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || (line.starts_with('#') && pending.has_translation()) {
-            pending.flush(&mut out)?;
-        }
-        if line.is_empty() {
+    for entry in entries {
+        if entry.is_header() || entry.fuzzy {
             continue;
         }
-        if line.starts_with("#~") {
-            pending.flush(&mut out)?;
-        } else if let Some(flags) = line.strip_prefix("#,") {
-            pending.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
-        } else if line.starts_with('"') {
-            let Some(field) = pending.active else {
-                return Err(format!(
-                    "line {line_no}: quoted continuation without directive"
-                ));
-            };
-            let buf = pending.fields.entry(field).or_default();
-            append_po_quoted(buf, line, line_no)?;
-        } else if !line.starts_with('#') {
-            let Some((directive, rest)) = line.split_once(char::is_whitespace) else {
-                return Err(format!(
-                    "line {line_no}: expected PO directive and quoted text"
-                ));
-            };
-            let Some(field) = parse_directive(directive) else {
-                return Err(format!(
-                    "line {line_no}: unknown PO directive '{directive}'"
-                ));
-            };
-            if matches!(field, PoField::Context | PoField::MsgId) && pending.has_translation() {
-                pending.flush(&mut out)?;
+        match entry.translation {
+            nara_content::loc::PoTranslation::Singular(text) => {
+                if !text.is_empty() {
+                    out.push(text);
+                }
             }
-            let buf = pending.fields.entry(field).or_default();
-            append_po_quoted(buf, rest.trim_start(), line_no)?;
-            pending.active = Some(field);
+            nara_content::loc::PoTranslation::Plural { forms, .. } => {
+                // Skip the entire plural message if any plural translation form is empty,
+                // matching `nara_content::loc::parse_po_localization`.
+                if forms.is_empty() || forms.values().any(String::is_empty) {
+                    continue;
+                }
+                out.extend(forms.into_values());
+            }
         }
     }
-    pending.flush(&mut out)?;
     Ok(out)
 }
 
-/// Byte-escape decoder matching `nara_content/src/loc/po.rs` (supports octal `\0..=\7`,
-/// checked-overflow hex `\x`, C escapes, NUL rejection, and unknown-escape rejection).
-fn append_po_quoted(output: &mut Vec<u8>, text: &str, line_no: usize) -> Result<(), String> {
-    let body = text
-        .strip_prefix('"')
-        .ok_or_else(|| format!("line {line_no}: expected a quoted string"))?;
-    let mut input = body.bytes().peekable();
-    while let Some(byte) = input.next() {
-        let decoded = match byte {
-            b'"' if input.all(|b| b.is_ascii_whitespace()) => return Ok(()),
-            b'"' => {
-                return Err(format!(
-                    "line {line_no}: unexpected text after the quoted string"
-                ));
-            }
-            b'\\' => match input
-                .next()
-                .ok_or_else(|| format!("line {line_no}: unterminated escape"))?
-            {
-                byte @ (b'"' | b'\'' | b'?' | b'\\') => byte,
-                b'a' => 7,
-                b'b' => 8,
-                b'f' => 12,
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b't' => b'\t',
-                b'v' => 11,
-                b'x' => escaped_po_byte(&mut input, None, 16, usize::MAX, line_no)?,
-                byte @ b'0'..=b'7' => {
-                    escaped_po_byte(&mut input, Some(byte - b'0'), 8, 3, line_no)?
-                }
-                _ => return Err(format!("line {line_no}: unknown string escape")),
-            },
-            byte => byte,
-        };
-        if decoded == 0 {
-            return Err(format!("line {line_no}: NUL in quoted string"));
-        }
-        output.push(decoded);
-    }
-    Err(format!("line {line_no}: unterminated quoted string"))
-}
-
-fn escaped_po_byte(
-    input: &mut Peekable<impl Iterator<Item = u8>>,
-    first: Option<u8>,
-    radix: u32,
-    max_digits: usize,
-    line_no: usize,
-) -> Result<u8, String> {
-    let mut digits = usize::from(first.is_some());
-    let mut value = first.unwrap_or(0);
-    while digits < max_digits
-        && let Some(digit) = input
-            .peek()
-            .and_then(|&byte| char::from(byte).to_digit(radix))
-    {
-        input.next();
-        digits += 1;
-        value = u32::from(value)
-            .checked_mul(radix)
-            .and_then(|v| v.checked_add(digit))
-            .and_then(|v| u8::try_from(v).ok())
-            .ok_or_else(|| format!("line {line_no}: byte escape overflows"))?;
-    }
-    if digits == 0 {
-        return Err(format!("line {line_no}: expected digits in byte escape"));
-    }
-    Ok(value)
-}
+const MAX_FTL_NESTING_DEPTH: usize = 64;
 
 fn extract_ftl_strings(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let flush = |current: &mut String, out: &mut Vec<String>| {
-        for segment in extract_ftl_pattern_segments(current) {
-            let trimmed = segment.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-        current.clear();
-    };
-
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            flush(&mut current, &mut out);
-            continue;
-        }
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if !is_indented {
-            if let Some((_, value)) = raw_line.split_once('=') {
-                flush(&mut current, &mut out);
-                current.push_str(value.trim());
-                current.push('\n');
-            }
-            continue;
-        }
-        if trimmed.starts_with('.')
-            && let Some((_, value)) = trimmed.split_once('=')
-        {
-            flush(&mut current, &mut out);
-            current.push_str(value.trim());
-            current.push('\n');
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("*[")
-            .or_else(|| trimmed.strip_prefix('['))
-            && let Some(close) = rest.find(']')
-        {
-            let variant_body = rest[close + 1..].trim();
-            if !variant_body.is_empty() {
-                current.push_str(variant_body);
-                current.push('\n');
-            }
-            continue;
-        }
-        if trimmed == "}" {
-            continue;
-        }
-        current.push_str(trimmed);
-        current.push('\n');
-    }
-    flush(&mut current, &mut out);
-    out
+    let mut scanner = FtlScanner::new(source);
+    scanner.scan_resource();
+    scanner.out
 }
 
-/// Splits Fluent pattern text around `{ ... }` placeables rather than gluing left and right
-/// segments into synthetic adjacent kerning/ligature pairs, while still extracting quoted
-/// string literals inside placeables.
-fn extract_ftl_pattern_segments(input: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut brace_depth = 0usize;
+/// Balanced brace and variant-list scanner for Project Fluent `.ftl` resources.
+///
+/// Extracts visible pattern segments and standalone string literal placeables (such as `{"{"}`)
+/// while preserving inline and multiline select variants (`{ $count -> [one] ... *[other] ... }`)
+/// and excluding `$var` identifiers, `->`, `}`, variant keys, and function option literals.
+struct FtlScanner<'a> {
+    src: &'a str,
+    pos: usize,
+    out: Vec<String>,
+}
 
-    let push_current = |current: &mut String, segments: &mut Vec<String>| {
-        let trimmed = current.trim();
-        if !trimmed.is_empty() {
-            segments.push(trimmed.to_owned());
-        }
-        current.clear();
-    };
-
-    while let Some(ch) = chars.next() {
-        if brace_depth == 0 {
-            match ch {
-                '{' => {
-                    push_current(&mut current, &mut segments);
-                    brace_depth = 1;
-                }
-                '\n' => push_current(&mut current, &mut segments),
-                other => current.push(other),
-            }
-            continue;
-        }
-        match ch {
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '"' => {
-                let mut literal = String::new();
-                while let Some(inner) = chars.next() {
-                    match inner {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(esc) = chars.next() {
-                                match esc {
-                                    '\\' => literal.push('\\'),
-                                    '"' => literal.push('"'),
-                                    'u' => {
-                                        let hex: String = chars.by_ref().take(4).collect();
-                                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                            && let Some(scalar) = char::from_u32(code)
-                                        {
-                                            literal.push(scalar);
-                                        }
-                                    }
-                                    'U' => {
-                                        let hex: String = chars.by_ref().take(6).collect();
-                                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                            && let Some(scalar) = char::from_u32(code)
-                                        {
-                                            literal.push(scalar);
-                                        }
-                                    }
-                                    other => literal.push(other),
-                                }
-                            }
-                        }
-                        other => literal.push(other),
-                    }
-                }
-                if !literal.trim().is_empty() {
-                    segments.push(literal);
-                }
-            }
-            '\n' => {
-                brace_depth = 0;
-            }
-            _ => {}
+impl<'a> FtlScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            out: Vec::new(),
         }
     }
-    push_current(&mut current, &mut segments);
-    segments
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn bytes(&self) -> &'a [u8] {
+        self.src.as_bytes()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn skip_horizontal_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_and_newlines(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_to_next_line(&mut self) {
+        if let Some(nl) = self.rest().find('\n') {
+            self.pos += nl + 1;
+        } else {
+            self.pos = self.src.len();
+        }
+    }
+
+    fn push_segment(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.out.push(trimmed.to_owned());
+        }
+    }
+
+    fn scan_resource(&mut self) {
+        while self.pos < self.src.len() {
+            let line_start = self.pos;
+            self.skip_horizontal_ws();
+            let indented = self.pos > line_start;
+            match self.peek() {
+                None => break,
+                Some(b'\r' | b'\n') => {
+                    self.pos += 1;
+                }
+                Some(b'#') => {
+                    self.skip_to_next_line();
+                }
+                Some(b'.') if indented => {
+                    if let Some(eq_offset) = self.find_attr_equals_on_line() {
+                        self.pos += eq_offset + 1;
+                        self.skip_horizontal_ws();
+                        self.parse_pattern(false, 0);
+                    } else {
+                        self.skip_to_next_line();
+                    }
+                }
+                Some(_) if !indented => {
+                    if let Some(eq_offset) = self.find_entry_equals_on_line() {
+                        self.pos += eq_offset + 1;
+                        self.skip_horizontal_ws();
+                        self.parse_pattern(false, 0);
+                    } else {
+                        self.skip_to_next_line();
+                    }
+                }
+                Some(_) => {
+                    self.skip_to_next_line();
+                }
+            }
+        }
+    }
+
+    fn find_entry_equals_on_line(&self) -> Option<usize> {
+        let line = self.rest().split('\n').next()?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let id_rest = line.strip_prefix('-').unwrap_or(line);
+        let id_len = ftl_ident_len(id_rest);
+        if id_len == 0 {
+            return None;
+        }
+        let prefix_len = line.len() - id_rest.len() + id_len;
+        let after_id = &line[prefix_len..];
+        let trimmed = after_id.trim_start_matches([' ', '\t']);
+        trimmed
+            .starts_with('=')
+            .then_some(line.len() - trimmed.len())
+    }
+
+    fn find_attr_equals_on_line(&self) -> Option<usize> {
+        let line = self.rest().split('\n').next()?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let after_dot = line.strip_prefix('.')?;
+        let id_len = ftl_ident_len(after_dot);
+        if id_len == 0 {
+            return None;
+        }
+        let after_id = &after_dot[id_len..];
+        let trimmed = after_id.trim_start_matches([' ', '\t']);
+        trimmed
+            .starts_with('=')
+            .then_some(line.len() - trimmed.len())
+    }
+
+    /// Parses a Fluent pattern either at message/attribute level or inside a select variant.
+    fn parse_pattern(&mut self, in_variant: bool, depth: usize) {
+        let mut current = String::new();
+        let mut prev_was_ws_or_start = true;
+
+        while self.pos < self.src.len() {
+            match self.peek().expect("pos < len") {
+                b'\r' => {
+                    self.pos += 1;
+                }
+                b'\n' => {
+                    self.push_segment(&current);
+                    current.clear();
+                    self.pos += 1;
+                    // Look past any blank lines to decide whether the pattern continues.
+                    let saved = self.pos;
+                    let mut probe = self.pos;
+                    while probe < self.src.len() {
+                        let line_begin = probe;
+                        while matches!(self.bytes().get(probe), Some(b' ' | b'\t')) {
+                            probe += 1;
+                        }
+                        match self.bytes().get(probe) {
+                            Some(b'\r') => {
+                                probe += 1;
+                                if self.bytes().get(probe) == Some(&b'\n') {
+                                    probe += 1;
+                                }
+                                continue;
+                            }
+                            Some(b'\n') => {
+                                probe += 1;
+                                continue;
+                            }
+                            None => {
+                                self.pos = saved;
+                                return;
+                            }
+                            Some(&next) => {
+                                let is_indented = probe > line_begin;
+                                if in_variant {
+                                    if next == b'}'
+                                        || match_variant_header(&self.src[probe..]).is_some()
+                                    {
+                                        self.pos = probe;
+                                        return;
+                                    }
+                                    if !is_indented {
+                                        self.pos = line_begin;
+                                        return;
+                                    }
+                                } else {
+                                    if !is_indented || next == b'#' {
+                                        self.pos = line_begin;
+                                        return;
+                                    }
+                                    if next == b'.' && self.is_attr_at(probe) {
+                                        self.pos = line_begin;
+                                        return;
+                                    }
+                                }
+                                self.pos = probe;
+                                prev_was_ws_or_start = true;
+                                break;
+                            }
+                        }
+                    }
+                    if probe >= self.src.len() {
+                        self.pos = saved;
+                        return;
+                    }
+                }
+                b'{' => {
+                    self.push_segment(&current);
+                    current.clear();
+                    self.pos += 1;
+                    self.parse_placeable(depth + 1);
+                    prev_was_ws_or_start = true;
+                }
+                b'}' if in_variant => {
+                    self.push_segment(&current);
+                    return;
+                }
+                b'*' | b'[' if in_variant && prev_was_ws_or_start => {
+                    if match_variant_header(self.rest()).is_some() {
+                        self.push_segment(&current);
+                        return;
+                    }
+                    let ch = self.rest().chars().next().expect("non-empty");
+                    current.push(ch);
+                    self.pos += ch.len_utf8();
+                    prev_was_ws_or_start = false;
+                }
+                _ => {
+                    let ch = self.rest().chars().next().expect("non-empty");
+                    current.push(ch);
+                    self.pos += ch.len_utf8();
+                    prev_was_ws_or_start = ch.is_whitespace();
+                }
+            }
+        }
+        self.push_segment(&current);
+    }
+
+    fn is_attr_at(&self, pos: usize) -> bool {
+        let rest = &self.src[pos..];
+        let line = rest.split('\n').next().unwrap_or("");
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(after_dot) = line.strip_prefix('.') else {
+            return false;
+        };
+        let id_len = ftl_ident_len(after_dot);
+        id_len > 0
+            && after_dot[id_len..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('=')
+    }
+
+    fn parse_placeable(&mut self, depth: usize) {
+        if depth > MAX_FTL_NESTING_DEPTH {
+            self.skip_balanced_braces();
+            return;
+        }
+        let mut paren_depth = 0usize;
+        let mut standalone_string: Option<String> = None;
+        let mut has_other_tokens = false;
+
+        while self.pos < self.src.len() {
+            self.skip_ws_and_newlines();
+            if self.pos >= self.src.len() {
+                return;
+            }
+            if paren_depth == 0 && self.rest().starts_with("->") {
+                self.pos += 2;
+                self.parse_variant_list(depth);
+                return;
+            }
+            match self.peek().expect("pos < len") {
+                b'}' if paren_depth == 0 => {
+                    self.pos += 1;
+                    if !has_other_tokens && let Some(text) = standalone_string {
+                        self.push_segment(&text);
+                    }
+                    return;
+                }
+                b'{' => {
+                    self.pos += 1;
+                    has_other_tokens = true;
+                    self.parse_placeable(depth + 1);
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    has_other_tokens = true;
+                    self.pos += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    has_other_tokens = true;
+                    self.pos += 1;
+                }
+                b'"' => {
+                    let literal = self.parse_string_literal();
+                    if paren_depth == 0 && !has_other_tokens && standalone_string.is_none() {
+                        standalone_string = Some(literal);
+                    } else {
+                        has_other_tokens = true;
+                    }
+                }
+                _ => {
+                    has_other_tokens = true;
+                    let ch = self.rest().chars().next().expect("non-empty");
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn parse_variant_list(&mut self, depth: usize) {
+        while self.pos < self.src.len() {
+            self.skip_ws_and_newlines();
+            match self.peek() {
+                None => return,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return;
+                }
+                Some(_) => {
+                    if let Some(header_len) = match_variant_header(self.rest()) {
+                        self.pos += header_len;
+                        self.skip_horizontal_ws();
+                        self.parse_pattern(true, depth);
+                    } else if self.peek() == Some(b'{') {
+                        self.pos += 1;
+                        self.parse_placeable(depth + 1);
+                    } else {
+                        let ch = self.rest().chars().next().expect("non-empty");
+                        self.pos += ch.len_utf8();
+                    }
+                }
+            }
+        }
+    }
+
+    fn skip_balanced_braces(&mut self) {
+        let mut depth = 1usize;
+        while self.pos < self.src.len() && depth > 0 {
+            match self.peek().expect("pos < len") {
+                b'"' => {
+                    let _ = self.parse_string_literal();
+                }
+                b'{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                _ => {
+                    let ch = self.rest().chars().next().expect("non-empty");
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn parse_string_literal(&mut self) -> String {
+        debug_assert_eq!(self.peek(), Some(b'"'));
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.src.len() {
+            let ch = self.rest().chars().next().expect("non-empty");
+            self.pos += ch.len_utf8();
+            match ch {
+                '"' => break,
+                '\\' => {
+                    let Some(esc) = self.rest().chars().next() else {
+                        break;
+                    };
+                    self.pos += esc.len_utf8();
+                    match esc {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        'u' => {
+                            if let Some(hex) = self.rest().get(..4)
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                && let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(scalar) = char::from_u32(code)
+                            {
+                                out.push(scalar);
+                                self.pos += 4;
+                            }
+                        }
+                        'U' => {
+                            if let Some(hex) = self.rest().get(..6)
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                && let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(scalar) = char::from_u32(code)
+                            {
+                                out.push(scalar);
+                                self.pos += 6;
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+}
+
+fn ftl_ident_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return 0;
+    };
+    if !first.is_ascii_alphabetic() {
+        return 0;
+    }
+    let mut len = 1;
+    while let Some(&b) = bytes.get(len) {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
+            len += 1;
+        } else {
+            break;
+        }
+    }
+    len
+}
+
+/// Matches a Fluent variant header `[VariantKey]` or `*[VariantKey]` at the start of `text`,
+/// returning its byte length. Only valid Fluent `Identifier` or `NumberLiteral` keys are accepted.
+fn match_variant_header(text: &str) -> Option<usize> {
+    let (prefix_len, after_open) = if let Some(rest) = text.strip_prefix("*[") {
+        (2, rest)
+    } else {
+        (1, text.strip_prefix('[')?)
+    };
+    let close = after_open.find(']')?;
+    let key = after_open[..close].trim_matches([' ', '\t']);
+    if key.is_empty() {
+        return None;
+    }
+    let valid_ident = ftl_ident_len(key) == key.len();
+    let valid_number = is_ftl_number_literal(key);
+    (valid_ident || valid_number).then_some(prefix_len + close + 1)
+}
+
+fn is_ftl_number_literal(key: &str) -> bool {
+    let body = key.strip_prefix('-').unwrap_or(key);
+    if body.is_empty() {
+        return false;
+    }
+    match body.split_once('.') {
+        Some((int_part, frac_part)) => {
+            !int_part.is_empty()
+                && !frac_part.is_empty()
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => body.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 #[cfg(test)]
@@ -1514,7 +2039,23 @@ mod tests {
             .unwrap()
             .add_dialogue_md(
                 "chapters/ch1_notes.dialogue.md",
-                "---\ntitle: ignored_yaml_key\n---\n<!-- single_comment_隐 -->\n<!--\nmultiline_comment_匿\n-->\n# 建安十三年 · 赤壁\n\n**荀彧**：若[[fire_chain|火烧连营]]成功，A_B 将陷入[[破防]]。\n\n```ron\nignored_code_block\n```\n- [查看战报](https://example.invalid/url)\n",
+                concat!(
+                    "---\n",
+                    "id: chibi_md\n",
+                    "entry: council\n",
+                    "title: ignored_yaml_key\n",
+                    "---\n",
+                    "<!-- single_comment_隐 -->\n",
+                    "<!--\n",
+                    "multiline_comment_匿\n",
+                    "-->\n",
+                    "## council\n",
+                    "// ignored_line_comment_藏\n",
+                    "~ set tactic_title = \"赤壁火攻\"\n",
+                    "~ emit play_cue(north_gate, caption=\"建安十三年\")\n",
+                    "荀彧 [calm] @portrait(xunyu) @key(chibi.xunyu.01): **荀彧**提示：若[[fire_chain|火烧连营]]成功，A_B 将陷入[[破防]]，详情见[查看战报](https://example.invalid/url)。\n",
+                    "* [if: gold >= 500] [\\*立刻出击\\*] -> END\n",
+                ),
             )
             .unwrap()
             .add_po(
@@ -1562,8 +2103,11 @@ ui-split-placeable = A{ $name }V
         assert_eq!(report_a, report_b);
         assert_eq!(report_a.corpus_digest, report_b.corpus_digest);
 
-        // Mutate node Text("荀彧") must be extracted even when only referenced by BlackboardKey!
+        // Mutate node Text("荀彧") / Text("赤壁火攻") and Command Text("建安十三年") must be extracted!
         assert!(report_a.runs.iter().any(|r| r == "荀彧"));
+        assert!(report_a.runs.iter().any(|r| r == "赤壁火攻"));
+        assert!(report_a.runs.iter().any(|r| r == "建安十三年"));
+        assert!(report_a.runs.iter().any(|r| r == "*立刻出击*"));
         for rare in ['彧', '毌', '蒯', '笮', '郯', '邳', '鄄'] {
             assert!(
                 report_a.codepoints.contains(&(rare as u32)),
@@ -1572,19 +2116,30 @@ ui-split-placeable = A{ $name }V
         }
         assert!(report_a.scalars.windows(2).all(|w| w[0] < w[1]));
 
-        // Fuzzy PO, incomplete PO plural, HTML comments, YAML frontmatter, fenced code, and URL must not leak.
+        // Fuzzy PO, incomplete PO plural, HTML/line comments, frontmatter, DSL directives/tags,
+        // glossary IDs, and link URLs must not leak.
         assert!(!report_a.scalars.contains(&'模'));
         assert!(!report_a.scalars.contains(&'缺'));
         assert!(!report_a.scalars.contains(&'隐'));
         assert!(!report_a.scalars.contains(&'匿'));
-        assert!(!report_a.runs.iter().any(|r| r.contains("ignored_yaml_key")));
-        assert!(
-            !report_a
-                .runs
-                .iter()
-                .any(|r| r.contains("ignored_code_block"))
-        );
-        assert!(!report_a.runs.iter().any(|r| r.contains("example.invalid")));
+        assert!(!report_a.scalars.contains(&'藏'));
+        for leaked in [
+            "ignored_yaml_key",
+            "ignored_line_comment",
+            "fire_chain",
+            "example.invalid",
+            "chibi.xunyu.01",
+            "tactic_title",
+            "play_cue",
+            "xunyu",
+            "calm",
+        ] {
+            assert!(
+                !report_a.runs.iter().any(|r| r.contains(leaked)),
+                "unexpected DSL/metadata leak '{leaked}' in runs: {:?}",
+                report_a.runs
+            );
+        }
         // Intra-word underscore `A_B` is preserved in Markdown!
         assert!(report_a.runs.iter().any(|r| r.contains("A_B")));
         // Fluent `A{ $name }V` must NOT be glued into synthetic run `"AV"`.
@@ -1607,25 +2162,38 @@ msgstr "\344\270\255"
 msgid "multiline"
 msgstr "\344"
 "\270\255国"
+
+msgid "ordered_plural"
+msgid_plural "ordered_plurals"
+msgstr[1] "复数多"
+msgstr[0] "单数一"
 "#,
             )
             .unwrap();
         let report = collector.build();
-        assert!(report.codepoints.contains(&('é' as u32)));
-        assert!(report.codepoints.contains(&('中' as u32)));
-        assert!(report.codepoints.contains(&('国' as u32)));
+        for ch in ['é', '中', '国', '单', '数', '一', '复', '多'] {
+            assert!(report.codepoints.contains(&(ch as u32)), "missing {ch}");
+        }
 
-        // Hex overflow and unknown escape must error cleanly.
-        assert!(
-            FontCorpusCollector::new()
-                .add_po("overflow.po", "msgid \"a\"\nmsgstr \"\\x100\"\n")
-                .is_err()
-        );
-        assert!(
-            FontCorpusCollector::new()
-                .add_po("bad_esc.po", "msgid \"a\"\nmsgstr \"\\q\"\n")
-                .is_err()
-        );
+        // Hex overflow, unknown escape, duplicate directives, wrong order, and plural gaps all fail.
+        for bad in [
+            "msgid \"a\"\nmsgstr \"\\x100\"\n",
+            "msgid \"a\"\nmsgstr \"\\q\"\n",
+            "msgstr \"wrong_order\"\nmsgid \"a\"\n",
+            "msgid \"a\"\nmsgstr \"one\"\nmsgstr \"dup\"\n",
+            "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"one\"\nmsgstr[2] \"gap\"\n",
+        ] {
+            assert!(
+                matches!(
+                    FontCorpusCollector::new().add_po("bad.po", bad),
+                    Err(FontCorpusError::Parse {
+                        kind: FontCorpusSourceKind::GettextPo,
+                        ..
+                    })
+                ),
+                "expected parse error for {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1672,15 +2240,220 @@ msgstr "\344"
     }
 
     #[test]
-    fn markdown_unclosed_frontmatter_rule_does_not_swallow_body() {
+    fn dialogue_markdown_routes_through_narrative_compiler_and_rejects_invalid_dsl() {
+        // Invalid `.dialogue.md` (unclosed frontmatter, missing `##` header, unknown jump target)
+        // must fail cleanly via `nara_narrative::compile_dialogue_markdown`.
+        for invalid in [
+            "---\n正文仍在\n",
+            "张辽：缺少节点标题\n",
+            "## start\n张辽：出击！\n-> missing_node\n",
+        ] {
+            assert!(
+                matches!(
+                    FontCorpusCollector::new().add_dialogue_md("bad.dialogue.md", invalid),
+                    Err(FontCorpusError::Parse {
+                        kind: FontCorpusSourceKind::DialogueMarkdown,
+                        ..
+                    })
+                ),
+                "expected Parse error for {invalid:?}"
+            );
+        }
+
+        // Valid script extracts speaker, unescaped text, glossary display text, and Mutate/Command
+        // `NarrativeValue::Text` without leaking comments, directives, frontmatter, or keys.
+        let script = r#"---
+id: hefei_gate
+entry: gate
+author: 陈寿_忽略
+---
+<!-- 隐藏注释 -->
+## gate
+// 行注释_忽略
+张辽 [angry] @portrait(zhangliao_id) @key(gate.call): 某领精骑八百，赴[[hefei_term|合肥]]与[[逍遥津]]！
+  | 暗号：\*破阵\* 与 `code_ok`
+[if: loyalty >= 80] -> charge
+* [重金收买] -> END
+## charge
+~ set banner = "雁门张文远"
+~ emit announce(banner_flag, note="威震江东")
+-> END
+"#;
         let mut collector = FontCorpusCollector::new();
         collector
-            .add_dialogue_md("unclosed.dialogue.md", "---\n正文仍在\n")
+            .add_dialogue_md("hefei.dialogue.md", script)
             .unwrap();
         let report = collector.build();
-        for ch in ['正', '文', '仍', '在'] {
-            assert!(report.codepoints.contains(&(ch as u32)));
+        for expected in [
+            "张辽",
+            "某领精骑八百，赴合肥与逍遥津！",
+            "暗号：*破阵* 与 code_ok",
+            "重金收买",
+            "雁门张文远",
+            "威震江东",
+            "banner_flag",
+        ] {
+            assert!(
+                report.runs.iter().any(|r| r == expected),
+                "missing expected run '{expected}' in {:?}",
+                report.runs
+            );
         }
+        for forbidden in [
+            "陈寿",
+            "隐藏",
+            "行注释",
+            "hefei_term",
+            "zhangliao_id",
+            "gate.call",
+            "loyalty",
+            "announce",
+            "angry",
+        ] {
+            assert!(
+                !report.runs.iter().any(|r| r.contains(forbidden)),
+                "forbidden token '{forbidden}' leaked into {:?}",
+                report.runs
+            );
+        }
+    }
+
+    #[test]
+    fn strip_markdown_inline_handles_markup_and_scales_linearly_on_adversarial_inputs() {
+        assert_eq!(
+            strip_markdown_inline(
+                "**荀彧**：若[[fire_chain|火烧连营]]成功，A_B 将陷入[[破防]]，见[**战报**](https://example.invalid)。"
+            ),
+            "荀彧：若火烧连营成功，A_B 将陷入破防，见战报。"
+        );
+        assert_eq!(
+            strip_markdown_inline(r"\*字面星号\* 与 \[括号\] 与 \\斜杠"),
+            "*字面星号* 与 [括号] 与 \\斜杠"
+        );
+        assert_eq!(
+            strip_markdown_inline("代码 `a*b_c` 与 ``nested ` tick`` 与 3 * 4"),
+            "代码 a*b_c 与 nested ` tick 与 3 * 4"
+        );
+        assert_eq!(
+            strip_markdown_inline("**bold *and italic* end** _em_ __strong__ ~~strike~~ A_B"),
+            "bold and italic end em strong strike A_B"
+        );
+
+        // Adversarial pathological inputs that trigger O(N^2) in naive delimiter scanners
+        // must finish in strict linear time.
+        let mut ascending_ticks = String::new();
+        for k in 1..=300 {
+            for _ in 0..k {
+                ascending_ticks.push('`');
+            }
+            ascending_ticks.push('x');
+        }
+        let adversarial = [
+            "`".repeat(100_000),
+            "`a ".repeat(40_000),
+            ascending_ticks,
+            "*".repeat(100_000),
+            "*a ".repeat(40_000),
+            "**a ".repeat(40_000),
+            "_a ".repeat(40_000),
+            "[[a".repeat(40_000),
+            "[a](".repeat(40_000),
+            "\\".repeat(100_000),
+        ];
+        let start = std::time::Instant::now();
+        for input in &adversarial {
+            let out = strip_markdown_inline(input);
+            assert!(out.len() <= input.len());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "adversarial strip_markdown_inline took {:?} (expected strictly linear O(N))",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn ftl_scanner_preserves_inline_and_nested_selects_and_excludes_syntax_and_option_literals() {
+        let ftl = r#"
+# Comment should not leak: 注释禁入
+ui-inline = 共得 { $count -> [one] 一枚金币 *[other] { $count } 枚金币 }！
+ui-price = 售价 { NUMBER($amount, style: "currency", currency: "CNY") } 元
+ui-rank = { NUMBER($n, minimumFractionDigits: 0, style: "decimal") ->
+    [0] 无双
+   *[other] 第 { $n } 名
+}
+ui-nested = { $role ->
+    [lord] { $count -> [one] 主公独骑 *[other] 主公率军 }
+   *[other] { $count ->
+        [one] 偏将单骑
+       *[other] 偏将列阵
+    }
+}
+ui-literal-placeable = 记号 { "{" } 与 { "\u5F67" }
+ui-split = A{ $mid }V
+"#;
+        let mut collector = FontCorpusCollector::new();
+        collector.add_ftl("locales/battle.ftl", ftl).unwrap();
+        let report = collector.build();
+
+        for expected in [
+            "共得",
+            "一枚金币",
+            "枚金币",
+            "！",
+            "售价",
+            "元",
+            "无双",
+            "第",
+            "名",
+            "主公独骑",
+            "主公率军",
+            "偏将单骑",
+            "偏将列阵",
+            "记号",
+            "{",
+            "与",
+            "彧",
+        ] {
+            assert!(
+                report.runs.iter().any(|r| r == expected),
+                "missing expected FTL run '{expected}' in {:?}",
+                report.runs
+            );
+        }
+        // Must never glue segments across a placeable.
+        assert!(!report.runs.iter().any(|r| r == "AV"));
+        // Must never leak comments, `$var` identifiers, `->`, `}`, variant keys, or function option literals.
+        for forbidden in [
+            "注释",
+            "$count",
+            "$amount",
+            "$n",
+            "$role",
+            "$mid",
+            "->",
+            "}",
+            "NUMBER",
+            "currency",
+            "CNY",
+            "decimal",
+            "minimumFractionDigits",
+            "lord",
+            "other",
+            "one",
+        ] {
+            assert!(
+                !report.runs.iter().any(|r| r.contains(forbidden)),
+                "unexpected FTL syntax/option token '{forbidden}' in {:?}",
+                report.runs
+            );
+        }
+
+        // Deeply nested unclosed braces must not overflow the stack.
+        let deep_braces = format!("ui-deep = {}", "{".repeat(10_000));
+        let mut deep_collector = FontCorpusCollector::new();
+        deep_collector.add_ftl("deep.ftl", &deep_braces).unwrap();
+        assert!(deep_collector.build().is_empty());
     }
 
     #[test]
@@ -1758,13 +2531,21 @@ msgstr "\344"
     }
 
     #[test]
-    fn scan_directory_walks_deterministically_and_ignores_unrelated_files() {
+    fn scan_directory_walks_deterministically_skips_nara_and_enforces_depth_cap() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("locales");
+        let nara_dir = dir.path().join(".nara").join("cache");
         fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&nara_dir).unwrap();
         fs::write(sub.join("b.ftl"), "greeting = 建安十三年\n").unwrap();
         fs::write(sub.join("a.po"), "msgid \"k\"\nmsgstr \"赤壁\"\n").unwrap();
         fs::write(sub.join("ignore.png"), b"\x89PNG\r\n").unwrap();
+        // Files inside `.nara` must be skipped completely.
+        fs::write(
+            nara_dir.join("cache.po"),
+            "msgid \"c\"\nmsgstr \"缓存忽略\"\n",
+        )
+        .unwrap();
 
         let mut collector = FontCorpusCollector::new();
         let ingested = collector.scan_directory(dir.path()).unwrap();
@@ -1776,5 +2557,68 @@ msgstr "\344"
         for ch in ['建', '安', '十', '三', '年', '赤', '壁'] {
             assert!(report.codepoints.contains(&(ch as u32)));
         }
+        assert!(!report.scalars.contains(&'缓'));
+
+        // Explicit depth cap: depth 2 succeeds, depth 3 fails with DepthLimitExceeded.
+        let deep = dir.path().join("d1").join("d2");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("ok.lexicon"), "深层合法").unwrap();
+        let mut exact_depth = FontCorpusCollector::new().with_max_scan_depth(2);
+        assert_eq!(exact_depth.scan_directory(dir.path()).unwrap(), 3);
+
+        let too_deep = deep.join("d3");
+        fs::create_dir_all(&too_deep).unwrap();
+        let mut capped = FontCorpusCollector::new().with_max_scan_depth(2);
+        assert!(matches!(
+            capped.scan_directory(dir.path()),
+            Err(FontCorpusError::DepthLimitExceeded { limit: 2, .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_directory_rejects_symlinked_root_file_and_subdir() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let outside = sandbox.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret_file = outside.join("secret.po");
+        fs::write(&secret_file, "msgid \"s\"\nmsgstr \"机密\"\n").unwrap();
+
+        // 1. Symlinked root directory is rejected.
+        let root_link = sandbox.path().join("root_link");
+        symlink(&outside, &root_link).unwrap();
+        assert!(matches!(
+            FontCorpusCollector::new().scan_directory(&root_link),
+            Err(FontCorpusError::LinkRejected { .. })
+        ));
+
+        // 2. Symlinked file inside scanned directory is rejected.
+        let project_file_link = sandbox.path().join("proj_file_link");
+        fs::create_dir_all(&project_file_link).unwrap();
+        symlink(&secret_file, project_file_link.join("linked.po")).unwrap();
+        assert!(matches!(
+            FontCorpusCollector::new().scan_directory(&project_file_link),
+            Err(FontCorpusError::LinkRejected { .. })
+        ));
+
+        // 3. Symlinked subdirectory inside scanned directory is rejected.
+        let project_dir_link = sandbox.path().join("proj_dir_link");
+        fs::create_dir_all(&project_dir_link).unwrap();
+        symlink(&outside, project_dir_link.join("linked_dir")).unwrap();
+        assert!(matches!(
+            FontCorpusCollector::new().scan_directory(&project_dir_link),
+            Err(FontCorpusError::LinkRejected { .. })
+        ));
+
+        // 4. Symlinks inside skipped `.nara` directory do not break scanning.
+        let project_nara_link = sandbox.path().join("proj_nara_link");
+        fs::create_dir_all(project_nara_link.join(".nara")).unwrap();
+        symlink(&secret_file, project_nara_link.join(".nara/linked.po")).unwrap();
+        fs::write(project_nara_link.join("ok.lexicon"), "合法").unwrap();
+        let mut collector = FontCorpusCollector::new();
+        assert_eq!(collector.scan_directory(&project_nara_link).unwrap(), 1);
+        assert!(!collector.build().scalars.contains(&'机'));
     }
 }

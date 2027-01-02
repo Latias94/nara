@@ -318,6 +318,54 @@ mod native {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_rejects_symlinks_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        let real_subdir = dir.path().join("real_dir");
+        fs::write(&real_file, b"payload").unwrap();
+        fs::create_dir(&real_subdir).unwrap();
+        fs::write(real_subdir.join("nested.txt"), b"nested").unwrap();
+
+        let file_link = dir.path().join("file_link.txt");
+        let dir_link = dir.path().join("dir_link");
+        let dangling_link = dir.path().join("dangling_link.txt");
+        symlink(&real_file, &file_link).unwrap();
+        symlink(&real_subdir, &dir_link).unwrap();
+        symlink(dir.path().join("missing.txt"), &dangling_link).unwrap();
+
+        for link in [&file_link, &dir_link, &dangling_link] {
+            assert_eq!(
+                nara_core::vfs::open_regular(link).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "expected InvalidInput for symlink {}",
+                link.display()
+            );
+            assert_eq!(
+                nara_core::vfs::open_and_read_bounded(link, 64)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+                "expected InvalidInput for open_and_read_bounded on {}",
+                link.display()
+            );
+        }
+
+        // Regular files still open cleanly (including through a symlinked ancestor directory,
+        // matching POSIX O_NOFOLLOW semantics on the final component).
+        assert_eq!(
+            nara_core::vfs::open_and_read_bounded(&real_file, 64).unwrap(),
+            b"payload"
+        );
+        assert_eq!(
+            nara_core::vfs::open_and_read_bounded(&dir_link.join("nested.txt"), 64).unwrap(),
+            b"nested"
+        );
+    }
+
     #[test]
     fn link_checks_inspect_links_before_parent_steps() {
         use nara_core::vfs::{reject_link_components, reject_link_components_under};

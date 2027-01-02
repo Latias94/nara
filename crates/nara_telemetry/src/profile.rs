@@ -408,11 +408,15 @@ fn pass_deltas(a: &[ProfilePassTiming], b: &[ProfilePassTiming]) -> Vec<ProfileP
     let mut pairs = BTreeMap::new();
     for (side, passes) in [a, b].into_iter().enumerate() {
         for pass in passes {
+            if pass.path.is_empty()
+                || u32::try_from(pass.path.len().saturating_sub(1)) != Ok(pass.depth)
+            {
+                continue;
+            }
             let Some((leaf, _)) = pass.path.last() else {
                 continue;
             };
-            if pass.path.len() != pass.depth as usize + 1
-                || leaf != &pass.name
+            if leaf != &pass.name
                 || pass.path.iter().rev().nth(1).map(|p| &p.0) != pass.parent.as_ref()
             {
                 continue;
@@ -425,7 +429,7 @@ fn pass_deltas(a: &[ProfilePassTiming], b: &[ProfilePassTiming]) -> Vec<ProfileP
         .map(|(path, [old, new])| {
             let (name, occurrence) = path.last().unwrap();
             let parent = path.iter().rev().nth(1).map(|p| p.0.clone());
-            let depth = (path.len() - 1) as u32;
+            let depth = u32::try_from(path.len() - 1).expect("validated depth fits in u32");
             let mut gpu_ns = ProfileDelta::new(old, new);
             // Both frames were measured. Added/removed scopes contribute their entire cost.
             gpu_ns.delta = Some(i128::from(new.unwrap_or(0)) - i128::from(old.unwrap_or(0)));

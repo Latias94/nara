@@ -152,7 +152,8 @@ pub(crate) fn is_disk_file(file: &fs::File) -> bool {
     unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
 }
 
-/// Opens an existing regular file without blocking on Unix FIFOs or Windows named pipes.
+/// Opens an existing regular file without following a final symlink or reparse point,
+/// and without blocking on Unix FIFOs or Windows named pipes.
 pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -166,9 +167,22 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    let file = options.open(path).map_err(|error| {
+        #[cfg(unix)]
+        {
+            let is_link_loop = error.raw_os_error() == Some(libc::ELOOP);
+            #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+            let is_link_loop = is_link_loop || error.raw_os_error() == Some(libc::EMLINK);
+            #[cfg(target_os = "netbsd")]
+            let is_link_loop = is_link_loop || error.raw_os_error() == Some(libc::EFTYPE);
+            if is_link_loop {
+                return io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file");
+            }
+        }
+        error
+    })?;
     #[cfg(windows)]
     if !is_disk_file(&file) {
         return Err(io::ErrorKind::InvalidInput.into());
