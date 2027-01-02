@@ -338,7 +338,7 @@ fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
     ]
 }
 
-fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 13] {
+pub(in crate::water) fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 13] {
     let vertex = wgpu::ShaderStages::VERTEX;
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX_FRAGMENT;

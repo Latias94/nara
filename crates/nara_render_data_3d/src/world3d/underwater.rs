@@ -6,18 +6,22 @@
 
 use std::collections::HashMap;
 
-use nara_core::{Affine3A, Mat4, Vec2, Vec3};
+use nara_core::{Affine3A, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Component, Entity, World, bevy_ecs::query::QueryState};
 use nara_reflect::{ComponentCodecError, Schema};
 use nara_render_data::{CameraPresentationPoses, HdrSettings, RenderLayers};
 use nara_scene::{
     WorldOriginOffset3d, WorldWind3d,
     spatial::{
-        GlobalTransform, InheritedVisibility, is_origin_exempt, wind3d::EnvironmentSnapshot3d,
+        GlobalTransform, InheritedVisibility, Visibility, is_origin_exempt,
+        wind3d::EnvironmentSnapshot3d,
     },
 };
 
-use super::{Gerstner, Water3d, WaterExclusion3d, WaterSurfaceEvalOptions, WaterSurfaceEvaluator};
+use super::{
+    Gerstner, HullProfile3d, Water3d, WaterExclusion3d, WaterSurfaceEvalOptions,
+    WaterSurfaceEvaluator,
+};
 use crate::{HydrologyField3d, River3d, freeze_potential, sanitize::finite_or as finite};
 
 /// Marks an auxiliary camera at reflection depth one so underwater fog, waterline meniscus,
@@ -498,6 +502,14 @@ type ExclusionQuery<'w> = (
     &'w WaterExclusion3d,
     &'w GlobalTransform,
     Option<&'w InheritedVisibility>,
+    Option<&'w Visibility>,
+);
+type HullExclusionQuery<'w> = (
+    Entity,
+    &'w HullProfile3d,
+    &'w GlobalTransform,
+    Option<&'w InheritedVisibility>,
+    Option<&'w Visibility>,
 );
 
 /// Pure CPU camera-near-plane waterline evaluator shared by `VolumetricFogFeature3d` and
@@ -509,6 +521,7 @@ pub struct CameraWaterlineEvaluator {
     water_query: Option<QueryState<WaterQuery<'static>>>,
     river_query: Option<QueryState<(Entity, &'static River3d)>>,
     exclusion_query: Option<QueryState<ExclusionQuery<'static>>>,
+    hull_query: Option<QueryState<HullExclusionQuery<'static>>>,
     evaluators: HashMap<Entity, CachedWaterEvaluator>,
     channels: HashMap<Entity, CachedRiverChannel>,
     bodies: Vec<CapturedWaterBody>,
@@ -539,23 +552,20 @@ fn water_wave_envelope(
     gerstner.max(fft)
 }
 
-fn compute_screen_up_dir(
-    world_to_clip: Mat4,
-    near_center_local: Vec3,
-    near_half_diag: f32,
-) -> Vec2 {
-    let step = (near_half_diag * 0.25).clamp(1e-3, 1.0);
+fn compute_screen_up_dir(world_to_clip: Mat4, near_center_local: Vec3) -> Vec2 {
+    // Analytic homogeneous differential of ndc(t) = (c0 + t * d_clip).xy / (c0 + t * d_clip).w
+    // at t = 0: d(ndc)/dt = (d_clip.xy - (c0.xy / c0.w) * d_clip.w) / c0.w.
+    // Requiring c0.w > 1e-7 avoids finite-difference behind-camera sign flips at tiny near planes
+    // and steep downward pitches, and dividing by c0.w once preserves magnitude without underflow.
     let c0 = world_to_clip * near_center_local.extend(1.0);
-    let c1 = world_to_clip * (near_center_local + Vec3::Y * step).extend(1.0);
-    if c0.w.abs() <= 1e-7 || c1.w.abs() <= 1e-7 {
+    let d_clip = world_to_clip * Vec4::Y;
+    if !c0.is_finite() || !d_clip.is_finite() || c0.w <= 1e-7 {
         return Vec2::new(0.0, -1.0);
     }
     let ndc0 = Vec2::new(c0.x / c0.w, c0.y / c0.w);
-    let ndc1 = Vec2::new(c1.x / c1.w, c1.y / c1.w);
-    let uv0 = Vec2::new(ndc0.x * 0.5 + 0.5, -ndc0.y * 0.5 + 0.5);
-    let uv1 = Vec2::new(ndc1.x * 0.5 + 0.5, -ndc1.y * 0.5 + 0.5);
-    let delta = uv1 - uv0;
-    if delta.is_finite() && delta.length_squared() > 1e-10 {
+    let d_ndc = Vec2::new(d_clip.x - ndc0.x * d_clip.w, d_clip.y - ndc0.y * d_clip.w);
+    let delta = Vec2::new(d_ndc.x, -d_ndc.y);
+    if delta.is_finite() && delta.length_squared() > 1e-12 {
         delta.normalize()
     } else {
         Vec2::new(0.0, -1.0)
@@ -581,6 +591,7 @@ impl CameraWaterlineEvaluator {
             self.water_query = None;
             self.river_query = None;
             self.exclusion_query = None;
+            self.hull_query = None;
             self.evaluators.clear();
             self.channels.clear();
         }
@@ -672,22 +683,62 @@ impl CameraWaterlineEvaluator {
         }
         if let Some(exclusion_query) = &mut self.exclusion_query {
             exclusion_query.update_archetypes(world);
-            for (entity, volume, global, vis) in exclusion_query.iter_manual(world) {
-                if vis.is_some_and(|v| !v.get()) || volume.half_extents().is_none() {
+            for (entity, volume, global, vis, vis_local) in exclusion_query.iter_manual(world) {
+                if vis.is_some_and(|v| !v.get())
+                    || vis_local.is_some_and(|v| *v == Visibility::Hidden)
+                    || volume.render_layers == RenderLayers::NONE
+                    || volume.half_extents().is_none()
+                {
                     continue;
                 }
                 let world_from_local =
                     poses.map_or_else(|| global.affine(), |p| p.resolve(entity, global));
                 let det = world_from_local.matrix3.determinant();
-                if !world_from_local.is_finite() || !det.is_finite() || det.abs() <= 1e-7 {
+                if !world_from_local.is_finite() || !det.is_finite() || det == 0.0 {
                     continue;
                 }
                 let inverse = world_from_local.inverse();
-                if !inverse.is_finite() {
+                let inv_det = inverse.matrix3.determinant();
+                if !inverse.is_finite() || !inv_det.is_finite() || inv_det == 0.0 {
                     continue;
                 }
                 self.exclusions.push(CapturedExclusion {
                     volume: *volume,
+                    inverse,
+                    origin_exempt: is_origin_exempt(world, entity),
+                });
+            }
+        }
+        if self.hull_query.is_none() {
+            self.hull_query = QueryState::try_new(world);
+        }
+        if let Some(hull_query) = &mut self.hull_query {
+            hull_query.update_archetypes(world);
+            for (entity, hull, global, vis, vis_local) in hull_query.iter_manual(world) {
+                if vis.is_some_and(|v| !v.get())
+                    || vis_local.is_some_and(|v| *v == Visibility::Hidden)
+                    || hull.render_layers == RenderLayers::NONE
+                {
+                    continue;
+                }
+                let volume = hull.as_exclusion();
+                if volume.half_extents().is_none() {
+                    continue;
+                }
+                let entity_xform =
+                    poses.map_or_else(|| global.affine(), |p| p.resolve(entity, global));
+                let world_from_local = hull.world_transform(entity_xform);
+                let det = world_from_local.matrix3.determinant();
+                if !world_from_local.is_finite() || !det.is_finite() || det == 0.0 {
+                    continue;
+                }
+                let inverse = world_from_local.inverse();
+                let inv_det = inverse.matrix3.determinant();
+                if !inverse.is_finite() || !inv_det.is_finite() || inv_det == 0.0 {
+                    continue;
+                }
+                self.exclusions.push(CapturedExclusion {
+                    volume,
                     inverse,
                     origin_exempt: is_origin_exempt(world, entity),
                 });
@@ -851,24 +902,13 @@ impl CameraWaterlineEvaluator {
                         .then(|| field.sample(point_arr).map(|hit| hit.surface_y))
                         .flatten()
                 } else {
-                    let layers = field.river_render_layers();
-                    let hidden = RenderLayers::from_bits(!view_layers.bits()).union(excluded);
-                    if layers.bits() & !hidden.bits() == 0 {
-                        None
-                    } else if !layers.intersects(hidden) {
-                        sample_river(field)
-                    } else {
-                        let mut filtered = field.clone();
-                        let mask = WaterExclusion3d {
-                            render_layers: hidden,
-                            ..Default::default()
-                        };
-                        filtered.set_exclusions(point_arr, [(mask, Affine3A::IDENTITY)]);
-                        let h = sample_river(&filtered);
-                        h.filter(|&val| {
-                            !field.is_excluded(point_arr) || sample_river(field) == Some(val)
+                    field
+                        .sample_river_filtered(point_arr, view_layers, excluded)
+                        .and_then(|hit| {
+                            let depth = hit.surface_y - point_arr[1];
+                            (hit.depth > 0.0 && depth <= f64::from(hit.depth))
+                                .then_some(hit.surface_y)
                         })
-                    }
                 };
                 if let Some(surface_y) = height
                     && best.is_none_or(|(y, _, _)| surface_y > y)
@@ -952,8 +992,7 @@ impl CameraWaterlineEvaluator {
         if !near_half_diag.is_finite() {
             return profile;
         }
-        profile.screen_up_dir =
-            compute_screen_up_dir(view.relative_world_to_clip, near_center_rel, near_half_diag);
+        profile.screen_up_dir = compute_screen_up_dir(view.relative_world_to_clip, near_center_rel);
 
         let cam_offset = if is_origin_exempt(world, view.camera_entity) {
             [0.0; 3]
@@ -1602,5 +1641,292 @@ mod tests {
                 "expected validation failure for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn evaluator_excludes_camera_inside_hull_profile_below_waterline() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.spawn((
+            flat_water(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let hull = HullProfile3d {
+            half_length: 6.0,
+            half_beam: 2.5,
+            keel_y: -3.0,
+            deck_y: 1.0,
+            bow_power: 2.0,
+            stern_power: 2.0,
+            transom_ratio: 0.7,
+            wall_inset: 0.15,
+            local_offset: Vec3::new(2.0, 0.0, 0.0),
+            yaw_offset: FRAC_PI_2,
+            exclude_interior: true,
+            enabled: true,
+            render_layers: RenderLayers::ALL,
+            ..Default::default()
+        };
+        let vessel = world
+            .spawn((
+                hull,
+                GlobalTransform::from(Transform::from_translation(Vec3::new(10.0, 0.0, 0.0))),
+                InheritedVisibility::VISIBLE,
+                Visibility::Visible,
+            ))
+            .id();
+
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.15,
+            far: Some(100.0),
+        };
+        let sees = |_: Entity, l: RenderLayers| l.intersects(RenderLayers::DEFAULT);
+        let mut eval = CameraWaterlineEvaluator::default();
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+
+        // Midship cockpit sits at world (12.0, -1.0, 0.0), well below external waterline y = 0.
+        let inside = eval.probe_near_plane(
+            &world,
+            make_probe(cam, proj, Vec3::new(12.0, -1.0, 0.0), Quat::IDENTITY),
+            sees,
+        );
+        assert_eq!(
+            inside.state,
+            SubmersionState3d::Dry,
+            "camera inside HullProfile3d cockpit below waterline must evaluate Dry"
+        );
+
+        // Outside the vessel at the same depth is FullySubmerged.
+        let outside = eval.probe_near_plane(
+            &world,
+            make_probe(cam, proj, Vec3::new(30.0, -1.0, 0.0), Quat::IDENTITY),
+            sees,
+        );
+        assert_eq!(outside.state, SubmersionState3d::FullySubmerged);
+
+        // Disabling exclude_interior or hiding the vessel removes the dry pocket.
+        world
+            .get_mut::<HullProfile3d>(vessel)
+            .unwrap()
+            .exclude_interior = false;
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let no_exclude = eval.probe_near_plane(
+            &world,
+            make_probe(cam, proj, Vec3::new(12.0, -1.0, 0.0), Quat::IDENTITY),
+            sees,
+        );
+        assert_eq!(no_exclude.state, SubmersionState3d::FullySubmerged);
+
+        world
+            .get_mut::<HullProfile3d>(vessel)
+            .unwrap()
+            .exclude_interior = true;
+        *world.get_mut::<Visibility>(vessel).unwrap() = Visibility::Hidden;
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let hidden = eval.probe_near_plane(
+            &world,
+            make_probe(cam, proj, Vec3::new(12.0, -1.0, 0.0), Quat::IDENTITY),
+            sees,
+        );
+        assert_eq!(hidden.state, SubmersionState3d::FullySubmerged);
+    }
+
+    #[test]
+    fn screen_up_dir_never_flips_at_tiny_near_plane_and_steep_downward_pitch() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.spawn((
+            flat_water(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let mut eval = CameraWaterlineEvaluator::default();
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let sees = |_: Entity, l: RenderLayers| l.intersects(RenderLayers::DEFAULT);
+
+        for (near, pitch_deg) in [(0.001f32, -80.0f32), (0.0005, -85.0), (0.001, 80.0)] {
+            let proj = CameraProjection::Perspective {
+                fov_y: 1.0,
+                near,
+                far: Some(100.0),
+            };
+            let rot = Quat::from_rotation_x(pitch_deg.to_radians());
+            let profile =
+                eval.probe_near_plane(&world, make_probe(cam, proj, Vec3::Y * -0.5, rot), sees);
+            assert!(
+                profile.screen_up_dir.y < -0.99 && profile.screen_up_dir.x.abs() < 1e-4,
+                "near={near} pitch={pitch_deg}deg flipped screen_up_dir={:?}",
+                profile.screen_up_dir
+            );
+        }
+
+        // Combined tiny near + -80 deg pitch + 45 deg roll keeps consistent +X/-Y upward quadrant.
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.001,
+            far: Some(100.0),
+        };
+        let rot =
+            Quat::from_rotation_x((-80.0_f32).to_radians()) * Quat::from_rotation_z(FRAC_PI_4);
+        let rolled =
+            eval.probe_near_plane(&world, make_probe(cam, proj, Vec3::Y * -0.5, rot), sees);
+        assert!(
+            rolled.screen_up_dir.x > 0.3 && rolled.screen_up_dir.y < -0.3,
+            "tiny near pitched + rolled screen_up_dir={:?}",
+            rolled.screen_up_dir
+        );
+    }
+
+    #[test]
+    fn filtered_river_query_matches_layer_and_exclusion_semantics_without_cloning() {
+        use crate::RiverControlPoint3d;
+        let make_river = |layers: RenderLayers, height: f32| River3d {
+            points: vec![
+                RiverControlPoint3d {
+                    position: Vec3::new(0.0, height, -10.0),
+                    half_width: 4.0,
+                    bed_depth: 2.0,
+                    flow_speed: 1.0,
+                    rapids: 0.0,
+                    shoreline_ice_bias: 0.0,
+                    ..Default::default()
+                },
+                RiverControlPoint3d {
+                    position: Vec3::new(0.0, height, 10.0),
+                    half_width: 4.0,
+                    bed_depth: 2.0,
+                    flow_speed: 1.0,
+                    rapids: 0.0,
+                    shoreline_ice_bias: 0.0,
+                    ..Default::default()
+                },
+            ],
+            render_layers: layers,
+            ..Default::default()
+        };
+
+        let mut field = HydrologyField3d::default();
+        field.rebuild(
+            [
+                &make_river(RenderLayers::layer(1), 1.0),
+                &make_river(RenderLayers::layer(2), 0.0),
+                &make_river(RenderLayers::layer(3).union(RenderLayers::layer(4)), -0.5),
+            ],
+            [],
+            Default::default(),
+        );
+        // Add an internal field exclusion covering layer 1 only (inside |x|,|y|,|z| <= 2).
+        field.set_exclusions(
+            [0.0; 3],
+            [(
+                WaterExclusion3d {
+                    shape: super::super::WaterExclusionShape3d::Box {
+                        half_extents: Vec3::splat(2.0),
+                    },
+                    enabled: true,
+                    render_layers: RenderLayers::layer(1),
+                },
+                Affine3A::IDENTITY,
+            )],
+        );
+
+        let pt = [0.0, -0.25, 0.0];
+        // Layer 1 is excluded by field's internal exclusion -> None for layer 1 camera.
+        assert!(
+            field
+                .sample_river_filtered(pt, RenderLayers::layer(1), RenderLayers::NONE)
+                .is_none()
+        );
+        // Layer 2 sees the layer-2 river at y = 0.0 (not layer 1!).
+        let hit2 = field
+            .sample_river_filtered(pt, RenderLayers::layer(2), RenderLayers::NONE)
+            .expect("layer 2 river visible");
+        assert!((hit2.surface_y - 0.0).abs() < 1e-6);
+        // Excluding layer 2 hides the layer-2 river cleanly.
+        assert!(
+            field
+                .sample_river_filtered(pt, RenderLayers::layer(2), RenderLayers::layer(2))
+                .is_none()
+        );
+        // Layer 3 camera sees the multi-layer (layer 3 | layer 4) river (previously broken by
+        // putting !view_layers into excluded, which wrongly masked out layer 4!).
+        let hit3 = field
+            .sample_river_filtered(pt, RenderLayers::layer(3), RenderLayers::NONE)
+            .expect("multi-layer (3|4) river visible to layer 3 camera");
+        assert!((hit3.surface_y - (-0.5)).abs() < 1e-6);
+        // Outside the layer-1 exclusion box (z = 5.0), layer 1 is visible again!
+        let hit1_outside = field
+            .sample_river_filtered([0.0, 0.0, 5.0], RenderLayers::layer(1), RenderLayers::NONE)
+            .expect("layer 1 river visible outside exclusion box");
+        assert!((hit1_outside.surface_y - 1.0).abs() < 1e-6);
+
+        // Verify CameraWaterlineEvaluator uses filtered river query end-to-end with HydrologyField3d.
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.insert_resource(field);
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(50.0),
+        };
+        let mut probe_view = make_probe(cam, proj, Vec3::new(0.0, -0.4, 0.0), Quat::IDENTITY);
+        probe_view.render_layers = RenderLayers::layer(2);
+        let mut eval = CameraWaterlineEvaluator::default();
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let sub = eval.probe_near_plane(&world, probe_view, |_, l| {
+            l.intersects(RenderLayers::layer(2))
+        });
+        assert_eq!(sub.state, SubmersionState3d::FullySubmerged);
+        assert!((sub.water_y_center - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hull_exclusion_capture_matches_hydrology_determinant_and_extents_contract() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.spawn((
+            Water3d {
+                infinite_ocean: true,
+                wave_amplitude: 0.0,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        // Large scaled hull whose inverse determinant is ~1e-9 (< 1e-7) yet finite and non-zero,
+        // plus sub-0.05 half_beam that `as_exclusion().half_extents()` still admits.
+        world.spawn((
+            super::super::HullProfile3d {
+                half_length: 0.04,
+                half_beam: 0.04,
+                keel_y: -0.02,
+                deck_y: 0.02,
+                wall_inset: 0.001,
+                exclude_interior: true,
+                enabled: true,
+                ..Default::default()
+            },
+            GlobalTransform::from(nara_scene::spatial::Transform::from_scale(Vec3::splat(
+                1000.0,
+            ))),
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ));
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(50.0),
+        };
+        let probe_view = make_probe(cam, proj, Vec3::new(0.0, -5.0, 0.0), Quat::IDENTITY);
+        let mut eval = CameraWaterlineEvaluator::default();
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let profile = eval.probe_near_plane(&world, probe_view, |_, _| true);
+        assert_eq!(
+            profile.state,
+            SubmersionState3d::Dry,
+            "large-scale HullProfile3d with finite non-zero det/inv_det must exclude water matching hydrology/mod.rs"
+        );
     }
 }

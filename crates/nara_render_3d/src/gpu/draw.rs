@@ -19,17 +19,24 @@ pub(super) struct MeshDrawContext<'a> {
     pub(super) scene: &'a Scene<'a>,
     pub(super) pool: Option<&'a MeshPool>,
     pub(super) frame: u64,
+    pub(super) view: Option<nara_render_core::RenderViewId>,
     pub(super) wireframe: bool,
     pub(super) cloud: bool,
     pub(super) view_reflected: bool,
 }
 
 impl<'a> MeshDrawContext<'a> {
-    pub(super) fn new(scene: &'a Scene<'a>, pool: Option<&'a MeshPool>, frame: u64) -> Self {
+    pub(super) fn new(
+        scene: &'a Scene<'a>,
+        pool: Option<&'a MeshPool>,
+        frame: u64,
+        view: Option<nara_render_core::RenderViewId>,
+    ) -> Self {
         Self {
             scene,
             pool,
             frame,
+            view,
             wireframe: false,
             cloud: false,
             view_reflected: false,
@@ -62,6 +69,7 @@ impl DeviceData {
             scene,
             pool,
             frame,
+            view,
             wireframe,
             cloud,
             view_reflected,
@@ -80,9 +88,10 @@ impl DeviceData {
             self.pre_skin.streams(index, motion)
         };
         debug_assert!(!indirect || streams.is_none());
-        let mut prepare = |context: &mut RenderPassContext<'_>,
-                           draw: &super::instances::Draw,
-                           indirect|
+        let prepare = |this: &mut Self,
+                       context: &mut RenderPassContext<'_>,
+                       draw: &super::instances::Draw,
+                       indirect|
          -> GpuResult<_> {
             let material = scene.instances.materials.get(draw.material);
             let variants = MeshPsoDemand::for_draw(
@@ -97,7 +106,7 @@ impl DeviceData {
             let key = variants.key;
             let kind = variants.primary;
             let bindless = scene.bindless.contains(draw.material);
-            let (prepared, custom_group) = self.material_pipeline(
+            let (prepared, custom_group) = this.material_pipeline(
                 context,
                 kind,
                 draw,
@@ -110,11 +119,11 @@ impl DeviceData {
                 .uses_material_group()
                 .then(|| {
                     if bindless {
-                        return self.images.bindless_group();
+                        return this.images.bindless_group();
                     }
-                    self.images.material(
+                    this.images.material(
                         context,
-                        (tier, self.pipelines.material_layout(tier)),
+                        (tier, this.pipelines.material_layout(tier)),
                         draw.material,
                         &material.images,
                         material.mtoon.as_ref(),
@@ -143,7 +152,7 @@ impl DeviceData {
                 .get(draw.material)
                 .has_mtoon_outline();
         let (key_topology, key_has_aux, bindings) = if base_active {
-            let (key, bindings) = prepare(context, draw, indirect)?;
+            let (key, bindings) = prepare(self, context, draw, indirect)?;
             (key.topology, key.has_aux, Some(bindings))
         } else {
             let key = super::pipeline::MeshPipeline::for_draw(
@@ -197,16 +206,19 @@ impl DeviceData {
                 }
                 let surface = lod.surface_override();
                 let has_override = lod.material_id().is_some();
-                let (_, bindings) = prepare(context, &level_draw, indirect || has_override)?;
+                let (_, bindings) = prepare(self, context, &level_draw, indirect || has_override)?;
                 *slot = Some(PreparedMultiLod {
                     geometry: (context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()),
                     bindings,
                     surface,
                     direct_shadow: if !indirect && has_override {
+                        let base = scene.instances.multi_slots(draw);
+                        let slots =
+                            view.map_or(base, |view| scene.instances.view_slots(view, base, true));
                         Some(cpu::ShadowSlots::new(
                             context,
-                            scene,
-                            draw,
+                            &mut self.cpu_slots_scratch,
+                            slots,
                             surface & SURFACE_MASK,
                         )?)
                     } else {
@@ -238,7 +250,7 @@ impl DeviceData {
         batch: &DrawBatch,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
-        keep_cpu_slot: &impl Fn(u32) -> bool,
+        keep_cpu_slot: Option<&dyn Fn(u32) -> bool>,
     ) -> GpuResult<DrawCommand> {
         let indirect = batch.indirect.is_some() && record.indirect.is_some();
         let draw = record.mesh_draw_context();
@@ -253,13 +265,42 @@ impl DeviceData {
             indirect || cpu,
         )?;
         if cpu {
-            command.cpu = Some(cpu::CpuSlots::camera_filtered(
-                context,
-                record,
-                batch,
-                &command,
-                keep_cpu_slot,
-            )?);
+            command.cpu = Some(if let Some(keep) = keep_cpu_slot {
+                cpu::CpuSlots::camera_filtered(
+                    context,
+                    &mut self.cpu_slots_scratch,
+                    record,
+                    batch,
+                    &command,
+                    keep,
+                )?
+            } else {
+                let key = cpu::CpuSlotsKey {
+                    batch_draw: batch.draw,
+                    instances_start: batch.instances.start,
+                    instances_end: batch.instances.end,
+                    surface_overrides: std::array::from_fn(|level| command.surface_override(level)),
+                };
+                let cached = record.recording.cpu_slots.borrow().get(&key).cloned();
+                if let Some(cached) = cached {
+                    cached
+                } else {
+                    let built = cpu::CpuSlots::camera_filtered(
+                        context,
+                        &mut self.cpu_slots_scratch,
+                        record,
+                        batch,
+                        &command,
+                        |_| true,
+                    )?;
+                    record
+                        .recording
+                        .cpu_slots
+                        .borrow_mut()
+                        .insert(key, built.clone());
+                    built
+                }
+            });
         }
         // Direct morph-only batches can group independent hosts with different
         // weights, history availability, or even arena admission. Preserve the
@@ -296,7 +337,7 @@ impl DeviceData {
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
     ) -> GpuResult {
-        self.prepare_commands_filtered(context, record, batches, pass, scene_color, |_| true)
+        self.prepare_commands_inner(context, record, batches, pass, scene_color, None)
     }
 
     pub(super) fn prepare_commands_filtered<'a>(
@@ -308,6 +349,25 @@ impl DeviceData {
         scene_color: SceneColorViews<'_>,
         keep_cpu_slot: impl Fn(u32) -> bool,
     ) -> GpuResult {
+        self.prepare_commands_inner(
+            context,
+            record,
+            batches,
+            pass,
+            scene_color,
+            Some(&keep_cpu_slot),
+        )
+    }
+
+    fn prepare_commands_inner<'a>(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        batches: impl IntoIterator<Item = &'a DrawBatch>,
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+        keep_cpu_slot: Option<&dyn Fn(u32) -> bool>,
+    ) -> GpuResult {
         let batches = batches.into_iter();
         self.commands.clear();
         self.commands
@@ -317,7 +377,7 @@ impl DeviceData {
         let mut cursor = 0;
         while let Some((batch_index, batch)) = batches.next() {
             let mut command =
-                self.batch_command(context, record, batch, pass, scene_color, &keep_cpu_slot)?;
+                self.batch_command(context, record, batch, pass, scene_color, keep_cpu_slot)?;
             command.batch = batch_index;
             if let Some((view, first)) = record.indirect.zip(batch.indirect) {
                 // A filtered replay (MToon outlines) may omit whole runs.
@@ -383,7 +443,7 @@ impl DeviceData {
             let has_outline = has_mtoon_outline_draw(record.scene, record.batches.shading, batch);
             let mut push = |kind| -> GpuResult {
                 let mut command =
-                    self.batch_command(context, record, batch, kind, scene_color, &|_| true)?;
+                    self.batch_command(context, record, batch, kind, scene_color, None)?;
                 command.batch = batch_index;
                 self.commands.push(command);
                 Ok(())
@@ -481,7 +541,7 @@ pub(super) struct DrawState<'a> {
     pub(super) stats: super::MaterialSubmissionStats,
     view: Option<PbrViewLayoutKey>,
     page: Option<&'a PooledMesh>,
-    indirect_slots: Option<&'a wgpu::Buffer>,
+    indirect_slots: Option<(&'a wgpu::Buffer, u64, u64)>,
     pipeline: Option<&'a wgpu::RenderPipeline>,
     textures: Option<&'a wgpu::BindGroup>,
     // A cleared slot is distinct from an unknown binding at pass entry.
@@ -521,8 +581,17 @@ impl<'a> DrawState<'a> {
         pass: &mut wgpu::RenderPass<'_>,
         slots: &'a wgpu::Buffer,
     ) {
-        if binding_changed(&mut self.indirect_slots, slots) {
-            pass.set_vertex_buffer(1, slots.slice(..));
+        self.bind_indirect_slots_slice(pass, slots, 0..slots.size());
+    }
+
+    pub(super) fn bind_indirect_slots_slice(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        slots: &'a wgpu::Buffer,
+        range: Range<u64>,
+    ) {
+        if binding_changed(&mut self.indirect_slots, (slots, range.start, range.end)) {
+            pass.set_vertex_buffer(1, slots.slice(range));
             self.stats.indirect_slot_binds += 1;
         }
     }
@@ -655,7 +724,7 @@ impl DrawCommand {
                 }
             }
         }
-        self.draw_bound_lod(state, pass, scene, instances, 0)
+        self.draw_bound_base(state, pass, scene, instances)
     }
 
     pub(super) fn views(&self) -> impl Iterator<Item = PbrViewLayoutKey> + '_ {
@@ -813,6 +882,24 @@ impl DrawCommand {
         }
     }
 
+    fn draw_bound_base<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &Scene,
+        instances: Range<u32>,
+    ) -> usize {
+        state.clear_indirect_slots(pass);
+        let key = &scene.instances.draws[self.index].mesh;
+        let mut draws = 0;
+        for range in index_ranges(&key.0) {
+            state.stats.direct_draw_calls += 1;
+            pass.draw_indexed(range, 0, instances.clone());
+            draws += 1;
+        }
+        draws
+    }
+
     pub(super) fn draw_bound_lod<'a>(
         &'a self,
         state: &mut DrawState<'a>,
@@ -820,13 +907,13 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
         level: usize,
-    ) -> usize {
-        let instances = self.direct_shadow_range(state, pass, level, instances);
+    ) -> GpuResult<usize> {
+        let instances = self.direct_shadow_range(state, pass, level, instances)?;
         let key = if level == 0 {
             &scene.instances.draws[self.index].mesh
         } else {
             let Some((_, key)) = self.geometry(level) else {
-                return 0;
+                return Ok(0);
             };
             key
         };
@@ -836,7 +923,7 @@ impl DrawCommand {
             pass.draw_indexed(range, 0, instances.clone());
             draws += 1;
         }
-        draws
+        Ok(draws)
     }
 
     pub(super) fn draw_batch<'a>(

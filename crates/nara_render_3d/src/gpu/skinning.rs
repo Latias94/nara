@@ -268,7 +268,29 @@ pub(super) fn supported(limits: &nara_render_core::gpu::DeviceCapabilityLimits) 
         && limits.max_bind_groups_plus_vertex_buffers >= 4 + limits.bind_groups.min(4)
 }
 
-type RasterPass = PreSkinPass<wgpu::ComputePipeline, wgpu::Buffer>;
+type RasterPass =
+    PreSkinPass<wgpu::ComputePipeline, (wgpu::Buffer, nara_render_core::gpu::GpuAllocation)>;
+
+struct RasterBindings {
+    epoch: nara_render_core::gpu::GpuEpoch,
+    layouts: [wgpu::BindGroupLayout; 2],
+    output_allocation: nara_render_core::gpu::GpuAllocation,
+    groups: bindings::PassBindings,
+}
+
+impl RasterBindings {
+    fn new(epoch: nara_render_core::gpu::GpuEpoch, pipeline: &wgpu::ComputePipeline) -> Self {
+        Self {
+            epoch,
+            layouts: [
+                pipeline.get_bind_group_layout(0),
+                pipeline.get_bind_group_layout(1),
+            ],
+            output_allocation: nara_render_core::gpu::GpuAllocation::default(),
+            groups: bindings::PassBindings::rotating(512),
+        }
+    }
+}
 
 impl RasterPass {
     fn in_frame(context: &mut RenderPassContext<'_>) -> GpuResult<Self> {
@@ -341,7 +363,7 @@ impl RasterPass {
                         bindings::STORAGE_UPLOAD,
                     );
                     context.write_buffer(&buffer, 0, bytes);
-                    buffer
+                    (buffer, nara_render_core::gpu::GpuAllocation::default())
                 };
                 e.insert(Source {
                     owners: HashSet::new(),
@@ -383,13 +405,19 @@ impl RasterPass {
     fn dispatch(
         &self,
         context: &mut RenderPassContext<'_>,
+        bindings_cache: &mut RasterBindings,
         jobs: &[Dispatch],
         bytes: &[u8],
     ) -> GpuResult {
         if jobs.is_empty() {
             return Ok(());
         }
-        let pose = context.upload_buffer("nara_skin_pose", wgpu::BufferUsages::STORAGE, bytes)?;
+        let (pose, pose_residency) = context.upload_buffer_with_allocation(
+            "nara_skin_pose",
+            wgpu::BufferUsages::STORAGE,
+            bytes,
+        )?;
+        let output_residency = bindings_cache.output_allocation.id();
         context.record_scope("3d.skinning", |context| {
             let device = context.device;
             let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -401,33 +429,41 @@ impl RasterPass {
                 let source = &self.sources[&job.mesh];
                 let range = &job.range;
                 let output = self.pool.buffer().expect("prepared arena").buffer();
-                let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
-                    nara_render_core::gpu::bind_group(
-                        device,
+                let data = bindings_cache.groups.group(
+                    device,
+                    &bindings_cache.layouts[0],
+                    (
+                        nara_render_core::gpu::BindGroupKind::Geometry,
                         "nara_skin_bindings",
-                        &self.shader.get_bind_group_layout(index),
-                        entries,
-                    )
-                };
-                let data = group(
-                    0,
-                    &[
-                        buffer_binding(0, &source.rest, 0, None),
-                        job.params.entry(1, &pose),
-                        buffer_binding(
-                            2,
-                            output,
-                            range.start,
-                            wgpu::BufferSize::new(range.end - range.start),
-                        ),
+                        &[
+                            buffer_binding(0, &source.rest.0, 0, None),
+                            job.params.entry(1, &pose),
+                            buffer_binding(
+                                2,
+                                output,
+                                range.start,
+                                wgpu::BufferSize::new(range.end - range.start),
+                            ),
+                        ],
+                    ),
+                    [
+                        Some(source.rest.1.id()),
+                        Some(pose_residency),
+                        Some(output_residency),
                     ],
                 );
-                let inputs = group(
-                    1,
-                    &[
-                        job.joints.entry(1, &pose),
-                        buffer_binding(4, &source.morph, 0, None),
-                    ],
+                let inputs = bindings_cache.groups.group(
+                    device,
+                    &bindings_cache.layouts[1],
+                    (
+                        nara_render_core::gpu::BindGroupKind::Geometry,
+                        "nara_skin_bindings",
+                        &[
+                            job.joints.entry(1, &pose),
+                            buffer_binding(4, &source.morph.0, 0, None),
+                        ],
+                    ),
+                    [Some(pose_residency), Some(source.morph.1.id())],
                 );
                 pass.set_bind_group(0, &data, &[]);
                 pass.set_bind_group(1, &inputs, &[]);
@@ -454,6 +490,7 @@ type Stamp = (
 #[derive(Default)]
 pub(super) struct PreSkinRuntime {
     pass: Option<RasterPass>,
+    bindings: Option<RasterBindings>,
     recorded: Option<u64>,
     owner: Option<Stamp>,
     completed: Arc<AtomicU64>,
@@ -484,6 +521,12 @@ impl Streams {
     }
 }
 impl PreSkinRuntime {
+    pub(super) fn begin_frame(&mut self) {
+        if let Some(bindings) = &mut self.bindings {
+            bindings.groups.begin_frame();
+        }
+    }
+
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -491,6 +534,14 @@ impl PreSkinRuntime {
         frame: u64,
         enabled: bool,
     ) -> GpuResult {
+        if self
+            .bindings
+            .as_ref()
+            .is_some_and(|b| b.epoch != context.epoch)
+        {
+            self.pass = None;
+            self.bindings = None;
+        }
         let mut jobs = Vec::new();
         let mut bytes = Vec::new();
         self.allocations.clear();
@@ -525,6 +576,7 @@ impl PreSkinRuntime {
                         let Ok(pass) = RasterPass::in_frame(context) else {
                             break;
                         };
+                        self.bindings = Some(RasterBindings::new(context.epoch, &pass.shader));
                         self.pass.insert(pass)
                     }
                 };
@@ -547,7 +599,10 @@ impl PreSkinRuntime {
 
         self.dispatches = distinct.len();
         if let Some(pass) = &mut self.pass {
-            pass.dispatch(context, &jobs, &bytes)?;
+            let bindings = self
+                .bindings
+                .get_or_insert_with(|| RasterBindings::new(context.epoch, &pass.shader));
+            pass.dispatch(context, bindings, &jobs, &bytes)?;
             pass.sources.retain(|mesh, _| active.contains(mesh));
             let completed = self.completed.clone();
             context.encoder.on_submitted_work_done(move || {

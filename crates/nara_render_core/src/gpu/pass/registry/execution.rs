@@ -369,9 +369,12 @@ impl RenderPassRegistry {
         context.target = scene;
         result?;
         let rect = write.output().region.active;
-        let (pipeline, groups) = self
-            .overlay_mask
-            .get_or_insert_with(|| (coverage_pipeline(context.device), Default::default()));
+        let (pipeline, groups) = OverlayMaskCache::get_or_insert_with(
+            &mut self.overlay_mask,
+            context.epoch,
+            scene.format,
+            || coverage_pipeline(context.device, scene.format, context.pipeline_cache()),
+        );
         let key = layer.view.clone();
         let frame = context.frame.frame_index();
         groups.prune(frame);
@@ -474,17 +477,15 @@ impl crate::gpu::HistoryHook for RenderPassRegistry {
     }
 }
 
-fn coverage_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("nara_overlay_coverage"),
-        source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::OVERLAY_COVERAGE.into()),
-    });
+pub(super) fn coverage_color_targets(
+    format: wgpu::TextureFormat,
+) -> [Option<wgpu::ColorTargetState>; 2] {
     let max = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Max,
     };
-    let color = wgpu::ColorTargetState {
+    let reactive = wgpu::ColorTargetState {
         format: crate::gpu::REACTIVE_MASK_FORMAT,
         blend: Some(wgpu::BlendState {
             color: max,
@@ -492,18 +493,34 @@ fn coverage_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
         }),
         write_mask: wgpu::ColorWrites::RED,
     };
-    crate::gpu::RasterPipeline::fullscreen(
-        "nara_overlay_coverage",
-        &shader,
-        "fs_coverage",
-        &[
-            Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            Some(color),
-        ],
-    )
+    [
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(reactive),
+    ]
+}
+
+pub(super) fn coverage_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_overlay_coverage"),
+        source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::OVERLAY_COVERAGE.into()),
+    });
+    let targets = coverage_color_targets(format);
+    crate::gpu::RasterPipeline {
+        cache,
+        ..crate::gpu::RasterPipeline::fullscreen(
+            "nara_overlay_coverage",
+            &shader,
+            "fs_coverage",
+            &targets,
+        )
+    }
     .create(device)
 }

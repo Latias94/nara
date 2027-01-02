@@ -166,3 +166,47 @@ fn rejects_relabeling_and_ignores_old_callbacks_after_wraparound() {
     assert_eq!(history.latest_with_status().unwrap().cpu_ticket, ticket(12));
     assert!(!ProfileTicketCorrelator::new(0).record_cpu(ticket(1), cpu(1)));
 }
+
+#[test]
+fn pass_deltas_safely_ignores_overflowing_depth_and_empty_paths() {
+    let mut a = cpu(1);
+    a.gpu_ticket = Some(ticket(1));
+    a.alignment = ProfileTicketAlignment::Matched;
+    a.gpu_total_ns = Measured(100);
+    a.passes = vec![
+        ProfilePassTiming {
+            path: vec![("frame".into(), 0)],
+            name: "frame".into(),
+            parent: None,
+            depth: u32::MAX,
+            gpu_ns: 999,
+        },
+        ProfilePassTiming {
+            path: Vec::new(),
+            name: "empty_zero".into(),
+            parent: None,
+            depth: 0,
+            gpu_ns: 888,
+        },
+        ProfilePassTiming {
+            path: Vec::new(),
+            name: "empty_max".into(),
+            parent: None,
+            depth: u32::MAX,
+            gpu_ns: 777,
+        },
+        pass("draw", 40),
+    ];
+
+    let mut b = cpu(2);
+    b.gpu_ticket = Some(ticket(2));
+    b.alignment = ProfileTicketAlignment::Matched;
+    b.gpu_total_ns = Measured(80);
+    b.passes = vec![pass("draw", 30)];
+
+    let diff = diff_profile_snapshots(&a, &b);
+    assert_eq!(diff.passes.len(), 1);
+    assert_eq!(diff.passes[0].name, "draw");
+    assert_eq!(diff.passes[0].depth, 1);
+    assert_eq!(diff.passes[0].gpu_ns.delta, Some(-10));
+}

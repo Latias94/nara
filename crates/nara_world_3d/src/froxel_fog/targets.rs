@@ -39,6 +39,7 @@ pub(super) struct FogTargets {
     pub(super) camera: Entity,
     pub(super) dimensions: [u32; 3],
     pub(super) uniform: wgpu::Buffer,
+    pub(super) caustics_basis: wgpu::Buffer,
     pub(super) volumes: wgpu::Buffer,
     pub(super) masks: Vec<TileMask>,
     pub(super) tile_buffer: wgpu::Buffer,
@@ -76,6 +77,8 @@ impl FogTargets {
             limit: budget.limit(),
         })?;
         let uniform = uniform_buffer::<FogParameters>(gpu, "froxel parameters");
+        let caustics_basis =
+            uniform_buffer::<params::FroxelCausticsBasis>(gpu, "froxel caustics basis");
         let mut storage = |label, size: usize| {
             gpu.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -100,6 +103,7 @@ impl FogTargets {
             camera: view.view.camera_entity,
             dimensions,
             uniform,
+            caustics_basis,
             volumes,
             masks,
             noise,
@@ -123,6 +127,7 @@ impl FogTargets {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         bytes: &mut Vec<u8>,
         parameters: &FogParameters,
+        caustics_basis: &params::FroxelCausticsBasis,
         fog: &FogView,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
@@ -139,6 +144,8 @@ impl FogTargets {
             .to_array();
         bytes.clear();
         bytes.extend_from_slice(bytemuck::bytes_of(parameters));
+        let basis_start = bytes.len();
+        bytes.extend_from_slice(bytemuck::bytes_of(caustics_basis));
         let volumes = bytes.len();
         for c in &fog.volumes {
             bytes.extend_from_slice(bytemuck::bytes_of(&c.volume));
@@ -155,7 +162,8 @@ impl FogTargets {
         bytes.extend_from_slice(bytemuck::cast_slice(&self.masks));
         let source = gpu.upload_buffer("froxel upload", wgpu::BufferUsages::COPY_SRC, bytes)?;
         for (buffer, range) in [
-            (&self.uniform, 0..volumes),
+            (&self.uniform, 0..basis_start),
+            (&self.caustics_basis, basis_start..volumes),
             (&self.volumes, volumes..noise),
             (&self.noise, noise..masks),
             (&self.tile_buffer, masks..bytes.len()),

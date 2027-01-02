@@ -142,6 +142,17 @@ fn store_revision<T: Asset>(world: &World) -> Option<AssetSlotRevision> {
         .map(Assets::store_revision)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LightmapTableEpoch(pub(super) u64);
+
+impl Default for LightmapTableEpoch {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct InstanceTable {
     stamp: Option<(WorldId, Tick)>,
@@ -167,6 +178,9 @@ pub(super) struct InstanceTable {
     pub(super) dirty_appearances: Vec<usize>,
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
+    pub(super) lightmap_epoch: LightmapTableEpoch,
+    pub(super) lightmap_slots: HashSet<usize>,
+    pub(super) dirty_lightmaps: BTreeSet<usize>,
     pub(super) caster_revision: u64,
     pub(super) static_caster_revision: u64,
     pub(super) caster_topology_revision: u64,
@@ -703,6 +717,14 @@ impl InstanceTable {
             draw.no_shadow_caster = no_shadow_caster;
             draw.shadow_mobility = shadow_mobility;
             draw.no_decal_receiver = no_decal_receiver;
+            if draw.lightmap != lightmap {
+                if lightmap.is_some() {
+                    self.lightmap_slots.insert(slot);
+                } else {
+                    self.lightmap_slots.remove(&slot);
+                }
+                self.dirty_lightmaps.insert(slot);
+            }
             draw.lightmap = lightmap;
             draw.unresolved_lightmap = unresolved_lightmap;
             draw.multi = multi;
@@ -806,11 +828,20 @@ impl InstanceTable {
         };
         let slot = if let Some(slot) = slot {
             let old = &self.draws[slot];
+            let lightmap_changed = old.lightmap != draw.lightmap;
             self.caster_topology_changed |= old.reflected != draw.reflected
                 || old.double_sided != draw.double_sided
                 || old.bounds.is_some() != draw.bounds.is_some();
             self.caster_changed |= old.bounds != draw.bounds && !draw.no_shadow_caster;
             self.draws[slot] = draw;
+            if lightmap_changed {
+                if self.draws[slot].lightmap.is_some() {
+                    self.lightmap_slots.insert(slot);
+                } else {
+                    self.lightmap_slots.remove(&slot);
+                }
+                self.dirty_lightmaps.insert(slot);
+            }
             self.update_appearance(slot, appearance);
             if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
                 self.data[slot] = data;
@@ -823,12 +854,17 @@ impl InstanceTable {
             self.data.try_reserve(1).map_err(|_| CAPACITY)?;
             self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
             let slot = self.draws.len();
+            let has_lightmap = draw.lightmap.is_some();
             self.slots.insert(key, slot);
             self.draws.push(draw);
             self.data.push(data);
             self.appearances.push(appearance);
             self.dirty_appearances.push(slot);
             self.dirty.insert(slot);
+            if has_lightmap {
+                self.lightmap_slots.insert(slot);
+                self.dirty_lightmaps.insert(slot);
+            }
             slot
         };
         self.mark_live(slot);
@@ -854,7 +890,16 @@ impl InstanceTable {
         self.static_caster_changed |= was_static;
         self.slots.remove(&removed.key());
         self.materials.release(removed.material);
-        self.dirty.remove(&self.draws.len());
+        let last = self.draws.len();
+        self.dirty.remove(&last);
+        self.lightmap_slots.remove(&slot);
+        self.dirty_lightmaps.remove(&slot);
+        if self.lightmap_slots.remove(&last) {
+            self.lightmap_slots.insert(slot);
+        }
+        if self.dirty_lightmaps.remove(&last) {
+            self.dirty_lightmaps.insert(slot);
+        }
         if let Some(swapped) = self.draws.get(slot) {
             self.slots.insert(swapped.key(), slot);
             self.order[swapped.order] = slot;

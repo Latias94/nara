@@ -424,8 +424,9 @@ mod native {
             for (feature, expected, masks) in [
                 (&mut fog as &mut dyn RenderFeature3d, 6, 0),
                 (&mut clouds, 7, 0),
-                // River and ocean each replay both single-sample and MSAA depth.
-                (&mut water, 10, 4),
+                // River and ocean each replay both single-sample and MSAA depth (4 raster),
+                // plus foam compute (1) and 6 FFT OceanCompute stages (incl. downsample_ocean_normal).
+                (&mut water, 11, 4),
             ] {
                 feature.extract(&world, &[&frame]);
                 let mut recipes = Vec::new();

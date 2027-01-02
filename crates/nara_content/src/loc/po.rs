@@ -11,6 +11,94 @@ use super::{
 
 const CONTEXT_SEPARATOR: char = '\x04';
 
+/// Parsed translation payload of a single gettext `.po` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoTranslation {
+    /// Singular message (`msgstr`).
+    Singular(String),
+    /// Plural message (`msgid_plural` + `msgstr[n]` indexed contiguously from `0`).
+    Plural {
+        plural_id: String,
+        forms: BTreeMap<u8, String>,
+    },
+}
+
+/// One validated message entry parsed from a UTF-8 gettext `.po` catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoEntry {
+    /// 1-based line number where this entry began.
+    pub line: usize,
+    /// Optional `msgctxt` disambiguation context.
+    pub context: Option<String>,
+    /// Message identifier (`msgid`). Empty without context or plural denotes the catalog header.
+    pub id: String,
+    /// Whether the entry carried a `#, fuzzy` flag.
+    pub fuzzy: bool,
+    /// Decoded singular or plural translation strings.
+    pub translation: PoTranslation,
+}
+
+impl PoEntry {
+    /// Returns `true` if this entry is the gettext catalog header (`msgid ""` without context or plural).
+    #[must_use]
+    pub fn is_header(&self) -> bool {
+        self.id.is_empty()
+            && self.context.is_none()
+            && matches!(self.translation, PoTranslation::Singular(_))
+    }
+}
+
+/// Parses all active (non-obsolete) entries from a UTF-8 gettext `.po` catalog without
+/// locale-specific `Plural-Forms` validation or catalog entry limits.
+///
+/// Fuzzy non-header messages are skipped; fuzzy headers are retained so callers such as
+/// [`parse_po_localization`] can still validate `Plural-Forms`.
+pub fn parse_po_entries(po: &str) -> Result<Vec<PoEntry>, LocalizationSourceError> {
+    let mut entries = Vec::new();
+    visit_po_entries(po, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+fn visit_po_entries(
+    po: &str,
+    mut visit: impl FnMut(PoEntry) -> Result<(), LocalizationSourceError>,
+) -> Result<(), LocalizationSourceError> {
+    let mut pending = Message::default();
+    let po = po.strip_prefix('\u{feff}').unwrap_or(po);
+    for (index, line) in po.lines().enumerate() {
+        let number = index + 1;
+        let line = line.trim();
+        if line.is_empty() || (line.starts_with('#') && pending.has_translation()) {
+            flush_po_entry(&mut pending, &mut visit)?;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#~") {
+            flush_po_entry(&mut pending, &mut visit)?;
+        } else if let Some(flags) = line.strip_prefix("#,") {
+            pending.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
+        } else if line.starts_with('"') {
+            pending.append(line, number)?;
+        } else if !line.starts_with('#') {
+            let (directive, text) = line
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| po_error(number, "expected a directive and quoted string"))?;
+            let field = Field::parse(directive)
+                .ok_or_else(|| po_error(number, "unknown PO directive or invalid plural index"))?;
+            if matches!(field, Field::Context | Field::Id) && pending.has_translation() {
+                flush_po_entry(&mut pending, &mut visit)?;
+            }
+            pending.start(field, text.trim_start(), number)?;
+        }
+    }
+    flush_po_entry(&mut pending, &mut visit)?;
+    Ok(())
+}
+
 /// Parses a UTF-8 gettext catalog. Keys use `msgid`, or `msgctxt\x04msgid` when a context is present.
 /// Metadata, obsolete and fuzzy messages, and messages with empty translations are skipped.
 ///
@@ -31,36 +119,79 @@ pub fn parse_po_localization(
         header_seen: false,
     };
     let mut entries = BTreeMap::new();
-    let mut pending = Message::default();
-    let po = po.strip_prefix('\u{feff}').unwrap_or(po);
-    for (index, line) in po.lines().enumerate() {
-        let number = index + 1;
-        let line = line.trim();
-        if line.is_empty() || (line.starts_with('#') && pending.has_translation()) {
-            finish(&mut pending, &mut entries, &mut plurals)?;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("#~") {
-            finish(&mut pending, &mut entries, &mut plurals)?;
-        } else if let Some(flags) = line.strip_prefix("#,") {
-            pending.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
-        } else if line.starts_with('"') {
-            pending.append(line, number)?;
-        } else if !line.starts_with('#') {
-            let (directive, text) = line
-                .split_once(char::is_whitespace)
-                .ok_or_else(|| po_error(number, "expected a directive and quoted string"))?;
-            let field = Field::parse(directive)
-                .ok_or_else(|| po_error(number, "unknown PO directive or invalid plural index"))?;
-            if matches!(field, Field::Context | Field::Id) && pending.has_translation() {
-                finish(&mut pending, &mut entries, &mut plurals)?;
+    visit_po_entries(po, |entry| {
+        let line = entry.line;
+        let error = |message| po_error(line, message);
+        if entry.is_header() {
+            if let PoTranslation::Singular(header) = &entry.translation {
+                plurals.validate_header(header, line)?;
             }
-            pending.start(field, text.trim_start(), number)?;
+            return Ok(());
         }
-    }
-    finish(&mut pending, &mut entries, &mut plurals)?;
+        if entry.id.contains(CONTEXT_SEPARATOR)
+            || entry
+                .context
+                .as_ref()
+                .is_some_and(|text| text.contains(CONTEXT_SEPARATOR))
+        {
+            return Err(error(
+                "msgid and msgctxt cannot contain the context separator",
+            ));
+        }
+        let loc_entry = match entry.translation {
+            PoTranslation::Singular(text) => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                LocEntry::Text(text)
+            }
+            PoTranslation::Plural { forms: raw, .. } => {
+                let categories = plural_categories(plurals.locale);
+                if raw.len() != categories.len() {
+                    return Err(error("plural translation count does not match the locale"));
+                }
+                let mut forms = BTreeMap::new();
+                for ((_, translation), &category) in raw.into_iter().zip(categories) {
+                    forms.insert(category, translation);
+                }
+                if !forms.contains_key(&PluralCategory::Other)
+                    && let Some(last) = categories
+                        .last()
+                        .and_then(|category| forms.get(category))
+                        .cloned()
+                {
+                    forms.insert(PluralCategory::Other, last);
+                }
+                if forms.values().any(String::is_empty) {
+                    return Ok(());
+                }
+                LocEntry::Plural(forms)
+            }
+        };
+        let key = match entry.context {
+            Some(mut context) => {
+                context.push(CONTEXT_SEPARATOR);
+                context.push_str(&entry.id);
+                context
+            }
+            None => entry.id,
+        };
+        if entries.len() == MAX_LOC_ENTRIES {
+            return Err(LocalizationCatalogError::TooManyEntries.into());
+        }
+        match entries.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(loc_entry);
+            }
+            Entry::Occupied(slot) => {
+                return Err(po_error(
+                    line,
+                    format!("duplicate message '{}'", slot.key()),
+                ));
+            }
+        }
+        Ok(())
+    })?;
     LocalizationCatalogSource::from_entries(locale, Vec::new(), entries)
 }
 
@@ -139,10 +270,7 @@ impl Message {
         append_quoted(value, text).map_err(|message| po_error(line, message))
     }
 
-    fn into_entry(
-        self,
-        plurals: &mut PluralRules<'_>,
-    ) -> Result<Option<(String, LocEntry)>, LocalizationSourceError> {
+    fn into_po_entry(self) -> Result<Option<PoEntry>, LocalizationSourceError> {
         if self.fields.is_empty()
             || self.fuzzy && !self.fields.get(&Field::Id).is_some_and(Vec::is_empty)
         {
@@ -162,99 +290,50 @@ impl Message {
             .remove(&Field::Id)
             .ok_or_else(|| error("missing msgid"))?;
         let context = fields.remove(&Field::Context);
-        let has_plural = match fields.remove(&Field::PluralId) {
+        let plural_id = match fields.remove(&Field::PluralId) {
             Some(plural) if plural.is_empty() => return Err(error("empty msgid_plural")),
-            Some(_) => true,
-            None => false,
+            other => other,
         };
-        if id.is_empty()
-            && context.is_none()
-            && !has_plural
-            && let Some(header) = fields.get(&Field::Text)
-        {
-            plurals.validate_header(header, self.line)?;
-            return Ok(None);
-        }
-        if id.is_empty() {
+        if id.is_empty() && (context.is_some() || plural_id.is_some()) {
             return Err(error("empty msgid"));
         }
-        if id.contains(CONTEXT_SEPARATOR)
-            || context
-                .as_ref()
-                .is_some_and(|text| text.contains(CONTEXT_SEPARATOR))
-        {
-            return Err(error(
-                "msgid and msgctxt cannot contain the context separator",
-            ));
-        }
-        let entry = if has_plural {
-            let categories = plural_categories(plurals.locale);
-            if fields.len() != categories.len() {
-                return Err(error("plural translation count does not match the locale"));
+        let translation = if let Some(plural_id) = plural_id {
+            if fields.is_empty() {
+                return Err(error("missing plural msgstr"));
             }
             let mut forms = BTreeMap::new();
-            for (index, ((field, translation), &category)) in
-                fields.into_iter().zip(categories).enumerate()
-            {
-                if !matches!(field, Field::Indexed(number) if usize::from(number) == index) {
+            for (expected, (field, translation)) in fields.into_iter().enumerate() {
+                let Field::Indexed(number) = field else {
+                    return Err(error("unexpected directive in plural message"));
+                };
+                if usize::from(number) != expected {
                     return Err(error("plural indices must be contiguous from zero"));
                 }
-                forms.insert(category, translation);
+                forms.insert(number, translation);
             }
-            if !forms.contains_key(&PluralCategory::Other)
-                && let Some(last) = categories
-                    .last()
-                    .and_then(|category| forms.get(category))
-                    .cloned()
-            {
-                forms.insert(PluralCategory::Other, last);
-            }
-            if forms.values().any(String::is_empty) {
-                return Ok(None);
-            }
-            LocEntry::Plural(forms)
+            PoTranslation::Plural { plural_id, forms }
         } else {
             let text = fields
                 .remove(&Field::Text)
                 .ok_or_else(|| error("missing msgstr"))?;
-            if text.is_empty() {
-                return Ok(None);
-            }
-            LocEntry::Text(text)
+            PoTranslation::Singular(text)
         };
-        let key = match context {
-            Some(mut context) => {
-                context.push(CONTEXT_SEPARATOR);
-                context.push_str(&id);
-                context
-            }
-            None => id,
-        };
-        Ok(Some((key, entry)))
+        Ok(Some(PoEntry {
+            line: self.line,
+            context,
+            id,
+            fuzzy: self.fuzzy,
+            translation,
+        }))
     }
 }
 
-fn finish(
+fn flush_po_entry(
     pending: &mut Message,
-    entries: &mut BTreeMap<String, LocEntry>,
-    plurals: &mut PluralRules<'_>,
+    visit: &mut impl FnMut(PoEntry) -> Result<(), LocalizationSourceError>,
 ) -> Result<(), LocalizationSourceError> {
-    let line = pending.line;
-    if let Some((key, value)) = std::mem::take(pending).into_entry(plurals)? {
-        if entries.len() == MAX_LOC_ENTRIES {
-            return Err(LocalizationCatalogError::TooManyEntries.into());
-        }
-        match entries.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            Entry::Occupied(entry) => {
-                return Err(po_error(
-                    line,
-                    format!("duplicate message '{}'", entry.key()),
-                ));
-            }
-        }
+    if let Some(entry) = std::mem::take(pending).into_po_entry()? {
+        visit(entry)?;
     }
     Ok(())
 }

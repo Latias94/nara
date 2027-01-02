@@ -41,19 +41,22 @@ impl DeviceData {
                 && (!exclusions_only
                     || batch.has_decal_exclusions(record.scene, record.draw_indices))
         });
-        let views = self.prepare_camera_replay_filtered(
-            context,
-            record,
-            recorded.clone(),
-            DrawPass::Depth(
-                record.samples,
-                record.batches.shading == CameraShading3d::Wireframe,
-            ),
-            (None, None),
-            |slot| {
-                !exclusions_only || record.scene.instances.draws[slot as usize].no_decal_receiver
-            },
-        )?;
+        let depth_pass = DrawPass::Depth(
+            record.samples,
+            record.batches.shading == CameraShading3d::Wireframe,
+        );
+        let views = if exclusions_only {
+            self.prepare_camera_replay_filtered(
+                context,
+                record,
+                recorded.clone(),
+                depth_pass,
+                (None, None),
+                |slot| record.scene.instances.draws[slot as usize].no_decal_receiver,
+            )?
+        } else {
+            self.prepare_camera_replay(context, record, recorded.clone(), depth_pass, (None, None))?
+        };
 
         let camera = features
             .as_ref()

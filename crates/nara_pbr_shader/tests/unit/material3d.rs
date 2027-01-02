@@ -151,8 +151,10 @@ fn shadow_coverage_enforces_surface_resources_signature_and_discard_rules() {
         "fn shadow_coverage(input: SurfaceOverrideInput) -> f32 { return input.base_color.a; }",
         "fn shadow_coverage(input: ShadowCoverageInput) -> vec3f { return input.world_position; }",
     ] {
+        let err = material(bad).unwrap_err();
         assert!(
-            matches!(material(bad), Err(ShaderCompileError::Invalid(message)) if message.contains("shadow_coverage"))
+            matches!(&err, ShaderCompileError::Invalid(message) if message.contains("shadow_coverage")),
+            "unexpected error for `{bad}`: {err:?}"
         );
     }
     assert!(matches!(
@@ -378,11 +380,10 @@ fn direct_and_indirect_lighting_hooks_are_independent_and_require_a_lit_tier() {
         );
     }
     let bad = INDIRECT.replace("IndirectLightingInput", "DirectLightingInput");
+    let err = material(&bad).unwrap_err();
     assert!(
-        material(&bad)
-            .unwrap_err()
-            .to_string()
-            .contains("indirect_light_custom")
+        err.to_string().contains("indirect_light_custom"),
+        "unexpected error for `{bad}`: {err:?}"
     );
 }
 

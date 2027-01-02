@@ -1,11 +1,16 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::Hash, num::NonZeroU64};
 
 use bytemuck::{Pod, Zeroable};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::gpu::{
-    GpuAllocationId, GpuByteBudget, GpuByteReservation, GpuEpoch, RenderBudgetPreset,
-    WgpuRenderError, bind_group,
+use nara_render_core::{
+    RenderPresentationStamp, RenderTarget,
+    gpu::{
+        GpuAllocationId, GpuByteBudget, GpuByteReservation, GpuEpoch, RenderBudgetPreset,
+        WgpuRenderError, bind_group,
+    },
 };
+
+pub(crate) type TargetKey = (RenderTarget, RenderPresentationStamp);
 
 use crate::{
     gpu::{
@@ -14,8 +19,9 @@ use crate::{
     },
     shader::builtin::{
         SHALLOW_WATER_3D, SHALLOW_WATER_REACTIVE, SHALLOW_WATER_SWE,
-        SHALLOW_WATER_SWE_INIT_FILL_WORKGROUP_SIZE, SHALLOW_WATER_SWE_REDUCE_CFL_WORKGROUP_SIZE,
-        SHALLOW_WATER_SWE_STEP_SWE_WORKGROUP_SIZE, dispatch,
+        SHALLOW_WATER_SWE_COMPUTE_THETA_WORKGROUP_SIZE, SHALLOW_WATER_SWE_INIT_FILL_WORKGROUP_SIZE,
+        SHALLOW_WATER_SWE_REDUCE_CFL_WORKGROUP_SIZE, SHALLOW_WATER_SWE_STEP_SWE_WORKGROUP_SIZE,
+        dispatch,
     },
 };
 
@@ -27,8 +33,140 @@ pub(super) const SWE_LABEL: &str = "nara_shallow_water_swe";
 pub(super) const MAX_SWE_SOURCES: usize = 32;
 const STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const BED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const THETA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const NON_FILTERABLE: wgpu::TextureSampleType =
     wgpu::TextureSampleType::Float { filterable: false };
+
+/// Identifies a texture view paired with its optional renderer allocation token.
+/// Persistent bind-group caches only retain entries whose residency tokens are tracked and live;
+/// `None` / `UNTRACKED` views always bypass persistent caching so external or unpooled views
+/// never alias stale bind groups or leak across frames.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScopedViewBindKey<V = wgpu::TextureView> {
+    pub(crate) view: V,
+    pub(crate) allocation: Option<GpuAllocationId>,
+}
+
+impl<V> ScopedViewBindKey<V> {
+    #[must_use]
+    pub(crate) const fn new(view: V, allocation: Option<GpuAllocationId>) -> Self {
+        Self { view, allocation }
+    }
+
+    #[must_use]
+    pub(crate) fn is_cacheable(&self) -> bool {
+        is_cacheable_allocation(self.allocation)
+    }
+}
+
+#[must_use]
+pub(crate) fn is_cacheable_allocation(id: Option<GpuAllocationId>) -> bool {
+    id.is_some_and(|id| id != GpuAllocationId::UNTRACKED && id.is_live())
+}
+
+pub(crate) struct ScopedBindGroupCache<K, V = wgpu::BindGroup> {
+    entries: HashMap<K, (V, u64)>,
+    capacity: usize,
+    clock: u64,
+}
+
+impl<K, V> Default for ScopedBindGroupCache<K, V> {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl<K, V> ScopedBindGroupCache<K, V> {
+    #[must_use]
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            clock: 0,
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        self.entries.retain(|k, (v, _)| f(k, v));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> ScopedBindGroupCache<K, V> {
+    pub(crate) fn get_or_create(
+        &mut self,
+        key: K,
+        cacheable: bool,
+        create: impl FnOnce() -> V,
+    ) -> V {
+        if !cacheable {
+            return create();
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some((hit, last_used)) = self.entries.get_mut(&key) {
+            *last_used = stamp;
+            return hit.clone();
+        }
+        let value = create();
+        if self.capacity > 0 {
+            while self.entries.len() >= self.capacity {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+            self.entries.insert(key, (value.clone(), stamp));
+        }
+        value
+    }
+}
+
+/// Appends `bytes` into a submission-scoped upload scratch buffer at an offset aligned to
+/// `alignment` (and pads the buffer end to `COPY_BUFFER_ALIGNMENT`), returning `(offset, len)`.
+pub(crate) fn push_aligned_bytes(
+    buf: &mut Vec<u8>,
+    bytes: &[u8],
+    alignment: usize,
+) -> Result<(u64, u64), WgpuRenderError> {
+    if bytes.is_empty() {
+        return Err(WgpuRenderError::Capacity("empty aligned upload slice"));
+    }
+    let copy_align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    let align = alignment.max(copy_align);
+    let start = buf
+        .len()
+        .checked_next_multiple_of(align)
+        .ok_or(WgpuRenderError::Capacity("aligned upload slice"))?;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or(WgpuRenderError::Capacity("aligned upload slice"))?;
+    let padded_end = end
+        .checked_next_multiple_of(copy_align)
+        .ok_or(WgpuRenderError::Capacity("aligned upload slice"))?;
+    if padded_end > u32::MAX as usize {
+        return Err(WgpuRenderError::Capacity("aligned upload slice"));
+    }
+    buf.resize(start, 0);
+    buf.extend_from_slice(bytes);
+    buf.resize(padded_end, 0);
+    Ok((start as u64, bytes.len() as u64))
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -173,7 +311,45 @@ fn cfl_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     ]
 }
 
-fn step_layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+fn theta_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: compute,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(size_of::<SweParams>() as u64),
+            },
+            count: None,
+        },
+        texture_layout(2, compute, NON_FILTERABLE, wgpu::TextureViewDimension::D2),
+        texture_layout(3, compute, NON_FILTERABLE, wgpu::TextureViewDimension::D2),
+        wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: compute,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(16),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: compute,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: THETA_FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+    ]
+}
+
+fn step_layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     let compute = wgpu::ShaderStages::COMPUTE;
     [
         wgpu::BindGroupLayoutEntry {
@@ -218,6 +394,7 @@ fn step_layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
             },
             count: None,
         },
+        texture_layout(9, compute, NON_FILTERABLE, wgpu::TextureViewDimension::D2),
     ]
 }
 
@@ -231,7 +408,7 @@ pub(super) fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             visibility: both,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size_of::<ShallowWaterUniform>() as u64),
             },
             count: None,
@@ -257,7 +434,7 @@ pub(super) fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
             visibility: both,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size_of::<ShallowWaterUniform>() as u64),
             },
             count: None,
@@ -307,13 +484,186 @@ impl ShallowWaterGridIbo {
     }
 }
 
-pub(super) struct ShallowWaterDomainGpu {
-    pub resolution: u32,
+/// Per-target staged mutations for [`ShallowWaterDomainGpu`] so `TargetsBusy` encoder discards,
+/// aborted submissions, or transient preparation errors roll back strictly the failed target's
+/// state without corrupting sibling targets or committed residency/init state.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ShallowWaterStagedEntry {
+    pub target: TargetKey,
+    pub initialized: Option<bool>,
+    pub reset_revision: Option<u32>,
+    pub bed: Option<(BedBakeKey, Vec<f32>)>,
+    pub touched: bool,
+    pub stepped: bool,
+}
+
+impl ShallowWaterStagedEntry {
+    fn new(target: TargetKey) -> Self {
+        Self {
+            target,
+            initialized: None,
+            reset_revision: None,
+            bed: None,
+            touched: false,
+            stepped: false,
+        }
+    }
+}
+
+/// Pure CPU-testable committed/staged lifecycle tracker mirrored inside [`ShallowWaterDomainGpu`].
+#[derive(Clone, Debug)]
+pub(super) struct ShallowWaterDomainLifecycle {
     pub reset_revision: u32,
     pub initialized: bool,
     pub bed_key: Option<BedBakeKey>,
     pub bed: Vec<f32>,
     pub last_use: u64,
+    pub staged: Vec<ShallowWaterStagedEntry>,
+}
+
+impl ShallowWaterDomainLifecycle {
+    pub(super) fn new(resolution: u32, reset_revision: u32, frame: u64) -> Self {
+        Self {
+            reset_revision,
+            initialized: false,
+            bed_key: None,
+            bed: vec![0.0; (resolution * resolution) as usize],
+            last_use: frame,
+            staged: Vec::new(),
+        }
+    }
+
+    fn entry_mut(&mut self, target: TargetKey) -> &mut ShallowWaterStagedEntry {
+        if let Some(pos) = self.staged.iter().position(|e| e.target == target) {
+            return &mut self.staged[pos];
+        }
+        self.staged.push(ShallowWaterStagedEntry::new(target));
+        self.staged.last_mut().expect("pushed staged entry")
+    }
+
+    pub(super) fn effective_initialized(&self) -> bool {
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.initialized)
+            .unwrap_or(self.initialized)
+    }
+
+    pub(super) fn effective_reset_revision(&self) -> u32 {
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.reset_revision)
+            .unwrap_or(self.reset_revision)
+    }
+
+    pub(super) fn effective_bed_key(&self) -> Option<BedBakeKey> {
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.bed.as_ref().map(|(key, _)| *key))
+            .or(self.bed_key)
+    }
+
+    pub(super) fn effective_bed(&self) -> &[f32] {
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.bed.as_ref().map(|(_, bed)| bed.as_slice()))
+            .unwrap_or(&self.bed)
+    }
+
+    pub(super) fn is_stepped(&self) -> bool {
+        self.staged.iter().any(|e| e.stepped)
+    }
+
+    pub(super) fn is_touched(&self) -> bool {
+        self.staged.iter().any(|e| e.touched)
+    }
+
+    pub(super) fn effective_last_use(&self, current_frame: u64) -> u64 {
+        if self.is_touched() {
+            current_frame
+        } else {
+            self.last_use
+        }
+    }
+
+    pub(super) fn stage_bed(&mut self, target: TargetKey, key: BedBakeKey, bed: Vec<f32>) {
+        self.entry_mut(target).bed = Some((key, bed));
+    }
+
+    pub(super) fn stage_step(&mut self, target: TargetKey, reset_revision: u32, stepped: bool) {
+        let entry = self.entry_mut(target);
+        entry.initialized = Some(true);
+        entry.reset_revision = Some(reset_revision);
+        if stepped {
+            entry.stepped = true;
+        }
+    }
+
+    pub(super) fn touch(&mut self, target: TargetKey) {
+        self.entry_mut(target).touched = true;
+    }
+
+    pub(super) fn clear_stepped(&mut self) {
+        for entry in &mut self.staged {
+            entry.stepped = false;
+        }
+    }
+
+    pub(super) fn finish_target(
+        &mut self,
+        target: TargetKey,
+        submitted: bool,
+        committed_frame: u64,
+    ) {
+        let mut idx = 0;
+        while idx < self.staged.len() {
+            if self.staged[idx].target == target {
+                let entry = self.staged.remove(idx);
+                if submitted {
+                    if let Some(init) = entry.initialized {
+                        self.initialized = init;
+                    }
+                    if let Some(rev) = entry.reset_revision {
+                        self.reset_revision = rev;
+                    }
+                    if let Some((key, bed)) = entry.bed {
+                        self.bed_key = Some(key);
+                        self.bed = bed;
+                    }
+                    if entry.touched {
+                        self.last_use = committed_frame;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    pub(super) fn discard_unsubmitted(&mut self) {
+        self.staged.clear();
+    }
+}
+
+pub(super) struct SweComputePipelines {
+    pub init_layout: wgpu::BindGroupLayout,
+    pub cfl_layout: wgpu::BindGroupLayout,
+    pub theta_layout: wgpu::BindGroupLayout,
+    pub step_layout: wgpu::BindGroupLayout,
+    pub init_pipeline: wgpu::ComputePipeline,
+    pub cfl_pipeline: wgpu::ComputePipeline,
+    pub theta_pipeline: wgpu::ComputePipeline,
+    pub step_pipeline: wgpu::ComputePipeline,
+}
+
+type SurfaceCacheKey = ((ScopedViewBindKey, ScopedViewBindKey), GpuAllocationId);
+
+pub(super) struct ShallowWaterDomainGpu {
+    pub resolution: u32,
+    pub lifecycle: ShallowWaterDomainLifecycle,
     pub reservation: GpuByteReservation,
     pub bed_tex: wgpu::Texture,
     pub bed_view: wgpu::TextureView,
@@ -321,32 +671,35 @@ pub(super) struct ShallowWaterDomainGpu {
     pub state_a_view: wgpu::TextureView,
     _state_b_tex: wgpu::Texture,
     _state_b_view: wgpu::TextureView,
+    _theta_tex: wgpu::Texture,
+    _theta_view: wgpu::TextureView,
     pub params_buf: wgpu::Buffer,
     pub sources_buf: wgpu::Buffer,
-    pub render_uniform_buf: wgpu::Buffer,
     _cfl_state_buf: wgpu::Buffer,
     pub indirect_buf: wgpu::Buffer,
     pub bg_init: wgpu::BindGroup,
     pub bg_cfl: wgpu::BindGroup,
+    pub bg_theta_a: wgpu::BindGroup,
+    pub bg_theta_b: wgpu::BindGroup,
     pub bg_a_to_b: wgpu::BindGroup,
     pub bg_b_to_a: wgpu::BindGroup,
-    pub reactive_bg: Option<wgpu::BindGroup>,
-    pub surface_groups:
-        HashMap<(Option<GpuAllocationId>, Option<GpuAllocationId>), wgpu::BindGroup>,
+    pub surface_groups: ScopedBindGroupCache<SurfaceCacheKey>,
+    pub reactive_groups: ScopedBindGroupCache<(GpuAllocationId, GpuAllocationId)>,
 }
 
 impl ShallowWaterDomainGpu {
     pub(super) fn bytes(resolution: u32) -> u64 {
         let cells = u64::from(resolution) * u64::from(resolution);
-        // 2x Rgba32Float (16 B) + 1x R32Float (4 B) + small uniform/indirect buffers.
-        cells * (32 + 4) + 16_384
+        // 2x Rgba32Float (16 B each) + 1x R32Float bed (4 B) + 1x R32Float theta (4 B) + buffers.
+        cells * (32 + 4 + 4) + 16_384
     }
 
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        state: &ShallowWaterGpuState,
+        compute: &SweComputePipelines,
         resolution: u32,
         reset_revision: u32,
+        frame: u64,
         reservation: GpuByteReservation,
     ) -> Self {
         let bed_tex = gpu.create_texture(&wgpu::TextureDescriptor {
@@ -365,6 +718,22 @@ impl ShallowWaterDomainGpu {
             texture_binding_view_dimension: None,
         });
         let bed_view = bed_tex.create_view(&Default::default());
+        let theta_tex = gpu.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nara_shallow_water_theta"),
+            size: wgpu::Extent3d {
+                width: resolution,
+                height: resolution,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THETA_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let theta_view = theta_tex.create_view(&Default::default());
         let make_state = |gpu: &mut RenderFeature3dPrepare<'_, '_>, label: &str| {
             gpu.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -401,12 +770,6 @@ impl ShallowWaterDomainGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let render_uniform_buf = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_shallow_water_render_uniform"),
-            size: size_of::<ShallowWaterUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let cfl_state_buf = gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nara_shallow_water_cfl"),
             size: 16,
@@ -425,7 +788,7 @@ impl ShallowWaterDomainGpu {
         let bg_init = bind_group(
             device,
             "nara_swe_init",
-            &state.init_layout,
+            &compute.init_layout,
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -438,7 +801,7 @@ impl ShallowWaterDomainGpu {
         let bg_cfl = bind_group(
             device,
             "nara_swe_cfl",
-            &state.cfl_layout,
+            &compute.cfl_layout,
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -455,10 +818,46 @@ impl ShallowWaterDomainGpu {
                 },
             ],
         );
+        let bg_theta_a = bind_group(
+            device,
+            "nara_swe_theta_a",
+            &compute.theta_layout,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                texture_entry(2, &bed_view),
+                texture_entry(3, &state_a_view),
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: cfl_state_buf.as_entire_binding(),
+                },
+                texture_entry(8, &theta_view),
+            ],
+        );
+        let bg_theta_b = bind_group(
+            device,
+            "nara_swe_theta_b",
+            &compute.theta_layout,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                texture_entry(2, &bed_view),
+                texture_entry(3, &state_b_view),
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: cfl_state_buf.as_entire_binding(),
+                },
+                texture_entry(8, &theta_view),
+            ],
+        );
         let bg_a_to_b = bind_group(
             device,
             "nara_swe_a_to_b",
-            &state.step_layout,
+            &compute.step_layout,
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -475,12 +874,13 @@ impl ShallowWaterDomainGpu {
                     binding: 7,
                     resource: cfl_state_buf.as_entire_binding(),
                 },
+                texture_entry(9, &theta_view),
             ],
         );
         let bg_b_to_a = bind_group(
             device,
             "nara_swe_b_to_a",
-            &state.step_layout,
+            &compute.step_layout,
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -497,15 +897,12 @@ impl ShallowWaterDomainGpu {
                     binding: 7,
                     resource: cfl_state_buf.as_entire_binding(),
                 },
+                texture_entry(9, &theta_view),
             ],
         );
         Self {
             resolution,
-            reset_revision,
-            initialized: false,
-            bed_key: None,
-            bed: vec![0.0; (resolution * resolution) as usize],
-            last_use: 0,
+            lifecycle: ShallowWaterDomainLifecycle::new(resolution, reset_revision, frame),
             reservation,
             bed_tex,
             bed_view,
@@ -513,22 +910,25 @@ impl ShallowWaterDomainGpu {
             state_a_view,
             _state_b_tex: state_b_tex,
             _state_b_view: state_b_view,
+            _theta_tex: theta_tex,
+            _theta_view: theta_view,
             params_buf,
             sources_buf,
-            render_uniform_buf,
             _cfl_state_buf: cfl_state_buf,
             indirect_buf,
             bg_init,
             bg_cfl,
+            bg_theta_a,
+            bg_theta_b,
             bg_a_to_b,
             bg_b_to_a,
-            reactive_bg: None,
-            surface_groups: HashMap::new(),
+            surface_groups: ScopedBindGroupCache::default(),
+            reactive_groups: ScopedBindGroupCache::default(),
         }
     }
 
     pub(super) fn upload_bed(
-        &mut self,
+        &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         bed: &[f32],
     ) -> Result<(), WgpuRenderError> {
@@ -567,26 +967,18 @@ impl ShallowWaterDomainGpu {
     }
 
     pub(super) fn dispatch_compute(
-        &mut self,
+        &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        state: &ShallowWaterGpuState,
+        compute: &SweComputePipelines,
         params: &SweParams,
         sources: &[SweSourceGpu],
         reseed: bool,
     ) -> Result<(), WgpuRenderError> {
-        gpu.retain_for_submission(self.reservation.clone());
         let p_src = gpu.upload_buffer(
             "nara_swe_params_upload",
             wgpu::BufferUsages::COPY_SRC,
             bytemuck::bytes_of(params),
         )?;
-        gpu.encoder().copy_buffer_to_buffer(
-            &p_src,
-            0,
-            &self.params_buf,
-            0,
-            size_of::<SweParams>() as u64,
-        );
         let empty_src = SweSourceGpu::zeroed();
         let s_bytes = if sources.is_empty() {
             bytemuck::bytes_of(&empty_src)
@@ -599,11 +991,19 @@ impl ShallowWaterDomainGpu {
             wgpu::BufferUsages::COPY_SRC,
             s_bytes,
         )?;
+        gpu.retain_for_submission(self.reservation.clone());
+        gpu.encoder().copy_buffer_to_buffer(
+            &p_src,
+            0,
+            &self.params_buf,
+            0,
+            size_of::<SweParams>() as u64,
+        );
         gpu.encoder()
             .copy_buffer_to_buffer(&s_src, 0, &self.sources_buf, 0, s_bytes.len() as u64);
 
         let n = self.resolution;
-        if reseed || !self.initialized {
+        if reseed {
             let [ix, iy, iz] = dispatch::dispatch_workgroups_2d(
                 [n, n],
                 SHALLOW_WATER_SWE_INIT_FILL_WORKGROUP_SIZE,
@@ -613,11 +1013,10 @@ impl ShallowWaterDomainGpu {
                     label: Some("nara_swe_init"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&state.init_pipeline);
+                pass.set_pipeline(&compute.init_pipeline);
                 pass.set_bind_group(0, &self.bg_init, &[]);
                 pass.dispatch_workgroups(ix, iy, iz);
             });
-            self.initialized = true;
         }
 
         if params.timing[0] > 0.0 {
@@ -628,41 +1027,141 @@ impl ShallowWaterDomainGpu {
                     label: Some("nara_swe_reduce_cfl"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&state.cfl_pipeline);
+                pass.set_pipeline(&compute.cfl_pipeline);
                 pass.set_bind_group(0, &self.bg_cfl, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             });
 
-            // Pass 2: 4 even ping-pong pairs (8 indirect dispatches) always landing in state_a.
+            // Pass 2: 4 even ping-pong pairs (8 indirect compute_theta + step_swe dispatches)
+            // preserving discrete mass conservation and always landing in state_a.
             gpu.record_scope("world.shallow_water.step", |gpu| {
                 let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("nara_swe_step"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&state.step_pipeline);
                 for k in 0..8u64 {
-                    let bg = if k % 2 == 0 {
-                        &self.bg_a_to_b
+                    let (bg_theta, bg_step) = if k % 2 == 0 {
+                        (&self.bg_theta_a, &self.bg_a_to_b)
                     } else {
-                        &self.bg_b_to_a
+                        (&self.bg_theta_b, &self.bg_b_to_a)
                     };
-                    pass.set_bind_group(0, bg, &[]);
+                    pass.set_pipeline(&compute.theta_pipeline);
+                    pass.set_bind_group(0, bg_theta, &[]);
+                    pass.dispatch_workgroups_indirect(&self.indirect_buf, k * 12);
+
+                    pass.set_pipeline(&compute.step_pipeline);
+                    pass.set_bind_group(0, bg_step, &[]);
                     pass.dispatch_workgroups_indirect(&self.indirect_buf, k * 12);
                 }
             });
         }
         Ok(())
     }
+
+    pub(super) fn prune_dead_bind_groups(&mut self) {
+        self.surface_groups.retain(|((c, d), u), _| {
+            c.is_cacheable() && d.is_cacheable() && is_cacheable_allocation(Some(*u))
+        });
+        self.reactive_groups.retain(|&(u, rv), _| {
+            is_cacheable_allocation(Some(u)) && is_cacheable_allocation(Some(rv))
+        });
+    }
+
+    pub(super) fn surface_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        surface_layout: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        uniform_id: GpuAllocationId,
+        scene: (&wgpu::TextureView, Option<GpuAllocationId>),
+        depth: (&wgpu::TextureView, Option<GpuAllocationId>),
+    ) -> wgpu::BindGroup {
+        let (color, color_id) = scene;
+        let (depth, depth_id) = depth;
+        self.surface_groups.retain(|((c, d), u), _| {
+            c.is_cacheable() && d.is_cacheable() && is_cacheable_allocation(Some(*u))
+        });
+        let color_key = ScopedViewBindKey::new(color.clone(), color_id);
+        let depth_key = ScopedViewBindKey::new(depth.clone(), depth_id);
+        let cacheable = color_key.is_cacheable()
+            && depth_key.is_cacheable()
+            && is_cacheable_allocation(Some(uniform_id));
+        let state_view = &self.state_a_view;
+        let bed_view = &self.bed_view;
+        self.surface_groups
+            .get_or_create(((color_key, depth_key), uniform_id), cacheable, || {
+                bind_group(
+                    device,
+                    LABEL,
+                    surface_layout,
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: uniform_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(size_of::<ShallowWaterUniform>() as u64),
+                            }),
+                        },
+                        texture_entry(1, state_view),
+                        texture_entry(2, bed_view),
+                        texture_entry(3, color),
+                        texture_entry(4, depth),
+                    ],
+                )
+            })
+    }
+
+    pub(super) fn reactive_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        reactive_layout: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        uniform_id: GpuAllocationId,
+        reactive_view_buf: &wgpu::Buffer,
+        reactive_view_id: GpuAllocationId,
+    ) -> wgpu::BindGroup {
+        self.reactive_groups.retain(|&(u, rv), _| {
+            is_cacheable_allocation(Some(u)) && is_cacheable_allocation(Some(rv))
+        });
+        let cacheable = is_cacheable_allocation(Some(uniform_id))
+            && is_cacheable_allocation(Some(reactive_view_id));
+        let state_view = &self.state_a_view;
+        let bed_view = &self.bed_view;
+        self.reactive_groups
+            .get_or_create((uniform_id, reactive_view_id), cacheable, || {
+                bind_group(
+                    device,
+                    REACTIVE_LABEL,
+                    reactive_layout,
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: uniform_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(size_of::<ShallowWaterUniform>() as u64),
+                            }),
+                        },
+                        texture_entry(1, state_view),
+                        texture_entry(2, bed_view),
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: reactive_view_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(size_of::<ReactiveViewUniform>() as u64),
+                            }),
+                        },
+                    ],
+                )
+            })
+    }
 }
 
 pub(super) struct ShallowWaterGpuState {
     pub epoch: GpuEpoch,
-    pub init_layout: wgpu::BindGroupLayout,
-    pub cfl_layout: wgpu::BindGroupLayout,
-    pub step_layout: wgpu::BindGroupLayout,
-    pub init_pipeline: wgpu::ComputePipeline,
-    pub cfl_pipeline: wgpu::ComputePipeline,
-    pub step_pipeline: wgpu::ComputePipeline,
+    pub compute: SweComputePipelines,
     pub surface_layout: wgpu::BindGroupLayout,
     pub reactive_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -672,7 +1171,6 @@ pub(super) struct ShallowWaterGpuState {
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     reactive_pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     pub lighting: WorldLighting,
-    pub reactive_view: wgpu::Buffer,
     pub grids: HashMap<u32, ShallowWaterGridIbo>,
     pub budget: GpuByteBudget,
     pub domains: HashMap<nara_ecs::Entity, ShallowWaterDomainGpu>,
@@ -711,6 +1209,13 @@ impl ShallowWaterGpuState {
         nara_render_core::gpu::PipelineTarget::admit_compute(
             dev,
             SWE_LABEL,
+            &[&theta_layout_entries()],
+            SHALLOW_WATER_SWE_COMPUTE_THETA_WORKGROUP_SIZE,
+            0,
+        )?;
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            dev,
+            SWE_LABEL,
             &[&step_layout_entries()],
             SHALLOW_WATER_SWE_STEP_SWE_WORKGROUP_SIZE,
             0,
@@ -734,6 +1239,10 @@ impl ShallowWaterGpuState {
             label: Some("nara_swe_cfl_layout"),
             entries: &cfl_layout_entries(),
         });
+        let theta_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_swe_theta_layout"),
+            entries: &theta_layout_entries(),
+        });
         let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_swe_step_layout"),
             entries: &step_layout_entries(),
@@ -747,12 +1256,15 @@ impl ShallowWaterGpuState {
         };
         let init_pl = mk_pl("nara_swe_init_pl", &init_layout);
         let cfl_pl = mk_pl("nara_swe_cfl_pl", &cfl_layout);
+        let theta_pl = mk_pl("nara_swe_theta_pl", &theta_layout);
         let step_pl = mk_pl("nara_swe_step_pl", &step_layout);
 
         let init_pipeline =
             compute_pipeline(device, cache, &swe_shader, Some(&init_pl), "init_fill");
         let cfl_pipeline =
             compute_pipeline(device, cache, &swe_shader, Some(&cfl_pl), "reduce_cfl");
+        let theta_pipeline =
+            compute_pipeline(device, cache, &swe_shader, Some(&theta_pl), "compute_theta");
         let step_pipeline =
             compute_pipeline(device, cache, &swe_shader, Some(&step_pl), "step_swe");
 
@@ -783,20 +1295,18 @@ impl ShallowWaterGpuState {
             });
         let shader = shader_module(device, LABEL, SHALLOW_WATER_3D());
         let reactive_shader = shader_module(device, REACTIVE_LABEL, SHALLOW_WATER_REACTIVE());
-        let reactive_view = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_shallow_water_reactive_view"),
-            size: size_of::<ReactiveViewUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok(Self {
             epoch: gpu.gpu_context().epoch(),
-            init_layout,
-            cfl_layout,
-            step_layout,
-            init_pipeline,
-            cfl_pipeline,
-            step_pipeline,
+            compute: SweComputePipelines {
+                init_layout,
+                cfl_layout,
+                theta_layout,
+                step_layout,
+                init_pipeline,
+                cfl_pipeline,
+                theta_pipeline,
+                step_pipeline,
+            },
             surface_layout,
             reactive_layout,
             pipeline_layout,
@@ -806,7 +1316,6 @@ impl ShallowWaterGpuState {
             pipelines: HashMap::new(),
             reactive_pipelines: HashMap::new(),
             lighting,
-            reactive_view,
             grids: HashMap::new(),
             budget: GpuByteBudget::new(budget_bytes),
             domains: HashMap::new(),
@@ -937,44 +1446,30 @@ impl ShallowWaterGpuState {
             .clone()
     }
 
-    pub(super) fn surface_bind_group(
-        device: &wgpu::Device,
-        surface_layout: &wgpu::BindGroupLayout,
-        dom: &mut ShallowWaterDomainGpu,
-        scene: (&wgpu::TextureView, Option<GpuAllocationId>),
-        depth: (&wgpu::TextureView, Option<GpuAllocationId>),
-    ) -> wgpu::BindGroup {
-        let (color, color_id) = scene;
-        let (depth, depth_id) = depth;
-        dom.surface_groups.retain(|&(c, d), _| {
-            c.is_none_or(GpuAllocationId::is_live) && d.is_none_or(GpuAllocationId::is_live)
-        });
-        dom.surface_groups
-            .entry((color_id, depth_id))
-            .or_insert_with(|| {
-                bind_group(
-                    device,
-                    LABEL,
-                    surface_layout,
-                    &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: dom.render_uniform_buf.as_entire_binding(),
-                        },
-                        texture_entry(1, &dom.state_a_view),
-                        texture_entry(2, &dom.bed_view),
-                        texture_entry(3, color),
-                        texture_entry(4, depth),
-                    ],
-                )
-            })
-            .clone()
+    pub(super) fn evict_idle_for_budget(
+        &mut self,
+        active_entities: &[nara_ecs::Entity],
+        needed_bytes: u64,
+    ) {
+        while self.budget.limit().saturating_sub(self.budget.used()) < needed_bytes {
+            let victim = self
+                .domains
+                .iter()
+                .filter(|&(e, dom)| !dom.lifecycle.is_touched() && !active_entities.contains(e))
+                .min_by_key(|&(&e, dom)| (dom.lifecycle.last_use, e))
+                .map(|(&e, _)| e);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.domains.remove(&victim);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara_render_core::gpu::GpuAllocation;
 
     #[test]
     fn webgpu_core_shallow_water_layouts() {
@@ -990,6 +1485,12 @@ mod tests {
                 cfl_layout_entries().as_slice(),
                 (2, 0),
                 "Restricted-2",
+            ),
+            (
+                "swe_theta",
+                theta_layout_entries().as_slice(),
+                (1, 1),
+                "Restricted-1",
             ),
             (
                 "swe_step",
@@ -1020,5 +1521,210 @@ mod tests {
         );
         crate::gpu::assert_visibility(SHALLOW_WATER_REACTIVE(), 0, &reactive_entries());
         nara_render_3d::assert_webgpu_core_layout(REACTIVE_LABEL, &[&reactive_entries()]);
+    }
+
+    #[test]
+    fn shallow_water_shader_hoists_derivatives_before_first_discard() {
+        let src = include_str!("../../shaders/world3d/shallow_water.wesl");
+        let fs_main = src
+            .split_once("fn fs_main(")
+            .expect("fs_main")
+            .1
+            .split("\n}")
+            .next()
+            .expect("fs_main body");
+        let deriv_pos = fs_main
+            .find("scene_lighting_surface(")
+            .expect("scene_lighting_surface call");
+        let discard_pos = fs_main.find("discard;").expect("discard statement");
+        assert!(
+            deriv_pos < discard_pos,
+            "scene_lighting_surface (dpdx/dpdy) must run before any non-uniform discard"
+        );
+    }
+
+    #[test]
+    fn scoped_bind_group_cache_bypasses_none_and_untracked_allocations() {
+        let mut cache: ScopedBindGroupCache<ScopedViewBindKey<u32>, u32> =
+            ScopedBindGroupCache::default();
+        let mut creates = 0u32;
+
+        // None allocation must never cache or alias previous entries.
+        let key_none_a = ScopedViewBindKey::new(7, None);
+        let key_none_b = ScopedViewBindKey::new(7, None);
+        assert!(!key_none_a.is_cacheable());
+        let v1 = cache.get_or_create(key_none_a, false, || {
+            creates += 1;
+            creates
+        });
+        let v2 = cache.get_or_create(key_none_b, false, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!((v1, v2), (1, 2));
+        assert_eq!(cache.len(), 0);
+
+        // UNTRACKED allocation must also bypass cache.
+        let key_untracked = ScopedViewBindKey::new(7, Some(GpuAllocationId::UNTRACKED));
+        assert!(!key_untracked.is_cacheable());
+        let v3 = cache.get_or_create(key_untracked, false, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!(v3, 3);
+        assert_eq!(cache.len(), 0);
+
+        // Live tracked allocation caches hits and prunes on retirement.
+        let alloc = GpuAllocation::default();
+        let id = alloc.id();
+        let key_live = ScopedViewBindKey::new(9, Some(id));
+        assert!(key_live.is_cacheable());
+        let hit1 = cache.get_or_create(key_live.clone(), true, || {
+            creates += 1;
+            creates
+        });
+        let hit2 = cache.get_or_create(key_live, true, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!(hit1, hit2);
+        assert_eq!(cache.len(), 1);
+        drop(alloc);
+        cache.retain(|k, _| k.is_cacheable());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn aligned_slice_packer_produces_disjoint_aligned_multi_view_offsets() {
+        let mut view_a = Vec::new();
+        let mut view_b = Vec::new();
+        let u0 = ShallowWaterUniform::zeroed();
+        let (off_a0, len_a0) =
+            push_aligned_bytes(&mut view_a, bytemuck::bytes_of(&u0), 256).unwrap();
+        let (off_a1, len_a1) =
+            push_aligned_bytes(&mut view_a, bytemuck::bytes_of(&u0), 256).unwrap();
+        let (off_b0, len_b0) =
+            push_aligned_bytes(&mut view_b, bytemuck::bytes_of(&u0), 256).unwrap();
+        assert_eq!(off_a0, 0);
+        assert_eq!(off_a1, 512); // 304 bytes rounded up to 256-byte alignment = 512
+        assert_eq!(len_a0, size_of::<ShallowWaterUniform>() as u64);
+        assert_eq!(len_a1, len_a0);
+        assert_eq!(off_b0, 0);
+        assert_eq!(len_b0, len_a0);
+        assert_eq!(view_a.len() % 4, 0);
+        assert_eq!(view_b.len() % 4, 0);
+    }
+
+    #[test]
+    fn scoped_bind_group_cache_evicts_lru_without_clear_all_cliff() {
+        let mut cache: ScopedBindGroupCache<u32, u32> = ScopedBindGroupCache::new(3);
+        let mut creates = 0u32;
+        let fetch = |cache: &mut ScopedBindGroupCache<u32, u32>, creates: &mut u32, k: u32| {
+            cache.get_or_create(k, true, || {
+                *creates += 1;
+                k * 10 + *creates
+            })
+        };
+        let v1 = fetch(&mut cache, &mut creates, 1);
+        let v2 = fetch(&mut cache, &mut creates, 2);
+        let v3 = fetch(&mut cache, &mut creates, 3);
+        assert_eq!(cache.len(), 3);
+        // Touch key 1 so key 2 becomes the least-recently-used entry.
+        assert_eq!(fetch(&mut cache, &mut creates, 1), v1);
+        // Inserting key 4 must evict ONLY key 2, keeping keys 1 and 3 warm!
+        let _v4 = fetch(&mut cache, &mut creates, 4);
+        assert_eq!(cache.len(), 3);
+        let before_hits = creates;
+        assert_eq!(fetch(&mut cache, &mut creates, 1), v1);
+        assert_eq!(fetch(&mut cache, &mut creates, 3), v3);
+        assert_eq!(creates, before_hits, "hot keys 1 and 3 must remain cached");
+        // Key 2 was evicted so fetching it recreates it (not v2).
+        let v2_new = fetch(&mut cache, &mut creates, 2);
+        assert_ne!(v2_new, v2);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn staged_lifecycle_isolates_targets_busy_discard_and_surviving_sibling() {
+        let mut world = nara_ecs::World::new();
+        let cam = world.spawn_empty().id();
+        let mk_target = || -> TargetKey {
+            let p = crate::gpu::test_frame(
+                &world,
+                [(
+                    cam,
+                    nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+                )],
+            );
+            (p.target().logical_id(), p.presentation_stamp())
+        };
+        let t1 = mk_target();
+        let t2 = mk_target();
+        assert_ne!(t1, t2);
+
+        let mut life = ShallowWaterDomainLifecycle::new(4, 1, 10);
+        let key1 = BedBakeKey {
+            resolution: 4,
+            size_bits: [16.0_f32.to_bits(), 16.0_f32.to_bits()],
+            terrain_hash: 42,
+            barrier_hash: 7,
+        };
+        let key2 = BedBakeKey {
+            resolution: 4,
+            size_bits: [16.0_f32.to_bits(), 16.0_f32.to_bits()],
+            terrain_hash: 99,
+            barrier_hash: 11,
+        };
+
+        // Target 1 prepares bed + init + step, then fails with TargetsBusy -> finish_target(t1, false).
+        life.touch(t1);
+        life.stage_bed(t1, key1, vec![1.5; 16]);
+        life.stage_step(t1, 2, true);
+        assert!(life.effective_initialized());
+        assert!(life.is_stepped());
+        assert_eq!(life.effective_bed_key(), Some(key1));
+
+        life.finish_target(t1, false, 11);
+        // Target 1's dropped GPU commands must NOT hide bed upload, init_fill, or step from Target 2!
+        assert!(!life.effective_initialized());
+        assert!(!life.is_stepped());
+        assert_eq!(life.effective_bed_key(), None);
+        assert_eq!(life.effective_reset_revision(), 1);
+        assert_eq!(life.bed[0], 0.0);
+
+        // Surviving sibling Target 2 re-records bed + init + step, then commits!
+        life.touch(t2);
+        life.stage_bed(t2, key2, vec![2.25; 16]);
+        life.stage_step(t2, 2, true);
+        // Simulate real Renderer order: finish_frame_extraction(true) clears stepped, then finish_target(t2, true).
+        life.clear_stepped();
+        assert!(!life.is_stepped());
+        assert_eq!(life.effective_last_use(11), 11);
+        life.finish_target(t2, true, 11);
+        assert!(life.initialized);
+        assert_eq!(life.reset_revision, 2);
+        assert_eq!(life.bed_key, Some(key2));
+        assert_eq!(life.last_use, 11);
+        assert_eq!(life.bed[0], 2.25);
+
+        // Whole-frame abort discards all staged targets without committing.
+        life.touch(t1);
+        life.stage_bed(t1, key1, vec![9.0; 16]);
+        life.stage_step(t1, 3, true);
+        life.discard_unsubmitted();
+        assert!(!life.is_stepped());
+        assert_eq!(life.reset_revision, 2);
+        assert_eq!(life.bed_key, Some(key2));
+        assert_eq!(life.bed[0], 2.25);
+
+        // Idle grace period: GpuRetentionPolicy::TRANSIENT keeps idle domains across brief culls
+        // and only expires after evict_idle_submissions committed frames without touches.
+        let policy = crate::GpuRetentionPolicy::TRANSIENT;
+        assert!(!policy.expired(12, life.last_use));
+        assert!(!policy.expired(
+            life.last_use + policy.evict_idle_submissions - 1,
+            life.last_use
+        ));
+        assert!(policy.expired(life.last_use + policy.evict_idle_submissions, life.last_use));
     }
 }

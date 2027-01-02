@@ -15,23 +15,43 @@ import package::world3d::froxel_grid::{
     is_underwater_cell, slice_depth, submersion_mode, water_source_texel,
 };
 
+struct FroxelCausticsBasis {
+    // Linear row 0 of water_local_from_rel in .xyz, inv_tile_size_m in .w.
+    local_x_inv_tile: vec4f,
+    // Linear row 1 of water_local_from_rel in .xyz, world_meters_per_local_y in .w.
+    local_y_scale: vec4f,
+    // Linear row 2 of water_local_from_rel in .xyz, origin_in_local.y in .w.
+    local_z_origin_y: vec4f,
+    // Orthonormal world-space Snell-refracted light direction in .xyz, inv_neg_cos_t in .w.
+    refracted_world_inv_cos: vec4f,
+    // f64-reduced periodic tile phase in .xy, active basis flag in .z.
+    tile_phase_active: vec4f,
+}
+
 @group(1) @binding(0) var<uniform> fog: FogParameters;
 @group(1) @binding(1) var medium: texture_3d<f32>;
 @group(1) @binding(2) var cloud_map: texture_2d<f32>;
 @group(1) @binding(3) var cloud_sampler: sampler;
 // Water-2A (P1-2): Optional WorldFieldShared::WATER_CAUSTICS (8/16 sampled tex, Native-6 clean).
 @group(1) @binding(4) var water_caustics: texture_2d<f32>;
+@group(1) @binding(5) var caustics_sampler: sampler;
+@group(1) @binding(6) var<uniform> caustics_basis: FroxelCausticsBasis;
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
-fn sample_water_caustic_focus(surface_xz: vec2f, depth_below: f32) -> f32 {
-    if fog.caustics_bounds.z <= 0.0 || fog.waterline_flags.y <= 0.0 {
+fn sample_water_caustic_focus(entry_rel: vec3f, depth_below: f32) -> f32 {
+    let inv_tile = caustics_basis.local_x_inv_tile.w;
+    if inv_tile <= 0.0 || fog.waterline_flags.y <= 0.0 || caustics_basis.tile_phase_active.z <= 0.5 {
         return 1.0;
     }
-    let uv = fract((surface_xz - fog.caustics_bounds.xy) * fog.caustics_bounds.zw);
-    let slices = textureSampleLevel(water_caustics, cloud_sampler, uv, 0.0);
+    let entry_local_delta_xz = vec2f(
+        dot(caustics_basis.local_x_inv_tile.xyz, entry_rel),
+        dot(caustics_basis.local_z_origin_y.xyz, entry_rel),
+    );
+    let uv = entry_local_delta_xz * inv_tile + caustics_basis.tile_phase_active.xy;
+    let slices = textureSampleLevel(water_caustics, caustics_sampler, uv, 0.0);
     let d0 = fog.caustics_slices.x;
     let d1 = fog.caustics_slices.y;
     let d2 = fog.caustics_slices.z;
@@ -97,7 +117,12 @@ fn water_equilibrium() -> vec3f {
     let ray = fog_ray(fog, uv);
     let relative = froxel_position(fog, ray, cell.z);
     let below_water = is_underwater_cell(fog, uv, relative.y);
-    let depth_below = max(fog.water_optics.x - relative.y, 0.0);
+    let local_y = dot(caustics_basis.local_y_scale.xyz, relative) + caustics_basis.local_z_origin_y.w;
+    let depth_below = select(
+        max(fog.water_optics.x - relative.y, 0.0),
+        max(-local_y * caustics_basis.local_y_scale.w, 0.0),
+        caustics_basis.tile_phase_active.z > 0.5,
+    );
 
     // Offsets within the 3D fog grid avoid derivatives across packed slice boundaries.
     let step = 1.0 / vec2f(fog.grid.xy);
@@ -112,19 +137,20 @@ fn water_equilibrium() -> vec3f {
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
     var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
     if below_water {
-        // Match water_equilibrium()'s diffuse sky weighting (0.35) and attenuate
-        // ambient underwater scatter with depth below the surface so CSM shadows carve
-        // crisp volumetric godray contrast.
-        let water_sky = fog.sky_zenith.rgb * 0.35;
-        incoming = (fog.ambient_sky.rgb + view.ambient.rgb + water_sky * fog.ambient_sky.w)
+        // Match water_equilibrium()'s diffuse sky weighting without injecting air-fog's
+        // synthetic ambient_inscatter floor so unlit night water decays to true zero and
+        // never retains daytime history via temporal reprojection.
+        var water_sky = fog.sky_zenith.rgb * 0.35;
+        if view.counts.y != 0u {
+            water_sky = diffuse_environment(vec3f(0.0, 1.0, 0.0))
+                * select(1.0, 0.35, view.counts.y == 2u);
+        }
+        incoming = (view.ambient.rgb + water_sky * fog.ambient_sky.w)
             * exp(-fog.origin_exposure.xyz * depth_below);
     }
     let local_range = cluster_lights(pixel, relative);
     let count = view.counts.w + local_range.y - local_range.x;
     let cloud = cloud_shadow_visibility(cloud_map, cloud_sampler, fog.cloud_bounds, relative.xz);
-    let refr_xz = fog.sky_flags.zw;
-    let refr_y = -sqrt(max(1.0 - dot(refr_xz, refr_xz), 0.04));
-    let refr_inv_y = 1.0 / max(-refr_y, 0.20);
 
     for (var visit = 0u; visit < count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
@@ -151,14 +177,22 @@ fn water_equilibrium() -> vec3f {
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
         var medium_mod = vec3f(1.0);
         if below_water && light.kind == DIRECTIONAL {
-            let downward_trans = exp(-fog.origin_exposure.xyz * (depth_below * refr_inv_y));
+            let is_caustics_source = fog.caustics_light_dir.w > 0.5
+                && all(abs(light.direction_outer.xyz - fog.caustics_light_dir.xyz) <= vec3f(1e-3));
+            let cos_i = clamp(-normalize(light.direction_outer.xyz).y, 0.0, 1.0);
+            let default_inv_cos = 1.0 / max(sqrt(max(1.0 - 0.5625 * (1.0 - cos_i * cos_i), 0.04)), 0.20);
+            let inv_cos = select(
+                default_inv_cos,
+                caustics_basis.refracted_world_inv_cos.w,
+                is_caustics_source && caustics_basis.tile_phase_active.z > 0.5,
+            );
+            let path_len = depth_below * inv_cos;
+            let downward_trans = exp(-fog.origin_exposure.xyz * path_len);
             var caustic_focus = 1.0;
             // P2-5: Apply WATER_CAUSTICS strictly to its source directional light.
-            if fog.caustics_light_dir.w > 0.5
-                && all(abs(light.direction_outer.xyz - fog.caustics_light_dir.xyz) <= vec3f(1e-3))
-            {
-                let surface_xz = relative.xz - refr_xz * (depth_below * refr_inv_y);
-                caustic_focus = sample_water_caustic_focus(surface_xz, depth_below);
+            if is_caustics_source {
+                let entry_rel = relative - caustics_basis.refracted_world_inv_cos.xyz * path_len;
+                caustic_focus = sample_water_caustic_focus(entry_rel, depth_below);
             }
             medium_mod = downward_trans * caustic_focus;
         }

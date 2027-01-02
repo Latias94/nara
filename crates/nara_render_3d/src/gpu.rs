@@ -732,6 +732,7 @@ struct DeviceData {
     images: ImageBindings,
     custom_bindings: CustomBindings,
     commands: Vec<DrawCommand>,
+    cpu_slots_scratch: draw::cpu::CpuSlotsScratch,
     shadow_commands: Vec<ShadowCommand>,
     indirect_shadow_map: std::collections::HashMap<shadow_pass::IndirectShadowKey, usize>,
     shadow_fallback: Option<ShadowFallback>,
@@ -809,6 +810,7 @@ impl DeviceData {
             images: ImageBindings::new(),
             custom_bindings: CustomBindings::default(),
             commands: Vec::new(),
+            cpu_slots_scratch: draw::cpu::CpuSlotsScratch::default(),
             shadow_commands: Vec::new(),
             indirect_shadow_map: Default::default(),
             shadow_fallback: None,
@@ -912,6 +914,7 @@ struct ViewRecording {
     submission: std::cell::Cell<MaterialSubmissionStats>,
     color: RefCell<Option<ColorBindings>>,
     motion: RefCell<Option<motion::MotionGeometry>>,
+    cpu_slots: RefCell<std::collections::HashMap<draw::cpu::CpuSlotsKey, draw::cpu::CpuSlots>>,
     gtao: Option<gtao::Evaluation>,
 }
 
@@ -941,6 +944,7 @@ impl<'a> ViewRecord<'a> {
             scene: self.scene,
             pool: self.pool,
             frame: self.frame,
+            view: Some(self.view.id),
             wireframe: self.batches.shading == crate::CameraShading3d::Wireframe,
             cloud: self.cloud_shadow,
             view_reflected: self.batches.view_reflected,

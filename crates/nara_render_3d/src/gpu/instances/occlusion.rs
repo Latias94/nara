@@ -87,6 +87,8 @@ impl InstanceTable {
         self.appearances.truncate(shared);
         self.dirty.retain(|&slot| slot < shared);
         self.dirty_appearances.retain(|&slot| slot < shared);
+        self.lightmap_slots.retain(|&slot| slot < shared);
+        self.dirty_lightmaps.retain(|&slot| slot < shared);
         self.occlusion.starts.clear();
         self.occlusion.indices.clear();
         self.occlusion.shadows.clear();
@@ -211,12 +213,19 @@ impl InstanceTable {
                     draw.dithered = true;
                     let mut data = self.data[base];
                     data.flags |= (loss << 16) | cutaway_flags;
+                    let has_lightmap = draw.lightmap.is_some();
                     self.draws.push(draw);
                     self.data.push(data);
                     self.appearances.push(self.appearances[base]);
                     self.occlusion.indices.push(slot);
                     self.dirty.insert(slot);
                     self.dirty_appearances.push(slot);
+                    if has_lightmap {
+                        self.lightmap_slots.insert(slot);
+                    }
+                    if self.dirty_lightmaps.contains(&base) {
+                        self.dirty_lightmaps.insert(slot);
+                    }
                 }
             }
         }

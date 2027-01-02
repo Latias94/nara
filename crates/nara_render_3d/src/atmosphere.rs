@@ -1,7 +1,9 @@
 //! Resolve live PBR baselines into the same pending generation as common grading.
 use crate::{Fog3d, FogMode3d, camera::ActiveCameraLenses};
 use nara_app::{App, CoreStage, PluginError};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, World};
+use nara_ecs::{
+    CachedQuery, Component, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, World,
+};
 use nara_render_core::{ExtractedViews, RenderViewId, ViewOverrides};
 use nara_render_data::{
     AtmosphereSet, AtmosphereSettings, Camera, FogVolumeSettings, ViewVolumeWeights,
@@ -70,12 +72,11 @@ pub fn fog_for_view(world: &World, camera: Entity) -> Option<Fog3d> {
     })
 }
 
-/// Shared fallback for standalone frame packets and normal Extract publication.
-pub fn global_godrays(world: &World) -> Option<VolumetricGodrays3d> {
-    let query = world.try_query::<(Entity, &VolumetricGodrays3d)>()?;
-    query
-        .iter_manual(world)
-        .filter(|(e, v)| v.enabled && world.get::<Camera>(*e).is_none())
+fn select_global_godrays<'w>(
+    world: &'w World,
+    iter: impl Iterator<Item = (Entity, &'w VolumetricGodrays3d)>,
+) -> Option<VolumetricGodrays3d> {
+    iter.filter(|(e, v)| v.enabled && world.get::<Camera>(*e).is_none())
         .min_by_key(|(e, _)| {
             (
                 EntityOrderKey::new(*e, world.get::<EntityIdentity>(*e)),
@@ -85,7 +86,16 @@ pub fn global_godrays(world: &World) -> Option<VolumetricGodrays3d> {
         .map(|(_, v)| *v)
 }
 
-fn compose(world: &mut World) {
+/// Shared fallback for standalone frame packets and normal Extract publication.
+pub fn global_godrays(world: &World) -> Option<VolumetricGodrays3d> {
+    let query = world.try_query::<(Entity, &VolumetricGodrays3d)>()?;
+    select_global_godrays(world, query.iter_manual(world))
+}
+
+fn compose(
+    world: &mut World,
+    mut godrays_query: Local<CachedQuery<(Entity, &'static VolumetricGodrays3d)>>,
+) {
     let Some(generation) = world
         .resource::<ViewOverrides<ResolvedAtmosphere>>()
         .pending_generation()
@@ -97,7 +107,7 @@ fn compose(world: &mut World) {
     };
     let weights = world.resource::<ViewVolumeWeights>();
     let lenses = world.resource::<ActiveCameraLenses>();
-    let fallback = global_godrays(world);
+    let fallback = select_global_godrays(world, godrays_query.iter(world));
     let mut diagnostics = VolumeDiagnostics::default();
     let mut results = Vec::new();
     let mut inputs = Vec::new();
@@ -238,6 +248,75 @@ impl From<ResolvedFog> for Fog3d {
             base_height,
             height_falloff,
             sun_scattering,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Color;
+    use nara_ecs::bevy_ecs::schedule::Schedule;
+    use nara_render_core::{
+        Extent2d, ExtractedView, RenderViewId, ViewLoadOp, ViewMapping3d, ViewportRect,
+    };
+
+    #[test]
+    fn compose_caches_global_godrays_query_across_frames() {
+        let mut world = World::new();
+        world.init_resource::<ViewOverrides<ResolvedAtmosphere>>();
+        world.init_resource::<ViewVolumeWeights>();
+        world.init_resource::<ActiveCameraLenses>();
+        world.init_resource::<VolumeDiagnostics>();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        let viewport = ViewportRect::from_extent(Extent2d::new(16, 16).unwrap()).unwrap();
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let mut extracted = ExtractedViews::default();
+        extracted.push(ExtractedView {
+            view_layers: Default::default(),
+            id: view_id,
+            camera_entity: camera,
+            target: nara_render_core::RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: ViewMapping3d::new(nara_core::Mat4::IDENTITY)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        world.insert_resource(extracted);
+
+        let global = world
+            .spawn(VolumetricGodrays3d {
+                enabled: true,
+                intensity: 0.75,
+                ..Default::default()
+            })
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(compose);
+
+        for (generation, expected) in [Some(0.75), Some(1.25), None].into_iter().enumerate() {
+            if let Some(intensity) = expected {
+                world
+                    .get_mut::<VolumetricGodrays3d>(global)
+                    .unwrap()
+                    .intensity = intensity;
+            } else {
+                world.entity_mut(global).remove::<VolumetricGodrays3d>();
+            }
+            world
+                .resource_mut::<ViewOverrides<ResolvedAtmosphere>>()
+                .begin(generation as u64 + 1);
+            schedule.run(&mut world);
+            let resolved = world
+                .resource::<ViewOverrides<ResolvedAtmosphere>>()
+                .pending(view_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(resolved.godrays.map(|g| g.intensity), expected);
+            assert_eq!(global_godrays(&world).map(|g| g.intensity), expected);
         }
     }
 }

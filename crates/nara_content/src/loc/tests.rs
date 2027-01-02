@@ -167,3 +167,97 @@ msgstr[1] "one"
             .contains("unsupported Plural-Forms expression")
     );
 }
+
+#[test]
+fn parse_po_entries_shares_exact_lexer_and_validation_rules() {
+    let po = "\u{feff}\
+msgid \"\"
+msgstr \"\"
+\"Content-Type: text/plain; charset=UTF-8\\n\"
+
+#, fuzzy
+msgid \"draft\"
+msgstr \"skip me\"
+
+#, fuzzy
+#~ msgid \"old\"
+#~ msgstr \"obsolete\"
+msgctxt \"ui\"
+msgid \"ok\"
+msgstr \"\\xC3\\251\\344\\270\\255\"
+
+msgid \"item\"
+msgid_plural \"items\"
+msgstr[1] \"many\"
+msgstr[0] \"one\"
+";
+    let entries = parse_po_entries(po).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].is_header());
+    assert_eq!(entries[1].context.as_deref(), Some("ui"));
+    assert_eq!(entries[1].id, "ok");
+    assert!(!entries[1].fuzzy);
+    assert_eq!(
+        entries[1].translation,
+        PoTranslation::Singular("é中".into())
+    );
+    assert_eq!(
+        entries[2].translation,
+        PoTranslation::Plural {
+            plural_id: "items".into(),
+            forms: std::collections::BTreeMap::from([(0, "one".into()), (1, "many".into())]),
+        }
+    );
+
+    // Malformed ordering, duplicates, missing msgstr, gaps, and byte overflow all fail cleanly.
+    for bad in [
+        "msgstr \"before_id\"\nmsgid \"a\"\n",
+        "msgid \"a\"\nmsgstr \"x\"\nmsgstr \"y\"\n",
+        "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"one\"\nmsgstr[2] \"gap\"\n",
+        "msgid \"a\"\nmsgid_plural \"b\"\n",
+        "msgid \"a\"\nmsgstr \"\\x100\"\n",
+    ] {
+        assert!(
+            matches!(
+                parse_po_entries(bad),
+                Err(LocalizationSourceError::Po { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn po_localization_streams_and_fails_fast_on_invalid_plural_header_or_entry_limit() {
+    use std::fmt::Write as _;
+
+    // Invalid Plural-Forms header fails immediately before scanning malformed trailing lines.
+    let bad_header_then_garbage = r#"msgid ""
+msgstr ""
+"Plural-Forms: nplurals=2; plural=(n == 1 ? 1 : 0);\n"
+
+"trailing_orphan_would_fail_lexer"
+"#;
+    let header_err = parse_po_localization(bad_header_then_garbage, "en").unwrap_err();
+    assert!(
+        header_err
+            .to_string()
+            .contains("unsupported Plural-Forms expression"),
+        "{header_err}"
+    );
+
+    // Exceeding MAX_LOC_ENTRIES fails immediately without scanning malformed trailing lines
+    // or materializing a full `Vec<PoEntry>` first.
+    let mut over_limit = String::with_capacity((MAX_LOC_ENTRIES + 2) * 28);
+    for index in 0..=MAX_LOC_ENTRIES {
+        let _ = writeln!(over_limit, "msgid \"{index}\"\nmsgstr \"x\"");
+    }
+    over_limit.push_str("\n\"trailing_orphan_would_fail_lexer\"\n");
+    assert!(over_limit.len() <= MAX_LOCALIZATION_SOURCE_BYTES);
+    assert!(matches!(
+        parse_po_localization(&over_limit, "en"),
+        Err(LocalizationSourceError::Catalog(
+            LocalizationCatalogError::TooManyEntries
+        ))
+    ));
+}

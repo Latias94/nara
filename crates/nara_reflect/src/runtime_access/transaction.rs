@@ -83,16 +83,6 @@ impl UndoWrite {
     fn guard_paths(&self) -> impl Iterator<Item = &ComponentFieldPath> {
         std::iter::once(&self.path).chain(&self.canonical)
     }
-
-    fn covered_by(&self, later: &Self) -> bool {
-        self.entity == later.entity
-            && self.component == later.component
-            && self.guard_paths().any(|path| {
-                later
-                    .guard_paths()
-                    .any(|prefix| path.segments().starts_with(prefix.segments()))
-            })
-    }
 }
 
 /// Same-world inverse writes. Values are private even for write-only grants.
@@ -134,43 +124,95 @@ impl RuntimeUndo {
         self.payload = 0;
     }
 
+    /// Grow `self.writes` geometrically while preserving `self.retained_bytes() <= limit`.
+    /// Returns `false` if `self.writes.len() + additional` cannot fit within `limit`.
+    fn reserve_bounded(&mut self, additional: usize, limit: usize) -> bool {
+        let fixed = size_of::<Self>().saturating_add(self.payload);
+        let Some(remaining) = limit.checked_sub(fixed) else {
+            return false;
+        };
+        let max_cap = remaining / size_of::<UndoWrite>();
+        let Some(needed) = self.writes.len().checked_add(additional) else {
+            return false;
+        };
+        if needed > max_cap {
+            return false;
+        }
+        let midpoint = needed + (max_cap - needed) / 2;
+        if self.writes.capacity() > max_cap {
+            self.writes.shrink_to(midpoint);
+            if self.retained_bytes() > limit {
+                self.writes.shrink_to(needed);
+            }
+            return self.retained_bytes() <= limit;
+        }
+        if self.writes.capacity() < needed {
+            let geometric = self.writes.capacity().saturating_mul(2).max(needed);
+            let target = geometric.min(midpoint);
+            self.writes
+                .reserve_exact(target.saturating_sub(self.writes.len()));
+            if self.retained_bytes() > limit {
+                self.writes.shrink_to(needed);
+                return self.retained_bytes() <= limit;
+            }
+        }
+        true
+    }
+
     fn capture(&mut self, caps: &RuntimeCapabilities, world: &World, limit: usize) {
         // Visit newest first. Each surviving guard covers every earlier descendant.
-        let mut guards = HashSet::new();
-        let mut retained = self.retained_bytes();
-        for write in self.writes.iter_mut().rev() {
-            let covered = write.guard_paths().any(|path| {
-                let segments = path.segments();
-                (0..=segments.len())
-                    .any(|len| guards.contains(&(write.entity, &write.component, &segments[..len])))
-            });
-            if covered {
-                debug_assert!(write.post.is_none());
-            } else if write.post.is_none() {
-                // Only native values after the last setter reflect narrowing and overlapping writes.
-                let Some(value) = caps
-                    .components
-                    .get(&write.component)
-                    .and_then(|entry| entry.native(world, write.entity).ok())
-                    .and_then(|native| native.read_field(&write.path).ok())
-                else {
-                    self.discard();
-                    return;
-                };
-                let bytes = value
-                    .retained_bytes()
-                    .saturating_sub(size_of::<ComponentValue>());
-                self.payload = self.payload.saturating_add(bytes);
-                retained = retained.saturating_add(bytes);
-                write.post = Some(value);
-                if retained > limit {
-                    self.discard();
-                    return;
+        let mut min_retained = size_of::<Self>()
+            .saturating_add(self.writes.len().saturating_mul(size_of::<UndoWrite>()))
+            .saturating_add(self.payload);
+        if min_retained > limit {
+            self.discard();
+            return;
+        }
+        {
+            let mut guards = HashSet::new();
+            for write in self.writes.iter_mut().rev() {
+                let covered = write.guard_paths().any(|path| {
+                    let segments = path.segments();
+                    (0..=segments.len()).any(|len| {
+                        guards.contains(&(write.entity, &write.component, &segments[..len]))
+                    })
+                });
+                if covered {
+                    debug_assert!(write.post.is_none());
+                } else if write.post.is_none() {
+                    // Only native values after the last setter reflect narrowing and overlapping writes.
+                    let Some(value) = caps
+                        .components
+                        .get(&write.component)
+                        .and_then(|entry| entry.native(world, write.entity).ok())
+                        .and_then(|native| native.read_field(&write.path).ok())
+                    else {
+                        drop(guards);
+                        self.discard();
+                        return;
+                    };
+                    let bytes = value
+                        .retained_bytes()
+                        .saturating_sub(size_of::<ComponentValue>());
+                    self.payload = self.payload.saturating_add(bytes);
+                    min_retained = min_retained.saturating_add(bytes);
+                    write.post = Some(value);
+                    if min_retained > limit {
+                        drop(guards);
+                        self.discard();
+                        return;
+                    }
+                }
+                // A covered index replacement can still link an older key to that index.
+                for path in write.guard_paths() {
+                    guards.insert((write.entity, &write.component, path.segments()));
                 }
             }
-            // A covered index replacement can still link an older key to that index.
-            for path in write.guard_paths() {
-                guards.insert((write.entity, &write.component, path.segments()));
+        }
+        if self.retained_bytes() > limit {
+            self.writes.shrink_to_fit();
+            if self.retained_bytes() > limit {
+                self.discard();
             }
         }
     }
@@ -192,22 +234,46 @@ impl RuntimeUndo {
             self.discard();
             return;
         }
-        for old in &mut self.writes {
-            if later
-                .writes
-                .iter()
-                .any(|new| old.covered_by(new) || new.covered_by(old))
-                && let Some(value) = old.post.take()
-            {
-                self.payload = self.payload.saturating_sub(
-                    value
-                        .retained_bytes()
-                        .saturating_sub(size_of::<ComponentValue>()),
-                );
+        if !later.writes.is_empty() && !self.writes.is_empty() {
+            // `old` overlaps `new` iff either guard path is a prefix of the other on the
+            // same `(entity, component)`. Index `later` by exact paths and all their prefixes
+            // so overlap invalidation scales in O((N + M) * path_depth) instead of O(N * M).
+            let mut later_exact = HashSet::with_capacity(later.writes.len());
+            let mut later_prefixes = HashSet::with_capacity(later.writes.len());
+            for new in &later.writes {
+                for path in new.guard_paths() {
+                    let segments = path.segments();
+                    later_exact.insert((new.entity, &new.component, segments));
+                    for len in 0..=segments.len() {
+                        later_prefixes.insert((new.entity, &new.component, &segments[..len]));
+                    }
+                }
+            }
+            for old in &mut self.writes {
+                if old.post.is_none() {
+                    continue;
+                }
+                let overlaps = old.guard_paths().any(|path| {
+                    let segments = path.segments();
+                    later_prefixes.contains(&(old.entity, &old.component, segments))
+                        || (0..=segments.len()).any(|len| {
+                            later_exact.contains(&(old.entity, &old.component, &segments[..len]))
+                        })
+                });
+                if overlaps && let Some(value) = old.post.take() {
+                    self.payload = self.payload.saturating_sub(
+                        value
+                            .retained_bytes()
+                            .saturating_sub(size_of::<ComponentValue>()),
+                    );
+                }
             }
         }
         self.payload = self.payload.saturating_add(later.payload);
-        self.writes.reserve_exact(later.writes.len());
+        if !self.reserve_bounded(later.writes.len(), limit) {
+            self.discard();
+            return;
+        }
         self.writes.append(&mut later.writes);
         if self.retained_bytes() > limit {
             self.discard();
@@ -433,16 +499,15 @@ impl RuntimeTransaction<'_> {
                 .saturating_add(component.as_str().len())
                 .saturating_add(path_bytes(path))
                 .saturating_add(canonical.as_ref().map_or(0, path_bytes));
-            self.undo.payload = self.undo.payload.saturating_add(payload);
-            if self
-                .undo
-                .retained_bytes()
-                .saturating_add(size_of::<UndoWrite>())
-                > self.undo_budget
-            {
+            let next_payload = self.undo.payload.saturating_add(payload);
+            let next_len = self.undo.writes.len().saturating_add(1);
+            let min_retained = size_of::<RuntimeUndo>()
+                .saturating_add(next_payload)
+                .saturating_add(next_len.saturating_mul(size_of::<UndoWrite>()));
+            if min_retained > self.undo_budget {
                 self.undo.discard();
             } else {
-                inverse = Some((previous.into_owned(), canonical));
+                inverse = Some((previous.into_owned(), canonical, payload));
             }
         }
         let setter = match entry.transaction {
@@ -462,17 +527,21 @@ impl RuntimeTransaction<'_> {
                 None
             }
         };
-        if let Some((previous, canonical)) = inverse {
-            self.undo.writes.reserve_exact(1);
-            self.undo.writes.push(UndoWrite {
-                entity,
-                component: component.clone(),
-                native: entry.type_id,
-                path: path.clone(),
-                canonical,
-                previous,
-                post: None,
-            });
+        if let Some((previous, canonical, payload)) = inverse {
+            self.undo.payload = self.undo.payload.saturating_add(payload);
+            if self.undo.reserve_bounded(1, self.undo_budget) {
+                self.undo.writes.push(UndoWrite {
+                    entity,
+                    component: component.clone(),
+                    native: entry.type_id,
+                    path: path.clone(),
+                    canonical,
+                    previous,
+                    post: None,
+                });
+            } else {
+                self.undo.discard();
+            }
         }
         self.setters.push(setter);
         candidate.changed = true;
@@ -505,5 +574,103 @@ impl RuntimeTransaction<'_> {
         }
         self.undo.capture(self.caps, self.world, self.undo_budget);
         Ok(self.undo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_write(entity: Entity) -> UndoWrite {
+        UndoWrite {
+            entity,
+            component: ComponentTypeId::new("test.Counter"),
+            native: TypeId::of::<()>(),
+            path: "value".parse().unwrap(),
+            canonical: None,
+            previous: 0u32.into(),
+            post: None,
+        }
+    }
+
+    #[test]
+    fn reserve_bounded_avoids_sawtooth_thrashing_with_payloads_under_tight_budget() {
+        const COUNT: usize = 10_000;
+        let write_size = size_of::<UndoWrite>();
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+
+        // 1. Uniform non-zero payload == size_of::<UndoWrite>() under an exact tight budget.
+        let payload_per_write = write_size;
+        let limit = size_of::<RuntimeUndo>() + COUNT * (write_size + payload_per_write);
+        let mut undo = RuntimeUndo {
+            world: world.id(),
+            writes: Vec::new(),
+            payload: 0,
+            available: true,
+        };
+        let mut reallocs = 0usize;
+        let mut last_cap = undo.writes.capacity();
+        for _ in 0..COUNT {
+            undo.payload += payload_per_write;
+            assert!(undo.reserve_bounded(1, limit));
+            assert!(undo.retained_bytes() <= limit);
+            let cap = undo.writes.capacity();
+            if cap != last_cap {
+                reallocs += 1;
+                last_cap = cap;
+            }
+            undo.writes.push(dummy_write(entity));
+        }
+        assert_eq!(undo.writes.len(), COUNT);
+        assert!(undo.retained_bytes() <= limit);
+        assert!(
+            reallocs <= 64,
+            "expected O(log N) reallocations for {COUNT} writes, got {reallocs}"
+        );
+        // One more write exceeds the exact tight budget and must be rejected cleanly.
+        undo.payload += payload_per_write;
+        assert!(!undo.reserve_bounded(1, limit));
+
+        // 2. Back-loaded payload bursts force repeated `capacity > max_cap` shrinks as well as
+        // grows; midpoint targeting must keep total reallocations strictly O(log N).
+        let burst_payloads = |index: usize| {
+            if index < COUNT / 2 {
+                write_size / 4
+            } else {
+                write_size * 4
+            }
+        };
+        let total_burst_payload: usize = (0..COUNT).map(burst_payloads).sum();
+        let burst_limit = size_of::<RuntimeUndo>() + COUNT * write_size + total_burst_payload;
+        let mut burst_undo = RuntimeUndo {
+            world: world.id(),
+            writes: Vec::new(),
+            payload: 0,
+            available: true,
+        };
+        let mut burst_reallocs = 0usize;
+        let mut shrinks = 0usize;
+        let mut burst_cap = burst_undo.writes.capacity();
+        for index in 0..COUNT {
+            burst_undo.payload += burst_payloads(index);
+            assert!(burst_undo.reserve_bounded(1, burst_limit));
+            assert!(burst_undo.retained_bytes() <= burst_limit);
+            let cap = burst_undo.writes.capacity();
+            if cap != burst_cap {
+                if cap < burst_cap {
+                    shrinks += 1;
+                }
+                burst_reallocs += 1;
+                burst_cap = cap;
+            }
+            burst_undo.writes.push(dummy_write(entity));
+        }
+        assert_eq!(burst_undo.writes.len(), COUNT);
+        assert!(shrinks > 0, "expected burst test to exercise shrink path");
+        assert!(
+            burst_reallocs <= 64,
+            "expected O(log N) reallocations under bursty payloads, got {burst_reallocs} ({shrinks} shrinks)"
+        );
     }
 }

@@ -81,6 +81,7 @@ pub(super) struct WaterGpu {
     pub(super) foam_frames: Vec<FoamFrame>,
     pub(super) wake: WakeCompute,
     pub(super) wake_pool: WakeDomainPool,
+    pub(super) admitted_surfaces: HashSet<(PipelineKey, bool)>,
 }
 
 // Protect maps already encoded for other views and reuse visible FFTs before new builds.
@@ -217,6 +218,7 @@ impl WaterGpu {
             foam_frames: Vec::new(),
             wake,
             wake_pool: WakeDomainPool::new(20 << 20),
+            admitted_surfaces: HashSet::new(),
         }
     }
 
@@ -288,7 +290,9 @@ impl WaterGpu {
                     && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
-        self.wake_pool.prune_idle(self.frame, OCEAN_IDLE_FRAMES);
+        self.wake_pool.clear_stepped();
+        self.wake_pool
+            .prune_idle(self.frame, crate::GpuRetentionPolicy::TRANSIENT);
         self.begin_bindings();
     }
 
@@ -296,6 +300,8 @@ impl WaterGpu {
         for maps in self.oceans.values_mut() {
             maps.finish_target(frame, submitted);
         }
+        let target = (frame.target().logical_id(), frame.presentation_stamp());
+        self.wake_pool.finish_target(target, submitted, self.frame);
     }
 
     pub(super) fn grid(
@@ -322,9 +328,11 @@ impl WaterGpu {
             self.bindings.clear();
             self.reactive_bindings.clear();
         }
+        let committed_frame = self.frame;
         if submitted {
             self.frame = self.frame.saturating_add(1);
         }
+        self.wake_pool.finish_frame(submitted, committed_frame);
         self.grids.finish_frame();
         self.cache.lighting.finish_frame();
         // Successful targets are published by finish_target after extraction settles.
@@ -335,24 +343,34 @@ impl WaterGpu {
         }
     }
 
-    fn plan_oceans(&mut self, pending: &[PendingWater]) {
-        if self.oceans.is_empty()
-            || (self.ocean_budget.used() <= self.ocean_budget.limit()
-                && pending
-                    .iter()
-                    .all(|draw| draw.spectrum.is_none() || self.oceans.contains_key(&draw.entity)))
-        {
-            return;
-        }
+    pub(super) fn plan_oceans(&mut self, pending: &[PendingWater]) {
         let demand = pending.iter().filter_map(|draw| {
             draw.spectrum
                 .map(|s| (draw.entity, OceanMaps::bytes(s.resolution)))
         });
+        self.plan_oceans_for_demand(demand);
+    }
+
+    pub(super) fn plan_oceans_for_demand(&mut self, demand: impl Iterator<Item = (Entity, u64)>) {
+        let demand: Vec<_> = demand.collect();
+        if self.oceans.is_empty()
+            || (self.ocean_budget.used() <= self.ocean_budget.limit()
+                && demand
+                    .iter()
+                    .all(|(entity, _)| self.oceans.contains_key(entity)))
+        {
+            return;
+        }
         let residents = self
             .oceans
             .iter()
             .map(|(&entity, maps)| (entity, maps.last_use, &maps.reservation));
-        let victims = ocean_evictions(&self.ocean_budget, self.frame, residents, demand);
+        let victims = ocean_evictions(
+            &self.ocean_budget,
+            self.frame,
+            residents,
+            demand.into_iter(),
+        );
         if !victims.is_empty() {
             for entity in victims {
                 self.oceans.remove(&entity);
@@ -385,7 +403,7 @@ impl WaterGpu {
         self.cache.ocean_compute.is_some() || super::ocean::admit(gpu.gpu_context().into()).is_ok()
     }
 
-    fn prepare_ocean_maps(
+    pub(super) fn prepare_ocean_maps(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         entity: Entity,
@@ -494,5 +512,62 @@ mod tests {
             .resource_mut::<RenderMemoryBudget>()
             .ocean_budget_bytes = Some(0);
         assert_eq!(capture(&world).ocean_budget_bytes, 0);
+    }
+
+    #[test]
+    fn compact_tbdr_ocean_switch_and_multiview_protection_use_plan_and_frame_stamp() {
+        // 10B-8 Scenario 3:
+        // (a) CompactTbdr 16 MiB budget switching from Ocean A (last_use = frame 1) to Ocean B
+        //     on frame 2: plan_oceans_for_demand must evict idle Ocean A so Ocean B fits!
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let bytes = OceanMaps::bytes(256);
+        let budget = GpuByteBudget::new(16 << 20);
+        assert!(bytes < (16 << 20) && 2 * bytes > (16 << 20));
+        let res_a = budget.reserve(bytes).expect("Ocean A fits in 16 MiB");
+        assert!(
+            budget.reserve(bytes).is_none(),
+            "without plan_oceans eviction, Ocean B starves on CompactTbdr 16 MiB"
+        );
+        let victims = ocean_evictions(
+            &budget,
+            2,
+            [(a, 1, &res_a)].into_iter(),
+            [(b, bytes)].into_iter(),
+        );
+        assert_eq!(victims, vec![a], "idle Ocean A must be evicted for Ocean B");
+        drop(res_a);
+        let res_b = budget
+            .reserve(bytes)
+            .expect("Ocean B fits immediately after plan_oceans evicts idle Ocean A");
+
+        // (b) Multi-view same-frame protection: View 1 computes Ocean B on frame 2 with
+        //     last_use = 2 (NOT 0!). View 2 runs plan_oceans for Ocean A on frame 2 ->
+        //     Ocean B MUST NOT be evicted mid-frame!
+        let midframe_victims = ocean_evictions(
+            &budget,
+            2,
+            [(b, 2, &res_b)].into_iter(),
+            [(a, bytes)].into_iter(),
+        );
+        assert!(
+            midframe_victims.is_empty(),
+            "View 1's freshly computed Ocean B (last_use == frame) must be protected from View 2 eviction"
+        );
+
+        // Contrast with the old bug where compute() left last_use = 0 on frame 2:
+        let buggy_victims = ocean_evictions(
+            &budget,
+            2,
+            [(b, 0, &res_b)].into_iter(),
+            [(a, bytes)].into_iter(),
+        );
+        assert_eq!(
+            buggy_victims,
+            vec![b],
+            "stale last_use=0 would have caused mid-frame eviction"
+        );
+        drop(res_b);
     }
 }

@@ -178,7 +178,9 @@ struct WaterLighting {
 
 @if(!WATER_REACTIVE)
 fn water_fresnel_rough(f0: vec3f, nov: f32, roughness: f32) -> vec3f {
-    let max_f = max(vec3f(1.0 - roughness), f0);
+    // Use microfacet alpha = roughness^2 so smooth dielectric water preserves physical grazing
+    // Fresnel reflectance while rough/distant water still damps cleanly toward f0.
+    let max_f = max(vec3f(1.0 - roughness * roughness), f0);
     return f0 + (max_f - f0) * pow(clamp(1.0 - nov, 0.0, 1.0), 5.0);
 }
 
@@ -581,7 +583,7 @@ fn sample_swe_wake(relative_xz: vec2f) -> SweWakeSample {
 }
 
 // Vertex-only bathymetry shoaling using WorldFieldShared::TERRAIN_HEIGHT (+0 fragment textures).
-// Returns (bed_depth, breaking_intensity, bed_slope, valid_weight).
+// Returns (bed_depth, breaking_intensity, k_s, valid_weight).
 fn vertex_bathymetry_shoaling(base_rel: vec3f, disp_y: f32) -> vec4f {
     if surface.terrain_height_meta.y <= 0.5 || any(surface.terrain_height_uv.zw <= vec2f(0.0)) {
         return vec4f(0.0);
@@ -600,7 +602,6 @@ fn vertex_bathymetry_shoaling(base_rel: vec3f, disp_y: f32) -> vec4f {
     }
     let bed_y = ts.x + surface.terrain_height_meta.x;
     let bed_depth = max(base_rel.y - bed_y, 0.0);
-    let bed_slope = length(ts.yz);
     let k_dom = max(surface.terrain_height_meta.z, 0.08);
     let kh = clamp(k_dom * max(bed_depth, 0.05), 0.02, 8.0);
     let th = tanh(kh);
@@ -609,7 +610,7 @@ fn vertex_bathymetry_shoaling(base_rel: vec3f, disp_y: f32) -> vec4f {
     let k_s = clamp(1.0 / sqrt(max(2.0 * n_group * th, 0.15)), 0.85, 1.65);
     let wave_h = abs(disp_y) * 2.0 * k_s;
     let breaking = saturate((wave_h / max(bed_depth, 0.10) - 0.55) / 0.35) * valid;
-    return vec4f(bed_depth, breaking, bed_slope, valid * k_s);
+    return vec4f(bed_depth, breaking, k_s, valid);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32,
@@ -650,8 +651,8 @@ fn vertex_bathymetry_shoaling(base_rel: vec3f, disp_y: f32) -> vec4f {
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let shoal = vertex_bathymetry_shoaling(base, displacement.y);
     if shoal.w > 0.0 {
-        let valid_w = saturate(shoal.w);
-        let k_s = max(shoal.w / max(valid_w, 1e-4), 1.0);
+        let k_s = shoal.z;
+        let valid_w = shoal.w;
         let beach_taper = smoothstep(0.0, 0.35, shoal.x);
         let shoal_scale = mix(1.0, k_s * beach_taper, valid_w);
         displacement.y *= shoal_scale;

@@ -94,14 +94,21 @@ pub(super) fn declare_views(
                 && Some(view.viewport) == crate::ViewportRect::from_extent(extent),
             copy_raster,
             copy_output: false,
+            mutable_output: false,
         });
     }
-    // A Load view inherits the last full-raster output. Propagate its usage back
-    // to the declaration of that texture, stopping at each camera replacement.
+    // A Load view inherits the last full-raster output. Propagate its usage and
+    // mutability demand back to the declaration of that texture, stopping at each
+    // camera replacement.
     let mut copy_scene = false;
+    let mut downstream_writes_color = false;
     for plan in plans.iter_mut().rev() {
         if plan.isolated && plan.replaces_raster {
             plan.copy_output = std::mem::take(&mut copy_scene);
+            plan.mutable_output = downstream_writes_color;
+            downstream_writes_color = false;
+        } else {
+            downstream_writes_color = true;
         }
         if !plan.isolated || full_clear {
             copy_scene |= plan.copy_raster;
@@ -163,6 +170,7 @@ pub(super) fn declare_views(
             overlays,
             copy_raster,
             copy_output,
+            mutable_output,
         } = plan;
         let scoped = effects.iter().filter(|effect| effect.view == Some(index));
         let previous = color;
@@ -202,9 +210,13 @@ pub(super) fn declare_views(
                 ),
             )
         } else if isolated && !full_clear {
+            let preserve_copy = copy_raster
+                || (packet.post_process_mode() == PostProcessMode::ReconstructOnly
+                    && replaces_raster
+                    && copy_output);
             graph.transient(
                 "post.camera",
-                color_target(extent, scene_format, copy_raster),
+                color_target(extent, scene_format, preserve_copy),
             )
         } else {
             color
@@ -239,112 +251,135 @@ pub(super) fn declare_views(
                 submission,
                 submission_textures: &mut submission_textures,
                 isolated,
+                copy_reconstruct_output: packet.post_process_mode()
+                    == PostProcessMode::ReconstructOnly
+                    && replaces_raster
+                    && copy_output,
                 color: raster,
                 last,
             },
         )?;
-        if isolated && packet.post_process_mode() == PostProcessMode::Inherit {
-            let mut chain = PostChain {
-                exposure: extras
-                    .exposures
-                    .iter()
-                    .find(|(v, _)| *v == index)
-                    .map(|(_, t)| t.texture.resource),
-                compact_bloom: frame.compact_bloom.contains(&index),
-                graph: &mut graph,
-                extent,
-                format: scene_format,
-                view: Some(index),
-                copy_output,
-                color: view_graph.0,
-                last: view_graph.1,
-            };
-            let planned = scoped
-                .filter(|effect| {
-                    effect.stage != PostProcessStage::BeforeTransparent
-                        && !(effect.stage == PostProcessStage::AfterView
-                            && effect.domain == Some(crate::gpu::RenderDomain::Render))
-                })
-                .map(|effect| {
-                    let planned = effect.resolve(&shared_transients)?;
-                    if planned.is_some() {
-                        history.extend(effect.history.clone());
-                    }
-                    Ok::<_, WgpuRenderError>(planned)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut planned: Vec<_> = planned.into_iter().flatten().collect();
-            has_scoped_effect |= !planned.is_empty();
-            if settings.bloom.is_some() && view.dimension() == crate::ViewDimension::ThreeD {
-                history.push(history_group(
-                    packet,
-                    view.id,
-                    [crate::gpu::post_process::bloom::history_texture(
-                        viewport.extent(),
-                    )],
-                    false,
-                ));
-            }
-            let direct_output = (canvas.is_none_or(|canvas| {
-                canvas.canvas().sampling() == crate::DisplaySampling::Nearest
-            }) && replaces_raster
-                && packet.views().len() == 1)
-                .then_some(output);
-            chain.camera(
-                settings,
-                &mut planned,
-                frame.grading.get(&index),
-                |effect| {
-                    passes
-                        .post_processes()
-                        .nth(effect.index)
-                        .is_some_and(|(_, _, _, _, pass)| {
-                            matches!(
-                                pass.composite_parameters(
-                                    world,
-                                    packet,
-                                    PostProcessInvocation {
-                                        view: Some(view),
-                                        index: effect.invocation,
-                                    },
-                                ),
-                                Some(crate::gpu::CompositeParameters::ColorGrading(_))
-                            )
-                        })
-                },
-                viewport.extent(),
-                (
-                    shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
-                    shared_resource(&shared_transients, BLOOM_MASK_LABEL, Some(index)),
-                ),
-                direct_output,
-            );
-            (color, last) = if replaces_raster {
+        let (view_color, view_last) =
+            if isolated && packet.post_process_mode() == PostProcessMode::Inherit {
+                let mut chain = PostChain {
+                    exposure: extras
+                        .exposures
+                        .iter()
+                        .find(|(v, _)| *v == index)
+                        .map(|(_, t)| t.texture.resource),
+                    compact_bloom: frame.compact_bloom.contains(&index),
+                    graph: &mut graph,
+                    extent,
+                    format: scene_format,
+                    view: Some(index),
+                    copy_output,
+                    color: view_graph.0,
+                    last: view_graph.1,
+                };
+                let planned = scoped
+                    .filter(|effect| {
+                        effect.stage != PostProcessStage::BeforeTransparent
+                            && !(effect.stage == PostProcessStage::AfterView
+                                && effect.domain == Some(crate::gpu::RenderDomain::Render))
+                    })
+                    .map(|effect| {
+                        let planned = effect.resolve(&shared_transients)?;
+                        if planned.is_some() {
+                            history.extend(effect.history.clone());
+                        }
+                        Ok::<_, WgpuRenderError>(planned)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut planned: Vec<_> = planned.into_iter().flatten().collect();
+                has_scoped_effect |= !planned.is_empty();
+                if settings.bloom.is_some() && view.dimension() == crate::ViewDimension::ThreeD {
+                    history.push(history_group(
+                        packet,
+                        view.id,
+                        [crate::gpu::post_process::bloom::history_texture(
+                            viewport.extent(),
+                        )],
+                        false,
+                    ));
+                }
+                let direct_output = (canvas.is_none_or(|canvas| {
+                    canvas.canvas().sampling() == crate::DisplaySampling::Nearest
+                }) && replaces_raster
+                    && packet.views().len() == 1)
+                    .then_some(output);
+                chain.camera(
+                    settings,
+                    &mut planned,
+                    frame.grading.get(&index),
+                    |effect| {
+                        passes.post_processes().nth(effect.index).is_some_and(
+                            |(_, _, _, _, pass)| {
+                                matches!(
+                                    pass.composite_parameters(
+                                        world,
+                                        packet,
+                                        PostProcessInvocation {
+                                            view: Some(view),
+                                            index: effect.invocation,
+                                        },
+                                    ),
+                                    Some(crate::gpu::CompositeParameters::ColorGrading(_))
+                                )
+                            },
+                        )
+                    },
+                    viewport.extent(),
+                    (
+                        shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
+                        shared_resource(&shared_transients, BLOOM_MASK_LABEL, Some(index)),
+                    ),
+                    direct_output,
+                );
                 (chain.color, chain.last)
             } else {
-                let base = if matches!(view.load, ViewLoadOp::Clear(_)) {
-                    color
-                } else {
-                    previous
-                };
-                let merged = chain.graph.next_version(base);
-                let merge = chain.graph.add_pass(
-                    PassId("nara.post.camera_composite"),
-                    FrameNode::PostProcess {
-                        step: PostProcessStep::MergeView {
-                            blend: matches!(view.load, ViewLoadOp::Load),
-                        },
-                        view: Some(index),
-                    },
-                    &[chain.color, base],
-                    &[merged],
-                    chain.last.as_slice(),
-                );
-                (merged, Some(merge))
+                view_graph
             };
+        (color, last) = if isolated && !replaces_raster {
+            let base = if matches!(view.load, ViewLoadOp::Clear(_)) {
+                color
+            } else {
+                previous
+            };
+            let merged = graph.next_version(base);
+            let merge = graph.add_pass(
+                PassId("nara.post.camera_composite"),
+                FrameNode::PostProcess {
+                    step: PostProcessStep::MergeView {
+                        blend: matches!(view.load, ViewLoadOp::Load),
+                    },
+                    view: Some(index),
+                },
+                &[view_color, base],
+                &[merged],
+                view_last.as_slice(),
+            );
+            (merged, Some(merge))
+        } else if graph.is_write_once(view_color) && mutable_output {
+            // ReconstructOnly can end directly on a WriteOnce history texture. Copy into a
+            // fresh mutable transient before downstream views version and write `color`.
+            let mutable = graph.transient(
+                "reconstruct.color",
+                color_target(extent, scene_format, copy_output),
+            );
+            let copy = graph.add_pass(
+                PassId("nara.reconstruct.copy"),
+                FrameNode::PostProcess {
+                    step: PostProcessStep::Copy,
+                    view: None,
+                },
+                &[view_color],
+                &[mutable],
+                view_last.as_slice(),
+            );
+            (mutable, Some(copy))
         } else {
-            (color, last) = view_graph;
-        }
+            (view_color, view_last)
+        };
     }
     Ok(DeclaredViews {
         graph,
@@ -382,6 +417,7 @@ struct ViewPlan<'a> {
     overlays: Vec<ViewOverlay<'a>>,
     copy_raster: bool,
     copy_output: bool,
+    mutable_output: bool,
 }
 
 struct ViewDescription<'a> {
@@ -403,6 +439,7 @@ struct ViewDescription<'a> {
     submission: Option<&'a SubmissionPlan>,
     submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
     isolated: bool,
+    copy_reconstruct_output: bool,
     color: ResourceId,
     last: Option<PassIndex>,
 }
@@ -433,6 +470,7 @@ fn declare_one_view(
         submission,
         submission_textures,
         isolated,
+        copy_reconstruct_output,
         color,
         last,
     } = description;
@@ -454,6 +492,7 @@ fn declare_one_view(
         submission_textures,
         packet,
         isolated,
+        copy_reconstruct_output,
         scene: color,
         device: gpu.device(),
         extent,

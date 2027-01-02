@@ -1,7 +1,6 @@
 import package::pbr::cluster_grid::{ClusterView,cluster_cell};
 import package::core::math::unit;
 import package::pbr::froxel_lut::{
-    nara_surface_froxel_bilerp,
     nara_surface_Atmosphere, nara_surface_Medium, nara_surface_vacuum,
     nara_surface_column_medium,
     nara_surface_grid, nara_surface_aerial_extend,
@@ -56,14 +55,11 @@ fn vfx_fog_depth(world_to_view_normal: mat3x3f, relative: vec3f) -> f32 {
     return -(world_to_view_normal * relative).z;
 }
 
-fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
-    return nara_surface_froxel_bilerp(
-        textureLoad(scene_froxels, vec3i(low, slice)),
-        textureLoad(scene_froxels, vec3i(high.x, low.y, slice)),
-        textureLoad(scene_froxels, vec3i(low.x, high.y, slice)),
-        textureLoad(scene_froxels, vec3i(high, slice)),
-        f,
-    );
+fn vfx_froxel_boundary_weighted(low: vec2i, high: vec2i, w: vec4f, slice: i32) -> vec4f {
+    return textureLoad(scene_froxels, vec3i(low, slice)) * w.x
+        + textureLoad(scene_froxels, vec3i(high.x, low.y, slice)) * w.y
+        + textureLoad(scene_froxels, vec3i(low.x, high.y, slice)) * w.z
+        + textureLoad(scene_froxels, vec3i(high, slice)) * w.w;
 }
 
 fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, medium: nara_surface_Atmosphere) -> nara_surface_Medium {
@@ -72,20 +68,51 @@ fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, medium: nara_surface_Atmosphere)
     let size = nara_surface_grid(textureDimensions(scene_froxels), medium);
     if size.z == 0u { return nara_surface_vacuum(); }
     let coords = nara_surface_froxel_coords(size, uv, depth, range);
-    let back = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
+    let fx = coords.frac.x;
+    let fy = coords.frac.y;
+    var weights = vec4f((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
+    var pixel_medium = medium;
+    var is_dry_straddle = false;
+    if medium.horizon.w > 1.5 {
+        let ext_slice = i32(size.z) + 1;
+        let e00 = textureLoad(scene_froxels, vec3i(coords.low, ext_slice));
+        let e10 = textureLoad(scene_froxels, vec3i(coords.high.x, coords.low.y, ext_slice));
+        let e01 = textureLoad(scene_froxels, vec3i(coords.low.x, coords.high.y, ext_slice));
+        let e11 = textureLoad(scene_froxels, vec3i(coords.high, ext_slice));
+        let pick_x = fx >= 0.5;
+        let pick_y = fy >= 0.5;
+        let col_ext = select(select(e00, e10, pick_x), select(e01, e11, pick_x), pick_y);
+        let target_wet = col_ext.a > 0.5;
+        let match_mask = vec4f(
+            select(0.0, 1.0, (e00.a > 0.5) == target_wet),
+            select(0.0, 1.0, (e10.a > 0.5) == target_wet),
+            select(0.0, 1.0, (e01.a > 0.5) == target_wet),
+            select(0.0, 1.0, (e11.a > 0.5) == target_wet),
+        );
+        let masked = weights * match_mask;
+        let total = masked.x + masked.y + masked.z + masked.w;
+        let fallback = vec4f(
+            select(0.0, 1.0, !pick_x && !pick_y),
+            select(0.0, 1.0, pick_x && !pick_y),
+            select(0.0, 1.0, !pick_x && pick_y),
+            select(0.0, 1.0, pick_x && pick_y),
+        );
+        weights = select(fallback, masked / max(total, 1e-6), total > 1e-5);
+        pixel_medium = nara_surface_column_medium(medium, col_ext);
+        is_dry_straddle = !target_wet;
+    }
+    let back = vfx_froxel_boundary_weighted(coords.low, coords.high, weights, coords.slice);
     var source = vec4f(0.0);
     if medium.horizon.w > 0.0 {
-        source = vfx_froxel_boundary(coords.low, coords.high, coords.frac, i32(size.z));
+        source = vfx_froxel_boundary_weighted(coords.low, coords.high, weights, i32(size.z));
+    }
+    if is_dry_straddle && source.a <= 1e-5 {
+        pixel_medium.horizon.w = 0.0;
+        source = vec4f(0.0);
     }
     var front = vec4f(0.0);
     if coords.slice > 0 && depth < range.y {
-        front = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
-    }
-    var pixel_medium = medium;
-    if medium.horizon.w > 1.5 {
-        let col_xy = select(coords.low, coords.high, coords.frac >= vec2f(0.5));
-        let col_ext = textureLoad(scene_froxels, vec3i(col_xy, i32(size.z) + 1));
-        pixel_medium = nara_surface_column_medium(medium, col_ext);
+        front = vfx_froxel_boundary_weighted(coords.low, coords.high, weights, coords.slice - 1);
     }
     return nara_surface_aerial_extend(pixel_medium, depth, coords, front, back, source, false);
 }

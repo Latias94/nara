@@ -1224,6 +1224,164 @@ fn work_budgets_handle_zero_and_u32_max_without_overflow() {
 }
 
 #[test]
+fn quest_progress_without_transition_does_not_trigger_redundant_rescan() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+
+    struct CountingContext {
+        probe_reads: Cell<usize>,
+    }
+
+    impl nara_narrative::NarrativeContextView for CountingContext {
+        fn get(&self, key: &str) -> Option<Cow<'_, NarrativeValue>> {
+            if key == "probe_unlock" {
+                self.probe_reads.set(self.probe_reads.get() + 1);
+            }
+            None
+        }
+    }
+
+    let catalog = QuestCatalogAsset::new(
+        "rescan_check",
+        vec![
+            QuestDef {
+                quest_id: "q_follow".into(),
+                title_key: "q.follow.title".into(),
+                description_key: "q.follow.desc".into(),
+                auto_start: true,
+                prerequisites: vec!["q_main".into()],
+                start_condition: Some(NarrativeCondition::FlagSet("probe_unlock".into())),
+                failure_condition: None,
+                completion_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "s1".into(),
+                    title_key: "q.follow.s1".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "o1".into(),
+                        description_key: "q.follow.o1".into(),
+                        args: Vec::new(),
+                        plural_count: None,
+                        progress_key: None,
+                        target_count: 1,
+                    }],
+                    on_enter: Vec::new(),
+                    on_complete: Vec::new(),
+                    completion_condition: None,
+                    failure_condition: None,
+                }],
+                on_complete: Vec::new(),
+                on_fail: Vec::new(),
+                reward_commands: Vec::new(),
+            },
+            QuestDef {
+                quest_id: "q_probe".into(),
+                title_key: "q.probe.title".into(),
+                description_key: "q.probe.desc".into(),
+                auto_start: true,
+                prerequisites: Vec::new(),
+                start_condition: Some(NarrativeCondition::FlagSet("probe_unlock".into())),
+                failure_condition: None,
+                completion_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "s1".into(),
+                    title_key: "q.probe.s1".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "o1".into(),
+                        description_key: "q.probe.o1".into(),
+                        args: Vec::new(),
+                        plural_count: None,
+                        progress_key: None,
+                        target_count: 1,
+                    }],
+                    on_enter: Vec::new(),
+                    on_complete: Vec::new(),
+                    completion_condition: None,
+                    failure_condition: None,
+                }],
+                on_complete: Vec::new(),
+                on_fail: Vec::new(),
+                reward_commands: Vec::new(),
+            },
+            QuestDef {
+                quest_id: "q_main".into(),
+                title_key: "q.main.title".into(),
+                description_key: "q.main.desc".into(),
+                auto_start: false,
+                prerequisites: Vec::new(),
+                start_condition: None,
+                failure_condition: None,
+                completion_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "collect".into(),
+                    title_key: "q.main.collect".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "kills".into(),
+                        description_key: "q.main.kills".into(),
+                        args: Vec::new(),
+                        plural_count: None,
+                        progress_key: Some("kills".into()),
+                        target_count: 10,
+                    }],
+                    on_enter: Vec::new(),
+                    on_complete: Vec::new(),
+                    completion_condition: None,
+                    failure_condition: None,
+                }],
+                on_complete: vec![NarrativeMutation::Set {
+                    key: "probe_unlock".into(),
+                    value: NarrativeValue::Bool(true),
+                }],
+                on_fail: Vec::new(),
+                reward_commands: Vec::new(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut tracker = QuestTracker::new();
+    let mut bb = NarrativeBlackboard::new();
+    tracker.start_quest(&catalog, "q_main", &mut bb).unwrap();
+
+    // Partial progress (0 -> 3 < 10) emits ObjectiveProgressed without triggering a second pass.
+    bb.set("kills", 3_i64).unwrap();
+    let ctx = CountingContext {
+        probe_reads: Cell::new(0),
+    };
+    let events = tracker
+        .evaluate_with_context(&catalog, &mut bb, &ctx)
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![QuestEvent::ObjectiveProgressed {
+            quest_id: "q_main".into(),
+            stage_id: "collect".into(),
+            objective_id: "kills".into(),
+            progress: 3,
+            target: 10,
+        }]
+    );
+    assert_eq!(
+        ctx.probe_reads.get(),
+        1,
+        "non-transitioning progress update must not trigger a wasted catalog rescan"
+    );
+
+    // Reaching target (3 -> 10) completes q_main and cascades in the next pass to auto-start both
+    // q_follow (earlier in catalog, prerequisite-gated) and q_probe (condition-gated).
+    bb.set("kills", 10_i64).unwrap();
+    let events = tracker
+        .evaluate_with_context(&catalog, &mut bb, &ctx)
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        QuestEvent::Completed { quest_id, .. } if quest_id == "q_main"
+    )));
+    assert!(tracker.is_completed("q_main"));
+    assert!(tracker.state("q_follow").is_active());
+    assert!(tracker.state("q_probe").is_active());
+}
+
+#[test]
 fn oversized_dialogue_and_quest_assets_return_typed_error_instead_of_panicking() {
     let big_text = "x".repeat(MAX_STRING_BYTES);
 
