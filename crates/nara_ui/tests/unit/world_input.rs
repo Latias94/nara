@@ -2484,3 +2484,376 @@ export component Hud() {
         Some("ok")
     );
 }
+
+#[test]
+fn non_text_world_panel_focus_does_not_steal_ime_or_text_from_screen_overlay() {
+    let mut fixture = Fixture::new();
+    let world_btn = fixture.mount("world-btn", panel(0.5, true), fixture.view);
+    let screen_source = r#"@fret(1)
+extern entry: String = "screen.entry"
+export component Hud() {
+    text_input(key: "entry", value <=> entry, w: 100px, h: 32px)
+}"#;
+    let screen_text = fixture.mount_source(
+        screen_source,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    fixture.tick(16);
+
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        {
+            let mut surfaces = ui.surfaces.borrow_mut();
+            let world_surface = surfaces.get_mut(&world_btn).unwrap();
+            let btn = world_surface
+                .document
+                .tree()
+                .children(world_surface.document.root())[0];
+            world_surface.document.set_focus(Some(btn));
+            world_surface.world_focus = Some((fixture.window.id, fixture.view));
+        }
+        let mut doc = ui.document_mut(screen_text).unwrap();
+        let input = doc.tree().find_by_key(doc.root(), "entry").unwrap();
+        let root = doc.root();
+        assert!(doc.focus_tree().set_focus_in(root, input));
+        doc.focus_tree().set_text_editing(input, true);
+    }
+
+    let window = InputWindowId::new(fixture.window.id.get());
+    let edge = |kind| InputEdge::new(window, InputSeatId::PRIMARY, kind);
+
+    let events = fixture.drive(
+        [edge(InputEdgeKind::Ime(ImeEventKind::Preedit {
+            text: "ni".into(),
+            cursor: Some((2, 2)),
+        }))],
+        false,
+        16,
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.name.as_deref() != Some("world-btn"))
+    );
+    {
+        let world = fixture.app.world();
+        let ime = world.get::<WindowImeState>(fixture.window_entity).unwrap();
+        let client = *world.get::<WindowImeClient>(fixture.window_entity).unwrap();
+        assert!(ime.enabled);
+        let surfaces = world.non_send::<Ui>().surfaces.borrow();
+        assert_eq!(surfaces[&screen_text].ime_client.unwrap().2, client);
+        assert!(surfaces[&world_btn].ime_client.is_none());
+        let doc = &surfaces[&screen_text].document;
+        let input = doc.tree().find_by_key(doc.root(), "entry").unwrap();
+        assert_eq!(
+            doc.tree()
+                .text_for_range_utf16(input, Utf16Range::new(0, 2)),
+            Some("ni")
+        );
+        assert_eq!(
+            doc.tree().marked_range_utf16(input),
+            Some(Utf16Range::new(0, 2))
+        );
+    }
+
+    let events = fixture.drive(
+        [
+            edge(InputEdgeKind::Ime(ImeEventKind::Commit("你".into()))),
+            edge(key(KeyCode::Space, Pressed)),
+            edge(InputEdgeKind::Text(" ".into()))
+                .with_keyboard_context(KeyboardContext::TextFromPress(KeyCode::Space)),
+            edge(key(KeyCode::Space, Released)),
+            edge(key(KeyCode::KeyA, Pressed)),
+            edge(InputEdgeKind::Text("a".into()))
+                .with_keyboard_context(KeyboardContext::TextFromPress(KeyCode::KeyA)),
+            edge(key(KeyCode::KeyA, Released)),
+        ],
+        true,
+        16,
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.name.as_deref() != Some("world-btn"))
+    );
+    let doc = fixture
+        .app
+        .world()
+        .non_send::<Ui>()
+        .document(screen_text)
+        .unwrap();
+    let input = doc.tree().find_by_key(doc.root(), "entry").unwrap();
+    assert_eq!(
+        doc.tree()
+            .text_for_range_utf16(input, Utf16Range::new(0, 3)),
+        Some("你 a")
+    );
+    assert_eq!(doc.tree().marked_range_utf16(input), None);
+}
+
+#[test]
+fn higher_order_non_text_screen_overlay_does_not_steal_space_or_ime_from_lower_text_input() {
+    let mut fixture = Fixture::new();
+    let screen = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let lower_source = r#"@fret(1)
+extern entry: String = "lower.entry"
+export component Hud() {
+    text_input(key: "entry", value <=> entry, w: 100px, h: 32px)
+}"#;
+    let lower_text = fixture.mount_source(lower_source, screen, fixture.view);
+    let top_btn = fixture.mount("top-btn", screen, fixture.view);
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        assert!(ui.set_overlay_z_order(lower_text, 0));
+        assert!(ui.set_overlay_z_order(top_btn, 20));
+    }
+    fixture.tick(16);
+
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        {
+            let mut doc = ui.document_mut(top_btn).unwrap();
+            let btn = doc.tree().children(doc.root())[0];
+            doc.set_focus(Some(btn));
+        }
+        let mut doc = ui.document_mut(lower_text).unwrap();
+        let input = doc.tree().find_by_key(doc.root(), "entry").unwrap();
+        let root = doc.root();
+        assert!(doc.focus_tree().set_focus_in(root, input));
+        doc.focus_tree().set_text_editing(input, true);
+    }
+
+    let window = InputWindowId::new(fixture.window.id.get());
+    let edge = |kind| InputEdge::new(window, InputSeatId::PRIMARY, kind);
+    let events = fixture.drive(
+        [
+            edge(key(KeyCode::Space, Pressed)),
+            edge(InputEdgeKind::Text(" ".into()))
+                .with_keyboard_context(KeyboardContext::TextFromPress(KeyCode::Space)),
+            edge(key(KeyCode::Space, Released)),
+            edge(InputEdgeKind::Ime(ImeEventKind::Commit("ok".into()))),
+        ],
+        false,
+        16,
+    );
+    assert!(
+        events.iter().all(|e| e.name.as_deref() != Some("top-btn")),
+        "higher-order non-text button must not steal Space from lower TextInput"
+    );
+    {
+        let world = fixture.app.world();
+        let ime = world.get::<WindowImeState>(fixture.window_entity).unwrap();
+        let client = *world.get::<WindowImeClient>(fixture.window_entity).unwrap();
+        assert!(ime.enabled);
+        let surfaces = world.non_send::<Ui>().surfaces.borrow();
+        assert_eq!(surfaces[&lower_text].ime_client.unwrap().2, client);
+        assert!(surfaces[&top_btn].ime_client.is_none());
+        let doc = &surfaces[&lower_text].document;
+        let input = doc.tree().find_by_key(doc.root(), "entry").unwrap();
+        assert_eq!(
+            doc.tree()
+                .text_for_range_utf16(input, Utf16Range::new(0, 3)),
+            Some(" ok")
+        );
+    }
+
+    // Once no TextInput is active, the higher-order focused button retains keyboard priority.
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .document_mut(lower_text)
+        .unwrap()
+        .set_focus(None);
+    assert_eq!(
+        fixture.send(
+            [key(KeyCode::Space, Pressed), key(KeyCode::Space, Released)],
+            true
+        ),
+        ["top-btn"]
+    );
+}
+
+#[test]
+fn route_world_ui_resets_window_ime_enabled_by_on_presented_before_first_routed_frame() {
+    use crate::{
+        FocusKey, MenuFocusCoordinator, MenuFocusScope, MenuScopeId,
+        overlay::{FretOverlay, OverlayKind},
+    };
+    use nara_ecs::bevy_ecs::system::SystemState;
+    use nara_render_core::gpu::RenderPresentationHook;
+
+    for blur_instead_of_modal in [false, true] {
+        let mut fixture = Fixture::new();
+        let screen = UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        };
+        let bg_source = r#"@fret(1)
+extern bg_text: String = "bg.text"
+export component Hud() {
+    dialog(default_open: true, w: 100px, h: 100px) {
+        row(w: 100px, h: 100px) @wire(headless::Dialog::Content) as part content {
+            text_input(key: "bg_input", value <=> bg_text, w: 80px, h: 24px)
+        }
+    }
+}"#;
+        let bg_dialog = fixture.mount_source(bg_source, screen, fixture.view);
+        let menu_overlay = fixture.mount_source(
+            r#"@fret(1)
+export component Hud() {
+    button(key: "ok", w: 60px, h: 24px, label: "Ok")
+}"#,
+            screen,
+            fixture.view,
+        );
+        let bg_layout_revision = {
+            let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+            let mut doc = ui.document_mut(bg_dialog).unwrap();
+            let input = doc.tree().find_by_key(doc.root(), "bg_input").unwrap();
+            let root = doc.root();
+            assert!(doc.focus_tree().set_focus_in(root, input));
+            doc.focus_tree().set_text_editing(input, true);
+            doc.settled_layout_revision()
+        };
+
+        // Enable IME via on_presented before route_world_ui has ever inserted this window into ime_windows.
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
+            id: fixture.view,
+            camera_entity: fixture.camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport: ViewportRect::new(0, 0, 100, 100).unwrap(),
+            mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_render_frame_packet_for_source(
+            fixture.presentation.source_generation,
+            2,
+            Some(fixture.window.id),
+            [&fixture.window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mut overlay =
+            FretOverlay::new(fixture.app.world().non_send::<Ui>(), OverlayKind::Screen);
+        overlay.record_pending_screen(
+            bg_dialog,
+            fixture.window.id,
+            packet.presentation_stamp(),
+            bg_layout_revision,
+        );
+        {
+            let world = fixture.app.world_mut().unwrap();
+            overlay.on_presented(world, &packet).unwrap();
+        }
+        assert!(
+            fixture
+                .app
+                .world()
+                .get::<WindowImeState>(fixture.window_entity)
+                .unwrap()
+                .enabled
+        );
+        assert_ne!(
+            *fixture
+                .app
+                .world()
+                .get::<WindowImeClient>(fixture.window_entity)
+                .unwrap(),
+            WindowImeClient::default()
+        );
+
+        if blur_instead_of_modal {
+            fixture.send(
+                [InputEdgeKind::Window(InputWindowEvent::Focused(false))],
+                false,
+            );
+        } else {
+            let ecs = fixture.app.world_mut().unwrap();
+            let mut coordinator = SystemState::<MenuFocusCoordinator>::new(ecs);
+            coordinator
+                .get_mut(ecs)
+                .unwrap()
+                .open(MenuFocusScope {
+                    id: MenuScopeId(52),
+                    window: fixture.window.id,
+                    seat: InputSeatId::PRIMARY,
+                    surface: menu_overlay,
+                    priority: 300,
+                    context: nara_input::ActionContext::navigation(),
+                    modal: true,
+                    initial_focus: FocusKey {
+                        scope: "menu".into(),
+                        item: "ok".into(),
+                    },
+                    return_focus: None,
+                })
+                .unwrap();
+            fixture.send([], false);
+        }
+
+        assert_eq!(
+            *fixture
+                .app
+                .world()
+                .get::<WindowImeState>(fixture.window_entity)
+                .unwrap(),
+            WindowImeState::default(),
+            "blur_instead_of_modal={blur_instead_of_modal}: WindowImeState must reset to disabled"
+        );
+        assert_eq!(
+            *fixture
+                .app
+                .world()
+                .get::<WindowImeClient>(fixture.window_entity)
+                .unwrap(),
+            WindowImeClient::default(),
+            "blur_instead_of_modal={blur_instead_of_modal}: WindowImeClient must reset to default"
+        );
+    }
+
+    // Non-UI WindowImeClient ownership must remain intact when no UI surface claims IME.
+    let mut fixture = Fixture::new();
+    let external_client = WindowImeClient::allocate();
+    let external_state = WindowImeState {
+        enabled: true,
+        candidate_rect: None,
+    };
+    {
+        let world = fixture.app.world_mut().unwrap();
+        *world
+            .get_mut::<WindowImeState>(fixture.window_entity)
+            .unwrap() = external_state;
+        *world
+            .get_mut::<WindowImeClient>(fixture.window_entity)
+            .unwrap() = external_client;
+    }
+    fixture.send([], false);
+    assert_eq!(
+        *fixture
+            .app
+            .world()
+            .get::<WindowImeState>(fixture.window_entity)
+            .unwrap(),
+        external_state
+    );
+    assert_eq!(
+        *fixture
+            .app
+            .world()
+            .get::<WindowImeClient>(fixture.window_entity)
+            .unwrap(),
+        external_client
+    );
+}

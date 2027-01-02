@@ -33,6 +33,59 @@ pub(crate) fn window_ime(
     }
     next
 }
+pub(crate) enum PrimaryImeResolution {
+    ModalScreen(UiId),
+    RetainedWorldIme(UiId),
+    PresentedWorldIme(UiId),
+    ScreenIme(UiId),
+    None,
+}
+
+pub(crate) fn resolve_primary_ime(
+    surfaces: &BTreeMap<UiId, Surface>,
+    window: WindowId,
+    stamp: Option<RenderPresentationStamp>,
+    current: WindowImeClient,
+    admitted: impl Fn(UiId) -> bool,
+    screen_eligible: impl Fn(UiId, &Surface) -> bool,
+) -> PrimaryImeResolution {
+    if let Some(modal_id) = surfaces
+        .iter()
+        .filter(|&(&id, surface)| screen_eligible(id, surface) && surface.has_interactive_modal())
+        .max_by_key(|(_, surface)| surface.overlay_order())
+        .map(|(&id, _)| id)
+    {
+        return PrimaryImeResolution::ModalScreen(modal_id);
+    }
+    // Between resize and the next confirmed world frame, retain only the exact
+    // editor that already owns this window. Never select a different stale panel.
+    if let Some(id) = surfaces.iter().find_map(|(&id, surface)| {
+        (admitted(id)
+            && surface.owns_world_ime(window, current)
+            && stamp.is_none_or(|stamp| surface.world_focus_presentation(window, stamp).is_none()))
+        .then_some(id)
+    }) {
+        return PrimaryImeResolution::RetainedWorldIme(id);
+    }
+    if let Some(id) = surfaces.iter().rev().find_map(|(&id, surface)| {
+        (admitted(id)
+            && surface.has_primary_ime_target()
+            && stamp.is_some_and(|stamp| surface.world_focus_presentation(window, stamp).is_some()))
+        .then_some(id)
+    }) {
+        return PrimaryImeResolution::PresentedWorldIme(id);
+    }
+    if let Some(id) = surfaces
+        .iter()
+        .filter(|&(&id, surface)| screen_eligible(id, surface) && surface.has_primary_ime_target())
+        .max_by_key(|(_, surface)| surface.overlay_order())
+        .map(|(&id, _)| id)
+    {
+        return PrimaryImeResolution::ScreenIme(id);
+    }
+    PrimaryImeResolution::None
+}
+
 fn resolve_window_ime(
     surfaces: &mut BTreeMap<UiId, Surface>,
     window: WindowId,
@@ -51,41 +104,22 @@ fn resolve_window_ime(
         };
         menus.is_none_or(|menus| menus.admits(window, seat, id, true))
     };
-    let has_primary_ime_target = |surface: &Surface| {
-        surface
-            .document
-            .tree()
-            .ime_target_for_seat(surface.document.root(), fret_core::SeatId::PRIMARY)
-            .is_some()
+    let screen_eligible = |id: UiId, surface: &Surface| {
+        admitted(id)
+            && surface.world.visible
+            && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+            && (surface.screen_owner == Some(window)
+                || surface
+                    .route_owner
+                    .is_some_and(|(owner, _)| owner == window))
     };
-    let screen_modal = surfaces
-        .iter()
-        .filter(|(id, surface)| {
-            admitted(**id)
-                && surface.world.visible
-                && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
-                && (surface.screen_owner == Some(window)
-                    || surface
-                        .route_owner
-                        .is_some_and(|(owner, _)| owner == window))
-                && surface.has_interactive_modal()
-        })
-        .max_by_key(|(_, surface)| surface.overlay_order())
-        .map(|(&id, _)| id);
-    let id = if let Some(modal_id) = screen_modal {
-        surfaces
+    let id = match resolve_primary_ime(surfaces, window, stamp, current, admitted, screen_eligible)
+    {
+        PrimaryImeResolution::ModalScreen(modal_id) => surfaces
             .get(&modal_id)
-            .is_some_and(has_primary_ime_target)
-            .then_some(modal_id)?
-    } else {
-        // Between resize and the next confirmed world frame, retain only the exact
-        // editor that already owns this window. Never select a different stale panel.
-        if let Some(id) = surfaces.iter().find_map(|(&id, s)| {
-            (admitted(id)
-                && s.owns_world_ime(window, current)
-                && stamp.is_none_or(|stamp| s.world_focus_presentation(window, stamp).is_none()))
-            .then_some(id)
-        }) {
+            .is_some_and(Surface::has_primary_ime_target)
+            .then_some(modal_id)?,
+        PrimaryImeResolution::RetainedWorldIme(id) => {
             let surface = surfaces.get(&id)?;
             return Some((
                 WindowImeState {
@@ -95,34 +129,20 @@ fn resolve_window_ime(
                 surface.ime_client?.2,
             ));
         }
-        let world = surfaces.iter().rev().find_map(|(&id, surface)| {
-            (admitted(id)
-                && has_primary_ime_target(surface)
-                && stamp
-                    .is_some_and(|stamp| surface.world_focus_presentation(window, stamp).is_some()))
-            .then_some(id)
-        });
-        world.or_else(|| {
-            surfaces
-                .iter()
-                .filter(|(id, surface)| {
-                    admitted(**id)
-                        && surface.world.visible
-                        && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
-                        && (surface.screen_owner == Some(window)
-                            || surface
-                                .route_owner
-                                .is_some_and(|(owner, _)| owner == window))
-                        && has_primary_ime_target(surface)
-                })
-                .max_by_key(|(_, surface)| surface.overlay_order())
-                .map(|(&id, _)| id)
-        })?
+        PrimaryImeResolution::PresentedWorldIme(id) | PrimaryImeResolution::ScreenIme(id) => id,
+        PrimaryImeResolution::None => return None,
     };
     ime_state(surfaces.get_mut(&id)?, window, stamp, scale)
 }
 
 impl Surface {
+    pub(crate) fn has_primary_ime_target(&self) -> bool {
+        self.document
+            .tree()
+            .ime_target_for_seat(self.document.root(), fret_core::SeatId::PRIMARY)
+            .is_some()
+    }
+
     pub(crate) fn owns_world_ime(&self, window: WindowId, current: WindowImeClient) -> bool {
         self.world.visible
             && self.world.interactive
@@ -219,21 +239,25 @@ pub(super) fn project_ime_rect(
         .then(|| WindowImeRect::new(min.to_array(), size.to_array()))
 }
 
-pub(super) fn set_ime(
-    world: &mut World,
-    id: WindowId,
-    (ime, client): (WindowImeState, WindowImeClient),
-) {
+pub(super) fn window_is_focused(world: &mut World, id: WindowId) -> bool {
     let native_focused = world
         .query::<&Window>()
         .iter(world)
         .find(|window| window.id == id)
         .is_some_and(|window| window.focused);
-    let focused = world
+    world
         .get_resource::<crate::native_ui::WorldUiRoutes>()
         .map_or(native_focused, |routes| {
             routes.window_focused(id, native_focused)
-        });
+        })
+}
+
+pub(super) fn set_ime(
+    world: &mut World,
+    id: WindowId,
+    (ime, client): (WindowImeState, WindowImeClient),
+) {
+    let focused = window_is_focused(world, id);
     if let Some((_, mut current, mut current_client)) = world
         .query::<(&Window, &mut WindowImeState, &mut WindowImeClient)>()
         .iter_mut(world)

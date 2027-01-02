@@ -2736,3 +2736,59 @@ fn prune_keeps_pending_overlay_bindings_and_skips_overlay_scan_when_mounted() {
     assert!(!bindings.documents.contains_key(&pending));
     assert!(!bindings.hud.contains_key(&pending));
 }
+
+#[test]
+fn prune_shrinks_owned_scratch_after_transient_overlay_spike() {
+    let mut app = App::new();
+    app.world_mut().unwrap().insert_non_send(Ui::default());
+    app.init_resource::<Settings>().unwrap();
+    let asset_id = "ed887534-027e-4735-a0ff-871c4aeefac2".parse().unwrap();
+
+    let kept_overlay = crate::UiOverlay::from_asset(asset_id, "Hud");
+    let kept_pending = kept_overlay.id();
+    let _kept_entity = app.world_mut().unwrap().spawn(kept_overlay).id();
+    app.bind_ui_resource::<Settings>(kept_pending, "global")
+        .unwrap();
+
+    let transient: Vec<_> = (0..128)
+        .map(|_| {
+            app.world_mut()
+                .unwrap()
+                .spawn(crate::UiOverlay::from_asset(asset_id, "Hud"))
+                .id()
+        })
+        .collect();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let peak_cap = {
+        let bindings = app.world().resource::<Bindings>();
+        assert!(bindings.owned_scratch.is_empty());
+        assert!(bindings.owned_scratch.capacity() > 64);
+        bindings.owned_scratch.capacity()
+    };
+
+    for entity in transient {
+        app.world_mut().unwrap().despawn(entity);
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let shrunk_cap = {
+        let bindings = app.world().resource::<Bindings>();
+        assert!(bindings.owned_scratch.is_empty());
+        assert!(bindings.documents.contains_key(&kept_pending));
+        let cap = bindings.owned_scratch.capacity();
+        assert!(
+            cap > 0 && cap < peak_cap,
+            "expected owned_scratch capacity to shrink below peak {peak_cap}, got {cap}"
+        );
+        cap
+    };
+
+    // Steady-state frames after shrinking reuse capacity without churn.
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert_eq!(
+        app.world().resource::<Bindings>().owned_scratch.capacity(),
+        shrunk_cap
+    );
+}

@@ -99,23 +99,32 @@ impl Bindings {
             let surfaces = host.surfaces.borrow();
             let mut owned_populated = false;
             let owned = &mut self.owned_scratch;
-            let mut is_live = |ui: UiId| {
-                if surfaces.contains_key(&ui) {
-                    return true;
+            {
+                let mut is_live = |ui: UiId| {
+                    if surfaces.contains_key(&ui) {
+                        return true;
+                    }
+                    if !owned_populated {
+                        owned.clear();
+                        owned.extend(overlays.iter().map(UiOverlay::id));
+                        owned_populated = true;
+                    }
+                    owned.contains(&ui)
+                };
+                self.hud.retain(|&ui, _| is_live(ui));
+                self.documents.retain(|&ui, _| is_live(ui));
+                self.projected.retain(|_, projections| {
+                    projections.retain(|projection| is_live(projection.ui));
+                    !projections.is_empty()
+                });
+            }
+            if owned_populated {
+                let count = owned.len();
+                owned.clear();
+                if owned.capacity() > 64 && owned.capacity() > count.saturating_mul(4) {
+                    owned.shrink_to(count.max(32));
                 }
-                if !owned_populated {
-                    owned.clear();
-                    owned.extend(overlays.iter().map(UiOverlay::id));
-                    owned_populated = true;
-                }
-                owned.contains(&ui)
-            };
-            self.hud.retain(|&ui, _| is_live(ui));
-            self.documents.retain(|&ui, _| is_live(ui));
-            self.projected.retain(|_, projections| {
-                projections.retain(|projection| is_live(projection.ui));
-                !projections.is_empty()
-            });
+            }
             self.retired
                 .retain(|(key, _)| surfaces.contains_key(&key.ui));
         }
