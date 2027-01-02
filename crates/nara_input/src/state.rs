@@ -1,6 +1,5 @@
 use std::{
     any::Any,
-    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
@@ -106,7 +105,7 @@ impl ActionMaps {
 
     pub(crate) fn discarding_buffer_on_pause(&self) -> impl Iterator<Item = InputSeatId> + '_ {
         self.maps.iter().filter_map(move |(&seat, map)| {
-            (map.pause_policy(ActionContext::GAMEPLAY_NAME) == Some(PausePolicy::Discard))
+            (map.pause_policy_str(ActionContext::GAMEPLAY_NAME) == Some(PausePolicy::Discard))
                 .then_some(seat)
         })
     }
@@ -505,7 +504,7 @@ impl ActionMaps {
             .chain([InputSeatId::PRIMARY])
             .collect();
         for seat in seats {
-            let blocking = self.blocked(seat, ActionContext::GAMEPLAY_NAME);
+            let blocking = self.blocked_str(seat, ActionContext::GAMEPLAY_NAME);
             let previous = self
                 .barriers
                 .get(&seat)
@@ -557,12 +556,12 @@ impl ActionMaps {
         )
     }
 
-    pub(crate) fn consumes(
-        &self,
-        seat: InputSeatId,
-        context: &(impl Borrow<str> + ?Sized),
-    ) -> bool {
-        self.entry(Some(seat), context.borrow())
+    pub(crate) fn consumes(&self, seat: InputSeatId, context: &ActionContext) -> bool {
+        self.consumes_str(seat, context.as_str())
+    }
+
+    pub(crate) fn consumes_str(&self, seat: InputSeatId, context: &str) -> bool {
+        self.entry(Some(seat), context)
             .is_some_and(|e| e.layer.policy == ModalPolicy::ConsumeMatched)
     }
 
@@ -577,8 +576,12 @@ impl ActionMaps {
         )
     }
 
-    pub(crate) fn blocked(&self, seat: InputSeatId, context: &(impl Borrow<str> + ?Sized)) -> bool {
-        self.policy_blocks(seat) || self.blocked_by_layers(Some(seat), context.borrow())
+    pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
+        self.blocked_str(seat, context.as_str())
+    }
+
+    pub(crate) fn blocked_str(&self, seat: InputSeatId, context: &str) -> bool {
+        self.policy_blocks(seat) || self.blocked_by_layers(Some(seat), context)
     }
 
     fn blocked_by_layers(&self, seat: Option<InputSeatId>, context: &str) -> bool {
