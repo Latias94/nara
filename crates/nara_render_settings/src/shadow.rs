@@ -31,6 +31,10 @@ pub struct ShadowConfig3d {
     pub static_cascade_guard_band: f32,
     /// Coarse world-space texel-grid step used when anchoring cached static cascade origins (`1..=64`).
     pub static_cascade_snap_texels: u32,
+    /// Maximum projected displacement for neutral far shadows. Zero disables wind caching and cadence.
+    pub anchored_displacement_freeze_texels: f32,
+    /// Frames between middle cascade updates when only anchored casters move.
+    pub anchored_mid_cascade_interval: u32,
 }
 
 impl Default for ShadowConfig3d {
@@ -49,11 +53,25 @@ impl Default for ShadowConfig3d {
             static_cascade_cache: false,
             static_cascade_guard_band: 0.15,
             static_cascade_snap_texels: 4,
+            anchored_displacement_freeze_texels: 3.0,
+            anchored_mid_cascade_interval: 2,
         }
     }
 }
 
 impl ShadowConfig3d {
+    #[must_use]
+    pub const fn with_anchored_displacement_freeze_texels(mut self, texels: f32) -> Self {
+        self.anchored_displacement_freeze_texels = texels;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_anchored_mid_cascade_interval(mut self, interval: u32) -> Self {
+        self.anchored_mid_cascade_interval = interval;
+        self
+    }
+
     /// Minimum usable cascade side, including filtering and texel snapping margins.
     pub const MIN_CASCADE_RESOLUTION: u32 = 8;
 
@@ -146,6 +164,11 @@ impl ShadowConfig3d {
         )
         .min(0.5);
         self.static_cascade_snap_texels = self.static_cascade_snap_texels.clamp(1, 64);
+        self.anchored_displacement_freeze_texels = nonnegative(
+            self.anchored_displacement_freeze_texels,
+            defaults.anchored_displacement_freeze_texels,
+        );
+        self.anchored_mid_cascade_interval = self.anchored_mid_cascade_interval.clamp(1, 8);
         self
     }
 }
@@ -229,4 +252,30 @@ fn shadow_distance_saturates_before_narrowing() {
             assert_eq!(config, config.resolved());
         }
     }
+}
+
+#[test]
+fn anchored_policy_defaults_clamps_and_opt_out() {
+    let config = ShadowConfig3d::default();
+    assert_eq!(
+        (
+            config.anchored_displacement_freeze_texels,
+            config.anchored_mid_cascade_interval
+        ),
+        (3., 2)
+    );
+    for (raw, expected) in [(0, 1), (1, 1), (8, 8), (u32::MAX, 8)] {
+        let policy = config
+            .with_anchored_mid_cascade_interval(raw)
+            .with_anchored_displacement_freeze_texels(0.)
+            .resolved();
+        assert_eq!(policy.anchored_mid_cascade_interval, expected);
+        assert_eq!(policy.anchored_displacement_freeze_texels, 0.);
+    }
+    assert_eq!(
+        config
+            .with_anchored_displacement_freeze_texels(f32::NAN)
+            .resolved(),
+        config
+    );
 }

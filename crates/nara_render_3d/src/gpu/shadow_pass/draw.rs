@@ -8,14 +8,15 @@ pub(super) fn record_indirect_shadow_groups<'a>(
     (commands, groups): (&'a [DrawCommand], &[IndirectShadowGroup]),
     (views, offset): (&PbrViewGroups, u32),
     indirect: ShadowIndirectView<'a>,
-    (layer, min_lod_bias, far): (u32, usize, bool),
+    (layer, source_layer, min_lod_bias, far): (u32, usize, usize, bool),
     pass_static: Option<bool>,
 ) -> GpuResult<usize> {
     let mut bound_view = None;
     let mut draws = 0;
     for (index, run) in indirect.runs.iter().enumerate() {
         let group = &groups[run.batch_range.start];
-        if pass_static.is_some_and(|want| group.is_static != want) {
+        if pass_static.is_some_and(|want| group.static_cascade_mask.contains(source_layer) != want)
+        {
             continue;
         }
         let draw = &commands[group.command as usize];

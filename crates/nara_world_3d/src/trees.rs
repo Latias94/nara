@@ -930,6 +930,7 @@ impl PreparedTreeAssets<'_> {
         let bark = world
             .spawn((
                 ChildOf(root),
+                nara_render_data_3d::ShadowMobility3d::anchored_displacement(WIND_BOUNDS_PADDING),
                 batch(
                     self.lods.bark(),
                     self.lods.bark_shadow_proxy(),
@@ -942,6 +943,7 @@ impl PreparedTreeAssets<'_> {
         let canopy = world
             .spawn((
                 ChildOf(root),
+                nara_render_data_3d::ShadowMobility3d::anchored_displacement(WIND_BOUNDS_PADDING),
                 batch(
                     self.lods.canopy(),
                     self.lods.canopy_shadow_proxy(),

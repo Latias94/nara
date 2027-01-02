@@ -39,7 +39,52 @@ use visibility::*;
 const SHADOW_LAYER_FILTER_STATIC: u32 = 1 << 8;
 const SHADOW_LAYER_FILTER_DYNAMIC: u32 = 2 << 8;
 const SHADOW_LAYER_FREEZE_LOD: u32 = 1 << 10;
-const SHADOW_GROUP_STATIC_BIT: u32 = 1 << 8;
+const SHADOW_LAYER_FREEZE_WIND: u32 = 1 << 11;
+// Host bits 0..7 are the maximum LOD, 9 is replacement, and 10..12 are the cascade mask.
+const SHADOW_GROUP_ANCHORED_FREEZE_BIT: u32 = 1 << 8;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct StaticCascadeMask(u8);
+
+impl StaticCascadeMask {
+    const ALL: Self = Self(0b111);
+    const FAR: Self = Self(0b100);
+    pub(super) fn contains(self, source_layer: usize) -> bool {
+        source_layer < shadows::CASCADE_COUNT && self.0 & (1 << source_layer) != 0
+    }
+    fn active(self, static_dirty: u64, dynamic_dirty: u64) -> u64 {
+        let mask = u64::from(self.0);
+        (static_dirty & mask) | (dynamic_dirty & !mask & 0x7)
+    }
+    fn anchored(displacement: f32, texel_size: f32, threshold: f32) -> Self {
+        // Near wind stays live. Middle wind uses cadence. Only the far proxy can freeze.
+        if threshold > 0.0 && displacement <= texel_size * threshold {
+            Self::FAR
+        } else {
+            Self(0)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AnchoredPolicy {
+    frozen: std::collections::HashSet<(nara_ecs::Entity, bool)>,
+    pub(super) digest: u64,
+}
+impl AnchoredPolicy {
+    // Mesh3d and MultiMesh3d are independent hosts even on the same entity.
+    fn host(draw: &super::instances::Draw) -> (nara_ecs::Entity, bool) {
+        (draw.entity, draw.multi.is_some())
+    }
+
+    pub(super) fn mask(&self, draw: &super::instances::Draw) -> StaticCascadeMask {
+        if self.frozen.contains(&Self::host(draw)) {
+            StaticCascadeMask::FAR
+        } else {
+            StaticCascadeMask(0)
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct IndirectShadowKey {
@@ -51,13 +96,13 @@ pub(super) struct IndirectShadowKey {
     reflected: bool,
     double_sided: bool,
     has_aux: bool,
-    is_static: bool,
+    static_cascade_mask: StaticCascadeMask,
 }
 
 pub(super) struct PendingIndirectGroup {
     sample_draw: usize,
     instance_count: u32,
-    is_static: bool,
+    static_cascade_mask: StaticCascadeMask,
 }
 
 pub(super) struct IndirectShadowGroup {
@@ -69,8 +114,30 @@ pub(super) struct IndirectShadowGroup {
     lod_submeshes: [u32; 5],
     lod_slot_bases: [u32; 5],
     instance_count: u32,
-    is_static: bool,
+    static_cascade_mask: StaticCascadeMask,
     is_replacement: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) struct RosterKey {
+    world_id: Option<nara_ecs::bevy_ecs::world::WorldId>,
+    static_caster_revision: u64,
+    caster_topology_revision: u64,
+    visibility: super::ViewVisibility,
+    shadow_config_key: (crate::ShadowConfig3d, super::GpuDrivenConfig, u64),
+    anchored_masks_digest: u64,
+    has_shadow_fades: bool,
+    bindless_revision: u64,
+    mesh_pool_epoch: u64,
+    replacements_digest: u64,
+    admitted: [bool; 3],
+}
+
+#[derive(Default)]
+pub(super) struct ShadowRosterCache {
+    pub(super) scratch: super::gpu_driven::ShadowCullScratch,
+    pending: Vec<PendingIndirectGroup>,
+    groups: Vec<IndirectShadowGroup>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,24 +178,78 @@ impl FeatureOperation<'_, '_, '_> {
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>) -> GpuResult,
     ) -> GpuResult {
         use crate::ShadowStability::{Dynamic, Inactive, Stable};
-        let enabled = |slot: usize, _: &dyn crate::RenderFeature3d| match pass_static {
-            Some(true) => matches!(features[slot], Stable { .. }),
-            Some(false) => features[slot] == Dynamic,
-            None => features[slot] != Inactive,
+        let matches_pass = |feature: &crate::ShadowStability| match pass_static {
+            Some(true) => matches!(feature, Stable { .. }),
+            Some(false) => *feature == Dynamic,
+            None => *feature != Inactive,
         };
+        let enabled = |slot: usize, _: &dyn crate::RenderFeature3d| matches_pass(&features[slot]);
         let (label, load) = cascade_attachment(pass_static);
-        let mut gpu = super::record::feature_prepare(context);
-        self.visit(FeatureHook::ShadowPrepare, enabled, |f, board| {
-            f.prepare_shadow_cascade(cascade, &mut gpu, board)
-        })?;
-        let mut pass = begin_depth_pass_with_load(context, label, depth, load);
-        draw(&mut pass)?;
-        let side = cascade.resolution;
-        self.visit(FeatureHook::ShadowDraw, enabled, |f, board| {
-            pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
-            pass.set_scissor_rect(0, 0, side, side);
-            f.shadow_cascade(cascade, &mut pass, board)
-        })
+        let i = cascade.cascade_index;
+        let split = context.profiles_subpasses() && features.iter().any(matches_pass);
+        let mut prepare = |context: &mut RenderPassContext<'_>| {
+            let mut gpu = super::record::feature_prepare(context);
+            self.visit(FeatureHook::ShadowPrepare, enabled, |f, board| {
+                f.prepare_shadow_cascade(cascade, &mut gpu, board)
+            })
+        };
+        if split {
+            context.record_sampled_scope(PREPARE_LABELS[i], prepare)?;
+        } else {
+            prepare(context)?;
+        }
+        let mut feature = |pass: &mut wgpu::RenderPass<'_>| {
+            let side = cascade.resolution;
+            self.visit(FeatureHook::ShadowDraw, enabled, |f, board| {
+                pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
+                pass.set_scissor_rect(0, 0, side, side);
+                f.shadow_cascade(cascade, pass, board)
+            })
+        };
+        if split {
+            context.record_sampled_scope(RASTER_LABELS[i], |context| {
+                draw(&mut begin_depth_pass_with_load(context, label, depth, load))
+            })?;
+            context.record_sampled_scope(FEATURE_LABELS[i], |context| {
+                feature(&mut begin_depth_pass_with_load(
+                    context,
+                    label,
+                    depth,
+                    wgpu::LoadOp::Load,
+                ))
+            })
+        } else {
+            let mut pass = begin_depth_pass_with_load(context, label, depth, load);
+            draw(&mut pass)?;
+            feature(&mut pass)
+        }
+    }
+}
+
+const STATIC_LABELS: [&str; 3] = ["3d.csm.c0.static", "3d.csm.c1.static", "3d.csm.c2.static"];
+pub(super) const COPY_LABELS: [&str; 3] = ["3d.csm.c0.copy", "3d.csm.c1.copy", "3d.csm.c2.copy"];
+const DYNAMIC_LABELS: [&str; 3] = [
+    "3d.csm.c0.dynamic",
+    "3d.csm.c1.dynamic",
+    "3d.csm.c2.dynamic",
+];
+const PREPARE_LABELS: [&str; 3] = [
+    "3d.csm.c0.feature_prepare",
+    "3d.csm.c1.feature_prepare",
+    "3d.csm.c2.feature_prepare",
+];
+const RASTER_LABELS: [&str; 3] = ["3d.csm.c0.raster", "3d.csm.c1.raster", "3d.csm.c2.raster"];
+const FEATURE_LABELS: [&str; 3] = [
+    "3d.csm.c0.feature",
+    "3d.csm.c1.feature",
+    "3d.csm.c2.feature",
+];
+
+fn draw_label(i: usize, filter: Option<bool>) -> &'static str {
+    if filter == Some(true) {
+        STATIC_LABELS[i]
+    } else {
+        DYNAMIC_LABELS[i]
     }
 }
 
@@ -155,7 +276,7 @@ fn cascade_steps<'a>(
     use CascadeStep::*;
     let depth = &cache.depth.layers[i];
     let steps = if cache.static_mode {
-        let action = cache.actions[i];
+        let action = cache.stats.actions[i];
         let source = cache
             .static_depth
             .as_ref()
@@ -191,14 +312,12 @@ fn record_cascade_steps<'a, C>(
     steps: impl Iterator<Item = CascadeStep<'a>>,
     layer: usize,
     side: u32,
-    encoder: impl Fn(&mut C) -> &mut wgpu::CommandEncoder,
+    copy: impl Fn(&mut C, &wgpu::Texture, &wgpu::Texture, u32, u32),
     mut draw: impl FnMut(&mut C, &wgpu::TextureView, Option<u32>, Option<bool>) -> GpuResult,
 ) -> GpuResult {
     for step in steps {
         match step {
-            CascadeStep::Copy(src, dst) => {
-                shadows::copy_cascade_layer(encoder(context), src, dst, layer as u32, side)
-            }
+            CascadeStep::Copy(src, dst) => copy(context, src, dst, layer as u32, side),
             CascadeStep::Draw(depth, compact, filter) => draw(context, depth, compact, filter)?,
         }
     }
@@ -278,6 +397,11 @@ impl DeviceData {
             tile: None,
         };
         let temporal = feature_base.frame_context.temporal;
+        let policy = if layout.is_none() && config.static_cascade_cache {
+            AnchoredPolicy::plan(context, record, driven)
+        } else {
+            AnchoredPolicy::default()
+        };
         let mut cache = layout
             .is_none()
             .then(|| {
@@ -300,7 +424,17 @@ impl DeviceData {
                     history,
                     record,
                     temporal,
-                    driven.config,
+                    (
+                        driven.config,
+                        &policy,
+                        metadata
+                            .get::<crate::WindField3d>()
+                            .map_or(0, |wind| shadows::env_static_key(wind.environment())),
+                        self.pipelines
+                            .material_selection
+                            .as_ref()
+                            .map_or(0, |s| s.static_shadow_key),
+                    ),
                     stability,
                     budget,
                 )
@@ -313,7 +447,7 @@ impl DeviceData {
             Some(c) if c.static_mode => {
                 let mut static_dirty = 0u64;
                 let mut dynamic_dirty = 0u64;
-                for (i, &action) in c.actions.iter().enumerate() {
+                for (i, &action) in c.stats.actions.iter().enumerate() {
                     if action.needs_static_redraw() {
                         static_dirty |= 1 << i;
                     }
@@ -332,19 +466,23 @@ impl DeviceData {
                 csm: layout.is_none(),
             },
         };
+        // Check the target's roster out until all recording borrows end. On an error
+        // the empty entry forces a fresh generation on the next attempt.
+        let mut roster = std::mem::take(driven.shadow_roster(context, view.id, target));
         let prepared_layers = self.prepare_shadow_commands(
             context,
             record,
             driven,
-            (cameras, mode),
+            (
+                cameras,
+                mode,
+                &policy,
+                &mut roster,
+                cache.as_mut().map(|c| &mut c.stats),
+            ),
             resolution,
             lod,
         )?;
-        if let Some(cache) = &mut cache {
-            for layer in &driven.shadow_scratch.layers {
-                cache.stats.prepared_layers[layer.source_layer as usize] += 1;
-            }
-        }
         let mut views = PbrViewGroups::default();
         views.prepare(self.commands.iter().flat_map(|c| c.views()), |key| {
             record
@@ -352,9 +490,10 @@ impl DeviceData {
                 .camera_view(context.device, &self.pipelines, view.id, key)
         })?;
 
-        let indirect = (!driven.shadow_scratch.is_empty())
+        let indirect = (!roster.scratch.is_empty())
             .then(|| {
                 driven.cull_shadows(
+                    &roster.scratch,
                     context,
                     view.id,
                     target,
@@ -379,10 +518,10 @@ impl DeviceData {
             let mut count = 0;
             let offset = cameras[i].offset;
             let commands = &self.commands;
-            let groups = &self.indirect_shadow_groups;
+            let groups = &roster.groups;
             pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
             if let (Some(args), Some(compact_idx)) = (indirect, compact) {
-                let layer = (compact_idx, lod(i) as usize, layout.is_none() && i == 2);
+                let layer = (compact_idx, i, lod(i) as usize, layout.is_none() && i == 2);
                 count += record_indirect_shadow_groups(
                     &mut state,
                     pass,
@@ -473,7 +612,7 @@ impl DeviceData {
             ];
             let dirty_layers = (0..cameras.len()).filter(|&i| {
                 if cache.static_mode {
-                    cache.actions[i] != CascadeAction::ReuseFinal
+                    cache.stats.actions[i] != CascadeAction::ReuseFinal
                 } else {
                     dirty & (1 << i) != 0
                 }
@@ -482,6 +621,9 @@ impl DeviceData {
             #[cfg(not(target_family = "wasm"))]
             let parallel = if graph.threading_mode()
                 == nara_render_settings::RenderThreadingMode::SameFrameParallel
+                // Parallel timestamp ranges expose one scope per worker. Keep nested
+                // measurements serial only during explicit subpass sampling.
+                && !context.profiles_subpasses()
                 && dirty_layers.clone().nth(1).is_some()
                 && dirty_layers.clone().all(|i| {
                     cache.features[i]
@@ -510,8 +652,9 @@ impl DeviceData {
                                     .iter()
                                     .filter(|run| {
                                         filter.is_none_or(|want| {
-                                            self.indirect_shadow_groups[run.batch_range.start]
-                                                .is_static
+                                            roster.groups[run.batch_range.start]
+                                                .static_cascade_mask
+                                                .contains(i)
                                                 == want
                                         })
                                     })
@@ -547,9 +690,18 @@ impl DeviceData {
                                 steps(i),
                                 i,
                                 side,
-                                |encoder| encoder.encoder(),
+                                |encoder, src, dst, layer, side| {
+                                    shadows::copy_cascade_layer(
+                                        encoder.encoder(),
+                                        src,
+                                        dst,
+                                        layer,
+                                        side,
+                                    )
+                                },
                                 |encoder, depth, compact, filter| {
-                                    let (label, load) = cascade_attachment(filter);
+                                    let (_, load) = cascade_attachment(filter);
+                                    let label = draw_label(i, filter);
                                     let mut pass =
                                         begin_depth_pass_with_load(encoder, label, depth, load);
                                     let (mut state, count) = draw_layer(
@@ -598,28 +750,40 @@ impl DeviceData {
                             steps(i),
                             i,
                             side,
-                            |context| context.encoder,
+                            |context, src, dst, layer, side| {
+                                context.record_sampled_scope(COPY_LABELS[i], |context| {
+                                    shadows::copy_cascade_layer(
+                                        context.encoder,
+                                        src,
+                                        dst,
+                                        layer,
+                                        side,
+                                    )
+                                })
+                            },
                             |context, depth, compact, filter| {
-                                operation.cascade(
-                                    context,
-                                    &cascade,
-                                    depth,
-                                    &cache.features[i],
-                                    filter,
-                                    |pass| {
-                                        let (state, count) = draw_layer(
-                                            ShadowSource::Scene(record.scene),
-                                            DrawState::resume(record),
-                                            pass,
-                                            i,
-                                            compact,
-                                            filter,
-                                        )?;
-                                        draws += count;
-                                        state.finish(pass, record);
-                                        Ok(())
-                                    },
-                                )
+                                context.record_sampled_scope(draw_label(i, filter), |context| {
+                                    operation.cascade(
+                                        context,
+                                        &cascade,
+                                        depth,
+                                        &cache.features[i],
+                                        filter,
+                                        |pass| {
+                                            let (state, count) = draw_layer(
+                                                ShadowSource::Scene(record.scene),
+                                                DrawState::resume(record),
+                                                pass,
+                                                i,
+                                                compact,
+                                                filter,
+                                            )?;
+                                            draws += count;
+                                            state.finish(pass, record);
+                                            Ok(())
+                                        },
+                                    )
+                                })
                             },
                         )
                     })?;
@@ -639,6 +803,7 @@ impl DeviceData {
             }
             history.record(context, view, temporal, cache)?;
         }
+        *driven.shadow_roster(context, view.id, target) = roster;
         context.record_draw_calls(draws);
         self.commands.clear();
         self.shadow_commands.clear();

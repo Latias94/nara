@@ -224,6 +224,47 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
         let input = RenderInput::capture(world, packet);
         let (output, report) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
+        if world.contains_resource::<nara_render_core::gpu::GpuProfilerConfig>()
+            && gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            renderer
+                .wait_for_pending_timings(std::time::Duration::from_secs(10))
+                .unwrap();
+            let (_, Some(timings)) = renderer
+                .gpu_timings_for_submission(report.ticket.ticket())
+                .unwrap()
+            else {
+                panic!("missing CSM subpass timings");
+            };
+            let scopes = timings.scopes();
+            for i in 0..3 {
+                let prefix = format!("3d.csm.c{i}.");
+                let find = |suffix: &str| {
+                    scopes
+                        .flat()
+                        .iter()
+                        .find(|s| s.label == format!("{prefix}{suffix}"))
+                        .unwrap()
+                };
+                let base = find("static");
+                find("copy");
+                // C0 only has a dynamic feature. Its static pass must stay intact.
+                let active = if i == 0 {
+                    assert!(scopes.children(base.index).next().is_none());
+                    find("dynamic")
+                } else {
+                    base
+                };
+                for child in ["feature_prepare", "raster", "feature"] {
+                    assert_eq!(find(child).parent, Some(active.index));
+                }
+            }
+            eprintln!("Verified nested CSM scopes on {backend:?}");
+        }
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
@@ -246,6 +287,13 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
 
     // Row 1: Invalid, !dyn -> Clear + Static draw + Copy.
     let (baseline_static, s1, c1, _) = render(&mut world);
+    assert_eq!(
+        s1.actions,
+        [nara_render_3d::CascadeAction::RedrawStaticThenCopy; 3]
+    );
+    assert_eq!(s1.copy_bytes, [256 * 256 * 4; 3]);
+    assert_eq!(s1.static_candidates, [2; 3]);
+    assert_eq!(s1.dynamic_candidates, [0; 3]);
     assert_eq!(s1.static_redrawn_cascades, [1, 1, 1]);
     assert_eq!(s1.static_reasons, [Some(CascadeRedraw::Cold); 3]);
     assert_eq!(s1.dynamic_overlay_cascades, [0, 0, 0]);
@@ -259,6 +307,8 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
     let (px2, s2, c2, w2) = render(&mut world);
     assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
     assert_eq!(s2.static_invalidations.iter().sum::<u8>(), 0);
+    assert_eq!(s2.actions, [nara_render_3d::CascadeAction::ReuseFinal; 3]);
+    assert_eq!(s2.copy_bytes, [0; 3]);
     assert_eq!(s2.reused_cascades, [1, 1, 1]);
     assert_eq!(s2.dynamic_overlay_cascades, [0, 0, 0]);
     assert_eq!(c2, [0, 0, 0]);
@@ -339,7 +389,12 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
         .unwrap()
         .translation
         .x = -1.8;
+    let mut profiling = nara_render_core::gpu::GpuProfilerConfig::default();
+    profiling.pass_profiling = true;
+    profiling.scope_profiling = true;
+    world.insert_resource(profiling);
     let (px9, s9, c9, _) = render(&mut world);
+    world.remove_resource::<nara_render_core::gpu::GpuProfilerConfig>();
     assert_eq!(s9.static_redrawn_cascades, [1, 1, 1]);
     assert_eq!(s9.static_reasons, [Some(CascadeRedraw::Casters); 3]);
     assert_eq!(s9.static_invalidations[CascadeRedraw::Casters as usize], 3);
@@ -538,6 +593,7 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
         let input = RenderInput::capture(world, packet);
         let (output, report) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
@@ -559,7 +615,15 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
     let (_, s1, _) = render_at(&mut world, base_eye, base_target);
     assert_eq!(s1.static_redrawn_cascades, [1, 1, 1]);
 
-    // Frames 2..=5: Small camera walks inside guard band + moving dynamic hero ->
+    // The first dirty transaction after cold start needs a second final page.
+    // Warm both banks before measuring the four steady-state steps, as in E04.
+    let (_, warm, work) = render_at(&mut world, base_eye, base_target);
+    assert_eq!(warm.static_reused_cascades, [1; 3]);
+    assert!(warm.dynamic_overlay_cascades.contains(&1));
+    assert_eq!(work.created_buffer_calls, 0);
+    assert!(work.created_texture_calls <= 1);
+
+    // Small camera walks inside guard band + moving dynamic hero ->
     // ALL THREE cascades (C0, C1, C2) reuse cached static pages with ZERO allocations!
     let mut cached_walk_pixels = Vec::new();
     let mut walk_eye = base_eye;
@@ -586,7 +650,7 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
         }
     }
 
-    // Frame 6: Force full static+dynamic redraw under the EXACT SAME frozen projection by toggling
+    // Force full static+dynamic redraw under the EXACT SAME frozen projection by toggling
     // an off-frustum static caster (static_caster_revision bumps, frozen projection unchanged!).
     world
         .entity_mut(off_screen_trigger)
@@ -619,7 +683,7 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
         "cached static CSM + dynamic overlay must match full redraw pixel-for-pixel under the same frozen projection"
     );
 
-    // Frame 7: Tall dynamic caster upstream along the light ray (inside the cascade XY span,
+    // Tall dynamic caster upstream along the light ray (inside the cascade XY span,
     // exceeding cached conservative Z span) triggers clean Projection invalidation!
     let sun_rot = Quat::from_rotation_y(0.50) * Quat::from_rotation_x(-0.72);
     let toward_light = -(sun_rot * Vec3::NEG_Z);
@@ -635,7 +699,7 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
         s7.static_reasons
     );
 
-    // Frames 8..: Smooth camera walk stepping past C0's guard band (avoiding 1-frame teleport
+    // Smooth camera walk stepping past C0's guard band (avoiding 1-frame teleport
     // auto-cut) triggers clean `CascadeRedraw::Projection` invalidation while farther cascades
     // remain reused until their own guard bands are crossed!
     let mut saw_c0_projection = false;
@@ -793,6 +857,7 @@ fn static_csm_parallel_static_mesh_threshold_invalidates_frozen_page() {
         let input = RenderInput::capture(world, packet);
         let (output, _) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
@@ -937,6 +1002,7 @@ fn static_csm_camera_occlusion_fade_invalidates_enter_sustained_and_exit() {
         let input = RenderInput::capture(world, packet);
         let (output, _) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)

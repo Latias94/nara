@@ -14,7 +14,7 @@ import package::pbr::bindings::{
 import package::pbr::fragment::{MaterialGradients, material_gradients_with_bias};
 
 import package::pbr::numeric::hdr_output;
-import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, indirect_surface};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, mesh_varyings_with_wind, indirect_surface};
 
 @if(MTOON_OUTLINE)
 fn mtoon_outline_vertex_uv(uv: vec4f) -> vec2f {
@@ -128,7 +128,7 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
+    var out = mesh_varyings_with_wind(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true, (slot_data.y & 1u) != 0u);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
@@ -143,7 +143,7 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
+    var out = mesh_varyings_with_wind(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true, (slot_data.y & 1u) != 0u);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;

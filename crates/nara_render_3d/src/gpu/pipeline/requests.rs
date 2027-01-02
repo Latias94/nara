@@ -11,6 +11,7 @@ use super::{DrawLayer, DrawPass, MeshPsoDemand, PassPipeline};
 
 #[derive(Clone, PartialEq)]
 struct RequestInput {
+    static_shadow: bool,
     id: MaterialId,
     material_slot: usize,
     generation: u64,
@@ -50,6 +51,7 @@ pub(in crate::gpu) struct MaterialRequests {
 }
 
 pub(super) struct MaterialRequest {
+    pub(super) static_shadow: bool,
     pub(super) material_slot: usize,
     pub(super) uses_tier2: bool,
     pub(super) material: ShaderMaterial3d,
@@ -355,6 +357,8 @@ impl MaterialRequests {
             }
             let live = &scene.instances.live_materials;
             self.inputs.push(RequestInput {
+                static_shadow: pass == DrawPass::Shadow
+                    && scene.instances.is_static_shadow_caster(draw),
                 id: draw.material_id.clone(),
                 material_slot: draw.material,
                 generation: custom.material_gen(),
@@ -397,6 +401,7 @@ impl MaterialRequests {
                 let (recorded, candidate) = self.spare.pop().unwrap_or_default();
                 let material = scene.instances.materials.get(input.material_slot);
                 MaterialRequest {
+                    static_shadow: false,
                     material_slot: input.material_slot,
                     uses_tier2: input.shape.uses_tier2,
                     material: material
@@ -412,6 +417,7 @@ impl MaterialRequests {
                     shader_reloaded: input.shader_reloaded,
                 }
             });
+            request.static_shadow |= input.static_shadow;
             let add = |passes: &mut HashSet<PassPipeline>, scene_color| {
                 input.shape.visit(scene_color, |pass| {
                     passes.insert(pass);

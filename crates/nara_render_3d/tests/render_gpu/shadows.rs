@@ -370,6 +370,7 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
         let input = RenderInput::capture(world, packet);
         let (output, report) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(pipeline)
@@ -383,7 +384,18 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
         assert_eq!(stats.reasons, [Some(Near), Some(Near), reason]);
         assert_eq!(stats.redrawn_cascades, [1, 1, u8::from(reason.is_some())]);
         assert_eq!(stats.reused_cascades, [0, 0, u8::from(reason.is_none())]);
-        if reason.is_none() {
+        if frame == 2 {
+            // The second transaction owns a distinct final page and copies the retained C2.
+            assert!(reason.is_none());
+            assert_eq!(report.work.created_buffer_calls, 0);
+            assert!(stats.final_page_allocated);
+            assert_eq!(report.work.created_texture_calls, 1);
+            assert_eq!(
+                stats.copy_bytes,
+                [0, 0, u64::from(CASCADE_RESOLUTION).pow(2) * 4]
+            );
+        } else if reason.is_none() {
+            assert!(!stats.final_page_allocated);
             assert_eq!(report.work.created_buffer_calls, 0);
             assert_eq!(report.work.created_texture_calls, 0);
         }
@@ -565,6 +577,7 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
         let input = RenderInput::capture(world, packet);
         let (output, report) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
         let stats = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(pipeline)
@@ -597,18 +610,25 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
         } else {
             assert_eq!(stats.cull_work, [[0; 3]; 3]);
         }
-        if reason.is_none() {
+        if frame == 2 {
+            // The second transaction owns a distinct final page and copies the retained C2.
+            assert!(reason.is_none());
+            assert_eq!(report.work.created_buffer_calls, 0);
+            assert!(stats.final_page_allocated);
+            assert_eq!(report.work.created_texture_calls, 1);
             assert_eq!(
-                (
-                    report.work.created_buffer_calls,
-                    report.work.created_texture_calls
-                ),
-                (0, 0)
+                stats.copy_bytes,
+                [0, 0, u64::from(CASCADE_RESOLUTION).pow(2) * 4]
             );
+        } else if reason.is_none() {
+            assert!(!stats.final_page_allocated);
+            assert_eq!(report.work.created_buffer_calls, 0);
+            assert_eq!(report.work.created_texture_calls, 0);
         }
         pixels
     };
     let original = render(&mut world, Some(CascadeRedraw::Cold), 4);
+    assert!(original == render(&mut world, None, 4));
     assert!(original == render(&mut world, None, 4));
     revision.store(2, Ordering::Relaxed);
     assert!(original == render(&mut world, Some(CascadeRedraw::Casters), 4));

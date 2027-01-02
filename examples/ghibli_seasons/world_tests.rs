@@ -582,7 +582,10 @@ fn bark_and_canopy_wind_sway_parameters_and_curves_stay_locked() -> DemoResult<(
         )>()
         .iter(&world)
     {
-        assert_ne!(mobility, Some(&ShadowMobility3d::Static));
+        assert_eq!(
+            mobility,
+            Some(&ShadowMobility3d::anchored_displacement(0.28))
+        );
         let slot = by_root.entry(parent.parent()).or_default();
         if shader.digest() == bark_digest {
             slot.0 = Some(multi.clone());

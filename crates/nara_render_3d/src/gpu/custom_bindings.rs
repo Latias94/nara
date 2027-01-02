@@ -128,6 +128,12 @@ pub(super) struct PreparedResources {
 }
 
 impl PreparedResources {
+    pub(super) fn hash_shadow_resources(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.key.hash(state);
+        self.sampled_images.hash(state);
+    }
+
     pub(super) fn key(&self) -> &Arc<PreparedResourceKey> {
         &self.key
     }

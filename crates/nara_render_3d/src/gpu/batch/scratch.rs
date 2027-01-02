@@ -23,7 +23,7 @@ pub(super) struct BatchKey {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Bucket {
     layer: DrawLayer,
-    is_static: bool,
+    static_cascade_mask: crate::gpu::shadow_pass::StaticCascadeMask,
     masked: bool,
     double_sided: bool,
     reflected: bool,
@@ -56,7 +56,13 @@ impl IndirectOrder {
         scene: &Scene,
         pool: Option<&MeshPool>,
         select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
-        sample: impl Fn(&T) -> (usize, DrawLayer, Option<bool>),
+        sample: impl Fn(
+            &T,
+        ) -> (
+            usize,
+            DrawLayer,
+            Option<crate::gpu::shadow_pass::StaticCascadeMask>,
+        ),
     ) -> Result<&[usize], &'static str> {
         self.keys.clear();
         self.remap.clear();
@@ -111,7 +117,7 @@ impl IndirectOrder {
             self.keys.push((
                 Bucket {
                     layer,
-                    is_static: shadow_static.unwrap_or(false),
+                    static_cascade_mask: shadow_static.unwrap_or_default(),
                     masked,
                     double_sided: draw.double_sided,
                     reflected: draw.reflected,

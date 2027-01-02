@@ -412,6 +412,35 @@ fn mirrored_bounds_margin_and_low_translation_are_spatial_inputs() {
 }
 
 #[test]
+fn unknown_caster_bounds_survive_bucketing_and_clear_on_repair() {
+    for count in [2, 600] {
+        let mut world = World::new();
+        let owner = world
+            .spawn((
+                forest(count),
+                crate::ShadowMobility3d::anchored_displacement(0.1),
+            ))
+            .id();
+        let mut table = InstanceTable::default();
+        let unknown = MultiMesh3dInstance {
+            transform: Affine3A::from_scale(Vec3::new(1., 1.5e38, 1.)),
+            bounds: Aabb3d::new(Vec3::ZERO, Vec3::new(1., 4., 1.)),
+            ..Default::default()
+        };
+        for record in [unknown, at(0., 0.)] {
+            edit(&mut world, owner, count - 1, record);
+            refresh(&mut table, &world);
+            assert!(!buckets(&table, owner).is_empty());
+            let draw = &table.draws[table.anchored_caster_hosts[0]];
+            assert_eq!(
+                table.caster_intersects(draw, |_| false),
+                record.bounds.is_some()
+            );
+        }
+    }
+}
+
+#[test]
 fn proxy_overflow_recovers_and_bounds_only_edits_update_the_summary() {
     let proxy = MeshAsset::new(
         vec![Vec3::ZERO, Vec3::X, Vec3::Y * 3.0],
@@ -731,4 +760,40 @@ fn static_mesh_custom_displacement_tracks_instance_edits() {
     assert_ne!(before, edited);
     refresh(&mut table, &world);
     assert_eq!(edited, table.static_caster_revision);
+}
+
+#[test]
+fn anchored_multimesh_canonicalizes_mobility_and_tracks_only_real_changes() {
+    use crate::ShadowMobility3d;
+    let mut world = World::new();
+    let owner = world
+        .spawn((forest(3), ShadowMobility3d::anchored_displacement(0.)))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let initial = table.static_caster_revision;
+    for max_displacement in [f32::NAN, -0., -0.1, f32::INFINITY] {
+        world
+            .entity_mut(owner)
+            .insert(ShadowMobility3d::AnchoredDisplacement { max_displacement });
+        refresh(&mut table, &world);
+        assert_eq!(table.static_caster_revision, initial);
+        assert!(table.dynamic_caster_hosts.is_empty());
+        assert_eq!(table.anchored_caster_hosts.len(), 1);
+        let Some(ShadowMobility3d::AnchoredDisplacement { max_displacement }) =
+            table.draws[table.anchored_caster_hosts[0]].shadow_mobility
+        else {
+            panic!("missing anchor")
+        };
+        assert_eq!(max_displacement.to_bits(), 0);
+    }
+    world
+        .entity_mut(owner)
+        .insert(ShadowMobility3d::anchored_displacement(0.28));
+    refresh(&mut table, &world);
+    let revised = table.static_caster_revision;
+    assert_ne!(initial, revised);
+    edit(&mut world, owner, 1, at(4., 1.));
+    refresh(&mut table, &world);
+    assert_ne!(table.static_caster_revision, revised);
 }

@@ -33,7 +33,9 @@ impl Pipelines {
         frame: u64,
     ) -> HashSet<PipelineKey> {
         self.material_selection = None;
-        let selected_materials = &mut Arc::make_mut(selection).0;
+        let current = Arc::make_mut(selection);
+        current.static_shadow_key = 0;
+        let selected_materials = &mut current.materials;
         selected_materials.clear();
         let mut fallback = HashSet::new();
         let mut resources = ResourceResults::new();
@@ -99,6 +101,16 @@ impl Pipelines {
                         selected
                             .resources
                             .keep_alive(context, images, &selected.material, frame);
+                        // Only the validated choice reaches the shadow pass. Pending requests
+                        // retain the last good silhouette, and stock fallback has no entry.
+                        if request.static_shadow {
+                            let mut key = DefaultHasher::new();
+                            entity.hash(&mut key);
+                            selected.material.digest().hash(&mut key);
+                            selected.material.uniform_data().hash(&mut key);
+                            selected.resources.hash_shadow_resources(&mut key);
+                            current.static_shadow_key ^= key.finish();
+                        }
                         selected_materials.insert(entity.clone(), selected);
                     }
                     Poll::Ready(Err(error)) => {
@@ -132,7 +144,7 @@ impl Pipelines {
     }
 
     pub(super) fn selected_material(&self, entity: &MaterialId) -> Option<&ValidatedMaterial> {
-        self.material_selection.as_ref()?.0.get(entity)
+        self.material_selection.as_ref()?.materials.get(entity)
     }
 
     pub(super) fn candidate(

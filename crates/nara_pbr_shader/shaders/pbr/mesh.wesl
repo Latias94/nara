@@ -48,7 +48,7 @@ import package::pbr::numeric::{hdr_output, surface_ior};
 @if(PBR_FULL && !CUSTOM_MATERIAL && !PBR_TRANSMISSION) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
-import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, indirect_surface, debug_color};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, mesh_varyings_with_wind, indirect_surface, debug_color};
 
 // The authored ABI validates without pipeline overrides. GPU variants default to full lighting.
 @if(PBR_FULL && !COOK_MATERIAL_ABI) @id(0) override nara_spec_tier2: bool = true;
@@ -109,7 +109,7 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 
 @vertex
 fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
+    var out = mesh_varyings_with_wind(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true, (slot_data.y & 1u) != 0u);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
@@ -136,7 +136,7 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
 
 @vertex
 fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
+    var out = mesh_varyings_with_wind(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true, (slot_data.y & 1u) != 0u);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;

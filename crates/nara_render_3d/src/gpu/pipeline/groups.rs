@@ -60,7 +60,10 @@ impl FrameMaterial {
 }
 /// The same material can require different pipelines for different targets.
 #[derive(Clone, Default)]
-pub(in crate::gpu) struct MaterialSelection(HashMap<MaterialId, ValidatedMaterial>);
+pub(in crate::gpu) struct MaterialSelection {
+    materials: HashMap<MaterialId, ValidatedMaterial>,
+    pub(in crate::gpu) static_shadow_key: u64,
+}
 
 #[derive(Clone)]
 struct ValidatedMaterial {

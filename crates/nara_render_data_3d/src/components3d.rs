@@ -44,7 +44,7 @@ pub struct NotShadowReceiver;
 /// Rigid opaque meshes without skinning, morphs, or animated custom materials can already qualify
 /// automatically; custom-material or masked meshes can opt into [`Self::Static`] when their shadow
 /// depth stays invariant across frames.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.ShadowMobility3d",
     version = 1,
@@ -60,6 +60,32 @@ pub enum ShadowMobility3d {
     /// Eligible for cached static cascade pages when no dynamic deformation or transform edit occurs.
     #[schema(discriminant = 1)]
     Static,
+    /// Fixed root with bounded wind displacement in world units. Cached indirect shadows
+    /// use a neutral wind pose. The material's shadow_coverage must be independent of
+    /// time_seconds and wind. Include the displacement in the mesh's culling margin.
+    #[schema(discriminant = 2)]
+    AnchoredDisplacement { max_displacement: f32 },
+}
+
+impl ShadowMobility3d {
+    #[must_use]
+    pub const fn anchored_displacement(max_displacement: f32) -> Self {
+        Self::AnchoredDisplacement { max_displacement }.sanitized()
+    }
+
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        match self {
+            Self::AnchoredDisplacement { max_displacement }
+                if !max_displacement.is_finite() || max_displacement <= 0.0 =>
+            {
+                Self::AnchoredDisplacement {
+                    max_displacement: 0.0,
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.

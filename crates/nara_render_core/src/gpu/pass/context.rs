@@ -41,7 +41,7 @@ pub struct RenderPassContext<'a> {
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
     #[cfg(feature = "timestamp-support")]
-    timing: Option<&'a mut TimestampRecording>,
+    pub(in crate::gpu) timing: Option<&'a mut TimestampRecording>,
     #[cfg(feature = "timestamp-support")]
     counters: Option<&'a mut CounterRecording>,
     pub(in crate::gpu) ui_draws: usize,

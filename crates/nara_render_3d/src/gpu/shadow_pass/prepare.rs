@@ -2,25 +2,57 @@
 
 use super::*;
 
+impl shadows::CascadeStats {
+    fn count_candidates(
+        &mut self,
+        mut layers: u64,
+        mask: StaticCascadeMask,
+        count: u32,
+        proxy: bool,
+        new_span: bool,
+    ) {
+        while layers != 0 {
+            let i = layers.trailing_zeros() as usize;
+            layers &= layers - 1;
+            self.direct_spans[i] += u32::from(new_span);
+            if mask.contains(i) {
+                self.static_candidates[i] += count;
+                if mask == StaticCascadeMask::FAR {
+                    self.wind_frozen_candidates[i] += count;
+                }
+            } else {
+                self.dynamic_candidates[i] += count;
+            }
+            if i == 2 && proxy {
+                self.proxy_candidates[i] += count;
+            }
+        }
+    }
+}
+
 impl DeviceData {
     pub(super) fn prepare_shadow_commands(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         driven: &mut GpuDriven,
-        (cameras, mode): (&[ShadowCamera], ShadowPassMode),
+        (cameras, mode, policy, roster, mut stats): (
+            &[ShadowCamera],
+            ShadowPassMode,
+            &AnchoredPolicy,
+            &mut ShadowRosterCache,
+            Option<&mut shadows::CascadeStats>,
+        ),
         resolution_for: impl Fn(usize) -> [f32; 2],
         lod_bias_for: impl Fn(usize) -> u32,
     ) -> GpuResult<PreparedShadowLayers> {
         self.commands.clear();
         self.shadow_commands.clear();
         self.indirect_shadow_map.clear();
-        self.pending_shadow_groups.clear();
         // Keep the previous layout until admission supplies the new group sequence.
-        driven.shadow_scratch.layers.clear();
-        driven.shadow_scratch.bounds.clear();
-        driven.shadow_scratch.slots_per_layer = 0;
-        driven.shadow_scratch.capacity_layers = 0;
+        roster.scratch.layers.clear();
+        roster.scratch.slots_per_layer = 0;
+        roster.scratch.capacity_layers = 0;
 
         let mut prepared_layers = PreparedShadowLayers::default();
         let (csm, combined_dirty, static_dirty, dynamic_dirty, split_anchors) = match mode {
@@ -49,26 +81,17 @@ impl DeviceData {
         // Keep admission constant when a layer is reused. Only the dispatched
         // stream shrinks, so overflow cannot promote more instances on warm frames.
         let layers = (cameras.len() * if split_csm { 2 } else { 1 }).max(1) as u64;
-        driven.shadow_scratch.capacity_layers = u32::try_from(layers).unwrap_or(u32::MAX);
-        let bytes = limits.map_or(0, |l| l.max_storage_bytes);
-        let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
-        // The shader indexes the flattened argument buffer in u32 words.
-        let command_bytes = driven.shadow_command_bytes() * layers;
-        let mut remaining_slots = capacity(INDIRECT_INSTANCE_STRIDE * layers, u32::MAX / 2);
-        let mut remaining_templates = capacity(
-            command_bytes.max(size_of::<ShadowDrawTemplate>() as u64),
-            (u64::from(u32::MAX) * 4 / command_bytes) as u32,
-        );
-        // In the worst case every command starts a separate compaction workgroup.
-        if driven.command_layout() == crate::gpu::gpu_driven::CommandLayout::RunCounts {
-            let grid =
-                u64::from(context.device.limits().max_compute_workgroups_per_dimension).pow(2);
-            remaining_templates = u64::from(remaining_templates).min(grid / layers) as u32;
-        }
-        let mut remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
-        let mut remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
+        roster.scratch.capacity_layers = u32::try_from(layers).unwrap_or(u32::MAX);
+        let [
+            mut remaining_slots,
+            mut remaining_templates,
+            mut remaining_bounds,
+            mut remaining_groups,
+        ] = capacities(context, driven, layers);
         let mut host = HostCommands::default();
-        let far = csm && combined_dirty & 4 != 0;
+        // Split pages retain their templates across cadence ticks. Combined passes
+        // omit proxy commands entirely when they only refresh the near layers.
+        let far = csm && (split_csm || combined_dirty & 4 != 0);
         let mut indirect_host = HostCommands::default();
         let mesh_ctx = crate::gpu::draw::MeshDrawContext::new(
             record.scene,
@@ -76,7 +99,85 @@ impl DeviceData {
             record.frame,
         );
 
-        for (_, base) in record.scene.instances.host_spans() {
+        let instances = &record.scene.instances;
+        if combined_dirty == 0 {
+            return Ok(prepared_layers);
+        }
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut bindless = DefaultHasher::new();
+        for index in 0..instances.materials.entries.len() {
+            record.scene.bindless.contains(index).hash(&mut bindless);
+        }
+        let replacements_digest = record
+            .batches
+            .replacements
+            .iter()
+            .fold(0, |digest, entity| {
+                let mut h = DefaultHasher::new();
+                entity.hash(&mut h);
+                digest ^ h.finish()
+            });
+        // Cadence changes the compact layer map, not necessarily the admitted classes.
+        let admitted = [
+            StaticCascadeMask(0),
+            StaticCascadeMask::FAR,
+            StaticCascadeMask::ALL,
+        ]
+        .map(|mask| !split_csm || mask.active(static_dirty, dynamic_dirty) != 0);
+        let mut key = RosterKey {
+            world_id: instances.world(),
+            static_caster_revision: instances.static_caster_revision,
+            caster_topology_revision: instances.caster_topology_revision,
+            visibility: record.batches.visibility.clone(),
+            shadow_config_key: (record.scene.shadow_config, driven.config, layers),
+            anchored_masks_digest: policy.digest,
+            has_shadow_fades: instances.has_shadow_fades(record.view.id),
+            bindless_revision: bindless.finish(),
+            mesh_pool_epoch: driven.pool.rt_handle().revision(),
+            replacements_digest,
+            admitted,
+        };
+        let scratch = &mut roster.scratch;
+        let hit = !key.has_shadow_fades && scratch.key.as_ref() == Some(&key);
+        let direct = if hit {
+            std::mem::take(&mut scratch.direct_slots)
+        } else {
+            scratch.direct_slots.clear();
+            Vec::new()
+        };
+        if hit {
+            if scratch.cached_caster_revision != instances.caster_revision {
+                for row in &mut scratch.bounds[scratch.dynamic_start..] {
+                    let bounds = instances.draws[row.draw_slot as usize]
+                        .bounds
+                        .ok_or(SHADOW_CAPACITY)?;
+                    *row = ShadowInstanceBounds::new(bounds, row.draw_slot, row.group_index);
+                }
+            }
+        } else {
+            roster.pending.clear();
+            scratch.bounds.clear();
+        }
+        // Admit reserved anchored hosts first, in the same order used during policy planning.
+        let reserved = instances.anchored_caster_hosts.iter().filter_map(|&index| {
+            let draw = &instances.draws[index];
+            (split_csm && policy.frozen.contains(&AnchoredPolicy::host(draw))).then(|| {
+                if draw.multi.is_some() {
+                    instances.multi_slots(draw)
+                } else {
+                    std::slice::from_ref(&instances.order[draw.order])
+                }
+            })
+        });
+        let others = instances.host_spans().filter_map(|(draw, slots)| {
+            (!split_csm || !policy.frozen.contains(&AnchoredPolicy::host(draw))).then_some(slots)
+        });
+        let rebuild = (!hit)
+            .then_some(reserved.chain(others))
+            .into_iter()
+            .flatten();
+        let replay = direct.iter().map(std::slice::from_ref);
+        for base in rebuild.chain(replay) {
             let slots = record
                 .scene
                 .instances
@@ -87,48 +188,27 @@ impl DeviceData {
             {
                 continue;
             }
-            let is_static = split_csm && shadows::is_static_shadow_caster(record.scene, draw);
-            let active_dirty = if split_csm {
-                if is_static {
-                    if static_dirty == 0 {
-                        continue;
-                    }
-                    static_dirty
-                } else {
-                    if dynamic_dirty == 0 {
-                        continue;
-                    }
-                    dynamic_dirty
+            let static_cascade_mask = if !split_csm {
+                StaticCascadeMask(0)
+            } else {
+                match instances.shadow_mobility_class(draw) {
+                    super::super::instances::ShadowMobilityClass::Dynamic => StaticCascadeMask(0),
+                    super::super::instances::ShadowMobilityClass::Static => StaticCascadeMask::ALL,
+                    super::super::instances::ShadowMobilityClass::Anchored(_) => policy.mask(draw),
                 }
+            };
+            let active_dirty = if split_csm {
+                static_cascade_mask.active(static_dirty, dynamic_dirty)
             } else {
                 combined_dirty
             };
+            if active_dirty == 0 {
+                continue;
+            }
             let material = record.scene.instances.materials.get(draw.material);
             let mesh = &draw.mesh.0;
             let alpha = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission);
-            // Custom displacement, live render targets and host-wide deforming meshes
-            // can change without an ECS transform edit; SkinnedMultiMesh3d crowds use
-            // per-instance palettes and qualify for GPU-driven indirect shadows.
-            let live_targets = record.scene.instances.draw_materials(draw).any(|(m, _)| {
-                m.images.targets().next().is_some()
-                    || m.custom
-                        .as_ref()
-                        .is_some_and(|c| c.textures().any(|image| image.target().is_some()))
-            });
-            let any_custom = record
-                .scene
-                .instances
-                .draw_materials(draw)
-                .any(|(m, _)| m.custom.is_some());
-            let any_aux = record.scene.instances.draw_has_aux(draw);
-            let eligible_indirect = limits.is_some_and(|limits| {
-                (mesh.attributes().skin.is_none() || draw.multi.is_some_and(|m| m.skinned))
-                    && mesh.morph_targets().is_empty()
-                    && !mesh.indices().is_empty()
-                    && !live_targets
-                    && limits.standalone(any_aux, any_custom)
-            });
-
+            let eligible_indirect = !hit && eligible(record.scene, draw, limits);
             let proxy = draw
                 .multi
                 .filter(|_| csm)
@@ -142,7 +222,7 @@ impl DeviceData {
                     + draw.multi.map_or(0, |m| m.lod_arguments as u32)
                     + proxy.map_or(0, |p| p.arguments)
             };
-            // A dense host has a unique entity, one winding variant and complete bounds.
+            // A dense MultiMesh host has one winding variant and complete bounds.
             // Keep scalar admission for any host that might split at a capacity limit.
             if eligible_indirect
                 && slots.len() <= remaining_bounds as usize
@@ -152,15 +232,15 @@ impl DeviceData {
                 && rows.len() == slots.len()
                 && template_cost() <= remaining_templates
             {
-                let group = self.pending_shadow_groups.len() as u32;
+                let group = roster.pending.len() as u32;
                 let count = rows.len() as u32;
-                self.pending_shadow_groups.push(PendingIndirectGroup {
+                roster.pending.push(PendingIndirectGroup {
                     sample_draw: slots[0],
                     instance_count: count,
-                    is_static,
+                    static_cascade_mask,
                 });
-                driven
-                    .shadow_scratch
+                roster
+                    .scratch
                     .bounds
                     .extend(rows.iter().map(|row| row.shadow(group)));
                 remaining_groups -= 1;
@@ -187,7 +267,7 @@ impl DeviceData {
                         reflected: draw.reflected,
                         double_sided: draw.double_sided,
                         has_aux: mesh.aux().is_some(),
-                        is_static,
+                        static_cascade_mask,
                     };
                     let cached = draw.multi.map(|_| {
                         indirect_host.slot(draw.entity, draw.reflected, draw.double_sided)
@@ -209,11 +289,11 @@ impl DeviceData {
                         let group_index = match existing {
                             Some(group_index) => group_index,
                             None => {
-                                let group_index = self.pending_shadow_groups.len();
-                                self.pending_shadow_groups.push(PendingIndirectGroup {
+                                let group_index = roster.pending.len();
+                                roster.pending.push(PendingIndirectGroup {
                                     sample_draw: index,
                                     instance_count: 0,
-                                    is_static,
+                                    static_cascade_mask,
                                 });
                                 if let Some(slot) = cached {
                                     *slot = Some(group_index as u32);
@@ -225,10 +305,10 @@ impl DeviceData {
                                 group_index
                             }
                         };
-                        self.pending_shadow_groups[group_index].instance_count += 1;
+                        roster.pending[group_index].instance_count += 1;
                         remaining_bounds -= 1;
                         remaining_slots -= lod_count;
-                        driven.shadow_scratch.bounds.push(ShadowInstanceBounds::new(
+                        roster.scratch.bounds.push(ShadowInstanceBounds::new(
                             bounds,
                             index as u32,
                             group_index as u32,
@@ -237,6 +317,9 @@ impl DeviceData {
                     }
                 }
 
+                if !hit {
+                    roster.scratch.direct_slots.push(index);
+                }
                 let visible_in = shadow_mask(
                     cameras,
                     active_dirty,
@@ -280,53 +363,67 @@ impl DeviceData {
                         }
                         command
                     };
-                    let (lod_masks, bucket_count) =
-                        if is_static && let Some(anchors) = split_anchors {
-                            // Match `shadow_cull.wesl`: compute static MultiMesh LOD per cascade
-                            // using each layer's own frozen camera anchor, and coalesce only
-                            // layers whose computed base LOD agrees.
-                            let mut thresholds = [f32::INFINITY; 3];
-                            let mut threshold_count = 0usize;
-                            if draw.multi.is_some() {
-                                for (dst, lod) in thresholds
-                                    .iter_mut()
-                                    .zip(record.scene.instances.multi_lods(draw.entity))
-                                {
-                                    *dst = lod.transition[0];
-                                    threshold_count += 1;
-                                }
+                    let (lod_masks, bucket_count) = if static_cascade_mask == StaticCascadeMask::ALL
+                        && let Some(anchors) = split_anchors
+                    {
+                        // Match `shadow_cull.wesl`: compute static MultiMesh LOD per cascade
+                        // using each layer's own frozen camera anchor, and coalesce only
+                        // layers whose computed base LOD agrees.
+                        let mut thresholds = [f32::INFINITY; 3];
+                        let mut threshold_count = 0usize;
+                        if draw.multi.is_some() {
+                            for (dst, lod) in thresholds
+                                .iter_mut()
+                                .zip(record.scene.instances.multi_lods(draw.entity))
+                            {
+                                *dst = lod.transition[0];
+                                threshold_count += 1;
                             }
-                            let scale = record.scene.shadow_config.lod_distance_scale;
-                            split_static_lod_masks(visible_in, |layer| {
-                                distance_lod(
-                                    draw.bounds,
-                                    anchors[layer.min(shadows::CASCADE_COUNT - 1)],
-                                    scale,
-                                    thresholds[..threshold_count].iter().copied(),
-                                )
-                            })
-                        } else {
-                            ([(visible_in, base_lod), (0, 0), (0, 0), (0, 0)], 1)
-                        };
+                        }
+                        let scale = record.scene.shadow_config.lod_distance_scale;
+                        split_static_lod_masks(visible_in, |layer| {
+                            distance_lod(
+                                draw.bounds,
+                                anchors[layer.min(shadows::CASCADE_COUNT - 1)],
+                                scale,
+                                thresholds[..threshold_count].iter().copied(),
+                            )
+                        })
+                    } else {
+                        ([(visible_in, base_lod), (0, 0), (0, 0), (0, 0)], 1)
+                    };
                     let is_replacement = record.batches.replacements.contains(&draw.entity);
                     for &(layer_mask, base_lod) in &lod_masks[..bucket_count] {
                         let hold_replacement = is_replacement
                             && draw
                                 .multi
                                 .is_some_and(|m| usize::from(base_lod) < m.lod_count as usize);
-                        let packed_lod =
-                            pack_span_lod_with_hold(base_lod, is_static, hold_replacement);
+                        let packed_lod = pack_span_lod_with_hold(
+                            base_lod,
+                            static_cascade_mask,
+                            hold_replacement,
+                        );
                         let tail_start = self.shadow_commands.len().saturating_sub(bucket_count);
-                        if let Some(previous) = self.shadow_commands[tail_start..]
-                            .iter_mut()
-                            .rev()
-                            .find(|previous| {
-                                previous.command == command
-                                    && previous.visible_in == layer_mask
-                                    && previous.base_lod == packed_lod
-                                    && previous.slots.end == slot.start
-                            })
-                        {
+                        let previous =
+                            self.shadow_commands[tail_start..]
+                                .iter_mut()
+                                .rev()
+                                .find(|previous| {
+                                    previous.command == command
+                                        && previous.visible_in == layer_mask
+                                        && previous.base_lod == packed_lod
+                                        && previous.slots.end == slot.start
+                                });
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.count_candidates(
+                                layer_mask,
+                                static_cascade_mask,
+                                1,
+                                self.commands[command as usize].has_proxy(),
+                                previous.is_none(),
+                            );
+                        }
+                        if let Some(previous) = previous {
                             previous.slots.end = slot.end;
                         } else {
                             self.shadow_commands
@@ -345,14 +442,17 @@ impl DeviceData {
         }
 
         let shared = driven.shared_first_instance;
-        let scratch = &mut driven.shadow_scratch;
+        let scratch = &mut roster.scratch;
         scratch.runs.clear();
-        let group_count = self.pending_shadow_groups.len();
-        if group_count > 1 {
+        if hit {
+            scratch.direct_slots = direct;
+        }
+        let group_count = roster.pending.len();
+        if !hit && group_count > 1 {
             let remap = scratch
                 .order
                 .sort(
-                    &mut self.pending_shadow_groups,
+                    &mut roster.pending,
                     record.scene,
                     mesh_ctx.pool,
                     |id, custom| self.pipelines.frame_material(id, custom),
@@ -360,7 +460,7 @@ impl DeviceData {
                         (
                             group.sample_draw,
                             crate::gpu::batch::DrawLayer::Opaque,
-                            Some(group.is_static),
+                            Some(group.static_cascade_mask),
                         )
                     },
                 )
@@ -369,18 +469,34 @@ impl DeviceData {
                 bounds.group_index = remap[bounds.group_index as usize] as u32;
             }
         }
-        self.indirect_shadow_groups
+        let mut layout_changed = !hit;
+        if !hit {
+            // Group order is independent of AABB order. Keep wind rows in the immutable
+            // prefix even when the current layer renders those hosts dynamically.
+            let mut prefix = 0;
+            for i in 0..scratch.bounds.len() {
+                let slot = scratch.bounds[i].draw_slot as usize;
+                if instances.is_static_shadow_caster(&instances.draws[slot]) {
+                    scratch.bounds.swap(prefix, i);
+                    prefix += 1;
+                }
+            }
+            scratch.dynamic_start = prefix;
+        }
+        roster
+            .groups
             .truncate(group_count.min(scratch.groups.len()));
-        scratch.groups.truncate(self.indirect_shadow_groups.len());
-        let previous_templates = self
-            .indirect_shadow_groups
+        scratch.groups.truncate(roster.groups.len());
+        let previous_templates = roster
+            .groups
             .last()
             .map_or(0, IndirectShadowGroup::template_end);
         scratch.templates.truncate(previous_templates);
         if group_count > 0 {
             let mut slot_cursor = 0u32;
-            let additional = group_count - self.indirect_shadow_groups.len();
-            self.indirect_shadow_groups
+            let additional = group_count - roster.groups.len();
+            roster
+                .groups
                 .try_reserve(additional)
                 .map_err(|_| SHADOW_CAPACITY)?;
             scratch
@@ -388,9 +504,9 @@ impl DeviceData {
                 .try_reserve(additional)
                 .map_err(|_| SHADOW_CAPACITY)?;
             for pending_index in 0..group_count {
-                let sample_draw = self.pending_shadow_groups[pending_index].sample_draw;
-                let instance_count = self.pending_shadow_groups[pending_index].instance_count;
-                let is_static = self.pending_shadow_groups[pending_index].is_static;
+                let sample_draw = roster.pending[pending_index].sample_draw;
+                let instance_count = roster.pending[pending_index].instance_count;
+                let static_cascade_mask = roster.pending[pending_index].static_cascade_mask;
                 let command_index =
                     u32::try_from(self.commands.len()).map_err(|_| SHADOW_CAPACITY)?;
                 self.commands.try_reserve(1).map_err(|_| SHADOW_CAPACITY)?;
@@ -431,19 +547,21 @@ impl DeviceData {
                 let levels = (0..lod_count).chain(prepared.has_proxy().then_some(4));
                 let (_, first, base) = prepared.lod_mesh_offsets(record.scene, 0);
                 let is_replacement = record.batches.replacements.contains(&draw.entity);
+                let freeze_bit = if static_cascade_mask == StaticCascadeMask::FAR {
+                    SHADOW_GROUP_ANCHORED_FREEZE_BIT
+                } else {
+                    0
+                };
                 let packed_lod_meta = ((lod_count - 1) as u32)
+                    | freeze_bit
                     | (u32::from(is_replacement) << 9)
-                    | if is_static {
-                        SHADOW_GROUP_STATIC_BIT
-                    } else {
-                        0
-                    };
+                    | (u32::from(static_cascade_mask.0) << 10);
                 // Admission already accounts for masks, limits and material changes.
                 // Reuse only the identical prefix: all slot and argument bases depend on it.
-                if let Some(old) = self.indirect_shadow_groups.get_mut(pending_index) {
+                if let Some(old) = roster.groups.get_mut(pending_index) {
                     if old.instance_count == instance_count
                         && old.lod_count == lod_count
-                        && old.is_static == is_static
+                        && old.static_cascade_mask == static_cascade_mask
                         && old.meshes[4].is_some() == prepared.has_proxy()
                         && old.offsets == (first, base)
                         && levels.clone().all(|level| {
@@ -456,6 +574,10 @@ impl DeviceData {
                         old.command = command_index;
                         old.is_replacement = is_replacement;
                         let group = &mut scratch.groups[pending_index];
+                        layout_changed |= group.max_lod_flags != packed_lod_meta
+                            || group.max_distance != record.batches.max_distance(draw)
+                            || group.lod_thresholds != thresholds
+                            || group.proxy_padding != proxy_padding;
                         group.max_lod_flags = packed_lod_meta;
                         group.max_distance = record.batches.max_distance(draw);
                         for level in levels.clone() {
@@ -463,8 +585,9 @@ impl DeviceData {
                             for template in &mut scratch.templates
                                 [start..start + old.lod_submeshes[level] as usize]
                             {
-                                template.surface_index_override =
-                                    prepared.shadow_surface_override(level);
+                                let surface = prepared.shadow_surface_override(level);
+                                layout_changed |= template.surface_index_override != surface;
+                                template.surface_index_override = surface;
                             }
                         }
                         group.lod_thresholds = thresholds;
@@ -475,8 +598,9 @@ impl DeviceData {
                     }
                     scratch.templates.truncate(old.lod_commands[0] as usize);
                     scratch.groups.truncate(pending_index);
-                    self.indirect_shadow_groups.truncate(pending_index);
+                    roster.groups.truncate(pending_index);
                 }
+                layout_changed = true;
                 let mut meshes = [const { None }; 5];
                 let mut lod_commands = [0u32; 5];
                 let mut lod_submeshes = [0u32; 5];
@@ -512,7 +636,7 @@ impl DeviceData {
                     proxy_padding,
                 });
                 self.commands.push(prepared);
-                self.indirect_shadow_groups.push(IndirectShadowGroup {
+                roster.groups.push(IndirectShadowGroup {
                     meshes,
                     offsets: (first, base),
                     command: command_index,
@@ -521,23 +645,37 @@ impl DeviceData {
                     lod_submeshes,
                     lod_slot_bases,
                     instance_count,
-                    is_static,
+                    static_cascade_mask,
                     is_replacement,
                 });
             }
             let mut previous = None;
-            for (index, group) in self.indirect_shadow_groups.iter().enumerate() {
+            for (index, group) in roster.groups.iter().enumerate() {
+                if let Some(stats) = stats.as_deref_mut() {
+                    let mask = group.static_cascade_mask;
+                    let layers = if split_csm {
+                        mask.active(static_dirty, dynamic_dirty)
+                    } else {
+                        combined_dirty
+                    };
+                    stats.count_candidates(
+                        layers,
+                        mask,
+                        group.instance_count,
+                        group.meshes[4].is_some(),
+                        false,
+                    );
+                }
                 let draw = &self.commands[group.command as usize];
-                let sample =
-                    &record.scene.instances.draws[self.pending_shadow_groups[index].sample_draw];
+                let sample = &record.scene.instances.draws[roster.pending[index].sample_draw];
                 let eligible = shared
                     && !(sample.multi.is_some()
                         && record.scene.instances.shadow_proxy(sample.entity).is_some());
                 let merge = eligible
-                    && previous.is_some_and(|(is_static, command)| {
-                        is_static == group.is_static && draw.shares_state(command)
+                    && previous.is_some_and(|(prev_mask, command)| {
+                        prev_mask == group.static_cascade_mask && draw.shares_state(command)
                     });
-                previous = eligible.then_some((group.is_static, draw));
+                previous = eligible.then_some((group.static_cascade_mask, draw));
                 for (level, &count) in group.lod_submeshes.iter().enumerate() {
                     if count != 0 {
                         let start = group.lod_commands[level];
@@ -561,6 +699,9 @@ impl DeviceData {
                     if let Some(map) = compact.as_mut() {
                         map[index] = Some(scratch.layers.len() as u32);
                     }
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.prepared_layers[index] += 1;
+                    }
                     scratch.layers.push(ShadowLayerCamera::new(
                         index as u32,
                         camera.relative_clip,
@@ -574,7 +715,7 @@ impl DeviceData {
             if split_csm {
                 emit(
                     static_dirty,
-                    SHADOW_LAYER_FILTER_STATIC | SHADOW_LAYER_FREEZE_LOD,
+                    SHADOW_LAYER_FILTER_STATIC | SHADOW_LAYER_FREEZE_LOD | SHADOW_LAYER_FREEZE_WIND,
                     Some(&mut prepared_layers.static_compact),
                 );
                 emit(
@@ -586,6 +727,14 @@ impl DeviceData {
                 emit(combined_dirty, 0, None);
             }
         }
+        if layout_changed {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static GENERATION: AtomicU64 = AtomicU64::new(1);
+            scratch.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+        key.mesh_pool_epoch = driven.pool.rt_handle().revision();
+        scratch.key = Some(key);
+        scratch.cached_caster_revision = instances.caster_revision;
         Ok(prepared_layers)
     }
 }
@@ -611,5 +760,138 @@ impl HostCommands {
             self.variants = [None; 4];
         }
         &mut self.variants[usize::from(reflected) + 2 * usize::from(double_sided)]
+    }
+}
+
+fn capacities(context: &RenderPassContext<'_>, driven: &GpuDriven, layers: u64) -> [u32; 4] {
+    let limits = driven.shadow_limits();
+    let bytes = limits.map_or(0, |l| l.max_storage_bytes);
+    let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
+    // The shader indexes the flattened argument buffer in u32 words.
+    let command_bytes = driven.shadow_command_bytes() * layers;
+    let remaining_slots = capacity(INDIRECT_INSTANCE_STRIDE * layers, u32::MAX / 2);
+    let mut remaining_templates = capacity(
+        command_bytes.max(size_of::<ShadowDrawTemplate>() as u64),
+        (u64::from(u32::MAX) * 4 / command_bytes) as u32,
+    );
+    // In the worst case every command starts a separate compaction workgroup.
+    if driven.command_layout() == crate::gpu::gpu_driven::CommandLayout::RunCounts {
+        let grid = u64::from(context.device.limits().max_compute_workgroups_per_dimension).pow(2);
+        remaining_templates = u64::from(remaining_templates).min(grid / layers) as u32;
+    }
+    let remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
+    let remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
+    [
+        remaining_slots,
+        remaining_templates,
+        remaining_bounds,
+        remaining_groups,
+    ]
+}
+
+fn eligible(
+    scene: &crate::gpu::Scene,
+    draw: &crate::gpu::instances::Draw,
+    limits: Option<crate::gpu::gpu_driven::CullLimits>,
+) -> bool {
+    let mesh = &draw.mesh.0;
+    // Custom displacement, live render targets and host-wide deforming meshes
+    // can change without an ECS transform edit; SkinnedMultiMesh3d crowds use
+    // per-instance palettes and qualify for GPU-driven indirect shadows.
+    let live_targets = scene.instances.draw_materials(draw).any(|(m, _)| {
+        m.images.targets().next().is_some()
+            || m.custom
+                .as_ref()
+                .is_some_and(|c| c.textures().any(|image| image.target().is_some()))
+    });
+    let any_custom = scene
+        .instances
+        .draw_materials(draw)
+        .any(|(m, _)| m.custom.is_some());
+    let any_aux = scene.instances.draw_has_aux(draw);
+    limits.is_some_and(|limits| {
+        (mesh.attributes().skin.is_none() || draw.multi.is_some_and(|m| m.skinned))
+            && mesh.morph_targets().is_empty()
+            && !mesh.indices().is_empty()
+            && !live_targets
+            && limits.standalone(any_aux, any_custom)
+    })
+}
+
+impl AnchoredPolicy {
+    pub(super) fn plan(
+        context: &RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        driven: &GpuDriven,
+    ) -> Self {
+        use crate::gpu::instances::ShadowMobilityClass;
+        use std::hash::{Hash, Hasher};
+        let mut policy = Self::default();
+        let instances = &record.scene.instances;
+        let threshold = record
+            .scene
+            .shadow_config
+            .anchored_displacement_freeze_texels;
+        if threshold <= 0.
+            || instances.anchored_caster_hosts.is_empty()
+            || driven.shadow_limits().is_none()
+        {
+            return policy;
+        }
+        let mut capacity = capacities(context, driven, 6);
+        let texel = record
+            .batches
+            .shadows
+            .cascades
+            .as_ref()
+            .expect("planned CSM")
+            .texel_sizes[2];
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        for &index in &instances.anchored_caster_hosts {
+            let draw = &instances.draws[index];
+            let ShadowMobilityClass::Anchored(displacement) = instances.shadow_mobility_class(draw)
+            else {
+                continue;
+            };
+            if !record.batches.visibility.sees(draw.entity, draw.layers)
+                || !StaticCascadeMask::anchored(displacement, texel, threshold).contains(2)
+                || !eligible(record.scene, draw, driven.shadow_limits())
+            {
+                continue;
+            }
+            let slots = draw.multi.map_or(std::slice::from_ref(&index), |_| {
+                instances.multi_slots(draw)
+            });
+            let dense = instances
+                .dense_bounds(draw)
+                .is_some_and(|rows| rows.len() == slots.len());
+            if !dense && slots.iter().any(|&i| instances.draws[i].bounds.is_none()) {
+                continue;
+            }
+            let proxy = draw.multi.and_then(|_| instances.shadow_proxy(draw.entity));
+            let count = slots.len() as u32;
+            let variants = if dense { 1 } else { count.min(4) };
+            let levels = 1 + draw.multi.map_or(0, |m| m.lod_count) + u32::from(proxy.is_some());
+            let templates = index_ranges(&draw.mesh.0).count() as u32
+                + draw.multi.map_or(0, |m| m.lod_arguments as u32)
+                + proxy.map_or(0, |p| p.arguments);
+            let cost = [
+                count.saturating_mul(levels),
+                templates.saturating_mul(variants),
+                count,
+                variants,
+            ];
+            if cost.iter().zip(capacity).any(|(&n, cap)| n > cap) {
+                continue;
+            }
+            for (cap, n) in capacity.iter_mut().zip(cost) {
+                *cap -= n;
+            }
+            let host = Self::host(draw);
+            policy.frozen.insert(host);
+            host.hash(&mut digest);
+        }
+        policy.digest = digest.finish();
+        policy
     }
 }
