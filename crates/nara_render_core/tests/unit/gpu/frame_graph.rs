@@ -154,6 +154,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
         },
         &mut effects,
         None,
+        |_| false,
         extent,
         None,
         None,
@@ -858,6 +859,7 @@ fn fused_grade_stops_at_fxaa_and_after_bloom_receives_the_merged_color() {
         },
         &mut effects,
         Some(&grade),
+        |_| false,
         extent,
         None,
         Some(target),
@@ -877,7 +879,11 @@ fn fused_grade_stops_at_fxaa_and_after_bloom_receives_the_merged_color() {
         FrameNode::PostProcess {
             step: PostProcessStep::Graded {
                 bloom: None,
-                finish: false
+                finish: crate::gpu::post_process::CameraFinish {
+                    vignette: false,
+                    film_grain: false,
+                    fade: false,
+                }
             },
             ..
         }
@@ -886,4 +892,581 @@ fn fused_grade_stops_at_fxaa_and_after_bloom_receives_the_merged_color() {
         assert_eq!(pair[0].writes[0], pair[1].reads[0]);
     }
     assert_eq!(tail[4].writes[0], target);
+}
+
+#[test]
+fn uber_tail_fuses_color_grading_and_finish_into_single_graded_pass_with_zero_intermediate_rts() {
+    use crate::gpu::{
+        ChromaticAberrationSettings, ColorGradingSettings, CompositeInvocation,
+        CompositeParameters, FilmGrainSettings, GradingSnapshot, LensDistortionSettings,
+        ScreenFadeSettings, ToneMapping, VignetteSettings,
+    };
+
+    let extent = Extent2d::new(32, 16).unwrap();
+    let desc = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let mut graph = FrameGraph::default();
+    let scene = graph.transient("test.scene", desc);
+    let output = graph.import("test.output");
+    let view = graph.add_pass(
+        PassId("test.view"),
+        FrameNode::Clear(None),
+        &[],
+        &[scene],
+        &[],
+    );
+    let grade = CompositeInvocation {
+        pass: COLOR_GRADING_PASS,
+        effect_index: 0,
+        invocation_index: 0,
+        parameters: CompositeParameters::ColorGrading(Arc::new(GradingSnapshot {
+            settings: ColorGradingSettings {
+                hue_shift: 45.0,
+                ..Default::default()
+            },
+            images: [None, None],
+        })),
+    };
+    let mut effects = vec![PlannedEffect {
+        seed: false,
+        index: 0,
+        invocation: 0,
+        id: COLOR_GRADING_PASS,
+        stage: AfterToneMapping,
+        output: desc,
+        view_reads: Vec::new(),
+        scratch: Vec::new(),
+    }];
+    let mut chain = PostChain {
+        exposure: None,
+        compact_bloom: false,
+        copy_output: false,
+        graph: &mut graph,
+        extent,
+        format: desc.format,
+        view: Some(0),
+        color: scene,
+        last: Some(view),
+    };
+    chain.camera(
+        CameraPostProcess {
+            tone_mapping: ToneMapping::PbrNeutral,
+            bloom: None,
+            vignette: Some(VignetteSettings::default()),
+            fade: Some(ScreenFadeSettings {
+                enabled: true,
+                color: crate::Color::BLACK,
+                alpha: 0.25,
+            }),
+            sharpen_strength: 0.0,
+            lens_distortion: Some(LensDistortionSettings {
+                intensity: 0.4,
+                ..Default::default()
+            }),
+            chromatic_aberration: Some(ChromaticAberrationSettings {
+                intensity: 0.5,
+                ..Default::default()
+            }),
+            film_grain: Some(FilmGrainSettings {
+                intensity: 0.3,
+                ..Default::default()
+            }),
+        },
+        &mut effects,
+        Some(&grade),
+        |_| false,
+        extent,
+        None,
+        Some(output),
+    );
+    assert_eq!(chain.color, output);
+    let compiled = graph
+        .compile_with_reuse(PooledTextureDescriptor::can_alias)
+        .unwrap();
+    let pass_names: Vec<_> = compiled.passes().iter().map(|p| p.id.0).collect();
+    assert_eq!(pass_names, ["test.view", "nara.composite"]);
+    assert_eq!(
+        compiled.slot_descriptors().len(),
+        1,
+        "only scene slot; 0 intermediate post-process RTs"
+    );
+    assert!(matches!(
+        compiled.passes()[1].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Graded {
+                bloom: None,
+                finish: crate::gpu::post_process::CameraFinish {
+                    vignette: true,
+                    film_grain: true,
+                    fade: true,
+                },
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fusion_barrier_preserves_fused_head_fuses_finish_tail_and_honors_pre_grading_barrier() {
+    use crate::gpu::{
+        ColorGradingSettings, CompositeInvocation, CompositeParameters, FilmGrainSettings,
+        GradingSnapshot, ScreenFadeSettings, VignetteSettings, post_process::CameraFinish,
+    };
+
+    let extent = Extent2d::new(16, 16).unwrap();
+    let desc = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let grading_inv = |index, id| CompositeInvocation {
+        pass: id,
+        effect_index: index,
+        invocation_index: 0,
+        parameters: CompositeParameters::ColorGrading(Arc::new(GradingSnapshot {
+            settings: ColorGradingSettings {
+                saturation: 0.5,
+                ..Default::default()
+            },
+            images: [None, None],
+        })),
+    };
+    let effect_node = |id: PassId, index| PlannedEffect {
+        seed: false,
+        index,
+        invocation: 0,
+        id,
+        stage: AfterToneMapping,
+        output: desc,
+        view_reads: Vec::new(),
+        scratch: Vec::new(),
+    };
+    let settings = CameraPostProcess {
+        vignette: Some(VignetteSettings::default()),
+        film_grain: Some(FilmGrainSettings {
+            intensity: 0.25,
+            ..Default::default()
+        }),
+        fade: Some(ScreenFadeSettings {
+            enabled: true,
+            color: crate::Color::BLACK,
+            alpha: 0.5,
+        }),
+        ..Default::default()
+    };
+    let run = |mut effects: Vec<PlannedEffect>,
+               grading: Option<CompositeInvocation>,
+               extra_pre: PassId| {
+        let mut graph = FrameGraph::default();
+        let scene = graph.transient("test.scene", desc);
+        let output = graph.import("test.output");
+        let view = graph.add_pass(
+            PassId("test.view"),
+            FrameNode::Clear(None),
+            &[],
+            &[scene],
+            &[],
+        );
+        let mut chain = PostChain {
+            exposure: None,
+            compact_bloom: false,
+            copy_output: false,
+            graph: &mut graph,
+            extent,
+            format: desc.format,
+            view: Some(0),
+            color: scene,
+            last: Some(view),
+        };
+        chain.camera(
+            settings,
+            &mut effects,
+            grading.as_ref(),
+            |e| e.id == extra_pre,
+            extent,
+            None,
+            Some(output),
+        );
+        let compiled = graph
+            .compile_with_reuse(PooledTextureDescriptor::can_alias)
+            .unwrap();
+        let names: Vec<_> = compiled.passes().iter().map(|p| p.id.0).collect();
+        (names, compiled)
+    };
+    let no_extra = PassId("");
+
+    // Case 1: ColorGrading + FXAA -> ColorGrading fused into Graded; Vignette+FilmGrain+Fade fused into single FinishCamera.
+    let (names, compiled) = run(
+        vec![
+            effect_node(COLOR_GRADING_PASS, 0),
+            effect_node(FXAA_PASS, 1),
+        ],
+        Some(grading_inv(0, COLOR_GRADING_PASS)),
+        no_extra,
+    );
+    assert_eq!(
+        names,
+        [
+            "test.view",
+            "nara.composite",
+            "nara.fxaa",
+            "nara.post.finish"
+        ]
+    );
+    assert!(matches!(
+        compiled.passes()[1].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Graded {
+                finish: CameraFinish::NONE,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        compiled.passes()[3].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish::ALL),
+            ..
+        }
+    ));
+
+    // Case 2: ColorGrading + FXAA + Outline -> Vignette+FilmGrain before outline, Fade after outline.
+    let (names, compiled) = run(
+        vec![
+            effect_node(COLOR_GRADING_PASS, 0),
+            effect_node(FXAA_PASS, 1),
+            effect_node(PassId("test.outline"), 2),
+        ],
+        Some(grading_inv(0, COLOR_GRADING_PASS)),
+        no_extra,
+    );
+    assert_eq!(
+        names,
+        [
+            "test.view",
+            "nara.composite",
+            "nara.fxaa",
+            "nara.post.finish",
+            "test.outline",
+            "nara.post.fade",
+        ]
+    );
+    assert!(matches!(
+        compiled.passes()[3].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish {
+                vignette: true,
+                film_grain: true,
+                fade: false,
+            }),
+            ..
+        }
+    ));
+    assert!(matches!(
+        compiled.passes()[5].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish {
+                vignette: false,
+                film_grain: false,
+                fade: true,
+            }),
+            ..
+        }
+    ));
+
+    // Case 3: Barrier BEFORE ColorGrading -> ColorGrading stays standalone after the barrier,
+    // and Vignette+FilmGrain+Fade run AFTER ColorGrading in a single FinishCamera pass.
+    let (names, compiled) = run(
+        vec![
+            effect_node(PassId("test.barrier"), 0),
+            effect_node(COLOR_GRADING_PASS, 1),
+        ],
+        Some(grading_inv(1, COLOR_GRADING_PASS)),
+        no_extra,
+    );
+    assert!(matches!(
+        compiled.passes()[1].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Composite {
+                finish: CameraFinish::NONE,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        names,
+        [
+            "test.view",
+            "nara.composite",
+            "test.barrier",
+            "nara.color_grading",
+            "nara.post.finish",
+        ]
+    );
+    assert!(matches!(
+        compiled.passes()[4].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish::ALL),
+            ..
+        }
+    ));
+
+    // Case 4: ColorGrading + SelectionOutline (no pre-finish standalone passes) ->
+    // ColorGrading, Vignette, and FilmGrain fuse into nara.composite (0 intermediate finish RT),
+    // followed by SelectionOutline and then Fade.
+    let (names, compiled) = run(
+        vec![
+            effect_node(COLOR_GRADING_PASS, 0),
+            effect_node(PassId("test.outline"), 1),
+        ],
+        Some(grading_inv(0, COLOR_GRADING_PASS)),
+        no_extra,
+    );
+    assert_eq!(
+        names,
+        [
+            "test.view",
+            "nara.composite",
+            "test.outline",
+            "nara.post.fade",
+        ]
+    );
+    assert!(matches!(
+        compiled.passes()[1].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Graded {
+                finish: CameraFinish {
+                    vignette: true,
+                    film_grain: true,
+                    fade: false,
+                },
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        compiled.passes()[3].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish {
+                vignette: false,
+                film_grain: false,
+                fade: true,
+            }),
+            ..
+        }
+    ));
+
+    // Case 5: Second ColorGrading with custom PassId -> first fuses into Graded, second stays
+    // before Vignette+FilmGrain+Fade instead of running after FinishCamera.
+    let custom_second = PassId("custom.second_grading");
+    let (names, compiled) = run(
+        vec![
+            effect_node(COLOR_GRADING_PASS, 0),
+            effect_node(custom_second, 1),
+        ],
+        Some(grading_inv(0, COLOR_GRADING_PASS)),
+        custom_second,
+    );
+    assert!(matches!(
+        compiled.passes()[1].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Graded {
+                finish: CameraFinish::NONE,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        names,
+        [
+            "test.view",
+            "nara.composite",
+            "custom.second_grading",
+            "nara.post.finish",
+        ]
+    );
+    assert!(matches!(
+        compiled.passes()[3].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::FinishCamera(CameraFinish::ALL),
+            ..
+        }
+    ));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn non_grading_composite_and_history_passes_never_fuse_or_drop() {
+    use crate::gpu::{
+        ColorGradingSettings, CompositeInvocation, CompositeParameters, GradingSnapshot,
+        PostProcessInvocation, PostProcessPass, RenderPassContext, VignetteSettings,
+    };
+
+    struct NonGradingComposite;
+    impl PostProcessPass for NonGradingComposite {
+        fn overwrites_viewport(&self) -> bool {
+            true
+        }
+        fn composite_parameters(
+            &self,
+            _: &World,
+            _: &RenderFramePacket,
+            _: PostProcessInvocation<'_>,
+        ) -> Option<CompositeParameters> {
+            Some(CompositeParameters::Vignette(VignetteSettings::default()))
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct HistoryGrading(Extent2d);
+    impl PostProcessPass for HistoryGrading {
+        fn overwrites_viewport(&self) -> bool {
+            true
+        }
+        fn composite_parameters(
+            &self,
+            _: &World,
+            _: &RenderFramePacket,
+            _: PostProcessInvocation<'_>,
+        ) -> Option<CompositeParameters> {
+            Some(CompositeParameters::ColorGrading(Arc::new(
+                GradingSnapshot {
+                    settings: ColorGradingSettings::default(),
+                    images: [None, None],
+                },
+            )))
+        }
+        fn history_textures(
+            &self,
+            _: &crate::ExtractedView,
+        ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+            vec![(
+                "test.history",
+                PooledTextureDescriptor::target(self.0, SceneComposite::FORMAT),
+            )]
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let mut world = World::new();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let viewport = crate::ViewportRect::from_extent(extent).unwrap();
+    let mut views = crate::ExtractedViews::default();
+    let view_id = crate::RenderViewId::try_acquire().unwrap();
+    views.push(crate::ExtractedView {
+        view_layers: Default::default(),
+        id: view_id,
+        camera_entity: world.spawn_empty().id(),
+        target: crate::RenderTarget::Image(image),
+        viewport,
+        mapping: crate::ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(crate::Color::BLACK),
+    });
+    let packet = crate::build_image_render_frame_packet(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        crate::RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut frame = RenderInput::capture(&world, packet);
+    let mut passes = RenderPassRegistry::default();
+    passes
+        .register_post_process(
+            PassId("test.non_grading"),
+            AfterToneMapping,
+            NonGradingComposite,
+        )
+        .unwrap();
+    passes
+        .register_post_process(
+            PassId("test.history_grading"),
+            AfterToneMapping,
+            HistoryGrading(extent),
+        )
+        .unwrap();
+
+    let requirements = FrameRequirements::inspect(&world, &frame, &gpu, &passes);
+    assert_eq!(requirements.candidates.len(), 2);
+    assert!(requirements.candidates[1].history.is_some());
+    requirements.capture_grading(&world, &mut frame, &gpu, &passes);
+    assert!(
+        frame.grading.is_empty(),
+        "neither non-grading nor history-bearing passes may be captured for fusion"
+    );
+
+    // Even if a non-ColorGrading CompositeInvocation reaches PostChain::camera, it must
+    // stay standalone rather than being silently dropped.
+    let desc = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let mut graph = FrameGraph::default();
+    let scene = graph.transient("test.scene", desc);
+    let output = graph.import("test.output");
+    let view = graph.add_pass(
+        PassId("test.view"),
+        FrameNode::Clear(None),
+        &[],
+        &[scene],
+        &[],
+    );
+    let mut effects = vec![PlannedEffect {
+        seed: false,
+        index: 0,
+        invocation: 0,
+        id: PassId("test.non_grading"),
+        stage: AfterToneMapping,
+        output: desc,
+        view_reads: Vec::new(),
+        scratch: Vec::new(),
+    }];
+    let fake_non_grading = CompositeInvocation {
+        pass: PassId("test.non_grading"),
+        effect_index: 0,
+        invocation_index: 0,
+        parameters: CompositeParameters::Vignette(VignetteSettings::default()),
+    };
+    let mut chain = PostChain {
+        exposure: None,
+        compact_bloom: false,
+        copy_output: false,
+        graph: &mut graph,
+        extent,
+        format: desc.format,
+        view: Some(0),
+        color: scene,
+        last: Some(view),
+    };
+    chain.camera(
+        CameraPostProcess::default(),
+        &mut effects,
+        Some(&fake_non_grading),
+        |_| false,
+        extent,
+        None,
+        Some(output),
+    );
+    let compiled = graph
+        .compile_with_reuse(PooledTextureDescriptor::can_alias)
+        .unwrap();
+    let names: Vec<_> = compiled.passes().iter().map(|p| p.id.0).collect();
+    assert_eq!(names, ["test.view", "nara.composite", "test.non_grading"]);
 }

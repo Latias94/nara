@@ -16,8 +16,8 @@ struct LutTexture {
 }
 pub(super) struct Graded {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::PipelineLayout,
-    shader: wgpu::ShaderModule,
+    pub(super) pipeline: wgpu::PipelineLayout,
+    pub(super) shader: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     groups: BindingCache<GradeKey, wgpu::BindGroup>,
     luts: HashMap<(u32, LutKey), (LutTexture, (u64, u64))>,
@@ -27,7 +27,10 @@ pub(super) struct Graded {
 impl Graded {
     const MAX_CACHED_LUTS: usize = 32;
 
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn try_new(device: &wgpu::Device) -> Result<Self, WgpuRenderError> {
+        if !crate::gpu::composite_run::supports_fused_composite(&device.limits()) {
+            return Err(WgpuRenderError::Capacity("fused composite bindings"));
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_fused"),
             entries: &crate::gpu::composite_run::layout_entries(),
@@ -41,7 +44,7 @@ impl Graded {
             label: Some("nara_fused"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::FUSED_COMPOSITE.into()),
         });
-        Self {
+        Ok(Self {
             layout,
             pipeline,
             shader,
@@ -50,7 +53,7 @@ impl Graded {
             luts: HashMap::new(),
             lut_use: 0,
             frame: 0,
-        }
+        })
     }
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
@@ -80,8 +83,11 @@ impl Graded {
         i: usize,
     ) -> (wgpu::TextureView, f32) {
         let lut = [&grade.settings.lut, &grade.settings.secondary_lut][i].as_ref();
+        let max_3d = context.device.limits().max_texture_dimension_3d;
         let image = grade.images[i].as_ref().filter(|image| {
-            lut.is_some_and(|l| l.accepts(image)) && image.try_resident_base_pixels().is_some()
+            image.extent().width <= max_3d
+                && lut.is_some_and(|l| l.accepts(image))
+                && image.try_resident_base_pixels().is_some()
         });
         let side = if image.is_some() {
             lut.map_or(1, |l| l.size())
@@ -173,8 +179,15 @@ impl Graded {
             .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget("missing grading snapshot"))?;
         let (a, primary) = self.lut(context, grade, 0);
-        let (b, secondary) = self.lut(context, grade, 1);
+        let (b, secondary) = if grade.images[1].is_some() {
+            self.lut(context, grade, 1)
+        } else {
+            (a.clone(), 0.0)
+        };
         run.uniform.set_grading(&grade.settings, primary, secondary);
+        if run.grain_animated {
+            run.uniform.grain_meta[0] = context.frame.frame_index() as u32;
+        }
         let explicit = plan.invocations.iter().any(|i| {
             matches!(
                 i.parameters,
@@ -229,7 +242,16 @@ impl Graded {
                         1,
                         wgpu::BindingResource::Sampler(&bindings.layouts.linear_sampler),
                     ),
-                    binding(2, key.0.as_entire_binding()),
+                    binding(
+                        2,
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &key.0,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<
+                                crate::gpu::composite_run::CompositeUniform,
+                            >() as u64),
+                        }),
+                    ),
                     texture_binding(3, &key.1[1]),
                     texture_binding(4, &key.1[2]),
                     texture_binding(5, &key.1[3]),
@@ -239,15 +261,11 @@ impl Graded {
         });
         let target = pass.write(0)?.target;
         let pipeline = self.pipelines.entry(target.format).or_insert_with(|| {
-            let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_fullscreen"),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
-            });
             create_fullscreen_pipeline(
                 device,
                 "nara_fused",
                 Some(&self.pipeline),
-                (&vertex, "vs_main"),
+                (&self.shader, "vs_main"),
                 (&self.shader, "fs_fused"),
                 target.format.into(),
                 context.pipeline_cache(),

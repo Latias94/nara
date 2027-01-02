@@ -367,15 +367,7 @@ impl PostProcessPass for ColorGrading {
 
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         cameras(frame, |view| {
-            let settings = grading_settings(world, frame, view);
-            settings.enabled
-                && (settings.lut.is_some()
-                    || settings.secondary_lut.is_some()
-                    || finite_or(settings.exposure, 0.0) != 0.0
-                    || finite_or(settings.contrast, 1.0) != 1.0
-                    || finite_or(settings.saturation, 1.0) != 1.0
-                    || finite_or(settings.temperature, 0.0) != 0.0
-                    || finite_or(settings.tint, 0.0) != 0.0)
+            grading_settings(world, frame, view).is_active()
         })
     }
 

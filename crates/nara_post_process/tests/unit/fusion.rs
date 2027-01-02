@@ -10,8 +10,10 @@ use nara_render_core::{
     ImageRegion,
     gpu::{ColorGradingSettings, CompositeParameters as Op, GradingSnapshot, LutDomain},
 };
-use nara_render_settings::ToneMapping;
-use nara_render_settings::{ScreenFadeSettings, VignetteSettings};
+use nara_render_settings::{
+    ChromaticAberrationSettings, FilmGrainSettings, LensDistortionSettings, ScreenFadeSettings,
+    ToneMapping, VignetteSettings,
+};
 use std::sync::Arc;
 use wgpu::{
     BindingResource::{Sampler, TextureView as Tex},
@@ -73,6 +75,71 @@ fn fusion_retains_both_domains_and_rejects_nonterminal_dither_and_reordering() {
     assert!(run.grading.unwrap().images.iter().all(Option::is_some));
     assert_eq!(run.uniform.secondary[2..], [1., 2.]);
     assert_eq!(run.uniform.stages[0], 4 | 32);
+}
+
+#[test]
+fn fusion_compiles_optics_pbr_neutral_lgg_and_film_grain_in_canonical_order() {
+    let lens = operation(Op::LensDistortion(LensDistortionSettings {
+        intensity: 0.4,
+        scale: 1.25,
+        ..Default::default()
+    }));
+    let ca = operation(Op::ChromaticAberration(ChromaticAberrationSettings {
+        intensity: 0.6,
+        start_offset: 0.2,
+        ..Default::default()
+    }));
+    let tonemap = operation(Op::Tonemap {
+        mapping: ToneMapping::PbrNeutral,
+        exposure: None,
+        bloom: None,
+    });
+    let grade = operation(Op::ColorGrading(Arc::new(GradingSnapshot {
+        images: [None, None],
+        settings: ColorGradingSettings {
+            hue_shift: 90.0,
+            lift: nara_core::Vec3::new(0.1, -0.1, 0.2),
+            gamma: nara_core::Vec3::new(1.2, 1.0, 0.8),
+            gain: nara_core::Vec3::new(1.5, 1.0, 0.5),
+            ..Default::default()
+        },
+    })));
+    let vignette = operation(Op::Vignette(VignetteSettings::default()));
+    let grain = operation(Op::FilmGrain(FilmGrainSettings {
+        intensity: 0.35,
+        response: 0.6,
+        grain_size: 2.0,
+        animated: true,
+        ..Default::default()
+    }));
+    let fade = operation(Op::Fade(ScreenFadeSettings {
+        alpha: 0.25,
+        ..Default::default()
+    }));
+    let out = operation(Op::OutputTransfer {
+        format: F::Rgba8Unorm,
+        encode_srgb: false,
+    });
+
+    assert!(FusedRun::compile(view(), &[ca.clone(), lens.clone()]).is_none());
+    assert!(FusedRun::compile(view(), &[fade.clone(), grain.clone()]).is_none());
+    assert!(FusedRun::compile(view(), &[grain.clone(), vignette.clone()]).is_none());
+
+    let run = FusedRun::compile(
+        view(),
+        &[lens, ca, tonemap, grade, vignette, grain, fade, out],
+    )
+    .unwrap();
+    assert!(run.grain_animated);
+    assert_eq!(run.uniform.stages[0], 128 | 256 | 1 | 4 | 8 | 512 | 16 | 32);
+    assert_eq!(run.uniform.stages[1], ToneMapping::PbrNeutral as u32);
+    assert_eq!(run.uniform.lens, [0.4, 0.5, 0.5, 1.25]);
+    assert_eq!(run.uniform.ca_grain, [0.6, 0.2, 0.35, 0.6]);
+    assert_eq!(run.uniform.light[2], 2.0);
+    assert_eq!(run.uniform.lift_hue[..3], [0.1, -0.1, 0.2]);
+    assert!((run.uniform.lift_hue[3] - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    assert_eq!(run.uniform.gamma[..3], [1.2, 1.0, 0.8]);
+    assert_eq!(run.uniform.gain[..3], [1.5, 1.0, 0.5]);
 }
 
 const CUSTOM: &str = "
@@ -210,7 +277,7 @@ impl Oracle<'_> {
         let mut draws = 0;
         let mut draw = |entry: &str, target: F, run: CompositeUniform| {
             let output = image(gpu, target, 8, false, &[]);
-            let mut settings = [0f32; 40];
+            let mut settings = [0f32; 52];
             settings[..4].copy_from_slice(&[0., 0., 8., 8.]);
             settings[4..8].copy_from_slice(&[0., 0., 8., 8.]);
             settings[8..12].copy_from_slice(&run.fade);
@@ -221,13 +288,23 @@ impl Oracle<'_> {
             settings[18] = f32::from_bits(run.stages[1]);
             settings[19] = run.vignette[2];
             settings[21] = f32::from_bits(u32::from(run.stages[3] != 0));
+            settings[40..44].copy_from_slice(&[0., 0.5, 0.5, 1.]);
+            settings[44..48].copy_from_slice(&run.ca_grain);
+            settings[48] = run.light[2];
+            settings[49] = f32::from_bits(run.grain_meta[0]);
             let stock = uniform(bytemuck::cast_slice(&settings));
             let params = uniform(bytemuck::bytes_of(&run));
-            let grading = uniform(bytemuck::cast_slice(&[run.primary, run.secondary]));
-            let bounds = uniform(bytemuck::cast_slice(&[0u32, 0, 8, 8]));
-            let fxaa = uniform(bytemuck::cast_slice(&[
-                0.1f32, 0.03, 8., 0., 0., 0., 0., 0.,
+            let grading = uniform(bytemuck::cast_slice(&[
+                run.primary,
+                run.secondary,
+                run.lift_hue,
+                run.gamma,
+                run.gain,
             ]));
+            let bounds = uniform(bytemuck::cast_slice(&[0u32, 0, 8, 8]));
+            let mut fxaa_data = [0f32; 20];
+            fxaa_data[..3].copy_from_slice(&[0.1f32, 0.03, 8.]);
+            let fxaa = uniform(bytemuck::cast_slice(&fxaa_data));
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: None,
                 entries: &layout_entries(),
@@ -295,6 +372,10 @@ impl Oracle<'_> {
                     group(0, &[src, filter]),
                     group(1, &[binding(0, stock.as_entire_binding())]),
                     group(2, &[binding(0, Tex(&bloom))]),
+                ],
+                "fs_composite_world" => vec![
+                    group(0, &[src, filter]),
+                    group(1, &[binding(0, stock.as_entire_binding())]),
                 ],
                 _ => vec![
                     group(0, &[src]),

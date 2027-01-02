@@ -439,9 +439,14 @@ fn stock_effects_bind_only_their_uniform_range_in_oversized_pool_buffers() {
         &world,
         &RenderInput::capture(&world, packet.clone()),
     );
-    for id in [outline, PassId("nara.fxaa"), PassId("nara.color_grading")] {
+    for id in [outline, PassId("nara.fxaa"), PassId("nara.composite")] {
         assert!(report.pass_ids(packet.target()).contains(&id));
     }
+    assert!(
+        !report
+            .pass_ids(packet.target())
+            .contains(&PassId("nara.color_grading"))
+    );
     assert!(pixels[0][0] > 0 && pixels[0][0] == pixels[0][1]);
     assert!(pixels[3][1] > pixels[3][0]);
     renderer.check_errors().unwrap();
@@ -1513,14 +1518,16 @@ fn stock_shader_readback<'a>(
         0,
         bytemuck::bytes_of(&[0, 0, extent.width, extent.height]),
     );
+    let mut padded = [0.0f32; 20];
+    padded[..8].copy_from_slice(&parameters);
     let params = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: size_of_val(&parameters) as u64,
+        size: size_of_val(&padded) as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     gpu.queue()
-        .write_buffer(&params, 0, bytemuck::bytes_of(&parameters));
+        .write_buffer(&params, 0, bytemuck::bytes_of(&padded));
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
@@ -2274,4 +2281,521 @@ fn fullscreen_test_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+mod gpu_native {
+    use super::*;
+    use nara_render_core::gpu::{
+        ChromaticAberrationSettings, FilmGrainSettings, LensDistortionSettings,
+    };
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn uber_tail_single_pass_pixel_parity_and_barrier_fallback() {
+        struct IdentityBarrier(Option<wgpu::RenderPipeline>);
+        impl PostProcessPass for IdentityBarrier {
+            fn record(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+                pass: GraphPass<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                let source = pass.read(0)?.target.view;
+                let pipeline = self.0.get_or_insert_with(|| {
+                    test_pipeline(
+                        context.device,
+                        context.target.format,
+                        r"
+                        @group(0) @binding(0) var source: texture_2d<f32>;
+                        @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                            return textureLoad(source, vec2i(p.xy), 0);
+                        }",
+                    )
+                });
+                let bg = context
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &pipeline.get_bind_group_layout(0),
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(source),
+                        }],
+                    });
+                let mut rp = context.begin_color_pass(
+                    "test barrier",
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                );
+                rp.set_pipeline(pipeline);
+                rp.set_bind_group(0, &bg, &[]);
+                rp.draw(0..3, 0..1);
+                Ok(())
+            }
+        }
+
+        let extent = Extent2d::new(16, 16).unwrap();
+        let lut_a = {
+            let mut l = ColorGradingLut::try_new(
+                2,
+                (0..8)
+                    .map(|i| {
+                        let c = |b| if i & b != 0 { 255 } else { 0 };
+                        [c(1), c(2), c(4), 255]
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            l.domain = LutDomain::Linear;
+            l
+        };
+        let lut_b = {
+            let mut l = ColorGradingLut::try_new(
+                2,
+                (0..8)
+                    .map(|i| {
+                        let c = |b| if i & b != 0 { 200 } else { 40 };
+                        [c(1), c(2), c(4), 255]
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            l.domain = LutDomain::Linear;
+            l
+        };
+        let mut world = World::new();
+        let camera = world
+            .spawn((
+                HdrSettings::pbr_neutral(),
+                ColorGradingSettings {
+                    hue_shift: 35.0,
+                    lift: glam::Vec3::new(0.05, 0.0, 0.02),
+                    gamma: glam::Vec3::new(1.1, 0.95, 1.05),
+                    gain: glam::Vec3::new(1.1, 1.0, 0.9),
+                    lut: Some(lut_a),
+                    secondary_lut: Some(lut_b),
+                    lut_blend: 0.5,
+                    ..Default::default()
+                },
+                VignetteSettings {
+                    intensity: 0.4,
+                    smoothness: 0.6,
+                    ..Default::default()
+                },
+                FilmGrainSettings {
+                    intensity: 0.2,
+                    response: 0.5,
+                    grain_size: 1.0,
+                    animated: false,
+                    ..Default::default()
+                },
+                ScreenFadeSettings {
+                    enabled: true,
+                    color: Color::BLACK,
+                    alpha: 0.1,
+                },
+            ))
+            .id();
+        let packet = window_camera_packet(extent, None, Color::rgb(0.9, 0.35, 0.15), camera);
+        let input = linear_capture(&world, packet);
+
+        // Path 1: Fused 1-pass Uber-Tail (stock order).
+        let mut fused_renderer = gpu();
+        let fused_target =
+            ReadbackTarget::new(&fused_renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let (fused_pixels, cold) =
+            fused_target.draw_with_world(&mut fused_renderer, &world, &input);
+        let passes = cold.pass_ids(input.packet().target());
+        assert!(passes.contains(&PassId("nara.composite")));
+        assert!(!passes.contains(&PassId("nara.color_grading")));
+        assert!(!passes.contains(&PassId("nara.post.vignette")));
+        assert!(!passes.contains(&PassId("nara.post.fade")));
+        assert!(!passes.contains(&PassId("nara.post.output")));
+        // Steady-state zero allocations, zero post-process bind group creates & zero LUT re-uploads.
+        for _ in 0..4 {
+            let (steady, report) =
+                fused_target.draw_with_world(&mut fused_renderer, &world, &input);
+            assert_eq!(steady, fused_pixels);
+            assert_no_native_creates(report.work);
+            assert_eq!(report.work.created_post_process_bind_group_calls, 0);
+            assert_eq!(report.work.issued_texture_write_calls, 0);
+        }
+
+        // Path 2: Standalone ColorGrading behind a fusion barrier must match within <= 1 LSB.
+        let mut barrier_renderer = Renderer::new(fused_renderer.context().clone());
+        barrier_renderer
+            .passes_mut()
+            .register_post_process(PassId("test.barrier"), AFTER, IdentityBarrier(None))
+            .unwrap();
+        register_stock_post_process(barrier_renderer.passes_mut());
+        let barrier_target =
+            ReadbackTarget::new(&barrier_renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let (barrier_pixels, barrier_report) =
+            barrier_target.draw_with_world(&mut barrier_renderer, &world, &input);
+        let barrier_passes = barrier_report.pass_ids(input.packet().target());
+        assert!(barrier_passes.contains(&PassId("nara.color_grading")));
+        assert!(barrier_passes.contains(&PassId("nara.post.finish")));
+        assert!(!barrier_passes.contains(&PassId("nara.post.fade")));
+        for (i, (a, b)) in fused_pixels.iter().zip(&barrier_pixels).enumerate() {
+            for c in 0..4 {
+                assert!(
+                    a[c].abs_diff(b[c]) <= 1,
+                    "pixel {i} channel {c}: fused={a:?} vs standalone={b:?}"
+                );
+            }
+        }
+        fused_renderer.check_errors().unwrap();
+        barrier_renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn pbr_neutral_preserves_midtone_hue_and_compresses_hdr_highlights() {
+        let extent = Extent2d::new(1, 1).unwrap();
+        let mut world = World::new();
+        let mut renderer = gpu();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let camera = world.spawn(HdrSettings::pbr_neutral()).id();
+        let draw_color = |renderer: &mut Renderer, world: &World, color: Color| {
+            let packet = window_camera_packet(extent, None, color, camera);
+            target
+                .draw_with_world(renderer, world, &linear_capture(world, packet))
+                .0[0]
+        };
+
+        // Transparent stays exact zero.
+        assert_eq!(
+            draw_color(&mut renderer, &world, Color::rgba(4.0, 2.0, 1.0, 0.0)),
+            [0, 0, 0, 0]
+        );
+        // Midtone below 0.76: offset = 0.04 (since min=0.1 >= 0.08) -> (0.46, 0.16, 0.06).
+        let mid = draw_color(&mut renderer, &world, Color::rgb(0.5, 0.2, 0.1));
+        for (got, want) in mid.into_iter().zip([117u8, 41, 15, 255]) {
+            assert!(got.abs_diff(want) <= 1, "midtone {mid:?} vs {want}");
+        }
+        // Bright HDR highlight compresses smoothly into (0, 255) and preserves half coverage.
+        let opaque = draw_color(&mut renderer, &world, Color::rgba(8.0, 2.0, 1.0, 1.0));
+        let half = draw_color(&mut renderer, &world, Color::rgba(8.0, 2.0, 1.0, 0.5));
+        assert_eq!(opaque[3], 255);
+        assert!(half[3].abs_diff(128) <= 1);
+        assert!(opaque[0] > opaque[1] && opaque[1] > opaque[2]);
+        for c in 0..3 {
+            assert!((1..255).contains(&opaque[c]), "{opaque:?}");
+            assert!(half[c].abs_diff(opaque[c].div_ceil(2)) <= 1);
+        }
+        // Distinct from ACES and AgX.
+        world.entity_mut(camera).insert(HdrSettings::aces());
+        let aces = draw_color(&mut renderer, &world, Color::rgb(8.0, 2.0, 1.0));
+        world.entity_mut(camera).insert(HdrSettings::agx());
+        let agx = draw_color(&mut renderer, &world, Color::rgb(8.0, 2.0, 1.0));
+        assert_ne!(opaque, aces);
+        assert_ne!(opaque, agx);
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn hue_shift_lgg_and_dual_lut_grade_pixels_with_zero_steady_alloc() {
+        let extent = Extent2d::new(4, 4).unwrap();
+        let mut world = World::new();
+        let mut renderer = gpu();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let camera = world.spawn_empty().id();
+        let draw = |renderer: &mut Renderer, world: &World, color: Color| {
+            let packet = window_camera_packet(extent, None, color, camera);
+            target.draw_with_world(renderer, world, &linear_capture(world, packet))
+        };
+
+        // +120 deg hue shift rotates pure red -> pure green.
+        world.entity_mut(camera).insert(ColorGradingSettings {
+            hue_shift: 120.0,
+            ..Default::default()
+        });
+        let (shifted, _) = draw(&mut renderer, &world, Color::rgb(1.0, 0.0, 0.0));
+        assert!(shifted[0][0] <= 2 && shifted[0][1] >= 253 && shifted[0][2] <= 2);
+
+        // Lift brightens black, gamma=2.0 brightens 0.25 -> 0.5, gain scales channels.
+        world.entity_mut(camera).insert(ColorGradingSettings {
+            lift: glam::Vec3::new(0.2, 0.0, 0.0),
+            ..Default::default()
+        });
+        let (lifted, _) = draw(&mut renderer, &world, Color::BLACK);
+        assert!(lifted[0][0].abs_diff(51) <= 1 && lifted[0][1] == 0 && lifted[0][2] == 0);
+
+        world.entity_mut(camera).insert(ColorGradingSettings {
+            gamma: glam::Vec3::splat(2.0),
+            ..Default::default()
+        });
+        let (gamma_mid, _) = draw(&mut renderer, &world, Color::rgb(0.25, 0.25, 0.25));
+        assert!(gamma_mid[0][0].abs_diff(128) <= 1);
+
+        world.entity_mut(camera).insert(ColorGradingSettings {
+            gain: glam::Vec3::new(0.5, 2.0, 1.0),
+            ..Default::default()
+        });
+        let (gained, _) = draw(&mut renderer, &world, Color::rgb(0.4, 0.4, 0.4));
+        assert!(gained[0][0].abs_diff(51) <= 1);
+        assert!(gained[0][1].abs_diff(204) <= 1);
+        assert!(gained[0][2].abs_diff(102) <= 1);
+
+        // Dual 3D LUT steady zero allocations & zero writes.
+        let mut lut_a = ColorGradingLut::try_new(2, [[200, 0, 0, 255]; 8]).unwrap();
+        lut_a.domain = LutDomain::Linear;
+        let mut lut_b = ColorGradingLut::try_new(2, [[0, 200, 0, 255]; 8]).unwrap();
+        lut_b.domain = LutDomain::Linear;
+        world
+            .entity_mut(camera)
+            .insert(ColorGradingSettings::with_lut_blend(lut_a, lut_b, 0.5));
+        let (first, cold) = draw(&mut renderer, &world, Color::WHITE);
+        assert_eq!(cold.work.issued_texture_write_calls, 2);
+        assert!(first[0][0].abs_diff(100) <= 2 && first[0][1].abs_diff(100) <= 2);
+        for _ in 0..4 {
+            let (steady, report) = draw(&mut renderer, &world, Color::WHITE);
+            assert_eq!(steady, first);
+            assert_no_native_creates(report.work);
+            assert_eq!(report.work.created_post_process_bind_group_calls, 0);
+            assert_eq!(report.work.issued_texture_write_calls, 0);
+        }
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn lens_distortion_isolates_split_screen_and_zeroes_out_of_bounds() {
+        let extent = Extent2d::new(32, 16).unwrap();
+        let left = ViewportRect::new(0, 0, 16, 16).unwrap();
+        let right = ViewportRect::new(16, 0, 16, 16).unwrap();
+        let mut world = World::new();
+        let left_cam = world
+            .spawn(LensDistortionSettings {
+                enabled: true,
+                intensity: 0.9,
+                ..Default::default()
+            })
+            .id();
+        let right_cam = world.spawn_empty().id();
+        let packet = viewport_packet(
+            extent,
+            None,
+            [
+                (left_cam, left, ViewLoadOp::ClearViewport(Color::RED)),
+                (right_cam, right, ViewLoadOp::ClearViewport(Color::GREEN)),
+            ],
+        );
+        let input = linear_capture(&world, packet.clone());
+        let mut renderer = gpu();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
+        let at = |pixels: &[[u8; 4]], x: u32, y: u32| pixels[(y * extent.width + x) as usize];
+
+        // Corner of left view warps outside [0, 1] -> transparent black.
+        assert_eq!(at(&pixels, 0, 0), [0, 0, 0, 0]);
+        // Center of left view remains pure red with zero green bleed from right view.
+        assert_eq!(at(&pixels, 8, 8), [255, 0, 0, 255]);
+        // Left side of split seam (x=15) never pulls green from right view (x=16).
+        for y in 0..extent.height {
+            assert_eq!(
+                at(&pixels, 15, y)[1],
+                0,
+                "green leaked into left view at y={y}"
+            );
+            assert_eq!(
+                at(&pixels, 16, y),
+                [0, 255, 0, 255],
+                "right view altered at y={y}"
+            );
+        }
+
+        // Right split-screen viewport (view_rect.xy = (16, 0)): barrel and scaled pincushion
+        // must both isolate strictly to the right half without pulling red across x=16.
+        world
+            .entity_mut(left_cam)
+            .remove::<LensDistortionSettings>();
+        for lens in [
+            LensDistortionSettings {
+                enabled: true,
+                intensity: 0.9,
+                ..Default::default()
+            },
+            LensDistortionSettings {
+                enabled: true,
+                intensity: -1.0,
+                scale: 0.5,
+                ..Default::default()
+            },
+        ] {
+            world.entity_mut(right_cam).insert(lens);
+            let right_input = linear_capture(&world, packet.clone());
+            let (right_pixels, _) = target.draw_with_world(&mut renderer, &world, &right_input);
+            assert_eq!(at(&right_pixels, 16, 0), [0, 0, 0, 0], "{lens:?}");
+            assert_eq!(at(&right_pixels, 31, 15), [0, 0, 0, 0], "{lens:?}");
+            assert_eq!(at(&right_pixels, 24, 8), [0, 255, 0, 255], "{lens:?}");
+            for y in 0..extent.height {
+                assert_eq!(
+                    at(&right_pixels, 15, y),
+                    [255, 0, 0, 255],
+                    "left view altered at y={y} for {lens:?}"
+                );
+                assert_eq!(
+                    at(&right_pixels, 16, y)[0],
+                    0,
+                    "red leaked into right view at y={y} for {lens:?}"
+                );
+            }
+        }
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn chromatic_aberration_shifts_rb_keeps_sharp_center_and_honors_deadzone() {
+        let extent = Extent2d::new(64, 16).unwrap();
+        let mut world = World::new();
+        let camera = world
+            .spawn((
+                SharpenSettings {
+                    enabled: true,
+                    sharpen_strength: 0.75,
+                },
+                ChromaticAberrationSettings {
+                    enabled: true,
+                    intensity: 1.0,
+                    start_offset: 0.3,
+                },
+            ))
+            .id();
+        let mut renderer = gpu();
+        renderer
+            .passes_mut()
+            .register_view_overlay(
+                ViewDimension::TwoD,
+                PassId("test.ca_bars"),
+                TestPattern::new(
+                    r"
+                    @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                        if p.y < 4.0 {
+                            // Top strip has transparent right edge wide enough that tap_r at x=55
+                            // lands past texel 56.5 and truly hits the alpha==0 fallback.
+                            let a = select(1.0, 0.0, p.x >= 56.0);
+                            return vec4f(vec3f(0.8 * a), a);
+                        }
+                        let bar = (p.x >= 31.0 && p.x < 33.0) || (p.x >= 54.0 && p.x < 58.0);
+                        return vec4f(vec3f(select(0.0, 1.0, bar)), 1.0);
+                    }",
+                ),
+            )
+            .unwrap();
+        let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+        let input = linear_capture(&world, packet);
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
+        let at = |x: u32, y: u32| pixels[(y * extent.width + x) as usize];
+
+        // Inside dead-zone (center bar): zero R/B separation.
+        let center = at(32, 8);
+        assert_eq!(center[0], center[1]);
+        assert_eq!(center[1], center[2]);
+        assert_eq!(center[0], 255);
+
+        // Near right edge bar (x=54..58): R and B diverge horizontally while G stays on the bar.
+        let left_fringe = at(53, 8);
+        let right_fringe = at(58, 8);
+        assert!(
+            left_fringe[0] > left_fringe[2],
+            "expected red shift {left_fringe:?}"
+        );
+        assert!(
+            right_fringe[2] > right_fringe[0],
+            "expected blue shift {right_fringe:?}"
+        );
+
+        // Alpha==0 fallback: pixel at (55, 1) taps >1.3 px right into transparent [56..64),
+        // hitting tap_r.a == 0.0 and preserving center.r (~204) instead of darkening to 0.
+        let alpha_edge = at(55, 1);
+        assert!(
+            alpha_edge[0].abs_diff(204) <= 1 && alpha_edge[3] == 255,
+            "{alpha_edge:?}"
+        );
+        assert_eq!(at(56, 1), [0, 0, 0, 0]);
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn film_grain_supports_static_vs_animated_and_preserves_zero_alpha() {
+        let extent = Extent2d::new(16, 16).unwrap();
+        let mut world = World::new();
+        let camera = world
+            .spawn(FilmGrainSettings {
+                enabled: true,
+                intensity: 0.8,
+                response: 0.5,
+                grain_size: 1.0,
+                animated: false,
+            })
+            .id();
+        let mut renderer = gpu();
+        renderer
+            .passes_mut()
+            .register_view_overlay(
+                ViewDimension::TwoD,
+                PassId("test.grain_half"),
+                TestPattern::new(
+                    r"
+                    @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                        if p.x < 8.0 {
+                            return vec4f(0.0);
+                        }
+                        return vec4f(0.5, 0.5, 0.5, 1.0);
+                    }",
+                ),
+            )
+            .unwrap();
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let template = window_camera_packet(extent, None, Color::TRANSPARENT, camera);
+        let window = Window::new("grain", WindowResolution::new(extent.width, extent.height));
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            target: RenderTarget::Window(window.id),
+            ..template.views()[0]
+        });
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let draw_frame = |renderer: &mut Renderer, world: &World, frame_index: u64| {
+            let mut builder = RenderFrameBuilder::new(source, frame_index, &views);
+            builder.add_window(&window, false);
+            let packet = builder.build().unwrap().packets()[0].clone();
+            target
+                .draw_with_world(renderer, world, &linear_capture(world, packet))
+                .0
+        };
+
+        // Static grain: visible variation on opaque side, identical across frames, exact zero on alpha==0.
+        let static_1 = draw_frame(&mut renderer, &world, 1);
+        let static_2 = draw_frame(&mut renderer, &world, 2);
+        assert_eq!(static_1, static_2);
+        let mut opaque_values = std::collections::HashSet::new();
+        for y in 0..extent.height {
+            for x in 0..extent.width {
+                let px = static_1[(y * extent.width + x) as usize];
+                if x < 8 {
+                    assert_eq!(px, [0, 0, 0, 0], "alpha==0 polluted at ({x},{y}): {px:?}");
+                } else {
+                    opaque_values.insert(px[0]);
+                }
+            }
+        }
+        assert!(opaque_values.len() > 4, "expected visible grain variance");
+
+        // Animated grain: varies across frame indices while still preserving exact alpha==0.
+        world.get_mut::<FilmGrainSettings>(camera).unwrap().animated = true;
+        let anim_1 = draw_frame(&mut renderer, &world, 1);
+        let anim_2 = draw_frame(&mut renderer, &world, 2);
+        assert_ne!(anim_1, anim_2);
+        for y in 0..extent.height {
+            for x in 0..8 {
+                let i = (y * extent.width + x) as usize;
+                assert_eq!(anim_1[i], [0, 0, 0, 0]);
+                assert_eq!(anim_2[i], [0, 0, 0, 0]);
+            }
+        }
+        renderer.check_errors().unwrap();
+    }
 }
