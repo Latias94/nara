@@ -214,15 +214,29 @@ impl Regions {
                             a.transform == b.transform && a.bounds == b.bounds && a.color == b.color
                         })
                 {
-                    let result = multi.instances.edit_batch(|edits| {
-                        for (i, record) in batch.records.iter().enumerate() {
-                            edits.update(i, |slot| slot.custom = record.custom);
-                        }
-                    });
-                    match result {
-                        Ok(()) => picks.instances_revision = multi.instances.revision(),
-                        Err(error) => {
-                            self.errors.entry(r).or_insert(error);
+                    let changed: Vec<(usize, Vec4)> = multi
+                        .instances
+                        .as_slice()
+                        .iter()
+                        .zip(&batch.records)
+                        .enumerate()
+                        .filter_map(|(i, (slot, record))| {
+                            (slot.custom.to_array().map(f32::to_bits)
+                                != record.custom.to_array().map(f32::to_bits))
+                            .then_some((i, record.custom))
+                        })
+                        .collect();
+                    if !changed.is_empty() {
+                        let result = multi.instances.edit_batch(|edits| {
+                            for (i, custom) in changed {
+                                edits.update(i, |slot| slot.custom = custom);
+                            }
+                        });
+                        match result {
+                            Ok(()) => picks.instances_revision = multi.instances.revision(),
+                            Err(error) => {
+                                self.errors.entry(r).or_insert(error);
+                            }
                         }
                     }
                     old.remove(&key);

@@ -11,6 +11,7 @@ pub struct GridPolygon {
 struct Envelope {
     shape: GridBlockShape,
     polygons: Vec<GridPolygon>,
+    walkable_only: bool,
 }
 pub fn unit_geometry(shape: GridBlockShape) -> Result<Vec<GridPolygon>, GridMap3dError> {
     unit_geometry_at(shape, GridCellCoord::default())
@@ -19,12 +20,26 @@ pub(crate) fn unit_geometry_at(
     shape: GridBlockShape,
     p: GridCellCoord,
 ) -> Result<Vec<GridPolygon>, GridMap3dError> {
+    build_unit_geometry(shape, p, false)
+}
+pub(crate) fn unit_walkable_geometry_at(
+    shape: GridBlockShape,
+    p: GridCellCoord,
+) -> Result<Vec<GridPolygon>, GridMap3dError> {
+    build_unit_geometry(shape, p, true)
+}
+fn build_unit_geometry(
+    shape: GridBlockShape,
+    p: GridCellCoord,
+    walkable_only: bool,
+) -> Result<Vec<GridPolygon>, GridMap3dError> {
     if !shape.representable(GridTopology::Cube) {
         return Err(GridMap3dError::InvalidGeometry(p));
     }
     let mut env = Envelope {
         shape,
         polygons: vec![],
+        walkable_only,
     };
     env.emit()?;
     Ok(env.polygons)
@@ -36,6 +51,9 @@ impl Envelope {
         face: CubeFace,
         walkable: bool,
     ) -> Result<(), GridMap3dError> {
+        if self.walkable_only && !walkable {
+            return Ok(());
+        }
         let axis = face as usize / 2;
         let plane = if (face as usize).is_multiple_of(2) {
             1.
