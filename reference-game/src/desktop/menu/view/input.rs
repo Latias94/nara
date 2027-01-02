@@ -57,7 +57,7 @@ pub(super) fn dispatch(
             node,
             match tree.key(node)? {
                 "master-thumb" | "sfx-thumb" | "intensity-thumb" => {
-                    Adjustment::Volume(controls.part_owner(node)?.control)
+                    Adjustment::Volume(controls.part_owner(node)?.control())
                 }
                 "quality" => {
                     let path = data.find_path("settings.quality")?;
@@ -124,12 +124,7 @@ pub(super) fn dispatch(
                     tree,
                     data,
                     root,
-                    ControlInput {
-                        target,
-                        source,
-                        seat,
-                        event: edit,
-                    },
+                    ControlInput::new(target, source, seat, edit),
                 );
             }
             response

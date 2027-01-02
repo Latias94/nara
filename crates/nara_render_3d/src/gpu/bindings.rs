@@ -126,6 +126,7 @@ pub(super) fn texture(
         mip_level_count: 1,
         sample_count: 1,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 

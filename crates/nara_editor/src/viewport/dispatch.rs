@@ -51,13 +51,9 @@ impl ActiveDrag {
         viewport: &mut EditorViewport,
         ws: &mut Workspace,
     ) -> bool {
-        let request = CaptureRequest::pointer(PointerCapture {
-            id: self.pointer,
-            button: self.button,
-            target: node,
-            pointer_lock: false,
-            cancel_on_escape: true,
-        })
+        let request = CaptureRequest::pointer(
+            PointerCapture::new(self.pointer, self.button, node).with_cancel_on_escape(true),
+        )
         .with_device(self.device);
         if !tree.capture_pointer(request) {
             self.action.finish(ws, false);

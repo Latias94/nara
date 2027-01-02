@@ -1,0 +1,173 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import { app_target } from "../themes/comfortable.fret"
+
+import { AppTokens } from "../themes/light.fret"
+
+import { FocusOutlineSkin } from "./chrome.fret"
+
+const rating_indices: List<Int> = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+]
+
+export skin RatingSkin(invalid: Bool = false) {
+    radius: radii::radius_md()
+    corner_smoothing: radii::radius_smoothing()
+    font_family: $AppTokens.font.ui
+    font_size: $AppTokens.font.size_3xl
+    line_height: $AppTokens.font.leading_snug
+    cursor: .default
+    when invalid || .invalid { outline: { width: 1px, color: $AppTokens.status.danger } }
+    ...FocusOutlineSkin(invalid: invalid)
+    // Keep the focus edge inside the halo without changing the item hit boxes.
+    when .focus_visible {
+        box_shadow: { inset: true, spread: 1px, color: $AppTokens.focus.edge_color }
+        when invalid || .invalid {
+            box_shadow: { inset: true, spread: 1px, color: $AppTokens.status.danger }
+        }
+    }
+    when .disabled { cursor: .auto }
+}
+
+// Only the split star needs a paint mask. Each half still lays out a full glyph.
+skin RatingClipSkin {
+    w: 100%
+    h: 100%
+    when .indeterminate {
+        w: 50%
+        clip_path: [(0%, 0%), (100%, 0%), (100%, 100%), (0%, 100%)]
+    }
+}
+
+export skin RatingItemSkin(filled: Bool = true) {
+    w: 100%
+    when .indeterminate { w: 200% }
+    color: filled ? $AppTokens.text.primary : $AppTokens.text.muted
+    text_align: .center
+    when .disabled { color: $AppTokens.text.disabled }
+}
+
+export component Rating(
+    inout value: Number = state(0.0),
+    count: Number = 5.0,
+    allow_half: Bool = false,
+    allow_clear: Bool = false,
+    read_only: Bool = false,
+    disabled: Bool = false,
+    a11y_label: String = t("fret-ui-app-rating"),
+    item_label: String = "",
+    show_value: Bool = false,
+    invalid: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Rating {
+    event change(Number)
+    let is_invalid = invalid || aria_invalid
+    let extent = app_target($env.pointer_coarse, max(32dp, 2rem))
+    flow &rating(
+        dir: .row,
+        wrap: show_value,
+        skin: RatingSkin(invalid: is_invalid),
+        w: .fit,
+        h: .fit,
+        ...root,
+        value <=>? value,
+        count: count,
+        allow_half: allow_half,
+        allow_clear: allow_clear,
+        read_only: read_only,
+        disabled: disabled,
+        aria_invalid: is_invalid,
+        a11y_label: a11y_label,
+        item_label: item_label,
+    ) as export part root: Skin<Paint> {
+        for index in rating_indices key index {
+            if index == 1 || index <= count {
+                stack &star(
+                    w: show_value ? clamp(0dp, extent, pct(100.0 / max(count, 1.0))) : extent,
+                    h: extent,
+                    hit: .none,
+                    a11y: .decorative,
+                )
+                    @wire(headless::Rating::Item)
+                    as export part item: Skin<Paint, Typography>
+                    @container(axis: .inline) {
+                    // Keep a narrow row intact when the readout wraps below it.
+                    when container.w < $AppTokens.font.size_3xl {
+                        font_size: $AppTokens.font.size_sm
+                    }
+                    // The controller previews filled stars on non-hit-testable items.
+                    when .selected { transform: { scale: 1.08 } }
+                    when !.high_contrast && !.reduced_motion {
+                        @transition(
+                            prop: .scale,
+                            duration: $AppTokens.motion.border,
+                            curve: .ease_out,
+                        )
+                        when &rating.pressed {
+                            @transition(prop: .scale, duration: 0ms, curve: .linear)
+                        }
+                    }
+                    // Logical anchors place the filled half at the reading start.
+                    stack(anchor: .end, skin: RatingClipSkin, a11y: .decorative)
+                        @visual_from(&star, .indeterminate) {
+                        when &star.checked { visible: false }
+                        text(
+                            "☆",
+                            skin: RatingItemSkin(filled: false),
+                            anchor: .end,
+                            a11y: .decorative,
+                        ) @visual_from(&star, .indeterminate, .disabled)
+                    }
+                    stack(anchor: .start, skin: RatingClipSkin, visible: false, a11y: .decorative)
+                        @visual_from(&star, .indeterminate) {
+                        when &star.checked || &star.indeterminate { visible: true }
+                        text("★", skin: RatingItemSkin, anchor: .start, a11y: .decorative)
+                            @visual_from(&star, .indeterminate, .disabled) {
+                            when &star.selected && !&star.checked {
+                                color: $AppTokens.accent.selection_mark
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if show_value {
+            text(
+                "",
+                key: "rating-value",
+                w: count >= 10 ? 5.5rem : 4rem,
+                self_align_y: .center,
+                pad_x: 0.5rem,
+                font_size: $AppTokens.font.size_sm,
+                font_weight: 500,
+                direction: .ltr,
+                text_align: .end,
+                font_numeric: .tabular,
+                color: $AppTokens.text.secondary,
+                hit: .none,
+                a11y: .decorative,
+            ) @wire(headless::Rating::Readout) as export part readout: Skin<Paint, Typography>
+        }
+    }
+}

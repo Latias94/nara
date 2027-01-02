@@ -214,6 +214,7 @@ pub(crate) fn fallback_descriptors(
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::TextureViewDescriptor {
                 dimension: Some(dimension),

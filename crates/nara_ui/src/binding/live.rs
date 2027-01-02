@@ -391,7 +391,7 @@ fn is_live(world: &World, key: EditControl, occupant: OccupantId, generation: Op
     world.get_non_send::<Ui>().is_some_and(|host| {
         generation.is_none_or(|generation| host.binding_generation(key.ui) == generation)
             && host.document(key.ui).is_some_and(|document| {
-                document.tree().surface_origin(key.surface.root) == key.surface
+                document.tree().surface_origin(key.surface.root()) == key.surface
                     && document.tree().occupant_id(key.source) == Some(occupant)
                     && occupant.is_live_in(document.tree())
             })

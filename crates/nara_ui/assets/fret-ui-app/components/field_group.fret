@@ -1,0 +1,144 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { FieldMessageMode, form_aligned_labels, form_message_mode } from "./field.fret"
+
+export skin FieldGroupSkin {
+    gap: $AppTokens.space.lg
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    text_align: .start
+}
+
+export skin FieldGroupErrorSkin {
+    color: $AppTokens.status.danger_ink
+    bg: $AppTokens.status.danger_tint
+    radius: radii::radius_sm()
+    corner_smoothing: radii::radius_smoothing()
+    pad_x: $AppDensityTokens.control.pad_x + $AppTokens.space.xs
+    pad_y: $AppTokens.space.sm
+    when .high_contrast { border: { width: 1px, color: $AppTokens.status.danger_border } }
+}
+
+export component FieldGroup(
+    title: String = "",
+    heading_level: Int? = 2,
+    description: String = "",
+    message_mode: FieldMessageMode? = null,
+    aligned_labels: Bool? = null,
+    label_split: Ratio = 0.34,
+    label_min_width: Length = 120dp,
+    label_max_width: Length = 240dp,
+    hint: String = "",
+    error: String = "",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    consume form_message_mode as inherited_mode
+    consume form_aligned_labels as inherited_aligned
+    let mode = message_mode ?? inherited_mode
+    let aligned = aligned_labels ?? inherited_aligned
+    let has_copy = title != "" || description != ""
+    let has_action = has_slot(header_action)
+    let has_error = error != ""
+    col(
+        w: 100%,
+        h: .fit,
+        skin: FieldGroupSkin,
+        role: .group,
+        labelled_by: title != "" ? &heading : null,
+        described_by: description != "" ? &group_description : null,
+        ...root,
+    ) as export part root: Skin<Layout, Paint> {
+        provide form_message_mode: mode
+        provide form_aligned_labels: aligned
+        if has_copy || has_action {
+            flow(
+                w: 100%,
+                dir: .row,
+                wrap: true,
+                align_y: .center,
+                distribute: has_action ? .space_between : .start,
+                gap: $AppTokens.space.sm,
+            ) {
+                if has_copy {
+                    col(w: clamp(0dp, .fit, 100%), gap: $AppTokens.space.xs) {
+                        if title != "" {
+                            text &heading(
+                                title,
+                                w: 100%,
+                                font_size: $AppTokens.font.size_lg,
+                                font_weight: 500,
+                                line_height: $AppTokens.font.leading_snug,
+                                letter_spacing: $AppTokens.font.tracking_tight,
+                                role: .heading,
+                                heading_level: heading_level,
+                                overflow_wrap: .anywhere,
+                            ) as export part title: Skin<Paint, Typography>
+                        }
+                        if description != "" {
+                            text &group_description(
+                                description,
+                                w: 100%,
+                                color: $AppTokens.text.muted,
+                                overflow_wrap: .anywhere,
+                                selectable: true,
+                            ) as export part description: Skin<Paint, Typography>
+                        }
+                    }
+                }
+                if has_action {
+                    row(
+                        w: flex_fit(1),
+                        distribute: .end,
+                        wrap: true,
+                        gap: $AppTokens.space.sm,
+                        align_y: .center,
+                    ) {
+                        slot header_action
+                    }
+                }
+            }
+        }
+        col(
+            w: 100%,
+            gap: $AppTokens.space.lg + $AppTokens.space.xs,
+            split_scope: {
+                ratio: label_split,
+                min: label_min_width,
+                max: label_max_width,
+                min_field: 140dp,
+                leaf_min: 0dp,
+            },
+        ) as export part body: Skin<Layout, Paint> {
+            slot
+        }
+        if hint != "" && (!has_error || mode != .ReplaceHint) {
+            text(
+                hint,
+                w: 100%,
+                color: $AppTokens.text.muted,
+                font_size: $AppTokens.font.size_sm,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part hint: Skin<Paint, Typography>
+        }
+        if has_error || mode == .Reserve {
+            text(
+                error,
+                w: 100%,
+                skin: FieldGroupErrorSkin,
+                opacity: has_error ? 1.0 : 0.0,
+                hit: has_error ? .auto : .none,
+                aria_hidden: !has_error,
+                role: .alert,
+                a11y_live: .assertive,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part error: Skin<Paint, Typography>
+        }
+    }
+}

@@ -158,10 +158,10 @@ fn wait_for(
 
 fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
     let tree = document.tree();
-    assert_eq!(tree.focused(), Some(ime.node));
-    assert_eq!(tree.key(ime.node), Some("callsign"));
+    assert_eq!(tree.focused(), Some(ime.node()));
+    assert_eq!(tree.key(ime.node()), Some("callsign"));
     assert_eq!(
-        tree.selected_range_utf16(ime.node),
+        tree.selected_range_utf16(ime.node()),
         Some(Utf16Range::new(6, 6))
     );
     assert_eq!(document.ime_query().as_ref(), Some(ime));
@@ -175,7 +175,7 @@ fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
         .iter()
         .filter_map(|glyph| {
             let font = document.font(glyph.key.font_id)?;
-            (font.data == CALLSIGN_FONT).then_some(glyph.key.glyph_id)
+            (font.data() == CALLSIGN_FONT).then_some(glyph.key.glyph_id)
         })
         .collect();
     assert_eq!(drawn, expected);
@@ -265,9 +265,9 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         );
         document.prepare(metrics(), 1.0, 0.0)?;
         let ime = document.ime_query().expect("focused CJK composition");
-        assert_eq!(ime.node, input);
-        assert_eq!(ime.marked_range_utf16, Some(Utf16Range::new(5, 7)));
-        assert!(ime.cursor_area.width > 0.0 && ime.cursor_area.height > 0.0);
+        assert_eq!(ime.node(), input);
+        assert_eq!(ime.marked_range_utf16(), Some(Utf16Range::new(5, 7)));
+        assert!(ime.cursor_area().width > 0.0 && ime.cursor_area().height > 0.0);
         assert_composition(&mut document, &ime);
         (path, ime, document.draw_list().cache_key())
     };
@@ -343,7 +343,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
                 phase: EditPhase::Commit,
                 source_kind: ChangeSource::Keyboard,
                 ..
-            }] if *source == ime.node && *edited_path == path && value.as_ref() == "Beaco航路n"
+            }] if *source == ime.node() && *edited_path == path && value.as_ref() == "Beaco航路n"
         ));
     }
     app.finish()?;
@@ -400,7 +400,7 @@ fn project_mount_loads_the_v1_app_kit() -> Result<(), Box<dyn Error>> {
         document
             .drain_cues()
             .iter()
-            .any(|cue| cue.cue.0 == "cues/click")
+            .any(|cue| cue.cue().0 == "cues/click")
     );
     Ok(())
 }
@@ -427,7 +427,7 @@ fn app_kit_button_publishes_click_with_optional_playback() -> Result<(), Box<dyn
     let mut cues = app.world_mut()?.resource_mut::<Messages<UiCueEvent>>();
     let click = cues
         .drain()
-        .find(|event| event.ui == surface && event.cue.cue.0 == "cues/click")
+        .find(|event| event.ui == surface && event.cue.cue().0 == "cues/click")
         .expect("the mounted button must publish its cue");
     assert_eq!(click.audio_started, cfg!(feature = "audio"));
     Ok(())

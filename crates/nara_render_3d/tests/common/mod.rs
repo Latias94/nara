@@ -44,10 +44,10 @@ fn submission_timeout(gpu: &GpuContext) -> Duration {
     }
 }
 
-pub(super) fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
+pub(super) fn wait_for_submission(gpu: &GpuContext, submission: Option<wgpu::SubmissionIndex>) {
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(submission_timeout(gpu)),
         })
         .unwrap();

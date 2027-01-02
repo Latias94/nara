@@ -46,6 +46,7 @@ fn renderer_replacement_releases_frame_registry_and_allows_reentry(
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // Only Fret owns the sentinel after registration. This also catches
         // stale descriptors retained independently of Nara's frame ID cache.
@@ -115,6 +116,7 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let output = device.create_texture(&descriptor);
     let output_view = output.create_view(&Default::default());

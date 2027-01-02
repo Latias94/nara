@@ -401,6 +401,7 @@ impl RenderFeature3d for DiffuseProbes {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::COPY_DST,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         },
                         None,
                     )?;

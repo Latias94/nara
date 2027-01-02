@@ -14,7 +14,7 @@ else:
     import check_boundaries
 
 
-PIN = "7eb91f49bbf98addbf021f1fbd59576350a8bd33"
+PIN = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -2343,7 +2343,7 @@ class GraphBoundaryTests(unittest.TestCase):
             source = root / "crates/nara_pbr_shader/src/lib.rs"
             source.parent.mkdir(parents=True)
             source.write_text('// #[cfg(feature = "graph-authoring")]\npub mod shader_graph;')
-            for version, error in (("30.0.2", "wgpu"), ("=30.0.2", "shader_graph")):
+            for version, error in (("31.0.1", "wgpu"), ("=31.0.1", "shader_graph")):
                 (root / "Cargo.toml").write_text(f'[workspace.dependencies]\nwgpu = "{version}"')
                 with self.assertRaisesRegex(SystemExit, error):
                     check_boundaries.check_graph_authoring_boundaries(root)

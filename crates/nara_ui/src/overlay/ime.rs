@@ -164,15 +164,15 @@ fn ime_state(
     scale: f32,
 ) -> Option<(WindowImeState, WindowImeClient)> {
     let query = surface.document.ime_query()?;
-    let tree = surface.document.tree().occupant_id(query.node)?;
+    let tree = surface.document.tree().occupant_id(query.node())?;
     if !surface
         .ime_client
-        .is_some_and(|(previous_tree, node, _)| previous_tree == tree && node == query.node)
+        .is_some_and(|(previous_tree, node, _)| previous_tree == tree && node == query.node())
     {
-        surface.ime_client = Some((tree, query.node, WindowImeClient::allocate()));
+        surface.ime_client = Some((tree, query.node(), WindowImeClient::allocate()));
     }
     let area = query.ime_anchor_rect();
-    let candidate_rect = if query.clipped {
+    let candidate_rect = if query.clipped() {
         None
     } else if matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. }) {
         stamp

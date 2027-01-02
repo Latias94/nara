@@ -131,11 +131,10 @@ impl MenuFocusCoordinator<'_> {
                 if owns_scope {
                     tree.set_focus_scope(
                         root,
-                        Some(FocusScope {
-                            trap,
-                            remember_last: true,
-                            ..Default::default()
-                        }),
+                        Some(FocusScope::default().with(|scope| {
+                            scope.trap = trap;
+                            scope.remember_last = true;
+                        })),
                     );
                 }
                 true
@@ -249,10 +248,11 @@ impl MenuFocusCoordinator<'_> {
                     .max_by_key(|e| e.scope.modal);
                 tree.set_focus_scope(
                     root,
-                    shared.map(|e| FocusScope {
-                        trap: e.scope.modal,
-                        remember_last: true,
-                        ..Default::default()
+                    shared.map(|e| {
+                        FocusScope::default().with(|scope| {
+                            scope.trap = e.scope.modal;
+                            scope.remember_last = true;
+                        })
                     }),
                 );
             }

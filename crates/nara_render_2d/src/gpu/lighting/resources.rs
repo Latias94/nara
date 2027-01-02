@@ -748,6 +748,7 @@ impl GpuView {
                 format: descriptor.format,
                 usage: descriptor.usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor {
                 label: Some("nara_2d_shadow_field"),

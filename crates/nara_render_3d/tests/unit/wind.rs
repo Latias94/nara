@@ -119,6 +119,7 @@ fn public_previous_globals_match_extracted_wind_bits() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut world = World::new();
     let allocation = GpuAllocation::default();

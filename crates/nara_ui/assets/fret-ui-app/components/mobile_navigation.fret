@@ -1,0 +1,862 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import "../themes/accent.fret" as brand
+
+import { AppTokens, motion_instant } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { Badge, BadgeAnchor } from "./badge.fret"
+
+import { IconButton } from "./button.fret"
+
+import { AppTextSkin, FocusSkin, selection_wash } from "./chrome.fret"
+
+import { ExtendedFab, Fab, FabVariant } from "./fab.fret"
+
+import { InstantPressMotionSkin, frosted_surface } from "./overlay_motion.fret"
+
+/// Mirrors Flutter `NavigationRailLabelType` and `NavigationDestinationLabelBehavior`.
+export enum NavLabelBehavior { Always, Selected, Never }
+
+/// Mirrors Flutter `NavigationRail.groupAlignment` (`Top` = -1.0, `Center` = 0.0, `Bottom` = 1.0).
+export enum NavRailGroupAlignment { Top, Center, Bottom }
+
+/// Unified navigation destination shared by [`AppShell`], [`SettingsShell`],
+/// [`BottomNavBar`], and [`NavigationRail`]. Supports optional `selected_icon`,
+/// `section` headers, free-form `badge` text, numeric `badge_count`, or `badge_dot`.
+export struct AppNavItem {
+    id: RowKey
+    label: String
+    icon: AssetRef<Icon>
+    selected_icon: AssetRef<Icon>? = null
+    section: String = ""
+    badge: String = ""
+    badge_count: Int? = null
+    badge_dot: Bool = false
+    disabled: Bool = false
+}
+
+context bottom_nav_glide: Duration = 150ms
+
+context bottom_nav_label_behavior: NavLabelBehavior = .Always
+
+context bottom_nav_use_indicator: Bool = true
+
+context nav_rail_glide: Duration = 150ms
+
+context nav_rail_label_behavior: NavLabelBehavior = .Always
+
+context nav_rail_use_indicator: Bool = true
+
+context nav_rail_extended: Bool = false
+
+export skin BottomNavBarSkin(translucent: Bool = false) {
+    ...AppTextSkin
+    w: 100%
+    bg: $AppTokens.surface.raised
+    border_top: { width: 1px, color: $AppTokens.border.subtle }
+    text_style: $AppTokens.font.body
+    when translucent {
+        bg: with_alpha($AppTokens.surface.overlay, $AppTokens.overlay.frosted_alpha)
+        backdrop_blur: $AppTokens.overlay.surface_blur
+        when .high_contrast {
+            bg: $AppTokens.surface.raised
+            backdrop_blur: 0px
+        }
+    }
+    when .high_contrast { border_top_color: $AppTokens.border.strong }
+}
+
+export skin BottomNavItemSkin {
+    ...FocusSkin(validates: false)
+    ...InstantPressMotionSkin
+    w: clamp(48dp, 1fr, 128dp)
+    h: clamp(48dp, .fit, .unbounded)
+    pad_y: 4dp
+    pad_x: 4dp
+    gap: 4dp
+    align_x: .center
+    align_y: .center
+    radius: radii::radius_md()
+    corner_smoothing: radii::radius_smoothing()
+    bg: .transparent
+    border: { width: 1px, color: .transparent }
+    color: $AppTokens.text.secondary
+    cursor: .default
+    @transition(prop: .color, duration: $AppTokens.motion.fast, curve: .ease_out)
+    when .selected || .active {
+        color: $AppTokens.text.primary
+    }
+    when .pressed {
+        color: $AppTokens.text.primary
+    }
+    else when .hover && !.selected {
+        color: $AppTokens.text.primary
+    }
+    when .disabled {
+        color: $AppTokens.text.disabled
+        cursor: .default
+        @transition(prop: .color, duration: motion_instant, curve: .linear)
+    }
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .color, duration: motion_instant, curve: .linear)
+    }
+}
+
+skin NavPillIndicatorSkin(w_extent: Length = 64dp, h_extent: Length = 32dp) {
+    w: w_extent
+    h: h_extent
+    anchor: .center
+    radius: radii::radius_pill()
+    corner_smoothing: 0.0
+    bg: selection_wash()
+    border: { width: 1px, color: .transparent }
+    display: .none
+    a11y: .decorative
+    hit: .none
+    when .selected && !.disabled {
+        display: .auto
+        when .high_contrast {
+            bg: brand::solid_primary()
+            border_color: $AppTokens.border.strong
+        }
+    }
+}
+
+skin NavExtendedPillSkin {
+    w: 100%
+    h: 100%
+    anchor: .fill
+    radius: radii::radius_pill()
+    corner_smoothing: 0.0
+    bg: selection_wash()
+    border: { width: 1px, color: .transparent }
+    display: .none
+    a11y: .decorative
+    hit: .none
+    when .selected && !.disabled {
+        display: .auto
+        when .high_contrast {
+            bg: brand::solid_primary()
+            border_color: $AppTokens.border.strong
+        }
+    }
+}
+
+skin NavLabelSkin(selected_only: Bool = false) {
+    font_weight: 500
+    when .selected { font_weight: 600 }
+    when selected_only {
+        opacity: 0.0
+        @transition(prop: .opacity, duration: $AppTokens.motion.fast, curve: .ease_out)
+        when .selected { opacity: 1.0 }
+        when .reduced_motion || .high_contrast {
+            @transition(prop: .opacity, duration: motion_instant, curve: .linear)
+        }
+    }
+}
+
+skin NavIconDefaultSkin {
+    when .selected { display: .none }
+}
+
+skin NavIconSelectedSkin {
+    display: .none
+    when .selected { display: .auto }
+    when .high_contrast && .selected { color: brand::solid_ink() }
+}
+
+export skin NavigationRailSkin(translucent: Bool = false) {
+    ...AppTextSkin
+    h: 100%
+    bg: $AppTokens.surface.raised
+    border_end: { width: 1px, color: $AppTokens.border.subtle }
+    text_style: $AppTokens.font.body
+    when translucent {
+        bg: with_alpha($AppTokens.surface.overlay, $AppTokens.overlay.frosted_alpha)
+        backdrop_blur: $AppTokens.overlay.surface_blur
+        when .high_contrast {
+            bg: $AppTokens.surface.raised
+            backdrop_blur: 0px
+        }
+    }
+    when .high_contrast { border_end_color: $AppTokens.border.strong }
+}
+
+export skin NavigationRailItemSkin(extended: Bool = false) {
+    ...FocusSkin(validates: false)
+    ...InstantPressMotionSkin
+    w: 100%
+    h: extended ? clamp(44dp, .fit, .unbounded) : clamp(56dp, .fit, .unbounded)
+    pad_y: extended ? 0dp : 4dp
+    pad_x: extended ? 0dp : 4dp
+    gap: 4dp
+    align_x: extended ? .start : .center
+    align_y: .center
+    radius: extended ? radii::radius_pill() : radii::radius_md()
+    corner_smoothing: extended ? 0.0 : radii::radius_smoothing()
+    bg: .transparent
+    border: { width: 1px, color: .transparent }
+    color: $AppTokens.text.secondary
+    cursor: .default
+    @transition(prop: .color, duration: $AppTokens.motion.fast, curve: .ease_out)
+    when .selected || .active {
+        color: $AppTokens.text.primary
+    }
+    when .pressed {
+        color: $AppTokens.text.primary
+        when extended { bg: $AppTokens.surface.pressed }
+    }
+    else when .hover && !.selected {
+        color: $AppTokens.text.primary
+        when extended { bg: $AppTokens.surface.hover }
+    }
+    when .disabled {
+        color: $AppTokens.text.disabled
+        cursor: .default
+        @transition(prop: .color, duration: motion_instant, curve: .linear)
+    }
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .color, duration: motion_instant, curve: .linear)
+    }
+}
+
+/// Material 3 / Flutter `NavigationBar` built on `headless::Tabs` with `$view.safe_bottom`
+/// clearance, `@flip` active `64dp × 32dp` pill indicator, `label_behavior`, `selected_icon`,
+/// and `>= 48dp` touch targets.
+export component BottomNavBar<K>(
+    inout? selected: K?,
+    default_selected: K? = null,
+    items: List<AppNavItem>? = null,
+    label: String = t("fret-ui-app-bottom-nav"),
+    height: Length = 64dp,
+    label_behavior: NavLabelBehavior = .Always,
+    show_labels: Bool = true,
+    use_indicator: Bool = true,
+    translucent: Bool = false,
+    respect_safe_area: Bool = true,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs {
+    event change(K)
+    let frosted = frosted_surface(
+        translucent,
+        $env.prefers_reduced_transparency,
+        $env.prefers_high_contrast,
+    )
+    let snap = $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high
+    let safe_bottom = respect_safe_area ? $view.safe_bottom : 0dp
+    let safe_start = respect_safe_area ? $view.safe_start : 0dp
+    let safe_end = respect_safe_area ? $view.safe_end : 0dp
+    let effective_behavior = show_labels ? label_behavior : NavLabelBehavior::Never
+    col(
+        key: "bottom_nav_bar",
+        skin: BottomNavBarSkin(translucent: frosted),
+        h: clamp(height + safe_bottom, .fit, .unbounded),
+        pad_top: 6dp,
+        pad_bottom: 6dp + safe_bottom,
+        pad_start: 8dp + safe_start,
+        pad_end: 8dp + safe_end,
+        align_y: .center,
+        role: .navigation,
+        ...root,
+        value <=>? selected,
+        default_value: default_selected,
+        orientation: .horizontal,
+        activation: .automatic,
+        indicator_duration: 0,
+        disabled: disabled,
+        a11y_label: label,
+    ) as export part root: Skin<Layout, Paint, Typography> {
+        provide bottom_nav_glide: snap ? motion_instant : $AppTokens.motion.slide
+        provide bottom_nav_label_behavior: effective_behavior
+        provide bottom_nav_use_indicator: use_indicator
+        on change(key: next) => {
+            if let key = next {
+                emit self::change(key)
+            }
+        }
+        row(
+            key: "bottom_nav_strip",
+            w: 100%,
+            h: .fit,
+            align_y: .center,
+            distribute: .space_around,
+            gap: $AppTokens.space.xs,
+            a11y_label: label,
+        ) @wire(headless::Tabs::Strip) as export part strip: Skin<Layout, Paint> {
+            slot {
+                if let destinations = items {
+                    for dest in destinations key dest.id {
+                        BottomNavItem::<RowKey>(
+                            value: dest.id,
+                            label: dest.label,
+                            icon: dest.icon,
+                            selected_icon: dest.selected_icon,
+                            badge: dest.badge,
+                            badge_count: dest.badge_count,
+                            badge_dot: dest.badge_dot,
+                            disabled: dest.disabled,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Destination tab inside [`BottomNavBar`] mirroring Flutter `NavigationDestination`.
+export component BottomNavItem<K>(
+    value: K,
+    label: String,
+    icon: AssetRef<Icon>,
+    selected_icon: AssetRef<Icon>? = null,
+    badge: String = "",
+    badge_count: Int? = null,
+    badge_dot: Bool = false,
+    show_label: Bool? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs::Tab {
+    consume bottom_nav_glide as glide
+    consume bottom_nav_label_behavior as inherited_behavior
+    consume bottom_nav_use_indicator as use_indicator
+    let behavior = match show_label {
+        true => NavLabelBehavior::Always,
+        false => NavLabelBehavior::Never,
+        null => inherited_behavior,
+    }
+    let has_text_badge = badge != "" || badge_count != null
+    col &nav_item(
+        key: "bottom_nav_item",
+        skin: BottomNavItemSkin,
+        ...root,
+        item_key: value,
+        disabled: disabled,
+        hit: .opaque,
+        a11y_label: label,
+    ) as export part tab: Skin<Paint, Typography> {
+        stack(w: 64dp, h: 32dp, align_x: .center, align_y: .center, a11y: .decorative) {
+            if use_indicator {
+                frame(key: "bottom_nav_pill", skin: NavPillIndicatorSkin(w_extent: 64dp))
+                    @visual_from(&nav_item, .selected, .disabled)
+                    @flip(
+                        key: "bottom_nav_pill",
+                        duration: glide,
+                        curve: .spring(
+                            $AppTokens.motion.spring_snappy_response,
+                            $AppTokens.motion.spring_snappy_damping,
+                        ),
+                        mode: .redraw,
+                    )
+            }
+            BadgeAnchor(
+                label: badge,
+                count: badge_count,
+                dot: badge_dot,
+                tone: .Danger,
+                offset_inline: has_text_badge ? 14dp : 4dp,
+                offset_block: -5dp,
+                anchor: .center,
+            ) {
+                if let active_glyph = selected_icon {
+                    stack(w: 20dp, h: 20dp, align_x: .center, align_y: .center, a11y: .decorative) {
+                        Icon(
+                            glyph: icon,
+                            size: 20dp,
+                            color: .inherit,
+                            skin: NavIconDefaultSkin,
+                            anchor: .center,
+                            a11y: .decorative,
+                        ) @visual_from(&nav_item, .selected)
+                        Icon(
+                            glyph: active_glyph,
+                            size: 20dp,
+                            color: .inherit,
+                            skin: NavIconSelectedSkin,
+                            anchor: .center,
+                            a11y: .decorative,
+                        ) @visual_from(&nav_item, .selected)
+                    }
+                } else {
+                    Icon(glyph: icon, size: 20dp, color: .inherit, a11y: .decorative)
+                        @visual_from(&nav_item, .selected) {
+                        when .high_contrast && .selected { color: brand::solid_ink() }
+                    }
+                }
+            }
+        }
+        if behavior != .Never {
+            text(
+                label,
+                skin: NavLabelSkin(selected_only: behavior == .Selected),
+                w: clamp(0dp, .fit, 100%),
+                font_size: $AppTokens.font.size_xs,
+                line_height: $AppTokens.font.leading_snug,
+                text_align: .center,
+                max_lines: 1,
+                truncate: true,
+                a11y: .decorative,
+            ) @visual_from(&nav_item, .selected) as export part label: Skin<Paint, Typography>
+        }
+    }
+}
+
+/// Material 3 Expressive / Flutter `NavigationRail`:
+/// - Collapsed (`min_width: 80dp`): top expand toggle (`☰`) aligned with `NavBar`, optional
+///   Tonal icon `Fab` underneath, vertical `[56×32 pill + icon + label]` destinations, pinned footer.
+/// - Extended (`min_extended_width: 240dp`): top `[collapse button + title]`, auto-morphed
+///   full-width `ExtendedFab`, section headers, horizontal `[icon | label | trailing badge]` rows,
+///   and pinned footer.
+export component NavigationRail<K>(
+    inout? selected: K?,
+    default_selected: K? = null,
+    inout? extended: Bool,
+    default_extended: Bool = false,
+    expandable: Bool = true,
+    title: String = "",
+    items: List<AppNavItem>? = null,
+    label: String = t("fret-ui-app-nav-rail"),
+    min_width: Length = 80dp,
+    min_extended_width: Length = 240dp,
+    width: Length? = null,
+    label_behavior: NavLabelBehavior = .Always,
+    show_labels: Bool = true,
+    group_alignment: NavRailGroupAlignment = .Top,
+    use_indicator: Bool = true,
+    leading_at_top: Bool = true,
+    trailing_at_bottom: Bool = true,
+    primary_action_label: String = "",
+    primary_action_icon: AssetRef<Icon>? = null,
+    primary_action_variant: FabVariant = .Tonal,
+    translucent: Bool = false,
+    respect_safe_area: Bool = true,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs {
+    event change(K)
+    event extended_change(Bool)
+    event primary_action()
+    state local_extended: Bool = default_extended
+    let is_extended = is_provided(extended) ? extended : local_extended
+    let collapsed_width = width ?? min_width
+    let rail_width = is_extended ? min_extended_width : collapsed_width
+    let frosted = frosted_surface(
+        translucent,
+        $env.prefers_reduced_transparency,
+        $env.prefers_high_contrast,
+    )
+    let snap = $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high
+    let safe_top = respect_safe_area ? $view.safe_top : 0dp
+    let safe_bottom = respect_safe_area ? $view.safe_bottom : 0dp
+    let safe_start = respect_safe_area ? $view.safe_start : 0dp
+    let effective_behavior = show_labels ? label_behavior : NavLabelBehavior::Never
+    let has_primary_action = primary_action_label != "" || primary_action_icon != null
+    let has_leading = expandable || has_slot(header) || (is_extended && title != "")
+    let group_dist = match group_alignment { .Top => .start, .Center => .center, .Bottom => .end }
+    col(
+        key: "navigation_rail",
+        w: rail_width + safe_start,
+        skin: NavigationRailSkin(translucent: frosted),
+        align_x: is_extended ? .start : .center,
+        pad_top: safe_top,
+        pad_bottom: 12dp + safe_bottom,
+        pad_start: safe_start,
+        pad_end: 0dp,
+        gap: 0dp,
+        role: .navigation,
+        ...root,
+        value <=>? selected,
+        default_value: default_selected,
+        orientation: .vertical,
+        activation: .automatic,
+        indicator_duration: 0,
+        disabled: disabled,
+        a11y_label: label,
+    ) as export part root: Skin<Layout, Paint, Typography> {
+        provide nav_rail_glide: snap ? motion_instant : $AppTokens.motion.slide
+        provide nav_rail_label_behavior: effective_behavior
+        provide nav_rail_use_indicator: use_indicator
+        provide nav_rail_extended: is_extended
+        on change(key: next) => {
+            if let key = next {
+                emit self::change(key)
+            }
+        }
+        // Top leading band (56dp tall — aligned flush with adjacent NavBar).
+        if leading_at_top && has_leading {
+            row(
+                key: "nav_rail_header",
+                w: 100%,
+                h: 56dp,
+                pad_x: is_extended ? 12dp : 0dp,
+                align_x: is_extended ? .start : .center,
+                align_y: .center,
+                gap: $AppTokens.space.sm,
+            ) {
+                if expandable {
+                    IconButton(
+                        icon: is_extended ? $Icons.chevron_left : $Icons.menu,
+                        a11y_label: is_extended ? t("fret-ui-app-sidebar-collapse") : t(
+                            "fret-ui-app-sidebar-expand",
+                        ),
+                        variant: .Ghost,
+                        size: .Md,
+                        mirror_rtl: is_extended,
+                    ) {
+                        on activate => {
+                            let next = !is_extended
+                            if is_provided(extended) {
+                                emit write_intent(extended, next)
+                            } else {
+                                set local_extended = next
+                            }
+                            emit self::extended_change(next)
+                        }
+                    }
+                }
+                if is_extended && title != "" {
+                    text(
+                        title,
+                        w: 1fr,
+                        font_size: $AppTokens.font.size_md,
+                        font_weight: 600,
+                        letter_spacing: $AppTokens.font.tracking_tight,
+                        max_lines: 1,
+                        truncate: true,
+                    )
+                }
+                slot header
+            }
+        }
+        // Optional contextual primary action (M3 Expressive / flutter_adaptive_scaffold:
+        // menu toggle at top, leadingUnextendedNavRail / leadingExtendedNavRail / FAB below).
+        if is_extended && has_slot(leading_extended) {
+            col(
+                w: 100%,
+                h: .fit,
+                pad_x: 12dp,
+                pad_top: has_leading ? 4dp : 12dp,
+                pad_bottom: 12dp,
+                align_x: .start,
+            ) {
+                slot leading_extended
+            }
+        } else if !is_extended && has_slot(leading_unextended) {
+            col(
+                w: 100%,
+                h: .fit,
+                pad_x: 8dp,
+                pad_top: has_leading ? 4dp : 12dp,
+                pad_bottom: 12dp,
+                align_x: .center,
+            ) {
+                slot leading_unextended
+            }
+        } else if has_slot(fab) {
+            col(
+                w: 100%,
+                h: .fit,
+                pad_x: is_extended ? 12dp : 8dp,
+                pad_top: has_leading ? 4dp : 12dp,
+                pad_bottom: 12dp,
+                align_x: is_extended ? .start : .center,
+            ) {
+                slot fab
+            }
+        } else if has_primary_action {
+            col(
+                w: 100%,
+                h: .fit,
+                pad_x: is_extended ? 12dp : 8dp,
+                pad_top: has_leading ? 4dp : 12dp,
+                pad_bottom: 12dp,
+                align_x: is_extended ? .start : .center,
+            ) {
+                if is_extended {
+                    ExtendedFab(
+                        label: primary_action_label != "" ? primary_action_label : t(
+                            "fret-ui-app-create",
+                        ),
+                        icon: primary_action_icon ?? $Icons.edit,
+                        variant: primary_action_variant,
+                        w: 100%,
+                        align_x: .start,
+                    ) {
+                        on activate => emit self::primary_action()
+                    }
+                } else {
+                    Fab(
+                        icon: primary_action_icon ?? $Icons.edit,
+                        a11y_label: primary_action_label != "" ? primary_action_label : t(
+                            "fret-ui-app-create",
+                        ),
+                        variant: primary_action_variant,
+                        size: .Default,
+                    ) {
+                        on activate => emit self::primary_action()
+                    }
+                }
+            }
+        }
+        scroll_view(w: 100%, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+            col(
+                key: "nav_rail_strip",
+                w: 100%,
+                h: group_alignment == .Top ? .fit : clamp(100%, .fit, .unbounded),
+                pad_x: is_extended ? 12dp : 8dp,
+                pad_top: (has_leading || has_slot(fab) || has_primary_action) ? 4dp : 12dp,
+                pad_bottom: 8dp,
+                align_x: is_extended ? .start : .center,
+                distribute: group_dist,
+                gap: is_extended ? 4dp : $AppTokens.space.sm,
+                a11y_label: label,
+            ) @wire(headless::Tabs::Strip) as export part strip: Skin<Layout, Paint> {
+                slot {
+                    if let destinations = items {
+                        for dest, index in destinations key dest.id {
+                            let prev_section = index > 0 ? destinations[index - 1].section : ""
+                            if dest.section != "" && dest.section != prev_section {
+                                if is_extended {
+                                    text(
+                                        dest.section,
+                                        w: 100%,
+                                        pad_start: 12dp,
+                                        pad_top: index > 0 ? 10dp : 2dp,
+                                        pad_bottom: 2dp,
+                                        color: $AppTokens.text.muted,
+                                        font_size: $AppTokens.font.size_xs,
+                                        font_weight: 600,
+                                        letter_spacing: 0.04rem,
+                                        max_lines: 1,
+                                        truncate: true,
+                                    )
+                                } else if index > 0 {
+                                    frame(
+                                        w: 32dp,
+                                        h: 1px,
+                                        margin_y: 4dp,
+                                        bg: $AppTokens.border.subtle,
+                                        a11y: .decorative,
+                                    )
+                                }
+                            }
+                            NavigationRailItem::<RowKey>(
+                                value: dest.id,
+                                label: dest.label,
+                                icon: dest.icon,
+                                selected_icon: dest.selected_icon,
+                                badge: dest.badge,
+                                badge_count: dest.badge_count,
+                                badge_dot: dest.badge_dot,
+                                disabled: dest.disabled,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if trailing_at_bottom && has_slot(footer) {
+            col(
+                key: "nav_rail_footer",
+                w: 100%,
+                h: .fit,
+                pad_x: is_extended ? 12dp : 8dp,
+                pad_top: 8dp,
+                border_top: { width: 1px, color: $AppTokens.border.subtle },
+                align_x: is_extended ? .start : .center,
+                gap: $AppTokens.space.xs,
+            ) {
+                slot footer
+            }
+        }
+    }
+}
+
+/// Destination tab inside [`NavigationRail`] mirroring Flutter `NavigationRailDestination`.
+/// Automatically adapts between vertical collapsed (`80dp`) and horizontal extended (`240dp`) modes.
+export component NavigationRailItem<K>(
+    value: K,
+    label: String,
+    icon: AssetRef<Icon>,
+    selected_icon: AssetRef<Icon>? = null,
+    badge: String = "",
+    badge_count: Int? = null,
+    badge_dot: Bool = false,
+    show_label: Bool? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs::Tab {
+    consume nav_rail_glide as glide
+    consume nav_rail_label_behavior as inherited_behavior
+    consume nav_rail_use_indicator as use_indicator
+    consume nav_rail_extended as is_extended
+    let behavior = match show_label {
+        true => NavLabelBehavior::Always,
+        false => NavLabelBehavior::Never,
+        null => inherited_behavior,
+    }
+    let has_text_badge = badge != "" || badge_count != null
+    stack &rail_item(
+        key: "nav_rail_item",
+        skin: NavigationRailItemSkin(extended: is_extended),
+        ...root,
+        item_key: value,
+        disabled: disabled,
+        hit: .opaque,
+        a11y_label: label,
+    ) as export part tab: Skin<Paint, Typography> {
+        if is_extended {
+            if use_indicator {
+                frame(key: "nav_rail_pill", skin: NavExtendedPillSkin)
+                    @visual_from(&rail_item, .selected, .disabled)
+                    @flip(
+                        key: "nav_rail_pill",
+                        duration: glide,
+                        curve: .spring(
+                            $AppTokens.motion.spring_snappy_response,
+                            $AppTokens.motion.spring_snappy_damping,
+                        ),
+                        mode: .redraw,
+                    )
+            }
+            row(w: 100%, h: .fit, pad_x: 12dp, pad_y: 8dp, align_y: .center, gap: 12dp) {
+                if let active_glyph = selected_icon {
+                    stack(w: 20dp, h: 20dp, align_x: .center, align_y: .center, a11y: .decorative) {
+                        Icon(
+                            glyph: icon,
+                            size: 20dp,
+                            color: .inherit,
+                            skin: NavIconDefaultSkin,
+                            anchor: .center,
+                            a11y: .decorative,
+                        ) @visual_from(&rail_item, .selected)
+                        Icon(
+                            glyph: active_glyph,
+                            size: 20dp,
+                            color: .inherit,
+                            skin: NavIconSelectedSkin,
+                            anchor: .center,
+                            a11y: .decorative,
+                        ) @visual_from(&rail_item, .selected)
+                    }
+                } else {
+                    Icon(glyph: icon, size: 20dp, color: .inherit, a11y: .decorative)
+                        @visual_from(&rail_item, .selected) {
+                        when .high_contrast && .selected { color: brand::solid_ink() }
+                    }
+                }
+                text(
+                    label,
+                    skin: NavLabelSkin(selected_only: false),
+                    w: 1fr,
+                    font_size: $AppTokens.font.size_sm,
+                    line_height: $AppTokens.font.leading_snug,
+                    max_lines: 1,
+                    truncate: true,
+                    a11y: .decorative,
+                )
+                    @visual_from(&rail_item, .selected)
+                    as export part label: Skin<Paint, Typography> {
+                    when .high_contrast && .selected { color: brand::solid_ink() }
+                }
+                if badge != "" {
+                    Badge(label: badge, size: .Sm, variant: .Secondary)
+                } else if let count = badge_count {
+                    if count > 0 {
+                        Badge(
+                            label: count > 99 ? "99+" : f"{count}",
+                            size: .Sm,
+                            variant: .Destructive,
+                        )
+                    }
+                } else if badge_dot {
+                    frame(
+                        w: 8dp,
+                        h: 8dp,
+                        radius: radii::radius_pill(),
+                        corner_smoothing: 0.0,
+                        bg: $AppTokens.status.danger,
+                        a11y: .decorative,
+                    )
+                }
+            }
+        } else {
+            col(w: 100%, h: .fit, align_x: .center, align_y: .center, gap: 4dp, anchor: .center) {
+                stack(w: 56dp, h: 32dp, align_x: .center, align_y: .center, a11y: .decorative) {
+                    if use_indicator {
+                        frame(key: "nav_rail_pill", skin: NavPillIndicatorSkin(w_extent: 56dp))
+                            @visual_from(&rail_item, .selected, .disabled)
+                            @flip(
+                                key: "nav_rail_pill",
+                                duration: glide,
+                                curve: .spring(
+                                    $AppTokens.motion.spring_snappy_response,
+                                    $AppTokens.motion.spring_snappy_damping,
+                                ),
+                                mode: .redraw,
+                            )
+                    }
+                    BadgeAnchor(
+                        label: badge,
+                        count: badge_count,
+                        dot: badge_dot,
+                        tone: .Danger,
+                        offset_inline: has_text_badge ? 12dp : 4dp,
+                        offset_block: -5dp,
+                        anchor: .center,
+                    ) {
+                        if let active_glyph = selected_icon {
+                            stack(
+                                w: 20dp,
+                                h: 20dp,
+                                align_x: .center,
+                                align_y: .center,
+                                a11y: .decorative,
+                            ) {
+                                Icon(
+                                    glyph: icon,
+                                    size: 20dp,
+                                    color: .inherit,
+                                    skin: NavIconDefaultSkin,
+                                    anchor: .center,
+                                    a11y: .decorative,
+                                ) @visual_from(&rail_item, .selected)
+                                Icon(
+                                    glyph: active_glyph,
+                                    size: 20dp,
+                                    color: .inherit,
+                                    skin: NavIconSelectedSkin,
+                                    anchor: .center,
+                                    a11y: .decorative,
+                                ) @visual_from(&rail_item, .selected)
+                            }
+                        } else {
+                            Icon(glyph: icon, size: 20dp, color: .inherit, a11y: .decorative)
+                                @visual_from(&rail_item, .selected) {
+                                when .high_contrast && .selected { color: brand::solid_ink() }
+                            }
+                        }
+                    }
+                }
+                if behavior != .Never {
+                    text(
+                        label,
+                        skin: NavLabelSkin(selected_only: behavior == .Selected),
+                        w: clamp(0dp, .fit, 100%),
+                        font_size: $AppTokens.font.size_xs,
+                        line_height: $AppTokens.font.leading_snug,
+                        text_align: .center,
+                        max_lines: 1,
+                        truncate: true,
+                        a11y: .decorative,
+                    )
+                        @visual_from(&rail_item, .selected)
+                        as export part label: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}

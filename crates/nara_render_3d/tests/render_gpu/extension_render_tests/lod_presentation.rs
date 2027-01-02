@@ -128,6 +128,7 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
             format: output_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let target = RenderTargetView {

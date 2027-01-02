@@ -283,7 +283,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
             .unwrap();
         gpu.device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission.clone()),
+                submission_index: report.submission.clone(),
                 timeout: Some(Duration::from_secs(20)),
             })
             .unwrap();

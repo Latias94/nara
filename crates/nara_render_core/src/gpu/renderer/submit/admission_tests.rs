@@ -473,6 +473,7 @@ fn queue_writes_survive_target_rollback_sibling_success_and_error_flush() {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 Some(&self.0),
             )?;

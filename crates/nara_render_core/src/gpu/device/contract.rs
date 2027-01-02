@@ -455,7 +455,11 @@ fn adaptive_limits(
         limits.max_bind_groups = 8;
         limits.max_bind_groups_plus_vertex_buffers = 24;
         limits.max_storage_buffers_per_shader_stage = 16;
+        limits.max_storage_buffers_in_vertex_stage = 16;
+        limits.max_storage_buffers_in_fragment_stage = 16;
         limits.max_storage_textures_per_shader_stage = 8;
+        limits.max_storage_textures_in_vertex_stage = 8;
+        limits.max_storage_textures_in_fragment_stage = 8;
         limits.max_sampled_textures_per_shader_stage = 32;
         limits.max_buffers_and_acceleration_structures_per_shader_stage = 36;
     }

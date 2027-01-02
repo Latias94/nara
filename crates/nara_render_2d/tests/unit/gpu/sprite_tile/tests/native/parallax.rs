@@ -257,7 +257,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
             .context()
             .device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission),
+                submission_index: report.submission,
                 timeout: Some(Duration::from_secs(5)),
             })
             .unwrap();
@@ -456,7 +456,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             .context()
             .device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission.clone()),
+                submission_index: report.submission.clone(),
                 timeout: Some(Duration::from_secs(10)),
             })
             .unwrap();

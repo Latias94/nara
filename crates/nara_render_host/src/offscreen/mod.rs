@@ -543,7 +543,7 @@ impl OffscreenRunner {
         let elapsed = start.map_or(Duration::ZERO, |t| t.elapsed());
         let completion = poll_gpu(
             self.renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             self.config.gpu_timeout,
         )
         .and_then(|_| {

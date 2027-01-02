@@ -7,7 +7,10 @@ pub(crate) fn validate(
     brain: &CompiledBrain<'_>,
     domain: &CompiledDomain<'_>,
 ) -> Result<(), AiError> {
-    let non_slot_targets = std::cell::LazyCell::new(|| possible_non_slots(domain));
+    let non_slot_targets =
+        std::cell::LazyCell::new(|| possible_invalid_targets(domain, QuotaKeying::ByTargetSlot));
+    let non_vantage_targets =
+        std::cell::LazyCell::new(|| possible_invalid_targets(domain, QuotaKeying::ByVantageCell));
     for &task in domain.tasks() {
         let TaskDef::Primitive {
             action,
@@ -19,17 +22,31 @@ pub(crate) fn validate(
             continue;
         };
         let def = brain.action(action).ok_or(AiError::UnknownAction(action))?;
-        let keyed = def
-            .quota_pool
-            .and_then(|id| brain.quota_pool(id))
-            .is_some_and(|p| {
+        let slot_keyed = def
+            .quota_bindings
+            .iter()
+            .filter_map(|id| brain.quota_pool(id))
+            .any(|p| {
                 matches!(
                     p.keying,
                     QuotaKeying::ByTargetSlot | QuotaKeying::ByGroupAndSlot
                 )
             });
+        let vantage_keyed = def
+            .quota_bindings
+            .iter()
+            .filter_map(|id| brain.quota_pool(id))
+            .any(|p| {
+                matches!(
+                    p.keying,
+                    QuotaKeying::ByVantageCell | QuotaKeying::ByGroupAndVantageCell
+                )
+            });
         if def.targeted != (target_fact.is_some() || default_target != TargetKey::None)
-            || target_fact.is_none() && keyed && !matches!(default_target, TargetKey::Slot(_))
+            || target_fact.is_none()
+                && ((slot_keyed && !QuotaKeying::ByTargetSlot.accepts_target(default_target))
+                    || (vantage_keyed
+                        && !QuotaKeying::ByVantageCell.accepts_target(default_target)))
         {
             return Err(AiError::InvalidTarget(action));
         }
@@ -38,7 +55,10 @@ pub(crate) fn validate(
                 .facts()
                 .get(key.0 as usize)
                 .ok_or(AiError::InvalidTarget(action))?;
-            if fact.kind != FactKind::Target || keyed && non_slot_targets[usize::from(key.0)] {
+            if fact.kind != FactKind::Target
+                || (slot_keyed && non_slot_targets[usize::from(key.0)])
+                || (vantage_keyed && non_vantage_targets[usize::from(key.0)])
+            {
                 return Err(AiError::InvalidTarget(action));
             }
         }
@@ -46,17 +66,25 @@ pub(crate) fn validate(
     Ok(())
 }
 
-// A slot quota permits an unset dynamic target. Propagate every other non-slot
-// value through the bound domain's typed copies, visiting cycles only once.
-fn possible_non_slots(domain: &CompiledDomain<'_>) -> Vec<bool> {
-    let non_slot =
-        |v| matches!(v, FactValue::Target(t) if !matches!(t, TargetKey::None | TargetKey::Slot(_)));
-    let mut invalid: Vec<_> = domain.facts().iter().map(|f| non_slot(f.default)).collect();
+// A keyed quota permits an unset dynamic target. Propagate every other target
+// disallowed by `rule` through the bound domain's typed copies, visiting cycles once.
+fn possible_invalid_targets(domain: &CompiledDomain<'_>, rule: QuotaKeying) -> Vec<bool> {
+    let disallowed = |v| {
+        matches!(
+            v,
+            FactValue::Target(t) if t != TargetKey::None && !rule.accepts_target(t)
+        )
+    };
+    let mut invalid: Vec<_> = domain
+        .facts()
+        .iter()
+        .map(|f| disallowed(f.default))
+        .collect();
     let mut copies = vec![Vec::new(); invalid.len()];
     for effect in domain.effects() {
         let dst = usize::from(effect.key.0);
         match effect.op {
-            FactEffectOp::Set(value) => invalid[dst] |= non_slot(value),
+            FactEffectOp::Set(value) => invalid[dst] |= disallowed(value),
             FactEffectOp::CopyFact(src) => copies[usize::from(src.0)].push(dst),
             _ => {}
         }

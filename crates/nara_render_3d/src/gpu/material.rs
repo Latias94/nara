@@ -936,6 +936,7 @@ fn same_frame_scalar_cache_hit_retains_bytes_after_first_encoder_aborts() {
         format: ScalarPacker::FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let budget = GpuByteBudget::new(4);
     let mut atlas = PackedScalars {

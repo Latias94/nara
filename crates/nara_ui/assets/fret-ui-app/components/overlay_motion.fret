@@ -1,78 +1,229 @@
 @fret(1)
-import { AppTokens } from "../themes/light.fret"
+import "../themes/radius.fret" as radii
 
-export skin OverlaySurfaceSkin {
+import { contrast_modal_scrim } from "../themes/high_contrast.fret"
+
+import { motion_instant, AppTokens } from "../themes/light.fret"
+
+export enum OverlayElevation { Popup, Modal }
+
+export enum MotionTier { Snappy, Smooth, Bouncy }
+
+export(package) context inverted_surface: Bool = false
+
+// Layer controls use scrim_blur, while CommandPalette calls it backdrop_blur.
+export(package) struct ModalScrim {
+    color: Color
+    blur: Length
+}
+
+export(package) fn modal_scrim(high: Bool, reduced: Bool) -> ModalScrim = {
+    color: (high || reduced) && !$AppTokens.contrast.high ? contrast_modal_scrim : $AppTokens.scrim.modal,
+    blur: high || reduced || $AppTokens.contrast.high ? 0px : $AppTokens.overlay.blur,
+}
+
+export(package) fn frosted_surface(
+    translucent: Bool,
+    reduced_transparency: Bool,
+    high_contrast: Bool,
+) -> Bool = translucent && !reduced_transparency && !high_contrast && !$AppTokens.contrast.high
+
+export(package) skin InstantPressMotionSkin {
+    when .pressed {
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+        @transition(prop: .border_color, duration: motion_instant, curve: .linear)
+        @transition(prop: .color, duration: motion_instant, curve: .linear)
+        @transition(prop: .transform, duration: motion_instant, curve: .linear)
+    }
+}
+
+export(package) skin InteractiveSurfaceMotionSkin {
+    @transition(
+        prop: .bg,
+        duration: $env.prefers_reduced_motion || $env.prefers_high_contrast ? motion_instant : $AppTokens.motion.fast,
+        curve: .ease_out,
+    )
+    ...InstantPressMotionSkin
+}
+
+// Safe to forward through Props that grant layout, paint and typography only.
+export(package) skin OverlaySurfaceSkin(translucent: Bool = false) {
+    typography_boundary: .reset
     bg: $AppTokens.surface.overlay
     color: $AppTokens.text.primary
     text_style: $AppTokens.font.body
-    border: { width: 1px, color: $AppTokens.border.subtle }
-    radius: $AppTokens.radius.md
+    border: { width: 1px, color: $AppTokens.border.ring }
+    radius: radii::radius_lg()
+    corner_smoothing: radii::radius_smoothing()
     pad: $AppTokens.space.md
-    gap: $AppTokens.space.sm
+    when translucent {
+        bg: with_alpha($AppTokens.surface.overlay, $AppTokens.overlay.frosted_alpha)
+        backdrop_blur: $AppTokens.overlay.surface_blur
+        when .high_contrast {
+            bg: $AppTokens.surface.overlay
+            backdrop_blur: 0px
+        }
+    }
+}
+
+// Toast surfaces supply their own status border in every contrast mode.
+export(package) skin ElevatedSurfaceBaseSkin(
+    elevation: OverlayElevation = .Popup,
+    translucent: Bool = false,
+) {
+    ...OverlaySurfaceSkin(translucent: translucent)
+    match elevation {
+        .Popup => {
+            box_shadow: [
+                { offset_y: 4dp, blur: 6dp, spread: -1dp, color: $AppTokens.shadow.popup_key },
+                { offset_y: 2dp, blur: 4dp, spread: -2dp, color: $AppTokens.shadow.popup_ambient },
+            ]
+        },
+        .Modal => {
+            radius: radii::radius_xl()
+            box_shadow: {
+                offset_y: 2dp,
+                blur: 6dp,
+                spread: -2dp,
+                color: $AppTokens.shadow.modal_key,
+            }
+        },
+    }
+    when .high_contrast { box_shadow: null }
+}
+
+export skin ElevatedSurfaceSkin(elevation: OverlayElevation = .Popup, translucent: Bool = false) {
+    ...ElevatedSurfaceBaseSkin(elevation: elevation, translucent: translucent)
+    when .high_contrast { border_color: $AppTokens.border.strong }
 }
 
 export skin OverlayTitleSkin {
     color: $AppTokens.text.primary
+    font_size: $AppTokens.font.size_md
+    font_weight: 500
+    line_height: $AppTokens.font.leading_snug
+    letter_spacing: $AppTokens.font.tracking_tight
+}
+
+export(package) skin DialogTitleSkin {
+    ...OverlayTitleSkin
     font_size: $AppTokens.font.size_lg
-    font_weight: 600
+    line_height: $AppTokens.font.leading_snug
+    letter_spacing: $AppTokens.font.tracking_tight
 }
 
 export skin OverlayDescriptionSkin {
     color: $AppTokens.text.secondary
     font_size: $AppTokens.font.size_sm
+    line_height: $AppTokens.font.leading_relaxed
     overflow_wrap: .anywhere
 }
 
-export(package) keyframes popup_enter {
-    from { opacity: 0.0; scale: 0.97 }
-    to { opacity: 1.0; scale: 1.0 }
-}
+export(package) keyframes popup_enter { from { scale: 0.98 } to { scale: 1.0 } }
 
 export(package) keyframes popup_exit {
     from { opacity: 1.0; scale: 1.0 }
-    to { opacity: 0.0; scale: 0.97 }
+    to { opacity: 0.0; scale: 0.96 }
 }
 
-export(package) keyframes modal_enter {
-    from { opacity: 0.0; scale: 0.98 }
-    to { opacity: 1.0; scale: 1.0 }
-}
+export(package) keyframes modal_enter { from { scale: 0.97 } to { scale: 1.0 } }
 
 export(package) keyframes modal_exit {
     from { opacity: 1.0; scale: 1.0 }
-    to { opacity: 0.0; scale: 0.98 }
+    to { opacity: 0.0; scale: 0.95 }
 }
 
-export skin PopupMotionSkin {
-    @animation(
-        frames: popup_enter,
-        duration: 120ms,
-        track: "popup.enter",
-        curve: .ease_out,
-        phase: .enter,
-    )
-    @animation(
-        frames: popup_exit,
-        duration: 100ms,
-        track: "popup.exit",
-        curve: .ease_in,
-        phase: .exit,
-    )
+// Anchored layers apply directional micro-slide along their collision-resolved data-side in core.
+export skin PopupMotionSkin(menu: Bool = false, combo: Bool = false, tooltip: Bool = false) {
+    when !.high_contrast && !.reduced_motion {
+        @animation(
+            frames: popup_enter,
+            duration: tooltip ? $AppTokens.motion.tooltip_enter : combo ? $AppTokens.motion.combobox_enter : menu ? $AppTokens.motion.menu_enter : $AppTokens.motion.popup_enter,
+            track: "popup.enter",
+            curve: .cubic_bezier(0.22, 1.0, 0.36, 1.0),
+            phase: .enter,
+        )
+        @animation(
+            frames: popup_exit,
+            duration: tooltip ? $AppTokens.motion.tooltip_exit : $AppTokens.motion.popup_exit,
+            track: "popup.exit",
+            curve: .cubic_bezier(0.23, 1.0, 0.32, 1.0),
+            phase: .exit,
+        )
+    }
 }
 
 export skin ModalMotionSkin {
-    @animation(
-        frames: modal_enter,
-        duration: 150ms,
-        track: "modal.enter",
-        curve: .ease_out,
-        phase: .enter,
-    )
-    @animation(
-        frames: modal_exit,
-        duration: 120ms,
-        track: "modal.exit",
-        curve: .ease_in,
-        phase: .exit,
-    )
+    when !.high_contrast && !.reduced_motion {
+        @animation(
+            frames: modal_enter,
+            duration: $AppTokens.motion.modal_enter,
+            track: "modal.enter",
+            curve: .cubic_bezier(0.25, 0.1, 0.25, 1.0),
+            phase: .enter,
+        )
+        @animation(
+            frames: modal_exit,
+            duration: $AppTokens.motion.modal_exit,
+            track: "modal.exit",
+            curve: .cubic_bezier(0.23, 1.0, 0.32, 1.0),
+            phase: .exit,
+        )
+    }
+}
+
+export skin SpringTransformMotionSkin(tier: MotionTier = .Smooth) {
+    let duration = match tier { .Snappy => $AppTokens.motion.slide, _ => $AppTokens.motion.slow }
+    let response = match tier {
+        .Snappy => $AppTokens.motion.spring_snappy_response,
+        .Smooth => $AppTokens.motion.spring_smooth_response,
+        .Bouncy => $AppTokens.motion.spring_bouncy_response,
+    }
+    let damping = match tier {
+        .Snappy => $AppTokens.motion.spring_snappy_damping,
+        .Smooth => $AppTokens.motion.spring_smooth_damping,
+        .Bouncy => $AppTokens.motion.spring_bouncy_damping,
+    }
+    @transition(prop: .x, duration: duration, curve: .spring(response, damping))
+    @transition(prop: .y, duration: duration, curve: .spring(response, damping))
+    @transition(prop: .scale_x, duration: duration, curve: .spring(response, damping))
+    @transition(prop: .scale_y, duration: duration, curve: .spring(response, damping))
+}
+
+/// Tactile press detent: instant engagement on pointer-down (0ms), crisp spring rebound on release.
+/// Matches shadcn Nova `active:not-aria-[haspopup]:translate-y-px` on subtle buttons while keeping
+/// full press scale for hold/expressive controls.
+export skin TactilePressMotionSkin(subtle: Bool = true, has_popup: Bool = false) {
+    when !has_popup && !.high_contrast && !.reduced_motion {
+        @transition(
+            prop: .scale_x,
+            duration: $AppTokens.motion.normal,
+            curve: .spring(
+                $AppTokens.motion.press_release_response,
+                $AppTokens.motion.spring_snappy_damping,
+            ),
+        )
+        @transition(
+            prop: .scale_y,
+            duration: $AppTokens.motion.normal,
+            curve: .spring(
+                $AppTokens.motion.press_release_response,
+                $AppTokens.motion.spring_snappy_damping,
+            ),
+        )
+        @transition(
+            prop: .y,
+            duration: $AppTokens.motion.normal,
+            curve: .spring(
+                $AppTokens.motion.press_release_response,
+                $AppTokens.motion.spring_snappy_damping,
+            ),
+        )
+        when .pressed {
+            transform: { y: subtle ? 1px : 1.5px, scale: subtle ? 1.0 : 0.96 }
+            @transition(prop: .scale_x, duration: motion_instant, curve: .linear)
+            @transition(prop: .scale_y, duration: motion_instant, curve: .linear)
+            @transition(prop: .y, duration: motion_instant, curve: .linear)
+        }
+    }
 }

@@ -998,7 +998,7 @@ fn has_callsign_glyphs(
                         && bounds.contains(glyph.x, glyph.y)
                         && document
                             .font(glyph.key.font_id)
-                            .is_some_and(|font| font.data == fallback)
+                            .is_some_and(|font| font.data() == fallback)
                 })
             })
     })
@@ -1009,8 +1009,8 @@ fn ime_candidate(world: &mut World, id: UiId, window: WindowId) -> Option<Window
         let mut ui = world.non_send_mut::<Ui>();
         let mut document = ui.document_mut(id)?;
         let query = document.ime_query()?;
-        let area = query.cursor_area;
-        if document.tree().key(query.node) != Some(CALLSIGN_FIELD)
+        let area = query.cursor_area();
+        if document.tree().key(query.node()) != Some(CALLSIGN_FIELD)
             || area.width <= 0.0
             || area.height <= 0.0
         {

@@ -217,12 +217,19 @@ impl Frame<'_, '_> {
                     });
                 }
             }
+            Statement::SubgroupBallotFindBit {
+                argument, result, ..
+            } => {
+                self.values[result.index()] = self.value(*argument);
+            }
             Statement::ImageStore { .. }
             | Statement::Atomic { .. }
             | Statement::ImageAtomic { .. }
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
-            | Statement::CooperativeStore { .. } => {}
+            | Statement::HitObject { .. }
+            | Statement::CooperativeStore { .. }
+            | Statement::DebugPrintf { .. } => {}
         }
         Ok(Flow::next(state))
     }
@@ -460,7 +467,8 @@ impl Frame<'_, '_> {
             | E::ArrayLength(base)
             | E::Unary { expr: base, .. }
             | E::Relational { argument: base, .. }
-            | E::As { expr: base, .. } => self.value(base),
+            | E::As { expr: base, .. }
+            | E::Bitcast { expr: base, .. } => self.value(base),
             E::Binary { left, right, .. } => self.operands([left, right]),
             E::Select {
                 condition,
@@ -566,6 +574,7 @@ impl Frame<'_, '_> {
             }
             E::RayQueryVertexPositions { .. }
             | E::RayQueryGetIntersection { .. }
+            | E::HitObjectQuery { .. }
             | E::CooperativeLoad { .. }
             | E::CooperativeMultiplyAdd { .. } => Uniformity::NonUniform,
         };

@@ -215,7 +215,7 @@ impl UiDocument {
     pub fn logical_extent(&self) -> [f32; 2] {
         self.inner
             .prepared
-            .map_or([0.0; 2], |frame| frame.viewport.size)
+            .map_or([0.0; 2], |frame| frame.viewport.size())
     }
 
     /// Physical pixels per logical pixel, defaulting to one before preparation.
@@ -243,7 +243,7 @@ impl UiDocument {
         scale: f32,
         elapsed_seconds: f32,
     ) -> Result<(), BlueprintError> {
-        let [width, height] = metrics.size;
+        let [width, height] = metrics.size();
         self.prepare_surface(
             metrics,
             UiSurface::ScreenOverlay {
@@ -348,13 +348,13 @@ impl UiDocument {
         #[cfg(not(feature = "wgpu"))]
         let tree = &mut inner.tree;
         let mut runtime = UiSurfaceRuntime::new(
-            SurfaceFrame {
+            SurfaceFrame::new(
                 tree,
-                store: &mut inner.data,
-                text: &mut inner.text,
-                paint_cache: &mut inner.paint,
-                draw_list: &mut inner.scratch_draw_list,
-            },
+                &mut inner.data,
+                &mut inner.text,
+                &mut inner.paint,
+                &mut inner.scratch_draw_list,
+            ),
             &mut inner.controls,
         )
         .with_clock(inner.clock);
@@ -367,14 +367,15 @@ impl UiDocument {
             runtime.set_frame_metrics(input);
             runtime.flush([&mut *mount])
         };
+        let (frame_tree, frame_store) = runtime.frame.tree_store_mut();
         super::mounting::settle_privacy(
-            runtime.frame.tree,
-            runtime.frame.store,
+            frame_tree,
+            frame_store,
             mount,
             &mut inner.contract_revision,
         )?;
         settled?;
-        let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
+        let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree());
         #[cfg(feature = "wgpu")]
         let original_atlas_nodes = &mut *atlas.scratch;
         #[cfg(feature = "wgpu")]
@@ -402,22 +403,18 @@ impl UiDocument {
             },
             |(), runtime| {
                 let settled = runtime.flush([&mut *mount]);
-                super::mounting::settle_privacy(
-                    runtime.frame.tree,
-                    runtime.frame.store,
-                    mount,
-                    &mut inner.contract_revision,
-                )?;
+                let (tree, store) = runtime.frame.tree_store_mut();
+                super::mounting::settle_privacy(tree, store, mount, &mut inner.contract_revision)?;
                 settled
             },
             |(), frame| {
                 // Only sync the published draw list into scratch when an idle frame will
                 // report it to an observer; active repaints overwrite scratch directly.
                 let will_repaint = input.force_extract
-                    || frame.tree.has_dirty_surface_visuals(input.root)
-                    || frame.draw_list.font_scope() != frame.text.font_scope();
-                if !will_repaint && frame.tree.observer().is_some() && !*scratch_synced {
-                    *frame.draw_list = draw_list.clone();
+                    || frame.tree().has_dirty_surface_visuals(input.root)
+                    || frame.draw_list().font_scope() != frame.text().font_scope();
+                if !will_repaint && frame.tree().observer().is_some() && !*scratch_synced {
+                    *frame.draw_list_mut() = draw_list.clone();
                     *scratch_synced = true;
                 }
                 Ok(None)
@@ -436,7 +433,7 @@ impl UiDocument {
             || fonts_changed
             || geometry_dirty
             || inner.tree.settled_layout_revision() != before;
-        if result.repainted {
+        if result.repainted() {
             // Hover can dirty paint without changing the commands passed to the renderer.
             let fingerprint = inner.scratch_draw_list.fingerprint();
             if inner.draw_fingerprint != fingerprint
@@ -451,7 +448,7 @@ impl UiDocument {
         }
         // Paint-only updates must preserve world-space captures. Rejoin the two
         // revision sequences on the next geometry publication.
-        if result.repainted || geometry_changed {
+        if result.repainted() || geometry_changed {
             self.inner.prepared_revision = self.inner.prepared_revision.wrapping_add(1);
         }
         if geometry_changed {

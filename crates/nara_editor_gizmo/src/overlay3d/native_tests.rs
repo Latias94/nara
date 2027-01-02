@@ -1104,10 +1104,10 @@ fn depth_resolve(device: &wgpu::Device) -> wgpu::RenderPipeline {
     })
 }
 
-fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
+fn wait(gpu: &GpuContext, submission: Option<wgpu::SubmissionIndex>) {
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(WAIT),
         })
         .unwrap();
@@ -1156,7 +1156,11 @@ impl<const BYTES: usize> TextureReadback<BYTES> {
         );
     }
 
-    fn pixels(&self, gpu: &GpuContext, submission: wgpu::SubmissionIndex) -> Vec<[u8; BYTES]> {
+    fn pixels(
+        &self,
+        gpu: &GpuContext,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) -> Vec<[u8; BYTES]> {
         let (mapped, received) = mpsc::channel();
         let slice = self.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |result| {

@@ -45,6 +45,7 @@ fn frame_readback_reuses_padded_hdr_and_changes_format_and_extent() {
             format,
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         for value in [1, 89] {
             let data = vec![value; (width * 3 * bytes) as usize];
@@ -87,6 +88,7 @@ fn frame_readback_rgba8_reuses_staging_buffer_and_discards_on_failure() {
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let timeout = std::time::Duration::from_secs(10);
     capture.read_texture_rgba8(&gpu, &texture, timeout).unwrap();
@@ -108,6 +110,7 @@ fn frame_readback_rgba8_reuses_staging_buffer_and_discards_on_failure() {
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     assert!(capture.read_texture_rgba8(&gpu, &invalid, timeout).is_err());
     assert!(!capture.has_staging_buffer());

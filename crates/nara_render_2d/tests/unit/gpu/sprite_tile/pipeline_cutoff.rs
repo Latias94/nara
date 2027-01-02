@@ -185,6 +185,7 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let vertices = [-0.5, 0.5].map(|x| {
         NormalQuadInstance::capture(

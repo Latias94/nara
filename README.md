@@ -30,7 +30,7 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
 
 ## 3D showcase
 
-All renders below are real-time captures from Nara's built-in examples on **WGPU (`wgpu 30.0.2`)**
+All renders below are real-time captures from Nara's built-in examples on **WGPU (`wgpu 31.0.1`)**
 with zero external 3D models or texture files and **0 steady-state GPU buffer/texture allocations**:
 
 | | |
@@ -272,11 +272,11 @@ Metadata differences appear as warnings even when simulation digests agree. Game
 The game supplies its own digest and provenance and stops after the final tick or first failure.
 
 To export a web bundle, install the Rust browser target and the `wasm-bindgen-cli` version that
-matches the game's lockfile. Both reference games use `0.2.131`.
+matches the game's lockfile. Both reference games use `0.2.132`.
 
 ```text
 rustup target add wasm32-unknown-unknown
-cargo install --locked wasm-bindgen-cli --version 0.2.131
+cargo install --locked wasm-bindgen-cli --version 0.2.132
 cargo run --locked -p nara_cli --bin nara -- export -p reference-game --target web --out ./night-relay-web --trusted
 python -m http.server --directory ./night-relay-web
 ```

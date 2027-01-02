@@ -35,27 +35,28 @@ impl UiDocument {
         &mut self,
         node: NodeId,
         slot: u64,
-        mut progress: Option<HoldAction>,
+        progress: Option<HoldAction>,
     ) -> bool {
         let Some(mut visual) = self
             .tree()
             .text_style(node)
             .and_then(|s| s.inline_token_paints.as_ref())
-            .and_then(|p| p.iter().find(|p| p.slot == slot))
-            .map(|p| p.visual.clone())
+            .and_then(|p| p.iter().find(|p| p.slot() == slot))
+            .map(|p| p.visual().clone())
         else {
             return false;
         };
         let RichTokenVisual::Sprite { hold, .. } = &mut visual else {
             return false;
         };
-        if let Some(p) = &mut progress {
-            p.progress = if p.progress.is_finite() {
-                p.progress.clamp(0., 1.)
+        let progress = progress.map(|p| {
+            let clamped = if p.progress().is_finite() {
+                p.progress().clamp(0., 1.)
             } else {
                 0.
             };
-        }
+            p.with_progress(clamped)
+        });
         *hold = progress;
         self.focus_tree().set_rich_token_visual(node, slot, visual)
     }

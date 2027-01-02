@@ -471,8 +471,8 @@ impl Output<'_> {
             let audio_started = document
                 .resources()
                 .sounds
-                .get(cue.cue.0.as_str())
-                .or_else(|| self.sounds.0.get(cue.cue.0.as_str()))
+                .get(cue.cue().0.as_str())
+                .or_else(|| self.sounds.0.get(cue.cue().0.as_str()))
                 .is_some_and(|clip| {
                     self.mixer
                         .as_mut()
@@ -480,13 +480,13 @@ impl Output<'_> {
                 });
             #[cfg(not(feature = "audio"))]
             let audio_started = false;
-            if cue.source_kind == ChangeSource::Gamepad
+            if cue.source_kind() == ChangeSource::Gamepad
                 && let Some(GamepadRumble::Pulse {
                     gamepad: Some(id),
                     strong,
                     weak,
                     duration,
-                }) = gamepad.and_then(|gamepad| haptic_pulse(gamepad, cue.haptic))
+                }) = gamepad.and_then(|gamepad| haptic_pulse(gamepad, cue.haptic()))
             {
                 self.rumble
                     .submit(nara_input::HapticCommand::Play(nara_input::HapticRequest {

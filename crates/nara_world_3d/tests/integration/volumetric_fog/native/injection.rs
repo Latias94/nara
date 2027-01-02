@@ -152,6 +152,7 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let medium = device.create_texture(&desc);
     let view = medium.create_view(&Default::default());

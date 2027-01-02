@@ -56,7 +56,7 @@ fn secret_paths<'a>(
         }
         mount
             .write_binding(node, "value")
-            .map(|binding| binding.path)
+            .map(|binding| binding.path())
     })
 }
 
@@ -108,7 +108,7 @@ impl BundleProgram {
         if !self.bindings.externs.is_empty() {
             let externs = self.image.externs()?;
             for name in &self.bindings.externs {
-                if !externs.iter().any(|external| external.name == name) {
+                if !externs.iter().any(|external| external.name() == name) {
                     return Err(UiAssetError::UnknownExtern(name.clone()));
                 }
             }
@@ -153,11 +153,11 @@ impl BundleProgram {
                     .bindings
                     .externs
                     .iter()
-                    .any(|name| name == external.name)
+                    .any(|name| name == external.name())
                 {
                     continue;
                 }
-                extern_paths.push(data.path(external.name));
+                extern_paths.push(data.path(external.name()));
             }
         }
         let actions = self
@@ -224,12 +224,12 @@ impl UiDocument {
             externs: bundle
                 .externs()?
                 .into_iter()
-                .map(|external| external.name.to_owned())
+                .map(|external| external.name().to_owned())
                 .collect(),
             actions: bundle
                 .actions()
                 .into_iter()
-                .filter_map(|action| action.name.map(str::to_owned))
+                .filter_map(|action| action.name().map(str::to_owned))
                 .collect(),
             ..Default::default()
         };
@@ -324,12 +324,12 @@ impl UiDocument {
         namespace: Option<fret_data::MountId>,
         environment: Option<SurfaceEnvironment>,
     ) -> Result<Self, BlueprintError> {
-        let options = MountOptions {
-            namespace,
-            track_changes: true,
-            environment: environment.map_or(EnvironmentScope::Surface, EnvironmentScope::Initial),
-            ..Default::default()
-        };
+        let options = MountOptions::default().with(|options| {
+            options.namespace = namespace;
+            options.track_changes = true;
+            options.environment =
+                environment.map_or(EnvironmentScope::Surface, EnvironmentScope::Initial);
+        });
         let materials = material_bindings(&mut state.data, &resources).map_err(bundle_error)?;
         let mut mount = Box::new(program.mount_with_admission(
             &mut state.tree,
@@ -525,15 +525,15 @@ impl UiDocument {
                         .externs()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|e| program.bindings.externs.iter().any(|name| name == e.name))
-                        .map(|e| e.name.to_owned()),
+                        .filter(|e| program.bindings.externs.iter().any(|name| name == e.name()))
+                        .map(|e| e.name().to_owned()),
                 );
                 contract.actions.extend(
                     program
                         .image
                         .actions()
                         .into_iter()
-                        .filter_map(|a| a.name.map(str::to_owned))
+                        .filter_map(|a| a.name().map(str::to_owned))
                         .filter(|name| program.bindings.actions.contains(name)),
                 );
             }
@@ -551,7 +551,7 @@ impl UiDocument {
                     module
                         .bundle_actions()
                         .into_iter()
-                        .filter_map(|a| a.name.map(str::to_owned)),
+                        .filter_map(|a| a.name().map(str::to_owned)),
                 );
             }
         }

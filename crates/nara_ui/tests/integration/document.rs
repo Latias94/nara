@@ -448,8 +448,8 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     );
     document.prepare(metrics(), 1.0, 0.0)?;
     let ime = document.ime_query().unwrap();
-    assert_eq!(ime.marked_range_utf16, Some(Utf16Range::new(5, 7)));
-    assert!(ime.cursor_area.width > 0.0);
+    assert_eq!(ime.marked_range_utf16(), Some(Utf16Range::new(5, 7)));
+    assert!(ime.cursor_area().width > 0.0);
     assert_eq!(
         document.tree().selected_range_utf16(input),
         Some(Utf16Range::new(6, 6))
@@ -867,13 +867,8 @@ fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError
         .unwrap();
     let mut accessibility = Accessibility::default();
     accessibility.set_active(true);
-    let updates = document.accessibility_updates(
-        &mut accessibility,
-        GraftTarget {
-            tree_id: TreeId::ROOT,
-            scale: 1.0,
-        },
-    );
+    let updates =
+        document.accessibility_updates(&mut accessibility, GraftTarget::new(TreeId::ROOT, 1.0));
     let target = accessibility.published_id(button).unwrap();
     assert!(
         updates
@@ -1070,9 +1065,9 @@ extern callsign",
     );
     document.prepare(metrics(), 2., 0.)?;
     let marked = document.ime_query().unwrap();
-    assert_eq!(marked.node, owner);
-    assert_eq!(marked.marked_range_utf16, Some(Utf16Range::new(0, 2)));
-    assert!(!marked.clipped);
+    assert_eq!(marked.node(), owner);
+    assert_eq!(marked.marked_range_utf16(), Some(Utf16Range::new(0, 2)));
+    assert!(!marked.clipped());
     let preedit = marked.ime_anchor_rect();
     assert!(
         document
@@ -1081,28 +1076,29 @@ extern callsign",
     );
     document.prepare(metrics(), 2., 0.)?;
     let committed = document.ime_query().unwrap();
-    assert_eq!(committed.node, owner);
-    assert_eq!(committed.marked_range_utf16, None);
-    assert!(!committed.clipped);
+    assert_eq!(committed.node(), owner);
+    assert_eq!(committed.marked_range_utf16(), None);
+    assert!(!committed.clipped());
     let anchor = committed.ime_anchor_rect();
     assert_eq!(origin, fret_render::Rect::new(0., 33.5, 1., 19.));
     assert_eq!(preedit, fret_render::Rect::new(16., 33.5, 1., 19.));
     assert_eq!(anchor, fret_render::Rect::new(32., 33.5, 1., 19.));
     assert!(origin.x < preedit.x && preedit.x < anchor.x);
     assert_eq!((anchor.y, anchor.height), (preedit.y, preedit.height));
-    let mut moved = metrics();
-    moved.safe_area.left = 17.;
-    moved.safe_area.top = 13.;
+    let mut safe_area = metrics().safe_area();
+    safe_area.left = 17.;
+    safe_area.top = 13.;
+    let moved = metrics().with_safe_area(safe_area);
     document.prepare(moved, 2., 0.)?;
     let shifted = document.ime_query().unwrap();
-    assert_eq!(shifted.node, owner);
+    assert_eq!(shifted.node(), owner);
     let rect = shifted.ime_anchor_rect();
     assert_eq!((rect.x, rect.y), (anchor.x + 17., anchor.y + 13.));
     assert!(document.data_mut().set(clip, UiValue::Bool(true)));
     document.prepare(moved, 2., 0.)?;
     let clipped = document.ime_query().unwrap();
-    assert_eq!(clipped.node, owner);
-    assert!(clipped.clipped);
+    assert_eq!(clipped.node(), owner);
+    assert!(clipped.clipped());
     assert_eq!(
         (
             clipped.ime_anchor_rect().width,

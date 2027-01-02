@@ -95,6 +95,7 @@ fn cascade_uniform_preserves_pcss() {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let csm = RenderFeature3dCascades {
@@ -386,6 +387,7 @@ impl WorldLighting {
                         format: wgpu::TextureFormat::Depth32Float,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     None,
                 )?;

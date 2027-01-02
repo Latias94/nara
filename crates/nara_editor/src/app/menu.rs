@@ -1001,9 +1001,9 @@ mod tests {
             .compile(fret_base::CONTROL_TAGS)
             .expect("compiled editor Fret module must type-check shortcut actions");
         let actions: BTreeSet<_> = manifest
-            .actions
+            .actions()
             .iter()
-            .map(|entry| entry.name.as_str())
+            .map(|entry| entry.name().as_str())
             .collect();
         let mut shortcuts = BTreeSet::new();
         for a in ACTIONS {

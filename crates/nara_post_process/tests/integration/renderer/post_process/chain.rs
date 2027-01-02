@@ -803,6 +803,7 @@ fn upload_selection_mask(gpu: &GpuContext, extent: Extent2d, data: &[u8]) -> wgp
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     gpu.queue().write_texture(
         mask.as_image_copy(),
@@ -1499,6 +1500,7 @@ fn stock_shader_readback<'a>(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let pipeline = fullscreen_test_pipeline(
         device,
@@ -1598,7 +1600,7 @@ fn stock_shader_readback<'a>(
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = mapped.send(result);
         });
-        wait(device, Some(submission));
+        wait(device, submission);
         received
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
@@ -1958,7 +1960,7 @@ fn five_dual_lut_views_keep_ten_distinct_luts_resident() {
         }
         nara_render_core::gpu::poll_gpu(
             renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             std::time::Duration::from_secs(30),
         )
         .unwrap();

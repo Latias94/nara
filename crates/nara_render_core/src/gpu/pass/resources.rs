@@ -1075,6 +1075,7 @@ pub(in crate::gpu) fn create_sampled_texture(
         format,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

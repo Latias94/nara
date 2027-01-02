@@ -41,6 +41,7 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let attachment = RenderTargetView {
         view: &texture.create_view(&Default::default()),

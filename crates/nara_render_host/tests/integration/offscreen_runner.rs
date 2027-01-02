@@ -359,7 +359,8 @@ fn vulkan_runner_profiles_graph_nodes_with_pass_timestamp_writes() {
         return;
     };
     let gpu = gpu.context();
-    assert_eq!(gpu.device().features(), features);
+    let expected = features | (gpu.adapter().features() & wgpu::Features::CORE_FEATURES_AND_LIMITS);
+    assert_eq!(gpu.device().features(), expected);
     verify_incomplete_submissions(gpu.clone());
     check_offscreen_runner(gpu);
 }

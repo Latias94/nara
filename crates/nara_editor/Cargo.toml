@@ -16,7 +16,7 @@ fret-base.workspace = true
 fret-core.workspace = true
 fret-data = { workspace = true, features = ["source"] }
 fret-dockspace.workspace = true
-fret-host = { workspace = true, features = ["backend-wgpu", "system-fonts"] }
+fret-host = { workspace = true, features = ["backend-wgpu", "hot-reload", "system-fonts"] }
 fret-render.workspace = true
 fret-ui-assets.workspace = true
 fret-wgpu.workspace = true
@@ -40,6 +40,7 @@ uuid = { workspace = true, features = ["v4"] }
 wgpu.workspace = true
 
 [dev-dependencies]
+fret-host = { workspace = true, features = ["devtools"] }
 nara_geometry_gen.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs.workspace = true

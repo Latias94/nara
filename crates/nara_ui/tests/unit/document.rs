@@ -195,8 +195,8 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
         if *source == button && document.data().action_interner().resolve(*action) == Some("hud.pulse"))
     );
     let cues = document.drain_cues();
-    assert!(matches!(&cues[..], [cue] if cue.source == button
-        && cue.cue.0.as_str() == "audio/click" && cue.haptic == HapticKind::Light));
+    assert!(matches!(&cues[..], [cue] if cue.source() == button
+        && cue.cue().0.as_str() == "audio/click" && cue.haptic() == HapticKind::Light));
     Ok(())
 }
 
@@ -249,12 +249,12 @@ export component Hud() {
                 &mut document.inner.tree,
                 &mut document.inner.data,
                 root,
-                ControlInput {
-                    target: trigger,
-                    source: ChangeSource::Programmatic,
-                    seat: SeatId::PRIMARY,
-                    event: ControlEvent::Commit(UiValue::Bool(true)),
-                }
+                ControlInput::new(
+                    trigger,
+                    ChangeSource::Programmatic,
+                    SeatId::PRIMARY,
+                    ControlEvent::Commit(UiValue::Bool(true)),
+                ),
             )
             .is_some()
     );
@@ -404,7 +404,7 @@ export component Hud() {
             CALLSIGN_FONT
         );
         #[cfg(feature = "wgpu")]
-        assert_eq!(document.font(id).unwrap().data, CALLSIGN_FONT);
+        assert_eq!(document.font(id).unwrap().data(), CALLSIGN_FONT);
     }
     let size = glyphs[0].key.size_px_q4;
 
@@ -797,7 +797,7 @@ export component Panel() {
     doc.prepare(viewport, 1.0, 0.0)?;
     let mut prev_key = doc.draw_list().cache_key();
     let mut seen_keys = HashSet::from([prev_key]);
-    let mut seen_ids = HashSet::from([prev_key.id]);
+    let mut seen_ids = HashSet::from([prev_key.id()]);
     assert!(!doc.inner.scratch_synced);
 
     for frame in 0..20 {
@@ -806,14 +806,15 @@ export component Panel() {
         let key = doc.draw_list().cache_key();
         assert_ne!(key, prev_key, "frame {frame} must advance draw list key");
         assert_ne!(
-            key.id, prev_key.id,
+            key.id(),
+            prev_key.id(),
             "frame {frame} must swap between the two reusable draw lists"
         );
         assert!(
             seen_keys.insert(key),
             "frame {frame} must produce a strictly distinct cache key"
         );
-        seen_ids.insert(key.id);
+        seen_ids.insert(key.id());
         prev_key = key;
     }
     assert_eq!(

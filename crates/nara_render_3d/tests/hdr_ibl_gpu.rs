@@ -353,10 +353,10 @@ fn hdr_nimg_ibl_skybox_and_reflection_probe_preserve_linear_radiance_and_zero_st
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
 
     // Warmup frames 1..=2 to complete initial IBL baking and settle frame-graph pools.
-    let settle_submission = |renderer: &mut Renderer, submission: wgpu::SubmissionIndex| {
+    let settle_submission = |renderer: &mut Renderer, submission: Option<wgpu::SubmissionIndex>| {
         gpu.device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(Duration::from_secs(10)),
             })
             .unwrap();
@@ -406,11 +406,9 @@ fn hdr_nimg_ibl_skybox_and_reflection_probe_preserve_linear_radiance_and_zero_st
         let input = RenderInput::capture(&world, packet);
         let (output, report) = renderer.render_to_image(&world, &input).unwrap();
         last_output = Some(output);
-        last_async_submission = Some(report.submission);
+        last_async_submission = report.submission;
     }
-    if let Some(submission) = last_async_submission {
-        settle_submission(&mut renderer, submission);
-    }
+    settle_submission(&mut renderer, last_async_submission);
 
     let output = last_output.expect("rendered output");
     assert_eq!(

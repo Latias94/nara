@@ -49,6 +49,7 @@ mod gpu_native {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let input = |pixels: &[u8; 32]| {

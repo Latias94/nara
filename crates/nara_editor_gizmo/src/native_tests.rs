@@ -184,6 +184,7 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let texture_view = texture.create_view(&Default::default());
     let target = RenderTargetView {
@@ -416,7 +417,7 @@ fn read(context: &GpuContext, texture: &wgpu::Texture, extent: Extent2d) -> Vec<
     });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(WAIT),
         })
         .unwrap();

@@ -1,29 +1,176 @@
 @fret(1)
-import { AppTokens } from "../themes/light.fret"
+import "../themes/radius.fret" as radii
 
-import { AppTextSkin } from "./button.fret"
+import "../themes/accent.fret" as brand
+
+import { AppTokens, motion_instant } from "../themes/light.fret"
+
+import { AppTextSkin } from "./chrome.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-skin ProgressTrackSkin {
-    h: 6px
-    radius: $AppTokens.radius.pill
-    bg: $AppTokens.surface.elevated
-    overflow: .clip
+export enum ProgressSize { Sm, Default, Lg }
+
+export enum SparkTone { Neutral, Accent, Success, Warning, Danger }
+
+context progress_value: Number? = null
+
+context progress_min: Number = 0.0
+
+context progress_max: Number = 100.0
+
+context progress_busy_label: String = ""
+
+context progress_size: ProgressSize = .Default
+
+context meter_fraction: Number = 0.0
+
+context meter_valid: Bool = true
+
+context meter_distance: Int = 0
+
+context meter_value_label: String = ""
+
+fn pill_radius() -> Length = radii::radius_md() == 0dp ? 0dp : radii::radius_pill()
+
+fn progress_track_height(size: ProgressSize) -> Length = match size {
+    .Sm => 4dp,
+    .Default => 8dp,
+    .Lg => 12dp,
 }
 
-keyframes progress_pulse { from { opacity: 0.4 } to { opacity: 1.0 } }
+fn normalized_fraction(value: Number, min: Number, max: Number) -> Number {
+    let upper = max(min, max)
+    upper > min ? clamp(0.0, (value - min) / (upper - min), 1.0) : 0.0
+}
+
+fn meter_zone(reading: Number, low: Number, high: Number) -> Int {
+    reading < low ? 0 : reading > high ? 2 : 1
+}
+
+fn meter_status_ink(distance: Int) -> Color = distance == 0 ? $AppTokens.status.success : distance == 1 ? $AppTokens.status.warning_fill : $AppTokens.status.danger
+
+fn meter_status_glyph(distance: Int) -> AssetRef<Icon> = distance == 0 ? $Icons.success : distance == 1 ? $Icons.warning : $Icons.error
+
+fn meter_status_label(distance: Int) -> String = distance == 0 ? t("fret-ui-app-meter-optimal") : distance == 1 ? t(
+    "fret-ui-app-meter-suboptimal",
+) : t("fret-ui-app-meter-critical")
+
+keyframes progress_sweep_ltr { from { x: 0% } to { x: 212.5% } }
+
+keyframes progress_sweep_rtl { from { x: 0% } to { x: -212.5% } }
 
 keyframes spin_icon { from { rotate: 0deg } to { rotate: 360deg } }
 
-export component ProgressBar(
+export skin ProgressTrackSkin {
+    h: 6dp
+    radius: pill_radius()
+    corner_smoothing: 0.0
+    bg: $AppTokens.surface.track
+    overflow: .clip
+    when .high_contrast { border: { width: 1px, color: $AppTokens.border.strong } }
+}
+
+export skin ProgressBarTrackSkin(size: ProgressSize = .Default) {
+    ...ProgressTrackSkin
+    h: progress_track_height(size)
+}
+
+export skin ProgressFillSkin(fill_color: Color = brand::slider_fill()) {
+    w: 100%
+    h: 100%
+    radius: pill_radius()
+    corner_smoothing: 0.0
+    bg: fill_color
+    @transition(
+        prop: .scale_x,
+        duration: $AppTokens.motion.slide,
+        curve: .cubic_bezier(0.23, 1.0, 0.32, 1.0),
+    )
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .scale_x, duration: motion_instant, curve: .linear)
+    }
+}
+
+export skin ProgressIndeterminateSkin(fill_color: Color = brand::slider_fill()) {
+    w: 32%
+    h: 100%
+    radius: pill_radius()
+    corner_smoothing: 0.0
+    bg: fill_color
+    when !.reduced_motion && !.high_contrast && !.rtl {
+        @animation(
+            frames: progress_sweep_ltr,
+            duration: $AppTokens.motion.progress_sweep,
+            track: "indeterminate",
+            iterations: .infinite,
+            direction: .alternate,
+            curve: .cubic_bezier(0.4, 0.0, 0.2, 1.0),
+        )
+    }
+    when !.reduced_motion && !.high_contrast && .rtl {
+        @animation(
+            frames: progress_sweep_rtl,
+            duration: $AppTokens.motion.progress_sweep,
+            track: "indeterminate",
+            iterations: .infinite,
+            direction: .alternate,
+            curve: .cubic_bezier(0.4, 0.0, 0.2, 1.0),
+        )
+    }
+}
+
+export skin SpinnerIconSkin {
+    when !.reduced_motion && !.high_contrast {
+        @animation(
+            frames: spin_icon,
+            duration: $AppTokens.motion.spin,
+            track: "spin",
+            iterations: .infinite,
+            curve: .linear,
+        )
+    }
+}
+
+export skin CapacityTrackSkin {
+    h: 12dp
+    gap: 2px
+    radius: radii::radius_xs()
+    corner_smoothing: radii::radius_smoothing()
+    bg: $AppTokens.surface.track
+    overflow: .clip
+    when .high_contrast {
+        pad: 1px
+        border: { width: 1px, color: $AppTokens.border.strong }
+    }
+}
+
+export skin CapacityTickSkin {
+    w: 1fr
+    h: 100%
+    radius: radii::radius_grip()
+    corner_smoothing: radii::radius_smoothing()
+    @transition(prop: .bg, duration: $AppTokens.motion.fast, curve: .ease_out)
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+    }
+}
+
+/// Compound progress root providing ARIA `progressbar` semantics and shared range context.
+export component ProgressRoot(
     value: Number? = null,
-    label: String = "Progress",
-    busy_label: String = "In progress",
-    show_value: Bool = true,
+    min: Number = 0.0,
+    max: Number = 100.0,
+    label: String = t("fret-ui-app-progress"),
+    busy_label: String = t("fret-ui-app-in-progress"),
+    value_text: String? = null,
+    size: ProgressSize = .Default,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    let fraction = clamp(0.0, (value ?? 0.0) / 100.0, 1.0)
+    let upper = max(min, max)
+    let current = value != null ? clamp(min, value ?? min, upper) : null
+    let fraction = current != null ? normalized_fraction(current ?? min, min, upper) : 0.0
+    let spoken_value = current == null ? busy_label : (value_text ?? f"{fraction * 100.0:.0}%")
     col(
         w: 100%,
         gap: $AppTokens.space.xs,
@@ -32,47 +179,148 @@ export component ProgressBar(
         ...root,
         role: .progressbar,
         a11y_label: label,
-        aria_valuenow: value,
-        aria_valuetext: value == null ? busy_label : f"{fraction * 100.0:.0}%",
+        aria_valuemin: min,
+        aria_valuemax: upper,
+        aria_valuenow: current,
+        aria_valuetext: spoken_value,
     ) as export part root: Skin<Paint, Typography> {
+        provide progress_value: value
+        provide progress_min: min
+        provide progress_max: upper
+        provide progress_busy_label: busy_label
+        provide progress_size: size
+        slot
+    }
+}
+
+/// Medium-weight label paired with [`ProgressRoot`].
+export component ProgressLabel(
+    label: String = "",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(
+        w: flex_fit(1),
+        align_y: .center,
+        gap: $AppTokens.space.xs,
+        font_weight: 500,
+        text_align: .start,
+        ...root,
+    ) as export part label: Skin<Paint, Typography> {
+        slot {
+            if label != "" {
+                text(label, w: clamp(0dp, .fit, 100%), overflow_wrap: .anywhere)
+            }
+        }
+    }
+}
+
+/// Tabular numeric or localized indeterminate readout paired with [`ProgressRoot`].
+export component ProgressValue(
+    value_text: String? = null,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    consume progress_value as current
+    consume progress_min as lower
+    consume progress_max as upper
+    consume progress_busy_label as busy
+    let fraction = current != null ? normalized_fraction(current ?? lower, lower, upper) : 0.0
+    let fallback = busy != "" ? busy : t("fret-ui-app-in-progress")
+    let reading = current == null ? (value_text ?? fallback) : (
+        value_text ?? f"{fraction * 100.0:.0}%"
+    )
+    text(reading, color: $AppTokens.text.secondary, font_numeric: .tabular, ...root)
+        as export part value: Skin<Paint, Typography> {
+        when current != null { direction: .ltr }
+    }
+}
+
+/// Rounded-pill progress rail inheriting size from [`ProgressRoot`].
+export component ProgressTrack(
+    size: ProgressSize? = null,
+    ...root: Props<Layout, Paint, Motion, A11y>,
+) {
+    consume progress_size as inherited_size
+    row(
+        w: 100%,
+        skin: ProgressBarTrackSkin(size: size ?? inherited_size),
+        a11y: .decorative,
+        ...root,
+    ) as export part track: Skin<Paint, Motion> {
+        slot
+    }
+}
+
+/// Determinate scaled fill or indeterminate horizontal shuttle inside [`ProgressTrack`].
+export component ProgressIndicator(
+    value: Number? = null,
+    min: Number? = null,
+    max: Number? = null,
+    ...root: Props<Layout, Paint, Motion, A11y>,
+) {
+    consume progress_value as inherited_value
+    consume progress_min as inherited_min
+    consume progress_max as inherited_max
+    let current = value ?? inherited_value
+    let lower = min ?? inherited_min
+    let upper = max(lower, max ?? inherited_max)
+    if current == null {
+        frame(skin: ProgressIndeterminateSkin, a11y: .decorative, ...root)
+            as export part indicator: Skin<Paint, Motion>
+    } else {
+        let fraction = normalized_fraction(current ?? lower, lower, upper)
+        frame(
+            skin: ProgressFillSkin,
+            transform: { scale_x: fraction, pivot: (0.0, 0.5) },
+            a11y: .decorative,
+            ...root,
+        ) as export part indicator: Skin<Paint, Motion> {
+            when .rtl { transform: { scale_x: fraction, pivot: (1.0, 0.5) } }
+        }
+    }
+}
+
+export component ProgressBar(
+    value: Number? = null,
+    min: Number = 0.0,
+    max: Number = 100.0,
+    label: String = t("fret-ui-app-progress"),
+    busy_label: String = t("fret-ui-app-in-progress"),
+    value_text: String? = null,
+    size: ProgressSize = .Default,
+    show_value: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    ProgressRoot(
+        value: value,
+        min: min,
+        max: max,
+        label: label,
+        busy_label: busy_label,
+        value_text: value_text,
+        size: size,
+        ...root,
+    ) {
+        export part root = root
         if label != "" || show_value {
             row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
-                text(label, w: 1fr, selectable: false) as export part label: Skin<Paint, Typography>
+                if label != "" {
+                    ProgressLabel(label: label) {
+                        export part label = label
+                    }
+                } else {
+                    frame(w: 1fr, h: 0dp, a11y: .decorative)
+                }
                 if show_value {
-                    text(
-                        value == null ? busy_label : f"{fraction * 100.0:.0}%",
-                        color: $AppTokens.text.secondary,
-                        font_numeric: .tabular,
-                        selectable: false,
-                    ) as export part value: Skin<Paint, Typography>
+                    ProgressValue(value_text: value_text) {
+                        export part value = value
+                    }
                 }
             }
         }
-        row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative) as export part track: Skin<Paint> {
-            if value == null {
-                frame(
-                    w: 32%,
-                    h: 100%,
-                    radius: $AppTokens.radius.pill,
-                    bg: $AppTokens.accent.primary,
-                    a11y: .decorative,
-                )
-                    as export part fill: Skin<Paint>
-                    @animation(
-                        frames: progress_pulse,
-                        duration: 600ms,
-                        track: "indeterminate",
-                        iterations: .infinite,
-                        direction: .alternate,
-                    )
-            } else {
-                frame(
-                    w: pct(fraction * 100.0),
-                    h: 100%,
-                    radius: $AppTokens.radius.pill,
-                    bg: $AppTokens.accent.primary,
-                    a11y: .decorative,
-                ) as export part fill: Skin<Paint>
+        ProgressTrack(size: size) {
+            export part track = track
+            ProgressIndicator {
+                export part fill = indicator
             }
         }
     }
@@ -80,67 +328,131 @@ export component ProgressBar(
 
 export component Progress(
     value: Number? = null,
-    label: String = "Progress",
-    busy_label: String = "In progress",
+    min: Number = 0.0,
+    max: Number = 100.0,
+    label: String = t("fret-ui-app-progress"),
+    busy_label: String = t("fret-ui-app-in-progress"),
+    value_text: String? = null,
+    size: ProgressSize = .Default,
     show_value: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     ProgressBar(
         value: value,
+        min: min,
+        max: max,
         label: label,
         busy_label: busy_label,
+        value_text: value_text,
+        size: size,
         show_value: show_value,
         ...root,
     ) {
-        export part track = track
-        export part fill = fill
+        export part { root, label, value, track, fill }
     }
 }
 
+/// Inline loading indicator using a native SSBO `conic_gradient` tapered ring.
+/// Automatically falls back to a crisp solid arc in High Contrast and a calm static indicator under reduced motion.
 export component Spinner(
-    label: String = "Loading",
-    size: Length = 16px,
-    color: Color = $AppTokens.accent.brand,
+    label: String = t("fret-ui-app-spinner"),
+    size: Length = 1rem,
+    color: Color? = null,
+    glyph: AssetRef<Icon>? = null,
     show_label: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    row(
-        w: .fit,
-        align_y: .center,
-        gap: $AppTokens.space.xs,
-        ...root,
-        role: .status,
-        a11y_label: label,
-    ) as export part root: Skin<Paint, Typography> {
-        icon($Icons.refresh, w: size, h: size, color: color, a11y: .decorative)
-            @animation(
-                frames: spin_icon,
-                duration: 800ms,
-                track: "spin",
-                iterations: .infinite,
-                curve: .linear,
-            )
+    let ink = color ?? $AppTokens.text.primary
+    let ring_stroke = clamp(1.5dp, size * 0.14, 3dp)
+    let reduced = $env.prefers_reduced_motion
+    let high_contrast = $env.prefers_high_contrast || $AppTokens.contrast.high
+    row(w: .fit, align_y: .center, gap: 0.375rem, role: .status, a11y_label: label, ...root)
+        as export part root: Skin<Paint, Typography> {
+        if let custom_glyph = glyph {
+            icon(
+                custom_glyph,
+                w: size,
+                h: size,
+                color: .inherit,
+                stroke_width: 1.5dp,
+                skin: SpinnerIconSkin,
+                a11y: .decorative,
+            ) as export part icon: Skin<Paint, Motion> {
+                when color != null { color: ink }
+            }
+        } else {
+            frame(
+                key: "spinner_ring",
+                w: size,
+                h: size,
+                radius: radii::radius_pill(),
+                corner_smoothing: 0.0,
+                bg: .transparent,
+                border: { width: ring_stroke, color: ink },
+                border_gradient: high_contrast ? null : (
+                    reduced ? conic_gradient(
+                        [
+                            (with_alpha(ink, 0.24), 0%),
+                            (with_alpha(ink, 0.24), 25%),
+                            (ink, 25%),
+                            (ink, 100%),
+                        ],
+                        -45deg,
+                        (50%, 50%),
+                    ) : conic_gradient(
+                        [
+                            (with_alpha(ink, 0.12), 0%),
+                            (with_alpha(ink, 0.18), 22%),
+                            (with_alpha(ink, 0.65), 68%),
+                            (ink, 95%),
+                            (with_alpha(ink, 0.12), 100%),
+                        ],
+                        0deg,
+                        (50%, 50%),
+                    )
+                ),
+                skin: SpinnerIconSkin,
+                a11y: .decorative,
+            ) as export part icon: Skin<Paint, Motion> {
+                when .high_contrast {
+                    border_gradient: null
+                    border_color: ink
+                    border_top_color: .transparent
+                }
+            }
+        }
         if show_label {
-            text(label, color: $AppTokens.text.secondary, selectable: false)
+            text(label, overflow_wrap: .anywhere, a11y: .decorative)
                 as export part label: Skin<Paint, Typography>
         }
     }
 }
 
-export component Meter(
+/// Compound meter root wrapping `headless::Meter` and sharing threshold zone context.
+export component MeterRoot(
     value: Number,
-    label: String = "Meter",
+    label: String = t("fret-ui-app-meter"),
     min: Int = 0,
     max: Int = 100,
     low: Number = min,
     high: Number = max,
     optimum: Number? = null,
-    show_value: Bool = true,
-    invalid_reading: String = "Unavailable",
+    invalid_reading: String = t("fret-ui-app-unavailable"),
     value_text: String? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Meter {
-    col(
+    event change(Number)
+    let lower = min * 1.0
+    let upper = max(lower, max * 1.0)
+    let valid = upper > lower
+    let reading = clamp(lower, value, upper)
+    let fraction = valid ? (reading - lower) / (upper - lower) : 0.0
+    let lo = clamp(lower, low, upper)
+    let hi = clamp(lo, high, upper)
+    let target = clamp(lower, optimum ?? (lower + upper) * 0.5, upper)
+    let distance = abs(meter_zone(reading, lo, hi) - meter_zone(target, lo, hi))
+    let readout = valid ? (value_text ?? f"{value:.0}") : invalid_reading
+    col &meter(
         w: 100%,
         gap: $AppTokens.space.xs,
         skin: AppTextSkin,
@@ -156,29 +468,143 @@ export component Meter(
         value_text: value_text,
         a11y_label: label,
     ) as export part root: Skin<Paint, Typography> {
-        row(w: 100%, gap: $AppTokens.space.sm, align_y: .center) {
-            text(label, w: 1fr, selectable: false)
-            if show_value {
-                text(
-                    value_text ?? f"{value:.0}",
-                    color: $AppTokens.text.secondary,
-                    font_numeric: .tabular,
-                    selectable: false,
-                ) @wire(headless::Meter::Value) as export part value: Skin<Paint, Typography>
+        provide meter_fraction: fraction
+        provide meter_valid: valid
+        provide meter_distance: distance
+        provide meter_value_label: readout
+        on change(value: next) => emit self::change(next)
+        slot
+    }
+}
+
+/// Medium-weight label paired with [`MeterRoot`].
+export component MeterLabel(label: String = "", ...root: Props<Layout, Paint, Typography, A11y>) {
+    row(
+        w: flex_fit(1),
+        align_y: .center,
+        gap: $AppTokens.space.xs,
+        font_weight: 500,
+        text_align: .start,
+        ...root,
+    ) as export part label: Skin<Paint, Typography> {
+        slot {
+            if label != "" {
+                text(label, w: clamp(0dp, .fit, 100%), overflow_wrap: .anywhere)
             }
         }
-        row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative) as export part track: Skin<Paint> {
-            frame(
-                w: 100%,
-                h: 100%,
-                bg: $AppTokens.accent.primary,
-                radius: $AppTokens.radius.pill,
-                scale_x: 0.0,
-                origin_x: 0.0,
-                a11y: .decorative,
-            ) @wire(headless::Meter::Fill) as export part fill: Skin<Paint> {
-                when .rtl { origin_x: 1.0 };
-                when .invalid { bg: $AppTokens.status.danger_solid }
+    }
+}
+
+/// Tabular numeric readout paired with [`MeterRoot`], showing a non-color status cue in High Contrast.
+export component MeterValue(
+    value_text: String? = null,
+    show_status_cue: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    consume meter_valid as valid
+    consume meter_distance as distance
+    consume meter_value_label as inherited_readout
+    let show_cue = valid && (
+        show_status_cue || $env.prefers_high_contrast || $AppTokens.contrast.high
+    )
+    let cue_ink = meter_status_ink(distance)
+    row(w: .fit, align_y: .center, gap: $AppTokens.space.xs, ...root<Layout>) {
+        if show_cue {
+            row(w: .fit, align_y: .center, gap: 3dp, a11y: .decorative) {
+                Icon(glyph: meter_status_glyph(distance), size: 0.875rem, color: cue_ink)
+                if $env.prefers_high_contrast || $AppTokens.contrast.high {
+                    text(
+                        meter_status_label(distance),
+                        font_size: $AppTokens.font.size_xs,
+                        font_weight: 600,
+                        color: $AppTokens.text.primary,
+                    )
+                }
+            }
+        }
+        text(
+            value_text ?? inherited_readout,
+            color: $AppTokens.text.secondary,
+            font_numeric: .tabular,
+            ...root<Paint, Typography, A11y>,
+        ) @wire(headless::Meter::Value) as export part value: Skin<Paint, Typography> {
+            when valid { direction: .ltr }
+            when .invalid { color: $AppTokens.status.danger_ink }
+        }
+    }
+}
+
+/// Rounded-pill track paired with [`MeterRoot`].
+export component MeterTrack(...root: Props<Layout, Paint, Motion, A11y>) {
+    row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative, ...root)
+        as export part track: Skin<Paint, Motion> {
+        slot
+    }
+}
+
+/// Scaled threshold fill wired to `headless::Meter::Fill`.
+export component MeterIndicator(...root: Props<Layout, Paint, Motion, A11y>) {
+    consume meter_fraction as fraction
+    consume meter_distance as distance
+    let ink = meter_status_ink(distance)
+    frame(
+        skin: ProgressFillSkin(fill_color: ink),
+        transform: { scale_x: fraction, pivot: (0.0, 0.5) },
+        a11y: .decorative,
+        ...root,
+    ) @wire(headless::Meter::Fill) as export part fill: Skin<Paint, Motion> {
+        when .rtl { transform: { scale_x: fraction, pivot: (1.0, 0.5) } }
+    }
+}
+
+export component Meter(
+    value: Number,
+    label: String = t("fret-ui-app-meter"),
+    min: Int = 0,
+    max: Int = 100,
+    low: Number = min,
+    high: Number = max,
+    optimum: Number? = null,
+    show_value: Bool = true,
+    show_status_cue: Bool = false,
+    invalid_reading: String = t("fret-ui-app-unavailable"),
+    value_text: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    MeterRoot(
+        value: value,
+        label: label,
+        min: min,
+        max: max,
+        low: low,
+        high: high,
+        optimum: optimum,
+        invalid_reading: invalid_reading,
+        value_text: value_text,
+        ...root,
+    ) {
+        export part root = root
+        export on { change }
+        if label != "" || show_value {
+            row(w: 100%, gap: $AppTokens.space.sm, align_y: .center) {
+                if label != "" {
+                    MeterLabel(label: label) {
+                        export part label = label
+                    }
+                } else {
+                    frame(w: 1fr, h: 0dp, a11y: .decorative)
+                }
+                if show_value {
+                    MeterValue(value_text: value_text, show_status_cue: show_status_cue) {
+                        export part value = value
+                    }
+                }
+            }
+        }
+        MeterTrack() {
+            export part track = track
+            MeterIndicator() {
+                export part fill = fill
             }
         }
     }
@@ -187,44 +613,55 @@ export component Meter(
 export component SparkBar(
     value: Number,
     max: Number = 100.0,
-    label: String = "Metric",
-    tone: String = "neutral",
+    label: String = t("fret-ui-app-metric"),
+    tone: SparkTone = .Neutral,
     bar_width: Int = 72,
     show_value: Bool = true,
     value_text: String? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    let fraction = max > 0.0 ? clamp(0.0, value / max, 1.0) : 0.0
+    let fraction = normalized_fraction(value, 0.0, max)
     let reading = value_text ?? f"{fraction * 100.0:.0}%"
-    let ink = tone == "accent" ? $AppTokens.accent.selection : tone == "success" ? $AppTokens.status.success_solid : tone == "warning" ? $AppTokens.status.warning_solid : tone == "danger" ? $AppTokens.status.danger_solid : $AppTokens.accent.primary
+    let ink = match tone {
+        .Neutral => $AppTokens.accent.primary,
+        .Accent => $AppTokens.contrast.high ? $AppTokens.accent.selection : brand::slider_fill(),
+        .Success => $AppTokens.status.success,
+        .Warning => $AppTokens.status.warning_fill,
+        .Danger => $AppTokens.status.danger,
+    }
     row(
         w: .fit,
         align_y: .center,
         gap: $AppTokens.space.sm,
         skin: AppTextSkin,
+        text_style: $AppTokens.font.body,
         ...root,
         role: .meter,
         a11y_label: label,
+        aria_valuemin: 0,
+        aria_valuemax: 100,
         aria_valuenow: fraction * 100.0,
         aria_valuetext: reading,
     ) as export part root: Skin<Paint, Typography> {
-        row(w: bar_width * 1px, skin: ProgressTrackSkin, a11y: .decorative)
-            as export part track: Skin<Paint> {
+        row(w: bar_width * 1dp, skin: ProgressTrackSkin, a11y: .decorative)
+            as export part track: Skin<Paint, Motion> {
             frame(
-                w: pct(fraction * 100.0),
-                h: 100%,
-                radius: $AppTokens.radius.pill,
-                bg: ink,
+                skin: ProgressFillSkin(fill_color: ink),
+                transform: { scale_x: fraction, pivot: (0.0, 0.5) },
                 a11y: .decorative,
-            ) as export part fill: Skin<Paint>
+            ) as export part fill: Skin<Paint, Motion> {
+                when .rtl { transform: { scale_x: fraction, pivot: (1.0, 0.5) } }
+            }
         }
         if show_value {
             text(
                 reading,
+                color: $AppTokens.text.secondary,
                 font_size: $AppTokens.font.size_xs,
                 font_numeric: .tabular,
-                selectable: false,
-            ) as export part value: Skin<Paint, Typography>
+            ) as export part value: Skin<Paint, Typography> {
+                when value_text == null { direction: .ltr }
+            }
         }
     }
 }
@@ -232,42 +669,58 @@ export component SparkBar(
 export component CapacityMeter(
     value: Number,
     max: Number = 100.0,
-    label: String = "Capacity",
+    label: String = t("fret-ui-app-capacity"),
     value_text: String? = null,
     warn_at: Number = 0.7,
     danger_at: Number = 0.9,
     show_value: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    let fraction = max > 0.0 ? clamp(0.0, value / max, 1.0) : 0.0
+    let fraction = normalized_fraction(value, 0.0, max)
     let reading = value_text ?? f"{fraction * 100.0:.0}%"
-    let ink = fraction >= danger_at ? $AppTokens.status.danger_solid : fraction >= warn_at ? $AppTokens.status.warning_solid : $AppTokens.status.success_solid
+    let ink = fraction >= danger_at ? $AppTokens.status.danger : fraction >= warn_at ? $AppTokens.status.warning_fill : $AppTokens.status.success
     col(
         w: 100%,
         gap: $AppTokens.space.xs,
         skin: AppTextSkin,
+        text_style: $AppTokens.font.body,
         ...root,
         role: .meter,
         a11y_label: label,
+        aria_valuemin: 0,
+        aria_valuemax: 100,
         aria_valuenow: fraction * 100.0,
         aria_valuetext: reading,
     ) as export part root: Skin<Paint, Typography> {
-        row(w: 100%, gap: $AppTokens.space.sm) {
-            text(label, w: 1fr, selectable: false)
-            if show_value {
-                text(reading, font_numeric: .tabular, selectable: false)
-                    as export part value: Skin<Paint, Typography>
+        if label != "" || show_value {
+            row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
+                if label != "" {
+                    text(
+                        label,
+                        w: flex_fit(1),
+                        font_weight: 500,
+                        overflow_wrap: .anywhere,
+                        text_align: .start,
+                    ) as export part label: Skin<Paint, Typography>
+                } else {
+                    frame(w: 1fr, h: 0dp, a11y: .decorative)
+                }
+                if show_value {
+                    text(reading, color: $AppTokens.text.secondary, font_numeric: .tabular)
+                        as export part value: Skin<Paint, Typography> {
+                        when value_text == null { direction: .ltr }
+                    }
+                }
             }
         }
-        row(w: 100%, gap: 2px, a11y: .decorative) as export part track: Skin<Paint> {
+        row(w: 100%, skin: CapacityTrackSkin, a11y: .decorative)
+            as export part track: Skin<Paint, Motion> {
             for tick in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] key tick {
                 frame(
-                    w: 1fr,
-                    h: 12px,
-                    radius: 2px,
-                    bg: tick <= fraction * 20.0 ? ink : $AppTokens.surface.elevated,
+                    skin: CapacityTickSkin,
+                    bg: tick <= fraction * 20.0 ? ink : $AppTokens.surface.track,
                     a11y: .decorative,
-                ) as export part tick: Skin<Paint>
+                ) as export part tick: Skin<Paint, Motion>
             }
         }
     }

@@ -455,7 +455,7 @@ pub struct RenderReport {
     pub frame_key: Option<nara_telemetry::FrameKey>,
     pub ticket: GpuSubmission,
     /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
-    pub submission: wgpu::SubmissionIndex,
+    pub submission: Option<wgpu::SubmissionIndex>,
     pub work: WgpuNativeWorkStats,
     /// Effective recording mode for this submission, including threshold fallbacks.
     pub threading_status: RenderThreadingStatus,

@@ -1,0 +1,586 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import "../themes/accent.fret" as brand
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { AppTokens } from "../themes/light.fret"
+
+import { app_target } from "../themes/comfortable.fret"
+
+import { ResizableHandle } from "./resizable.fret"
+
+import { SolidFocusSkin } from "./chrome.fret"
+
+import { InteractiveSurfaceMotionSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+import { PopupSurfaceSkin } from "./popup_chrome.fret"
+
+export enum AppSidebarVariant { Default, Inset }
+
+export struct AppSidebarItem {
+    id: RowKey
+    label: String
+    icon: AssetRef<Icon>
+    disabled: Bool = false
+}
+
+context sidebar_motion: Duration = 0ms
+
+fn rail_button_width(coarse: Bool) -> Length = coarse ? 48dp : 36dp
+
+skin SidebarLabelSkin {
+    text_align: .start
+}
+
+export skin SidebarCanvasSkin(inset: Bool) {
+    when inset {
+        bg: $AppTokens.surface.raised
+        radius: radii::radius_xl()
+        corner_smoothing: radii::radius_smoothing()
+        border: { width: 1px, color: $AppTokens.border.ring }
+        when .high_contrast { border_color: $AppTokens.border.strong }
+    }
+}
+
+export skin SidebarButtonSkin(current: Bool, coarse: Bool) {
+    h: clamp(app_target(coarse, 32dp), .fit, .unbounded)
+    // Keep the glyph centered in the rail after the surface padding and button border.
+    pad_start: max(0dp, rail_button_width(coarse) * 0.5 - 1px - 0.5rem)
+    pad_end: $AppTokens.space.sm
+    pad_y: 0.25rem
+    cursor: .default
+    gap: $AppTokens.space.sm
+    ...InteractiveSurfaceMotionSkin
+    ...SolidFocusSkin(inset: true)
+    radius: radii::radius_md()
+    corner_smoothing: radii::radius_smoothing()
+    border: { width: 1px, color: .transparent }
+    color: $AppTokens.text.primary
+    font_size: $AppTokens.font.size_md
+    line_height: $AppTokens.font.line_height
+    when current {
+        bg: $AppTokens.surface.hover
+        border_color: $AppTokens.border.subtle
+        font_weight: 500
+        when .high_contrast {
+            border_color: brand::solid_selection()
+            when .hover { border_color: brand::solid_selection_hover() }
+            when !.pressed { bg: $AppTokens.accent.selection_subtle }
+        }
+    }
+    when .pressed { bg: $AppTokens.surface.pressed }
+    else when .hover && !current { bg: $AppTokens.surface.hover }
+    when .disabled { color: $AppTokens.text.disabled }
+}
+
+component SidebarLabel(label: String, compact: Bool, title: Bool = false) {
+    consume sidebar_motion as duration
+    text(
+        label,
+        w: 1fr,
+        pad_start: title ? $AppTokens.space.sm : 0dp,
+        skin: SidebarLabelSkin,
+        opacity: compact ? 0.0 : 1.0,
+        max_lines: 1,
+        truncate: true,
+        a11y: .decorative,
+        hit: .none,
+    )
+        @transition(
+            prop: .opacity,
+            duration: duration == 0ms ? 0ms : $AppTokens.motion.fast,
+            curve: .ease_out,
+        ) {
+        when title { font_weight: 600 }
+    }
+}
+
+component SidebarButton(
+    label: String,
+    glyph: AssetRef<Icon>,
+    compact: Bool,
+    current: Bool = false,
+    disabled: Bool = false,
+    expanded: Bool? = null,
+) wraps headless::Button {
+    event activate()
+    row(
+        w: expanded != null ? rail_button_width($env.pointer_coarse) : 100%,
+        skin: SidebarButtonSkin(current: current, coarse: $env.pointer_coarse),
+        align_x: .start,
+        align_y: .center,
+        a11y_label: label,
+        aria_current: current ? .page : null,
+        aria_expanded: expanded,
+        disabled: disabled,
+    ) @wire(headless::Button::Trigger) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        Icon(glyph: glyph, size: 1rem, a11y: .decorative)
+        if expanded == null {
+            SidebarLabel(label: label, compact: compact)
+        }
+    }
+}
+
+component SidebarHint(label: String, collapsed: Bool) wraps headless::Tooltip {
+    col(
+        w: 100%,
+        h: .fit,
+        trigger_wrapper: true,
+        only_when_truncated: !collapsed,
+        delay: 500ms,
+        placement: .end,
+    ) {
+        row(w: 100%, h: .fit, hit: .passthrough) @wire(headless::Tooltip::Trigger) {
+            slot
+        }
+        text(
+            label,
+            w: clamp(0dp, .fit, min(240dp, max(0dp, 100vw - 16dp))),
+            h: clamp(0dp, .fit, max(0dp, 100vh - 16dp)),
+            skin: [PopupSurfaceSkin(inverted: true), PopupMotionSkin],
+            pad_x: $AppTokens.space.sm,
+            pad_y: $AppTokens.space.xs,
+            overflow_wrap: .anywhere,
+            hit: .none,
+        ) @wire(headless::Tooltip::Content)
+    }
+}
+
+/// A navigation pane with a persistent width in logical pixels and a stable icon rail.
+/// Bind expanded_width to host state to restore it when the shell is reopened.
+export component AppSidebar(
+    items: List<AppSidebarItem>,
+    active: RowKey? = null,
+    label: String = t("fret-ui-app-sidebar-navigation"),
+    inout collapsed: Bool = state(false),
+    inout expanded_width: Number = state(240.0),
+    reveal_duration: Duration = $AppTokens.motion.spring_snappy_response,
+    min_width: Number = 168.0,
+    max_width: Number = 360.0,
+    reset_width: Number = 240.0,
+    variant: AppSidebarVariant = .Default,
+    respect_safe_area: Bool = true,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::SplitPane {
+    event navigate(RowKey)
+    let duration = $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high ? 0ms : reveal_duration
+    let inset = variant == .Inset
+    let rail_width = ($env.pointer_coarse ? 60.0 : 48.0) * $view.hud_scale
+    let safe_top = respect_safe_area ? $view.safe_top : 0dp
+    let safe_bottom = respect_safe_area ? $view.safe_bottom : 0dp
+    let safe_start = respect_safe_area ? $view.safe_start : 0dp
+    row(
+        w: 1fr,
+        h: 1fr,
+        ...root,
+        orientation: .horizontal,
+        value_unit: .pixels,
+        reveal_duration: duration,
+        value <=>? expanded_width,
+        reset_size: reset_width,
+        step: 8.0,
+        min_first: collapsed ? rail_width : min_width,
+        max_first: collapsed ? rail_width : max_width,
+        min_second: collapsed ? 0dp : 128dp,
+    ) as export part root: Skin<Paint> {
+        provide sidebar_motion: duration
+        when inset { bg: $AppTokens.surface.base }
+        col(
+            key: "app_sidebar_navigation",
+            w: 1fr,
+            h: 1fr,
+            pad_top: 6dp + safe_top,
+            pad_bottom: 6dp + safe_bottom,
+            pad_start: 6dp + safe_start,
+            pad_end: 6dp,
+            gap: $AppTokens.space.sm,
+            bg: $AppTokens.surface.base,
+            border_end: { width: collapsed && !inset ? 1px : 0px, color: $AppTokens.border.default },
+            text_style: $AppTokens.font.body,
+            color: $AppTokens.text.primary,
+            role: .navigation,
+            a11y_label: label,
+        ) @wire(headless::SplitPane::First) as export part first: Skin<Paint, Typography> {
+            when .high_contrast { border_end_color: $AppTokens.border.strong }
+            row(w: 100%, h: .fit, align_y: .center) {
+                SidebarButton(
+                    label: collapsed ? t("fret-ui-app-sidebar-expand") : t(
+                        "fret-ui-app-sidebar-collapse",
+                    ),
+                    glyph: $Icons.menu,
+                    compact: true,
+                    expanded: !collapsed,
+                ) as export part toggle = trigger {
+                    on activate => emit write_intent(collapsed, !collapsed)
+                }
+                SidebarLabel(label: label, compact: collapsed, title: true)
+            }
+            scroll_view(w: 100%, h: 1fr, axis: .y, overscroll: .contain) {
+                for item in items key item.id {
+                    SidebarHint(label: item.label, collapsed: collapsed) {
+                        SidebarButton(
+                            label: item.label,
+                            glyph: item.icon,
+                            compact: collapsed,
+                            current: item.id == active,
+                            disabled: item.disabled,
+                        ) {
+                            on activate => emit self::navigate(item.id)
+                        }
+                    }
+                }
+            }
+        }
+        ResizableHandle(
+            label: t("fret-ui-app-sidebar-resize"),
+            display: collapsed ? .none : .auto,
+            with_handle: !inset,
+            quiet: inset,
+        ) @wire(headless::SplitPane::Handle) as export part handle = root
+        col(
+            w: 1fr,
+            h: 1fr,
+            pad: inset ? $AppTokens.space.sm : 0dp,
+            overflow: .clip,
+            hit: .passthrough,
+        ) @wire(headless::SplitPane::Second) as export part second: Skin<Paint> {
+            col(
+                w: 100%,
+                h: 1fr,
+                key: "app_sidebar_canvas",
+                display: inset ? .auto : .contents,
+                skin: SidebarCanvasSkin(inset: inset),
+                overflow: .clip,
+                hit: .passthrough,
+            ) {
+                slot
+            }
+        }
+    }
+}
+
+export enum SidebarCollapsible { Icon, Offcanvas, None }
+
+context sidebar_collapsed: Bool = false
+
+context sidebar_variant: AppSidebarVariant = .Default
+
+context sidebar_expanded_width: Length = 240dp
+
+export skin SidebarMenuButtonSkin(current: Bool, coarse: Bool) {
+    ...SidebarButtonSkin(current: current, coarse: coarse)
+}
+
+component SidebarMenuTrigger(
+    label: String,
+    icon: AssetRef<Icon>? = null,
+    compact: Bool = false,
+    active: Bool = false,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Button {
+    event activate()
+    row(
+        w: 100%,
+        skin: SidebarMenuButtonSkin(current: active, coarse: $env.pointer_coarse),
+        align_x: .start,
+        align_y: .center,
+        a11y_label: label,
+        aria_current: active ? .page : null,
+        disabled: disabled,
+        ...root,
+    ) @wire(headless::Button::Trigger) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        slot {
+            if let glyph = icon {
+                Icon(glyph: glyph, size: 1rem, a11y: .decorative)
+            } else if compact {
+                Icon(glyph: $Icons.file, size: 1rem, a11y: .decorative)
+            }
+            if label != "" {
+                SidebarLabel(label: label, compact: compact)
+            }
+        }
+        if !compact && has_slot(trailing) {
+            slot trailing
+        }
+    }
+}
+
+export component SidebarProvider(
+    collapsed: Bool = false,
+    variant: AppSidebarVariant = .Default,
+    reveal_duration: Duration = $AppTokens.motion.spring_snappy_response,
+    expanded_width: Length = min(320dp, max(240dp, 15rem)),
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(
+        key: "sidebar_provider",
+        w: 100%,
+        h: 1fr,
+        align_y: .stretch,
+        bg: $AppTokens.surface.base,
+        color: $AppTokens.text.primary,
+        text_style: $AppTokens.font.body,
+        ...root,
+    ) as export part root: Skin<Layout, Paint, Typography> {
+        provide sidebar_collapsed: collapsed
+        provide sidebar_motion: $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high ? 0ms : reveal_duration
+        provide sidebar_variant: variant
+        provide sidebar_expanded_width: expanded_width
+        slot
+    }
+}
+
+export component Sidebar(
+    label: String = t("fret-ui-app-sidebar-navigation"),
+    collapsible: SidebarCollapsible = .Icon,
+    width: Length? = null,
+    respect_safe_area: Bool = true,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    consume sidebar_collapsed as ctx_collapsed
+    consume sidebar_variant as variant
+    consume sidebar_expanded_width as ctx_width
+    consume sidebar_motion as duration
+    let collapsed = collapsible == .Icon && ctx_collapsed
+    let inset = variant == .Inset
+    let rail_width = $env.pointer_coarse ? 60dp : 48dp
+    let hidden = collapsible == .Offcanvas && ctx_collapsed
+    let resolved_w = width ?? ctx_width
+    let safe_top = respect_safe_area ? $view.safe_top : 0dp
+    let safe_bottom = respect_safe_area ? $view.safe_bottom : 0dp
+    let safe_start = respect_safe_area ? $view.safe_start : 0dp
+    // Collapsible projects Group onto its root and content. The sizing parent owns the landmark.
+    col(
+        key: "sidebar_root",
+        w: .fit,
+        h: 100%,
+        bg: $AppTokens.surface.base,
+        text_style: $AppTokens.font.body,
+        color: $AppTokens.text.primary,
+        role: .navigation,
+        a11y_label: label,
+        ...root,
+        aria_hidden: hidden,
+        hit: hidden ? .none : .auto,
+    ) {
+        collapsible(
+            display: .contents,
+            orientation: .horizontal,
+            open: !collapsed && !hidden,
+            collapsed_extent: collapsible == .Icon ? rail_width : 0dp,
+            reveal_duration: collapsible == .None ? 0ms : duration,
+        ) {
+            frame(display: .none) @wire(headless::Collapsible::Trigger)
+            col(
+                key: "sidebar",
+                w: collapsed ? rail_width : resolved_w,
+                h: 100%,
+                pad_top: 6dp + safe_top,
+                pad_bottom: 6dp + safe_bottom,
+                pad_start: 6dp + safe_start,
+                pad_end: 6dp,
+                gap: $AppTokens.space.sm,
+                border_end: { width: inset ? 0px : 1px, color: $AppTokens.border.default },
+                overflow: .clip,
+            )
+                @wire(headless::Collapsible::Content)
+                as export part sidebar: Skin<Layout, Paint, Typography> {
+                provide sidebar_collapsed: collapsed
+                when .high_contrast { border_end_color: $AppTokens.border.strong }
+                slot
+            }
+        }
+    }
+}
+
+export component SidebarHeader(...root: Props<Layout, Paint, Typography, A11y>) {
+    col(key: "sidebar_header", w: 100%, h: .fit, pad_y: 2dp, gap: $AppTokens.space.sm, ...root)
+        as export part header: Skin<Layout, Paint, Typography> {
+        slot
+    }
+}
+
+export component SidebarContent(pad: Length = 0dp, ...root: Props<Layout, Paint, A11y>) {
+    scroll_view(
+        key: "sidebar_content",
+        w: 100%,
+        h: clamp(0dp, 1fr, 100vh),
+        axis: .y,
+        overscroll: .contain,
+        focusable: false,
+        ...root,
+    ) as export part sidebar_content: Skin<Layout, Paint> {
+        col(w: 100%, h: .fit, pad: pad, gap: $AppTokens.space.sm) {
+            slot
+        }
+    }
+}
+
+export component SidebarFooter(...root: Props<Layout, Paint, Typography, A11y>) {
+    col(key: "sidebar_footer", w: 100%, h: .fit, pad_y: 2dp, gap: $AppTokens.space.sm, ...root)
+        as export part footer: Skin<Layout, Paint, Typography> {
+        slot
+    }
+}
+
+export component SidebarGroup(...root: Props<Layout, Paint, Typography, A11y>) {
+    col(key: "sidebar_group", w: 100%, h: .fit, gap: $AppTokens.space.xs, role: .group, ...root)
+        as export part sidebar_group: Skin<Layout, Paint, Typography> {
+        slot
+    }
+}
+
+export component SidebarGroupLabel(
+    label: String = "",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    consume sidebar_collapsed as collapsed
+    consume sidebar_motion as duration
+    row(
+        key: "sidebar_group_label",
+        w: 100%,
+        h: clamp(28dp, .fit, .unbounded),
+        pad_x: $AppTokens.space.sm,
+        align_y: .center,
+        color: $AppTokens.text.muted,
+        font_size: $AppTokens.font.size_xs,
+        font_weight: 500,
+        opacity: collapsed ? 0.0 : 1.0,
+        aria_hidden: collapsed,
+        hit: collapsed ? .none : .auto,
+        ...root,
+    )
+        @transition(
+            prop: .opacity,
+            duration: duration == 0ms ? 0ms : $AppTokens.motion.fast,
+            curve: .ease_out,
+        )
+        as export part sidebar_group_label: Skin<Paint, Typography> {
+        slot {
+            if label != "" {
+                text(label, w: 1fr, skin: SidebarLabelSkin, max_lines: 1, truncate: true)
+            }
+        }
+    }
+}
+
+export component SidebarMenu(...root: Props<Layout, Paint, A11y>) {
+    col(key: "sidebar_menu", w: 100%, h: .fit, role: .list, ...root)
+        as export part menu: Skin<Layout, Paint> {
+        slot
+    }
+}
+
+export component SidebarMenuItem(...root: Props<Layout, Paint, A11y>) {
+    col(key: "sidebar_menu_item", w: 100%, h: .fit, role: .listitem, ...root)
+        as export part menu_item: Skin<Layout, Paint> {
+        slot
+    }
+}
+
+export component SidebarMenuButton(
+    label: String = "",
+    icon: AssetRef<Icon>? = null,
+    active: Bool = false,
+    disabled: Bool = false,
+    tooltip: String? = null,
+    show_tooltip: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event activate()
+    consume sidebar_collapsed as collapsed
+    let hint = tooltip ?? label
+    col(w: 100%, h: .fit, ...root) as export part root: Skin<Layout, Paint, Typography> {
+        if show_tooltip && hint != "" {
+            SidebarHint(label: hint, collapsed: collapsed) {
+                SidebarMenuTrigger(
+                    label: label,
+                    icon: icon,
+                    compact: collapsed,
+                    active: active,
+                    disabled: disabled,
+                ) as export part trigger = trigger {
+                    on activate => emit self::activate()
+                    fill => slot
+                    fill trailing => slot trailing
+                }
+            }
+        } else {
+            SidebarMenuTrigger(
+                label: label,
+                icon: icon,
+                compact: collapsed,
+                active: active,
+                disabled: disabled,
+            ) as export part trigger = trigger {
+                on activate => emit self::activate()
+                fill => slot
+                fill trailing => slot trailing
+            }
+        }
+    }
+}
+
+export component SidebarTrigger(
+    label: String? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Button {
+    event activate()
+    consume sidebar_collapsed as collapsed
+    let resolved_label = label ?? (
+        collapsed ? t("fret-ui-app-sidebar-expand") : t("fret-ui-app-sidebar-collapse")
+    )
+    row(
+        key: "sidebar_trigger",
+        w: collapsed ? rail_button_width($env.pointer_coarse) : app_target(
+            $env.pointer_coarse,
+            max(32dp, 1.5rem),
+        ),
+        pad_x: 0dp,
+        skin: SidebarButtonSkin(current: false, coarse: $env.pointer_coarse),
+        align_x: .center,
+        align_y: .center,
+        a11y_label: resolved_label,
+        aria_expanded: !collapsed,
+        disabled: disabled,
+        ...root,
+    ) @wire(headless::Button::Trigger) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        slot {
+            Icon(glyph: $Icons.menu, size: 1rem, a11y: .decorative)
+        }
+    }
+}
+
+export component SidebarInset(...root: Props<Layout, Paint, Typography, A11y>) {
+    consume sidebar_variant as variant
+    let inset = variant == .Inset
+    col(
+        key: "sidebar_inset",
+        w: 1fr,
+        h: 100%,
+        pad: inset ? $AppTokens.space.sm : 0dp,
+        overflow: .clip,
+        hit: .passthrough,
+        role: .main,
+        ...root,
+    ) as export part inset: Skin<Layout, Paint, Typography> {
+        col(
+            w: 100%,
+            h: 1fr,
+            key: "sidebar_inset_canvas",
+            display: inset ? .auto : .contents,
+            skin: SidebarCanvasSkin(inset: inset),
+            overflow: .clip,
+            hit: .passthrough,
+        ) {
+            slot
+        }
+    }
+}

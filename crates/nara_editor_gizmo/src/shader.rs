@@ -43,7 +43,7 @@ mod tests {
             ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
+            Validator::new(ValidationFlags::all(), Capabilities::LINEAR_INTERPOLATION)
                 .validate(&module)
                 .unwrap();
             let actual: HashSet<_> = module

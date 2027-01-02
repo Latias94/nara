@@ -1,9 +1,86 @@
 @fret(1)
+import "../themes/radius.fret" as radii
+
+import { app_target } from "../themes/comfortable.fret"
+
 import { AppTokens } from "../themes/light.fret"
 
 import { Icons } from "@fret_ui/icons"
 
-import { AppControl } from "./button.fret"
+import { NeutralFocusSkin } from "./chrome.fret"
+
+export skin AccordionItemSkin(divider: Bool = true) {
+    when divider && !.last_item {
+        border_bottom: { width: 1px, color: $AppTokens.border.subtle }
+        when .high_contrast { border_bottom_color: $AppTokens.border.strong }
+    }
+}
+
+export skin AccordionTriggerSkin(coarse: Bool = false) {
+    ...NeutralFocusSkin
+    h: clamp(app_target(coarse, 0dp), .fit, .unbounded)
+    pad_y: 0.625rem
+    gap: $AppTokens.space.sm
+    distribute: .space_between
+    align_y: .center
+    radius: radii::radius_lg()
+    corner_smoothing: radii::radius_smoothing()
+    border: { width: 1px, color: .transparent }
+    text_style: $AppTokens.font.body
+    text_align: .start
+    font_weight: 500
+    color: $AppTokens.text.primary
+    cursor: .default
+    when .hover || .pressed {
+        text_decoration: .underline
+        text_underline_offset: 3dp
+    }
+    when .pressed { color: $AppTokens.text.secondary }
+    when .high_contrast {
+        when .pressed { bg: $AppTokens.surface.pressed }
+        else when .hover { bg: $AppTokens.surface.hover }
+    }
+    when .disabled {
+        text_decoration: .none
+        color: $AppTokens.text.disabled
+        when .high_contrast { border_color: $AppTokens.text.disabled; border_style: .dashed }
+    }
+    when .disabled && .focus_visible {
+        outline: { width: $AppTokens.focus.halo_width, color: $AppTokens.border.focus }
+    }
+}
+
+export skin AccordionContentSkin {
+    pad_top: 0dp
+    pad_bottom: 0.625rem
+    text_style: $AppTokens.font.body
+    color: $AppTokens.text.primary
+    overflow: .clip
+}
+
+export skin DisclosureIndicatorSkin {
+    size: 1rem
+    color: $AppTokens.text.muted
+    @transition(
+        prop: .rotate,
+        duration: $AppTokens.motion.disclosure,
+        curve: .spring(
+            $AppTokens.motion.spring_disclosure_response,
+            $AppTokens.motion.spring_disclosure_damping,
+        ),
+    )
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .rotate, duration: 0ms, curve: .linear)
+    }
+}
+
+component DisclosureIndicator(glyph_key: String) {
+    icon($Icons.chevron_down, key: glyph_key, skin: DisclosureIndicatorSkin, a11y: .decorative)
+        as export part indicator: Skin<Paint> {
+        when scope::disclosure_trigger.open { rotate: 180deg }
+        when scope::disclosure_trigger.disabled { color: $AppTokens.text.disabled }
+    }
+}
 
 export struct AccordionItem {
     id: RowKey,
@@ -12,48 +89,40 @@ export struct AccordionItem {
     content: String = ""
 }
 
-export component Accordion(
+export component Accordion<T>(
     items: List<AccordionItem>,
-    inout? expanded: RowKey?,
-    reveal_duration: Int = 160,
+    inout? expanded: T?,
+    default_expanded: T? = null,
+    reveal_duration: Int = 200,
     multiple: Bool = false,
     collapsible: Bool = true,
     heading_level: Int = 3,
+    disabled: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) wraps headless::Accordion {
-    event toggle(RowKey?)
-    col(
-        key: "accordion_sections",
-        w: 100%,
-        ...root,
-        value <=>? expanded,
+) {
+    AccordionRoot::<T>(
+        expanded <=>? expanded,
+        default_expanded: default_expanded,
+        disabled: disabled,
+        reveal_duration: reveal_duration,
         multiple: multiple,
         collapsible: collapsible,
         heading_level: heading_level,
-        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
-    ) as export part root: Skin<Paint> {
-        on change(value) => emit self::toggle(value)
+        ...root,
+    ) {
+        export part root = root
+        export on { change, toggle }
         slot sections {
             for section in items key section.id {
-                col(
-                    w: 100%,
-                    gap: $AppTokens.space.xs,
-                    border_bottom: { width: 1px, color: $AppTokens.border.subtle },
-                ) as export part section: Skin<Paint> {
-                    frame(w: 100%, role: .heading) @wire(headless::Accordion::Heading) as export part heading: Skin<Paint> {
-                        AccordionTrigger(section: section) as export part trigger = trigger {
-                            export part title = title
-                            export part indicator = indicator
-                        }
+                AccordionSectionFrame(disabled: section.disabled) {
+                    export part section = section
+                    AccordionTriggerRow::<RowKey>(key_value: section.id, label: section.label) {
+                        export part { heading, trigger, title, indicator }
                     }
-                    col(w: 100%, pad: $AppTokens.space.sm, item_key: section.id, overflow: .clip)
-                        @wire(headless::Accordion::Content) as export part content: Skin<Paint, Typography> {
+                    AccordionContentRow::<RowKey>(key_value: section.id) {
+                        export part content = content
                         slot content(section: section) {
-                            text(
-                                section.content,
-                                color: $AppTokens.text.secondary,
-                                selectable: true,
-                            )
+                            text(section.content, w: 100%, selectable: true)
                         }
                     }
                 }
@@ -63,78 +132,247 @@ export component Accordion(
 }
 
 export component Collapsible(
-    label: String = "Details",
+    label: String = t("fret-ui-app-details"),
     inout? open: Bool,
-    reveal_duration: Int = 160,
+    default_open: Bool = false,
+    reveal_duration: Int = 200,
+    atomic_change: Bool = false,
+    disabled: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) wraps headless::Collapsible {
-    col(
-        key: "collapsible",
-        w: 100%,
-        gap: $AppTokens.space.xs,
-        ...root,
+) {
+    CollapsibleRoot(
         open <=>? open,
-        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
-    ) as export part root: Skin<Paint> {
-        row &trigger(
-            key: "collapsible_toggle",
-            w: 100%,
-            skin: AppControl,
-            align_y: .center,
-            hit: .opaque,
-            a11y_label: label,
-        ) @wire(headless::Collapsible::Trigger) as export part trigger: Skin<Paint, Typography> {
-            slot trigger {
-                text(label, w: 1fr, selectable: false)
-                icon(
-                    $Icons.chevron_down,
-                    key: "collapsible_mark",
-                    size: 16px,
-                    color: $AppTokens.text.secondary,
-                    a11y: .decorative,
-                )
-                    @visual_from(&trigger, .open)
-                    @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
-                    when .open { rotate: 180deg }
-                }
-            }
+        default_open: default_open,
+        reveal_duration: reveal_duration,
+        atomic_change: atomic_change,
+        disabled: disabled,
+        ...root,
+    ) {
+        export on { open_change }
+        export part root = root
+        CollapsibleTrigger(label: label, attached: has_slot(trigger)) {
+            export part { trigger, indicator }
+            fill => slot trigger
         }
-        col(key: "collapsible_body", w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
-            @wire(headless::Collapsible::Content) as export part content: Skin<Paint> {
-            slot
+        CollapsibleContent() {
+            export part content = content: Skin<Paint>
+            fill => slot
         }
     }
 }
 
-component AccordionTrigger(section: AccordionItem) {
-    row &trigger(
+context accordion_section_key: String = ""
+
+context accordion_section_disabled: Bool = false
+
+export component AccordionRoot<T>(
+    inout? expanded: T?,
+    default_expanded: T? = null,
+    reveal_duration: Int = 200,
+    multiple: Bool = false,
+    collapsible: Bool = true,
+    heading_level: Int = 3,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Accordion {
+    event change(T?)
+    // Retain the original event name for existing callers.
+    event toggle(T?)
+    col(
+        key: "accordion_sections",
         w: 100%,
-        skin: AppControl,
-        align_y: .center,
-        hit: .opaque,
-        key: "accordion_toggle",
-        item_key: section.id,
-        disabled: section.disabled,
-        a11y_label: section.label,
-    ) @wire(headless::Accordion::Trigger) as export part trigger: Skin<Paint, Typography> {
-        text(
-            section.label,
-            key: "accordion_title",
-            w: 1fr,
-            font_weight: 600,
-            selectable: false,
-        ) as export part title: Skin<Paint, Typography>
-        icon(
-            $Icons.chevron_down,
-            key: "accordion_glyph",
-            size: 16px,
-            color: $AppTokens.text.muted,
-            a11y: .decorative,
-        )
-            as export part indicator: Skin<Paint>
-            @visual_from(&trigger, .open)
-            @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
-            when .open { rotate: 180deg }
+        ...root,
+        value <=>? expanded,
+        default_value: default_expanded,
+        multiple: multiple,
+        collapsible: collapsible,
+        heading_level: heading_level,
+        disabled: disabled,
+        reveal_duration: $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high ? 0 : reveal_duration,
+    ) @item_group as export part root: Skin<Paint> {
+        on change(value) => {
+            emit self::change(value)
+            emit self::toggle(value)
         }
+        slot
+    }
+}
+
+component AccordionSectionFrame(
+    disabled: Bool = false,
+    divider: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(w: 100%, skin: AccordionItemSkin(divider: divider), ...root)
+        as export part section: Skin<Paint> {
+        provide accordion_section_disabled: disabled
+        slot
+    }
+}
+
+export component AccordionSection(
+    value: String,
+    disabled: Bool = false,
+    divider: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    AccordionSectionFrame(disabled: disabled, divider: divider, ...root) {
+        export part section = section
+        provide accordion_section_key: value
+        slot
+    }
+}
+
+export(package) component AccordionTriggerRow<K>(
+    key_value: K,
+    label: String = "",
+    disabled: Bool = false,
+    attached: Bool = false,
+    show_chevron: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    consume accordion_section_disabled as inherited_disabled
+    let resolved_disabled = disabled || inherited_disabled
+    frame(w: 100%, role: .heading, ...root)
+        @wire(headless::Accordion::Heading)
+        as export part heading: Skin<Paint> {
+        row(
+            key: "accordion_toggle",
+            w: attached ? .auto : 100%,
+            skin: attached ? null : AccordionTriggerSkin(coarse: $env.pointer_coarse),
+            display: attached ? .contents : .auto,
+            hit: attached ? .auto : .opaque,
+            item_key: key_value,
+            disabled: resolved_disabled,
+            a11y_label: attached ? null : (label != "" ? label : null),
+        )
+            @wire(headless::Accordion::Trigger)
+            @state_scope(disclosure_trigger)
+            as export part trigger: Skin<Paint, Typography> {
+            slot {
+                if !attached {
+                    text(
+                        label,
+                        key: "accordion_title",
+                        w: clamp(0dp, .fit, 1fr),
+                        overflow_wrap: .anywhere,
+                    ) as export part title: Skin<Paint, Typography>
+                }
+            }
+            if !attached && show_chevron {
+                DisclosureIndicator(glyph_key: "accordion_glyph") {
+                    export part indicator = indicator
+                }
+            }
+        }
+    }
+}
+
+export component AccordionTrigger(
+    label: String = "",
+    value: String? = null,
+    disabled: Bool = false,
+    attached: Bool = false,
+    show_chevron: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    consume accordion_section_key as inherited_key
+    AccordionTriggerRow::<String>(
+        key_value: value ?? inherited_key,
+        label: label,
+        disabled: disabled,
+        attached: attached,
+        show_chevron: show_chevron,
+        ...root,
+    ) {
+        export part { heading, trigger, title, indicator }
+        fill => slot
+    }
+}
+
+export(package) component AccordionContentRow<K>(
+    key_value: K,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Accordion::Content {
+    col(w: 100%, skin: AccordionContentSkin, item_key: key_value, ...root)
+        as export part content: Skin<Paint, Typography> {
+        slot
+    }
+}
+
+export component AccordionContent(
+    value: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Accordion::Content {
+    consume accordion_section_key as inherited_key
+    AccordionContentRow::<String>(key_value: value ?? inherited_key, ...root) {
+        export part content = content
+        fill => slot
+    }
+}
+
+context collapsible_disabled: Bool = false
+
+export component CollapsibleRoot(
+    inout? open: Bool,
+    default_open: Bool? = null,
+    reveal_duration: Int = 200,
+    atomic_change: Bool = false,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Collapsible {
+    event open_change(Bool)
+    col(
+        key: "collapsible",
+        w: 100%,
+        ...root,
+        open <=>? open,
+        default_open: default_open ?? false,
+        atomic_change: atomic_change,
+        disabled: disabled,
+        reveal_duration: $env.prefers_reduced_motion || $env.prefers_high_contrast || $AppTokens.contrast.high ? 0 : reveal_duration,
+    ) as export part root: Skin<Paint> {
+        on open_change(open: next) => emit self::open_change(next)
+        provide collapsible_disabled: disabled
+        slot
+    }
+}
+
+export component CollapsibleTrigger(
+    label: String = t("fret-ui-app-details"),
+    attached: Bool = false,
+    show_chevron: Bool = true,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Collapsible::Trigger {
+    consume collapsible_disabled as inherited_disabled
+    let resolved_disabled = disabled || inherited_disabled
+    row(
+        key: "collapsible_toggle",
+        w: attached ? .auto : 100%,
+        skin: attached ? null : AccordionTriggerSkin(coarse: $env.pointer_coarse),
+        display: attached ? .contents : .auto,
+        hit: attached ? .auto : .opaque,
+        disabled: resolved_disabled,
+        a11y_label: attached ? null : label,
+        ...root,
+    ) @state_scope(disclosure_trigger) as export part trigger: Skin<Paint, Typography> {
+        slot {
+            if !attached {
+                text(label, w: clamp(0dp, .fit, 1fr), overflow_wrap: .anywhere)
+            }
+        }
+        if !attached && show_chevron {
+            DisclosureIndicator(glyph_key: "collapsible_mark") {
+                export part indicator = indicator
+            }
+        }
+    }
+}
+
+export component CollapsibleContent(...root: Props<Layout, Paint, Typography, Motion, A11y>) wraps headless::Collapsible::Content {
+    col(key: "collapsible_body", w: 100%, skin: AccordionContentSkin, ...root)
+        as export part content: Skin<Paint, Typography> {
+        slot
     }
 }

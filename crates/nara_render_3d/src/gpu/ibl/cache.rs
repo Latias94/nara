@@ -781,12 +781,10 @@ impl IblCache {
 
 pub(crate) fn fallback(context: &mut RenderPassContext<'_>) -> Fallback {
     // WebGPU initializes the fallback cube and coefficients to zero.
-    let texture = context.create_texture(&crate::gpu::bindings::texture(
-        "nara_ibl_black",
-        square(1, CUBE_LAYERS),
-        FORMAT,
-        SAMPLED,
-    ));
+    let mut desc =
+        crate::gpu::bindings::texture("nara_ibl_black", square(1, CUBE_LAYERS), FORMAT, SAMPLED);
+    desc.texture_binding_view_dimension = Some(wgpu::TextureViewDimension::CubeArray);
+    let texture = context.create_texture(&desc);
     Fallback {
         irradiance: irradiance_buffer(context, wgpu::BufferUsages::empty()),
         specular: cube_array_view(&texture),

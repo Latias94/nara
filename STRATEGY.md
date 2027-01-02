@@ -40,7 +40,7 @@ same project in a lightweight native editor.
 
 The Wave 79 integration targets Fret `7dce43bf` (Plans 47 and 48), Dockspace `0.9.0`,
 Dopesheet `0.3.0` and Baozi `0.2.2` on Rust `1.100.0` with one crates.io
-`wgpu = "=30.0.2"` identity per lockfile.
+`wgpu = "=31.0.1"` identity per lockfile.
 
 - **Shipping and simulation.** `ExportPreset` resolves to `ResolvedExportProfile` through
   cook and export. Cooked `NM3S` custom 3D shaders load without runtime reflection.

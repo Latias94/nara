@@ -122,8 +122,8 @@ pub enum AiCookMode {
 impl AiCookMode {
     fn version(self) -> &'static str {
         match self {
-            Self::Shipping => "nara.ai.krisixbn.v1.krisix-0.2.0.include_symbols=false",
-            Self::DevelopmentWithSymbols => "nara.ai.krisixbn.v1.krisix-0.2.0.include_symbols=true",
+            Self::Shipping => "nara.ai.krisixbn.v1.krisix-0.3.0.include_symbols=false",
+            Self::DevelopmentWithSymbols => "nara.ai.krisixbn.v1.krisix-0.3.0.include_symbols=true",
         }
     }
 }

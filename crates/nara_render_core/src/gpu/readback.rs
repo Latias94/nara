@@ -117,7 +117,7 @@ mod native {
                 let owner = gpu.owner()?;
                 gpu.submit_owned(&owner, [encoder.finish()], retained)?.1
             };
-            let pixels = staging.map(gpu, Some(submission), timeout)?;
+            let pixels = staging.map(gpu, submission, timeout)?;
             self.0 = Some(staging);
             Ok(pixels)
         }

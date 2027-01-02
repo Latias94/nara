@@ -193,6 +193,7 @@ fn check_native_backends(module: &naga::Module, info: &naga::valid::ModuleInfo, 
                 descriptor_set: group,
                 binding,
                 binding_array_size,
+                external_texture: false,
             },
         );
         dx.binding_map.insert(
