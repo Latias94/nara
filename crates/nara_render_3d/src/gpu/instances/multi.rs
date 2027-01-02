@@ -8,7 +8,9 @@ use super::{
     CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform,
     InheritedVisibility, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers, World,
     caster_geometry as is_caster_geometry, coverage_alpha, has_deformation,
-    skinned_multi::{PreparedSkinnedMulti, SkinnedMultiFingerprint, merge_sorted_spans},
+    skinned_multi::{
+        PaletteCache, PreparedSkinnedMulti, SkinnedMultiFingerprint, merge_sorted_spans,
+    },
 };
 
 mod caster_summary;
@@ -54,6 +56,7 @@ pub(super) struct CachedHost {
     revision: u64,
     geometry_revision: u64,
     palette_revision: u64,
+    palettes: Option<PaletteCache>,
     sparse_commits: u64,
     full_fallbacks: u64,
     lod_layout_generation: u64,
@@ -516,8 +519,16 @@ impl MultiExtractor {
                     &mesh,
                     &levels,
                     skinned,
-                    records.len(),
-                    total_instances,
+                    (records.len(), total_instances),
+                    self.hosts
+                        .get_mut(&entity.id())
+                        .filter(|host| {
+                            host.fingerprint.mesh == MeshKey(mesh.clone())
+                                && host.fingerprint.levels == levels
+                                && host.fingerprint.logical_bounds == logical_bounds
+                        })
+                        .and_then(|host| host.palettes.take())
+                        .unwrap_or_default(),
                     bounds,
                 )?)
             } else {
@@ -537,9 +548,7 @@ impl MultiExtractor {
                 SkinnedMultiFingerprint::default,
                 PreparedSkinnedMulti::fingerprint,
             );
-            let palette_revision = prepared_skinned
-                .as_ref()
-                .map_or(0, PreparedSkinnedMulti::palette_revision);
+            let palette_revision = skinned_companion.map_or(0, |skin| skin.palettes.revision());
             let history = (
                 multi.instances.as_slice().len(),
                 records.len(),
@@ -658,16 +667,10 @@ impl MultiExtractor {
                 }
                 other => (None, other.and_then(|cached| cached.dense)),
             };
-            let palette_dirty = compatible
+            let palette_dirty = prepared_skinned
                 .as_ref()
-                .zip(skinned_companion)
-                .map(|(cached, skinned)| {
-                    if cached.palette_revision != palette_revision {
-                        skinned.palettes.dirty_spans_since(cached.palette_revision)
-                    } else {
-                        Vec::new()
-                    }
-                })
+                .filter(|_| compatible.is_some())
+                .map(|pose| pose.update_offsets(table, start, records, padding))
                 .unwrap_or_default();
             let palette_changed = compatible
                 .as_ref()
@@ -919,6 +922,7 @@ impl MultiExtractor {
                     revision: multi.instances.revision(),
                     geometry_revision: multi.instances.geometry_revision(),
                     palette_revision,
+                    palettes: prepared_skinned.map(|prepared| prepared.cache),
                     sparse_commits: dirty_stats.sparse_commits,
                     full_fallbacks: dirty_stats.full_fallbacks,
                     lod_layout_generation,

@@ -239,17 +239,17 @@ pub struct CrowdEvaluationOutput {
     pub matrices: Arc<[Mat4]>,
     /// Per-agent palette slot indices matching the input `agents` slice length.
     pub instance_palette_slots: Arc<[u32]>,
-    /// Number of unique (LOD0 / LOD1) palettes stored in [`Self::matrices`].
+    /// Number of exact palettes used exclusively by LOD0 / LOD1 in [`Self::matrices`].
     pub unique_palette_count: usize,
-    /// Number of deduplicated shared (LOD2) palettes stored in [`Self::matrices`].
+    /// Number of distinct palettes referenced by LOD2 in [`Self::matrices`].
     pub shared_palette_count: usize,
     /// Agent counts per [`CrowdLodTier`]: `[Full, FastLane, SharedCache]`.
     pub tier_counts: [usize; 3],
     /// LOD1 agents that reused their previous tick's palette due to stagger policy.
     pub staggered_reused_count: usize,
-    /// LOD2 shared palette cache hits reused without re-evaluating FK.
+    /// LOD2 agents reusing a resident, staggered, or same-frame palette without extra FK.
     pub cache_hits: usize,
-    /// LOD2 shared palette cache misses freshly evaluated this tick.
+    /// Distinct palettes referenced by LOD2 that required fresh FK this tick.
     pub cache_misses: usize,
 }
 
@@ -263,6 +263,7 @@ impl CrowdEvaluationOutput {
 
 struct RegisteredClip {
     asset: Arc<SkeletalClipAsset>,
+    canonical_index: usize,
     clip_id: u64,
     clip_binding_id: u64,
 }
@@ -292,9 +293,10 @@ pub struct SkinnedCrowdEvaluator {
     clips: Vec<RegisteredClip>,
     shared_cache: HashMap<SharedPaletteCacheKey, CachedPaletteEntry>,
     prev_agent_count: usize,
-    prev_agent_meta: HashMap<usize, (StaggerHistoryMeta, usize)>,
+    previous_slots: Arc<[u32]>,
+    prev_agent_meta: HashMap<usize, (StaggerHistoryMeta, prepose::SampleTime, usize)>,
     workers: Vec<SkeletalLodFastLane>,
-    prev_agent_palettes: Vec<Mat4>,
+    prev_agent_palettes: Option<Arc<[Mat4]>>,
     tick: u64,
     scratch: runtime::FrameScratch,
 }
@@ -333,9 +335,10 @@ impl SkinnedCrowdEvaluator {
             clips: Vec::new(),
             shared_cache: HashMap::new(),
             prev_agent_count: 0,
+            previous_slots: Arc::default(),
             prev_agent_meta: HashMap::new(),
             workers: Vec::new(),
-            prev_agent_palettes: Vec::new(),
+            prev_agent_palettes: None,
             tick: 0,
             scratch: runtime::FrameScratch::default(),
         })
@@ -352,8 +355,20 @@ impl SkinnedCrowdEvaluator {
         };
         let clip_binding_id = hash_clip_binding(binding);
         let clip_id = hash_bytes(clip.as_bytes());
+        // A fixed layout resolves the same binding for equal clip bytes. Keep public
+        // indices distinct for agent history, but evaluate aliases as one pose.
+        let canonical_index = self
+            .clips
+            .iter()
+            .position(|other| {
+                other.clip_id == clip_id
+                    && other.clip_binding_id == clip_binding_id
+                    && other.asset.as_bytes() == clip.as_bytes()
+            })
+            .unwrap_or(clip_index);
         self.clips.push(RegisteredClip {
             asset: clip,
+            canonical_index,
             clip_id,
             clip_binding_id,
         });
@@ -423,8 +438,9 @@ impl SkinnedCrowdEvaluator {
     fn clear_history(&mut self) {
         self.workers.clear();
         self.prev_agent_count = 0;
+        self.previous_slots = Arc::default();
         self.prev_agent_meta.clear();
-        self.prev_agent_palettes = Vec::new();
+        self.prev_agent_palettes = None;
     }
 
     /// Returns the number of currently resident LOD2 shared palette cache entries.

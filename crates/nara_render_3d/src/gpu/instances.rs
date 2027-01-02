@@ -175,7 +175,7 @@ pub(super) struct InstanceTable {
     pub(super) live_materials: LiveMaterialSnapshots,
     descriptor_shaders: DescriptorShaders,
     pub(super) last_good: HashMap<MaterialId, ShaderMaterial3d>,
-    pub(super) joints: Vec<[[f32; 4]; 4]>,
+    pub(super) joints: skinned_multi::JointStream,
     mesh_snapshots: AssetSnapshots<MeshAsset>,
     material_snapshots: AssetSnapshots<Material3dAsset>,
     pub(super) morph: MorphFrame,
@@ -358,7 +358,7 @@ impl InstanceTable {
             self.mesh_calls = 0;
         }
         self.material_edits.clear();
-        self.joints.clear();
+        self.joints.begin();
         self.morph.clear();
         self.deformed_meshes.clear();
         self.live_materials.begin();

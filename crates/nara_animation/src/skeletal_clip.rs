@@ -478,7 +478,7 @@ struct LodPlan {
     skeleton_hash: u64,
     lod_mask: CompiledLodMask,
     fk_mask: CompiledLodMask,
-    active_flags: Box<[bool]>,
+    inactive_fk: Box<[u16]>,
     palette_bones: Box<[u16]>,
     inverse_bind: Box<[Affine3A]>,
 }
@@ -524,6 +524,12 @@ impl SkeletalLodFastLane {
         // Every palette read must be computed, including rest-local descendants
         // of animated joints. LOD FK leaves unlisted model slots untouched.
         let fk_mask = CompiledLodMask::compile(parents, palette_bones)?;
+        let inactive_fk = fk_mask
+            .active_joints()
+            .iter()
+            .copied()
+            .filter(|&j| !active_flags[j as usize])
+            .collect();
         let rest_pose = LocalPose::from_transforms(rest_transforms);
         Ok(Self {
             plan: Arc::new(LodPlan {
@@ -532,7 +538,7 @@ impl SkeletalLodFastLane {
                 rest_pose,
                 skeleton_hash,
                 lod_mask,
-                active_flags: active_flags.into(),
+                inactive_fk,
                 palette_bones: palette_bones.into(),
                 inverse_bind: inverse_bind.into(),
             }),
@@ -642,18 +648,26 @@ impl SkeletalLodFastLane {
 
         let rest = self.plan.rest_pose.as_ref();
         let mut locals = self.local_scratch.as_mut();
-        locals.copy_from(rest)?;
         if full || !self.plan.lod_mask.active_joints().is_empty() {
-            view.sample_pose_writer(time, binding, Some(rest), &mut locals)?;
-            // Only ancestors read by mapped FK need their inactive locals restored.
+            // Only Preserve can leave a target unwritten by the decoder.
+            if matches!(
+                binding,
+                ClipBindingRef::Mapped {
+                    missing_policy: prepose::MissingJointPolicy::Preserve,
+                    ..
+                }
+            ) {
+                locals.copy_from(rest)?;
+            }
+            view.sample_pose(time, binding, Some(rest), &mut locals)?;
             if !full {
-                for &bone in self.plan.fk_mask.active_joints() {
+                for &bone in &self.plan.inactive_fk {
                     let joint = usize::from(bone);
-                    if !self.plan.active_flags[joint] {
-                        locals.try_write_transform(joint, rest.transform(joint))?;
-                    }
+                    locals.try_write_transform(joint, rest.transform(joint))?;
                 }
             }
+        } else {
+            locals.copy_from(rest)?;
         }
         let skeleton = SkeletonView {
             parents: &self.plan.parents,

@@ -36,6 +36,7 @@ fn main() -> DemoResult {
     let help = "Celestial Parade · MToon 1.0 & Crowd
 Usage: mtoon_crowd_arena [--verify [--output-dir DIR] | --bench [--resolution WIDTHxHEIGHT] [--frames N] | --help]
        mtoon_crowd_arena --bench WIDTHxHEIGHT N
+Set NARA_CROWD_UNIQUE=1 for shuffled, unshared phases in --bench.
 1 / 2 / 3    1,000 / 5,000 / 10,000 heralds
 C            Parade / Hero Close-up / Wide Crowd
 T / O        Sunlit or Twilight / toggle ink outlines
@@ -159,9 +160,14 @@ fn configure(app: &mut App, target: RenderTarget, state: Director) -> DemoResult
     let mat = |p| art::material(p, state.night, state.ink);
     motion::build(world, mat(Paint::Hero)?)?;
     let instances = world.resource_mut::<Crowd>().populate(state.count)?;
+    let mut skin = SkinnedMultiMesh3d::new(16)?;
+    // Mesh-local reach of the parade clips, including the trailing silk.
+    // The renderer checks every pose and expands past the envelope when needed.
+    skin.palettes
+        .set_animation_bounds(Aabb3d::new(Vec3::splat(-4.), Vec3::splat(4.)))?;
     world.spawn((
         MultiMesh3d::from_mesh(art::knight(false)?, instances),
-        SkinnedMultiMesh3d::new(16)?,
+        skin,
         mat(Paint::Guard)?,
         Transform::IDENTITY,
         Paint::Guard,

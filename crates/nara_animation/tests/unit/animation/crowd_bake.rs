@@ -218,7 +218,66 @@ fn overflow_in_fk_does_not_commit_history_or_cache() {
         );
         assert_eq!(evaluator.tick, 0);
         assert_eq!(evaluator.shared_cache_len(), 0);
-        assert!(evaluator.prev_agent_palettes.is_empty());
+        assert!(evaluator.prev_agent_palettes.is_none());
+    }
+}
+
+#[test]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parallel_chunks_match_serial_bits_across_history_and_cache_gaps() {
+    use nara_app::tasks::{ComputeTaskPool, TaskPoolBuilder};
+
+    ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(2).build());
+    let (mut parallel, fast, far) = mixed_tier_fixture();
+    let (mut serial, _, _) = mixed_tier_fixture();
+    for tick in 0..4 {
+        // 96 distinct Full jobs alone cross the chunk boundary every frame.
+        // Interleave staggered FastLane slots and two resident SharedCache slots.
+        let agents: Vec<_> = (0..192)
+            .map(|i| {
+                let time_seconds = f64::from(i + tick * 2) / 2048.;
+                match i % 4 {
+                    1 => CrowdAgentAnimState {
+                        time_seconds,
+                        agent_id: Some((i / 4) as u64),
+                        ..fast
+                    },
+                    3 => CrowdAgentAnimState {
+                        time_seconds: f64::from(i % 8) / 32.,
+                        ..far
+                    },
+                    _ => CrowdAgentAnimState {
+                        world_position: Vec3::ZERO,
+                        time_seconds,
+                        ..fast
+                    },
+                }
+            })
+            .collect();
+        let actual = parallel.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+        let expected = serial.evaluate_sequential(&agents, &[Vec3::ZERO]).unwrap();
+        assert!(parallel.scratch.job_count() >= 96);
+        assert_eq!(parallel.scratch.job_count(), serial.scratch.job_count());
+        assert!(parallel.workers.len() >= 2);
+        assert_eq!(serial.workers.len(), 1);
+        assert_eq!(
+            actual.staggered_reused_count,
+            if tick == 0 { 0 } else { 24 }
+        );
+        assert_eq!(actual.cache_misses, if tick == 0 { 2 } else { 0 });
+        assert_eq!(actual, expected);
+        for (index, (a, b)) in actual
+            .matrices
+            .iter()
+            .zip(expected.matrices.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_cols_array().map(f32::to_bits),
+                b.to_cols_array().map(f32::to_bits),
+                "tick {tick}, matrix {index}"
+            );
+        }
     }
 }
 
