@@ -910,3 +910,35 @@ fn headless_simulation_publishes_depth_map_onto_pick_quads() {
     assert!((hit_front.distance - 5.5).abs() < 1e-5);
     assert!(hit_rear.distance < hit_front.distance);
 }
+
+#[test]
+fn face_guard_lighting_parameters_sanitize_and_hydrate_cleanly() {
+    let bad = sprite()
+        .with_directional_shadow_strength(f32::NAN)
+        .with_min_diffuse_luminance(f32::NEG_INFINITY)
+        .with_max_diffuse_multiplier(f32::INFINITY)
+        .sanitized();
+    assert_eq!(bad.directional_shadow_strength, 1.0);
+    assert_eq!(bad.min_diffuse_luminance, 0.0);
+    assert_eq!(bad.max_diffuse_multiplier, 0.0);
+
+    let clamped = sprite()
+        .with_directional_shadow_strength(1.8)
+        .with_min_diffuse_luminance(-0.2)
+        .with_max_diffuse_multiplier(-1.0)
+        .sanitized();
+    assert_eq!(clamped.directional_shadow_strength, 1.0);
+    assert_eq!(clamped.min_diffuse_luminance, 0.0);
+    assert_eq!(clamped.max_diffuse_multiplier, 0.0);
+
+    let source = Sprite3dSource {
+        directional_shadow_strength: 0.45,
+        min_diffuse_luminance: 0.18,
+        max_diffuse_multiplier: 1.75,
+        ..Default::default()
+    };
+    let hydrated = Sprite3d::from(&source);
+    assert_eq!(hydrated.directional_shadow_strength, 0.45);
+    assert_eq!(hydrated.min_diffuse_luminance, 0.18);
+    assert_eq!(hydrated.max_diffuse_multiplier, 1.75);
+}

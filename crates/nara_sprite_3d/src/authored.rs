@@ -107,6 +107,9 @@ impl From<&Sprite3dSource> for Sprite3d {
             depth_map: None,
             cast_local_shadows: s.cast_local_shadows,
             receive_shadows: s.receive_shadows,
+            directional_shadow_strength: s.directional_shadow_strength,
+            min_diffuse_luminance: s.min_diffuse_luminance,
+            max_diffuse_multiplier: s.max_diffuse_multiplier,
             double_sided: s.double_sided,
             sort_order: s.sort_order,
             facing_mode: match s.facing_mode {

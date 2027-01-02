@@ -74,7 +74,7 @@ pub(super) struct Draws {
     buffers: Option<Buffers>,
     pipeline: Option<wgpu::RenderPipeline>,
     depth_map_pipeline: Option<wgpu::RenderPipeline>,
-    lighting: Option<wgpu::BindGroup>,
+    clouds: Option<wgpu::BindGroup>,
     batches: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
     silhouettes: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
     last_used: u64,
@@ -237,6 +237,7 @@ impl Resources {
                     mirrored,
                     has_depth_map: false,
                 },
+                None,
             )
         });
         let depth_map_pipeline = batches.iter().any(|(_, _, dm)| *dm).then(|| {
@@ -250,6 +251,7 @@ impl Resources {
                     mirrored,
                     has_depth_map: true,
                 },
+                None,
             )
         });
         gpu.record_draw_calls(batches.len());
@@ -290,16 +292,22 @@ impl Resources {
             draws.ready = false;
             draws.batches.clear();
             draws.silhouettes.clear();
-            draws.lighting = None;
+            draws.clouds = None;
             *slot == Slot::Camera || !idle
         });
         self.images.begin_frame();
         self.layer_cache.begin_frame();
         if let Some(pipes) = &mut self.pipes {
-            pipes.lighting_groups.begin_frame();
+            pipes.cloud_groups.begin_frame();
         }
     }
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, id: RenderViewId, slot: Slot) {
+    pub fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        id: RenderViewId,
+        slot: Slot,
+        scene_lighting: Option<&wgpu::BindGroup>,
+    ) {
         let Some(draws) = self.slots.get(&(id, slot)) else {
             return;
         };
@@ -322,8 +330,11 @@ impl Resources {
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &buffers.group, &[]);
-                if let Some(lighting) = &draws.lighting {
-                    pass.set_bind_group(2, lighting, &[]);
+                if let Some(clouds) = &draws.clouds {
+                    pass.set_bind_group(2, clouds, &[]);
+                }
+                if let Some(scene_lighting) = scene_lighting {
+                    pass.set_bind_group(3, scene_lighting, &[]);
                 }
                 active_depth_map = Some(*has_depth_map);
             }
@@ -381,7 +392,7 @@ impl Resources {
             view.sample_count
         };
         let mirrored = shadow.is_none() && reflected(view);
-        draws.lighting = board.map(|b| pipes.lighting(gpu, view, b)).transpose()?;
+        draws.clouds = board.map(|b| pipes.clouds(gpu, b)).transpose()?;
         let uniform = Uniform::new(
             view,
             shadow,
@@ -437,6 +448,16 @@ impl Resources {
                 gpu.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
             }
         }
+        let scene_lighting_layout = if kind == Pass::Color && !batches.is_empty() {
+            Some(
+                gpu.scene_lighting_layout()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D sprite color pass requires the scene lighting layout",
+                    ))?,
+            )
+        } else {
+            None
+        };
         draws.pipeline = batches.iter().any(|(_, _, dm)| !*dm).then(|| {
             pipes.pipeline(
                 gpu.device(),
@@ -448,6 +469,7 @@ impl Resources {
                     mirrored,
                     has_depth_map: false,
                 },
+                scene_lighting_layout,
             )
         });
         draws.depth_map_pipeline = batches.iter().any(|(_, _, dm)| *dm).then(|| {
@@ -461,6 +483,7 @@ impl Resources {
                     mirrored,
                     has_depth_map: true,
                 },
+                scene_lighting_layout,
             )
         });
         draws.batches = batches;
