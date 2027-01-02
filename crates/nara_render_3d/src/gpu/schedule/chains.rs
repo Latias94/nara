@@ -75,6 +75,7 @@ pub(in crate::gpu) struct RasterSteps {
     pub sorted: bool,
     pub transparency_effects: bool,
     pub after_opaque: bool,
+    pub opaque_project: bool,
     pub transmission_depth: bool,
     pub composite: bool,
     pub motion: bool,
@@ -85,7 +86,9 @@ pub(in crate::gpu) struct RasterSteps {
 
 impl ViewPlan3d {
     pub(in crate::gpu) fn opaque_resolve_store(&self) -> wgpu::StoreOp {
-        raster::resolve_store(self.color.preserve_decal_color || self.steps.needs_decals)
+        raster::resolve_store(
+            self.color.preserve_decal_color || self.steps.needs_decals || self.steps.opaque_project,
+        )
     }
 
     // An AfterTransparent feature owns the resolve when present. Glass can still
@@ -302,8 +305,10 @@ impl ColorChain {
         // A continuing MSAA raster needs an inline resolve even without SSR.
         let continues_after_opaque =
             steps.before_transparent || transparent || steps.after_transparent;
-        let preserve_decal_color =
-            steps.has_mtoon_outline || steps.scene_color_opaque || continues_after_opaque;
+        let preserve_decal_color = steps.has_mtoon_outline
+            || steps.opaque_project
+            || steps.scene_color_opaque
+            || continues_after_opaque;
         let continues = preserve_decal_color || steps.reflectance;
         // SSR consumes the inline 1x snapshot even when it replaces the final scene color.
         let opaque_discards_msaa = msaa && !preserve_decal_color && !steps.needs_decals;

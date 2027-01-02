@@ -49,7 +49,7 @@ pub(super) struct FogTargets {
     pub(super) history: [wgpu::TextureView; 2],
     pub(super) history_write: usize,
     pub(super) inject: Groups<1>,
-    pub(super) light: Groups<1>,
+    pub(super) light: Groups<2>,
     pub(super) integrate: Groups<4>,
     pub(super) apply: Groups<2>,
     pub(super) composite: Option<wgpu::BindGroup>,

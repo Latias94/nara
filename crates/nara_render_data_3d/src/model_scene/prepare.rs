@@ -58,6 +58,7 @@ struct Node {
 
 pub(super) struct PreparedModel {
     pub(super) source: Arc<super::ModelAsset>,
+    pub(super) explicit_springs: bool,
     nodes: Vec<Node>,
     animations: ModelAnimations,
     character_rig: Option<ModelCharacterRig3d>,
@@ -95,6 +96,7 @@ impl PreparedModel {
                 ))
             })
             .collect::<Result<Arc<[_]>, ModelSceneError>>()?;
+        let mut explicit_springs = false;
         let character_rig = source
             .character_rig()
             .map(|reference| {
@@ -106,6 +108,10 @@ impl PreparedModel {
                         source,
                     }
                 })?;
+                explicit_springs = rig
+                    .spring_bone
+                    .as_ref()
+                    .is_some_and(|spring| !spring.springs.is_empty());
                 Ok::<_, ModelSceneError>(ModelCharacterRig3d(handle))
             })
             .transpose()?;
@@ -327,6 +333,7 @@ impl PreparedModel {
         });
         Ok(Self {
             source,
+            explicit_springs,
             nodes,
             animations: ModelAnimations(animations),
             character_rig,

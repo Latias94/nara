@@ -188,11 +188,12 @@ pub use world3d::{
     WaterSurfaceEvaluator, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
     WorldInteractorState3d, resolve_water_subdivisions,
 };
-// Water-2B
 pub use world3d::{
-    HullProfile3d, ShallowWaterBoundary3d, ShallowWaterDomain3d, ShallowWaterInitialFill3d,
-    ShallowWaterSource3d, WaterWakeAnchor3d, WaterWakeField3d, Waterfall3d, WaterfallCrestPoint3d,
-    WaterfallPlungeImpact3d, WaterfallSheetSample3d,
+    CameraWaterlineEvaluator, HullProfile3d, PlanarReflectionGuard, ShallowWaterBoundary3d,
+    ShallowWaterDomain3d, ShallowWaterInitialFill3d, ShallowWaterSource3d, SubmersionState3d,
+    WaterLensSettings3d, WaterOptics3d, WaterWakeAnchor3d, WaterWakeField3d, Waterfall3d,
+    WaterfallCrestPoint3d, WaterfallPlungeImpact3d, WaterfallSheetSample3d, WaterlineProbeView,
+    WaterlineProfile3d,
 };
 
 pub mod prelude {
@@ -256,6 +257,8 @@ macro_rules! render_components_3d {
             GpuParticleTrail3d,
             Water3d,
             WaterExclusion3d,
+            // Water-2A
+            WaterLensSettings3d,
             River3d,
             VolumetricClouds3d,
             CloudWeatherMap3d,
@@ -522,6 +525,7 @@ mod catalog_tests {
             "nara.Water3d",
             "nara.WaterExclusion3d",
             "nara.WaterFloater3d",
+            "nara.WaterLensSettings3d",
             "nara.WaterWakeField3d",
             "nara.Waterfall3d",
             "nara.WorldInteractor3d",

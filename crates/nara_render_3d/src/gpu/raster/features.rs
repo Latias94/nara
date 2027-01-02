@@ -6,6 +6,7 @@ pub(in crate::gpu) struct FeatureStageRecord<'a> {
     pub(in crate::gpu) csm: Option<&'a crate::gpu::shadows::Depth>,
     pub(in crate::gpu) label: &'static str,
     pub(in crate::gpu) resolves: bool,
+    pub(in crate::gpu) resolve_store: wgpu::StoreOp,
     pub(in crate::gpu) read_only_depth: bool,
     pub(in crate::gpu) scene_lighting: Option<(&'a wgpu::BindGroupLayout, &'a wgpu::BindGroup)>,
     pub(in crate::gpu) light_cookies: Option<crate::RenderFeature3dLightCookies<'a>>,
@@ -25,21 +26,23 @@ pub(in crate::gpu) fn feature_uses_directional_cookies(
     })
 }
 
-pub(in crate::gpu) fn record_feature_stage(
+pub(in crate::gpu) fn record_feature_stage_filtered(
     context: &mut RenderPassContext<'_>,
     graph: ViewPassResources<'_>,
     stage: FeatureStageRecord<'_>,
     feature_base: FeatureViewBase<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
     metadata: &mut ViewMetadata,
+    opaque_depth_filter: Option<bool>,
 ) -> GpuResult {
-    let attachments = ColorAttachments::new(
+    let mut attachments = ColorAttachments::new(
         graph,
         stage.resolves,
         wgpu::LoadOp::Load,
         !stage.read_only_depth,
         OpaqueMrt::COLOR,
     )?;
+    attachments.resolve_store = stage.resolve_store;
     let snapshot = |key| graph.has_read(key).then(|| graph.read(key)).transpose();
     let color = snapshot(texture::OPAQUE_COLOR)?;
     let depth = snapshot(texture::DEPTH_SNAPSHOT)?;
@@ -60,16 +63,24 @@ pub(in crate::gpu) fn record_feature_stage(
     crate::gpu::screen_lighting::feature_inputs(&mut view, graph)?;
     view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
     view.light_cookies = stage.light_cookies;
-    prepare_features(
+    prepare_features_filtered(
         context,
         &view,
         features,
         graph,
         metadata,
         stage.scene_lighting.map(|(layout, _)| layout),
+        opaque_depth_filter,
     )?;
     let mut pass = attachments.begin(context, stage.label);
-    draw_features(&mut pass, &view, features, graph, metadata)
+    draw_features_filtered(
+        &mut pass,
+        &view,
+        features,
+        graph,
+        metadata,
+        opaque_depth_filter,
+    )
 }
 
 /// Feature slots are global for stability tracking, but blackboard indices are stage-local.
@@ -111,26 +122,34 @@ impl FeatureOperation<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn color(
+    pub(super) fn color_filtered(
         &mut self,
         hook: FeatureHook,
+        opaque_depth_filter: Option<bool>,
         mut call: impl FnMut(&mut dyn RenderFeature3d, &mut ViewBlackboard<'_, '_>) -> GpuResult,
     ) -> GpuResult {
         let view = self.camera;
         let active = |_: usize, f: &dyn RenderFeature3d| {
             schedule::raster_feature_active(f, view.view, view.shadow_cascades.is_some())
+                && opaque_depth_filter.is_none_or(|want| {
+                    f.descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::OPAQUE_DEPTH)
+                        == want
+                })
         };
         self.visit(hook, active, |f, board| call(f, board))
     }
 }
 
-pub(super) fn prepare_features(
+pub(super) fn prepare_features_filtered(
     context: &mut RenderPassContext<'_>,
     camera: &RenderFeature3dView<'_>,
     features: FeatureSlice<'_>,
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
     scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
+    opaque_depth_filter: Option<bool>,
 ) -> GpuResult {
     FeatureOperation {
         features: &mut [features],
@@ -138,32 +157,37 @@ pub(super) fn prepare_features(
         graph,
         camera,
     }
-    .color(FeatureHook::Prepare, |feature, board| {
-        let key = texture::FEATURE_SCRATCH.indexed(board.location.index);
-        let scratch = graph
-            .has_read(key)
-            .then(|| graph.read(key))
-            .transpose()?
-            .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
-        context.record_scope(feature.name(), |context| {
-            feature.prepare(
-                &mut RenderFeature3dPrepare {
-                    context,
-                    scratch,
-                    scene_lighting_layout,
-                },
-                board,
-            )
-        })
-    })
+    .color_filtered(
+        FeatureHook::Prepare,
+        opaque_depth_filter,
+        |feature, board| {
+            let key = texture::FEATURE_SCRATCH.indexed(board.location.index);
+            let scratch = graph
+                .has_read(key)
+                .then(|| graph.read(key))
+                .transpose()?
+                .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
+            context.record_scope(feature.name(), |context| {
+                feature.prepare(
+                    &mut RenderFeature3dPrepare {
+                        context,
+                        scratch,
+                        scene_lighting_layout,
+                    },
+                    board,
+                )
+            })
+        },
+    )
 }
 
-pub(super) fn draw_features(
+pub(super) fn draw_features_filtered(
     pass: &mut wgpu::RenderPass<'_>,
     camera: &RenderFeature3dView<'_>,
     features: FeatureSlice<'_>,
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
+    opaque_depth_filter: Option<bool>,
 ) -> GpuResult {
     FeatureOperation {
         features: &mut [features],
@@ -171,7 +195,7 @@ pub(super) fn draw_features(
         graph,
         camera,
     }
-    .color(FeatureHook::Draw, |feature, board| {
+    .color_filtered(FeatureHook::Draw, opaque_depth_filter, |feature, board| {
         set_viewport(pass, camera.viewport);
         feature.draw(pass, board)
     })

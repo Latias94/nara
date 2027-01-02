@@ -33,9 +33,10 @@ use attachments::ColorAttachments;
 pub(super) use attachments::color_depth_store;
 pub(super) use attachments::{physical_depth_store, resolve_store};
 pub(super) use features::{
-    FeatureOperation, FeatureStageRecord, feature_uses_directional_cookies, record_feature_stage,
+    FeatureOperation, FeatureStageRecord, feature_uses_directional_cookies,
+    record_feature_stage_filtered,
 };
-use features::{draw_features, prepare_features};
+use features::{draw_features_filtered, prepare_features_filtered};
 pub(super) use transparent::transparent_vfx_cursor;
 #[cfg(test)]
 use transparent::{transmission_layer, transmission_mip_level};
@@ -239,7 +240,10 @@ impl DeviceData {
         )?;
         bindings.retain_for_replay(
             record,
-            has_mtoon_outline || post_snapshot || record.plan.first_transparent.is_some(),
+            has_mtoon_outline
+                || record.plan.steps.opaque_project
+                || post_snapshot
+                || record.plan.first_transparent.is_some(),
         );
         Ok(())
     }
@@ -476,7 +480,15 @@ impl DeviceData {
                 .scene_lighting_group
                 .is_some()
                 .then(|| self.pipelines.view_layout(PbrViewLayoutKey::LIT));
-            prepare_features(context, view, features, *graph, metadata, layout)?;
+            prepare_features_filtered(
+                context,
+                view,
+                features,
+                *graph,
+                metadata,
+                layout,
+                Some(false),
+            )?;
         }
         // Only third-party features still require a color-only pass.
         let fused = attachments.surfaces.mrt() != OpaqueMrt::COLOR;
@@ -621,7 +633,7 @@ impl DeviceData {
                     .color_only()
                     .begin(context, "nara_3d_after_opaque");
             }
-            draw_features(&mut pass, &view, features, graph, metadata)?;
+            draw_features_filtered(&mut pass, &view, features, graph, metadata, Some(false))?;
         }
         drop(pass);
         context.record_draw_calls(draws);

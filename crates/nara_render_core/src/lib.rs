@@ -167,3 +167,35 @@ pub use nara_render_frame::{
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
+
+// Water-2A: Phase-locked fixed-step interpolated water clock shared across water,
+// buoyancy, caustics, volumetric fog, and wet-lens consumers.
+/// Returns the fixed-step interpolated clock so rendered water waves, caustics,
+/// underwater fog, and meniscus remain phase-locked with fixed-step buoyancy even
+/// when `DiscardExcess` drops catch-up steps during frame hitches. Falls back to
+/// virtual time when the fixed clock has not been driven (e.g. headless render tests).
+#[cfg(feature = "runtime")]
+#[must_use]
+pub fn water_elapsed_from_time(
+    world: &nara_ecs::World,
+    captured: Option<CapturedRenderTime>,
+) -> f64 {
+    if let Some(render) = captured
+        .map(|time| time.render())
+        .or_else(|| world.get_resource::<nara_app::RenderTime>().copied())
+    {
+        let fixed = render.fixed().elapsed();
+        let remainder = render.remainder();
+        if !fixed.is_zero() || !remainder.is_zero() {
+            return fixed.as_secs_f64() + remainder.as_secs_f64();
+        }
+    } else if let Some(fixed) = world.get_resource::<nara_app::FixedTime>()
+        && !fixed.elapsed().is_zero()
+    {
+        return fixed.elapsed().as_secs_f64();
+    }
+    captured
+        .map(|time| time.virtual_time())
+        .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
+        .map_or(0.0, |time| time.elapsed_seconds())
+}

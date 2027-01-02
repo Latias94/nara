@@ -225,11 +225,19 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
-            shared_reads: &[nara_render_3d::FeatureTextureRead {
-                key: crate::CLOUD_LIGHT_MASK,
-                hook: nara_render_3d::FeatureHook::Prepare,
-                optional: true,
-            }],
+            shared_reads: &[
+                nara_render_3d::FeatureTextureRead {
+                    key: crate::CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: true,
+                },
+                // Water-2A (P1-2): Optional 4-depth wave-coupled caustics for underwater godrays.
+                nara_render_3d::FeatureTextureRead {
+                    key: nara_render_3d::WorldFieldShared::WATER_CAUSTICS,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: true,
+                },
+            ],
             shared_writes: &[
                 nara_render_3d::FeatureTextureWrite {
                     key: crate::CLOUD_LIGHT_MASK,
@@ -383,9 +391,8 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         let fog = self.extraction.views.get(&view.id)?;
         let [width, height, slices] = fog.settings.grid_dimensions.0;
         let columns = atlas_columns(width, slices);
-        // The fragment-only scene group supplies the column irradiance to the
-        // integration compute pass through one extra atlas row when submerged.
-        let rows = height * slices.div_ceil(columns) + u32::from(fog.medium.water[3] > 0.0);
+        // Water-2A (P1-1): Gate the extra water_equilibrium() atlas row on submersion_mode != Dry.
+        let rows = height * slices.div_ceil(columns) + u32::from(fog.waterline.state.is_wet());
         let extent = Extent2d::new(width * columns, rows)?;
         Some(PooledTextureDescriptor::target(extent, FORMAT))
     }
@@ -500,15 +507,21 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         )?;
         gpu.retain_for_submission(resources.charge.clone());
         let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
+        let water_caustics =
+            board.optional_read(nara_render_3d::WorldFieldShared::WATER_CAUSTICS)?;
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
         let integrated = TextureBinding::new(integrated, Some(residency));
+        let current_optics_bits = params::water_optics_bits(fog.waterline.optics);
         let previous = resources
             .last_sample
             .map(|(_, sample)| sample)
             .filter(|sample| {
                 !view.temporal.reset_lighting
+                    && fog.waterline.state != nara_render_data_3d::SubmersionState3d::Straddling
                     && sample.sequence.checked_add(1) == Some(view.temporal.target_sequence)
-                    && sample.submerged == (fog.medium.water[3] > 0.0)
+                    && sample.submersion_mode == fog.waterline.state
+                    && sample.water_entity == fog.waterline.water_entity
+                    && sample.water_optics_bits == current_optics_bits
                     && sample.settings == fog.settings
                     && sample.layers == fog.layers
                     && sample.noise_revision == fog.noise_revision
@@ -525,6 +538,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .get::<nara_render_3d::ProjectedLightMask>()
                 .copied()
                 .filter(|_| cloud.is_some()),
+            board
+                .get::<nara_render_3d::WaterCausticsMetadata3d>()
+                .copied()
+                .filter(|_| water_caustics.is_some()),
         )?;
         resources.upload(gpu, upload, &parameters, fog, view)?;
         // An inactive noise slot needs a valid D3 binding but is never sampled.
@@ -560,20 +577,34 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 TextureBinding::new(white.as_ref().unwrap(), None)
             }
         };
-        let light = cached_group(&mut resources.light, [cloud], |[cloud]| {
-            make_group(
-                self.binding_stats.as_ref(),
-                device,
-                "froxel lighting",
-                &pipelines.light_layout,
-                &[
-                    bound_buffer(0, &resources.uniform),
-                    texture_entry(1, &resources.medium),
-                    texture_entry(2, &cloud.view),
-                    sampler_entry(3, &pipelines.linear),
-                ],
-            )
-        });
+        let caustics_tex = match water_caustics {
+            Some((texture, token)) => TextureBinding::new(texture, Some(token)),
+            None => {
+                if white.is_none() {
+                    *white = Some(gpu.white_image()?);
+                }
+                TextureBinding::new(white.as_ref().unwrap(), None)
+            }
+        };
+        let light = cached_group(
+            &mut resources.light,
+            [cloud, caustics_tex],
+            |[cloud, caustics_tex]| {
+                make_group(
+                    self.binding_stats.as_ref(),
+                    device,
+                    "froxel lighting",
+                    &pipelines.light_layout,
+                    &[
+                        bound_buffer(0, &resources.uniform),
+                        texture_entry(1, &resources.medium),
+                        texture_entry(2, &cloud.view),
+                        sampler_entry(3, &pipelines.linear),
+                        texture_entry(4, &caustics_tex.view),
+                    ],
+                )
+            },
+        );
         let integrate = cached_group(
             &mut resources.integrate,
             [
@@ -666,9 +697,17 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 ),
             );
         });
-        gpu.record_draw_calls(if fog.medium.horizon[3] > 0.0 { 3 } else { 2 });
+        gpu.record_draw_calls(
+            if fog.medium.horizon[3] > 0.0 || fog.waterline.state.is_wet() {
+                3
+            } else {
+                2
+            },
+        );
         resources.pending_sample = Some(HistorySample {
-            submerged: fog.medium.water[3] > 0.0,
+            submersion_mode: fog.waterline.state,
+            water_entity: fog.waterline.water_entity,
+            water_optics_bits: current_optics_bits,
             settings: fog.settings,
             noise_revision: fog.noise_revision,
             layers: fog.layers,
@@ -700,7 +739,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "froxel fog was not prepared",
             ))?;
-        let spectral = fog.medium.horizon[3] > 0.;
+        let spectral = fog.medium.horizon[3] > 0. || fog.waterline.state.is_wet();
         pass.set_bind_group(0, &group, &[]);
         if spectral {
             // The flat instance index selects RGB transmittance for the multiply pass.

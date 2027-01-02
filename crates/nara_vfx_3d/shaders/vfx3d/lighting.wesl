@@ -3,6 +3,7 @@ import package::core::math::unit;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_bilerp,
     nara_surface_Atmosphere, nara_surface_Medium, nara_surface_vacuum,
+    nara_surface_column_medium,
     nara_surface_grid, nara_surface_aerial_extend,
     nara_surface_froxel_coords,
     nara_surface_skip_froxel,
@@ -80,7 +81,13 @@ fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, medium: nara_surface_Atmosphere)
     if coords.slice > 0 && depth < range.y {
         front = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
     }
-    return nara_surface_aerial_extend(medium, depth, coords, front, back, source, false);
+    var pixel_medium = medium;
+    if medium.horizon.w > 1.5 {
+        let col_xy = select(coords.low, coords.high, coords.frac >= vec2f(0.5));
+        let col_ext = textureLoad(scene_froxels, vec3i(col_xy, i32(size.z) + 1));
+        pixel_medium = nara_surface_column_medium(medium, col_ext);
+    }
+    return nara_surface_aerial_extend(pixel_medium, depth, coords, front, back, source, false);
 }
 
 fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: bool) -> vec3f {

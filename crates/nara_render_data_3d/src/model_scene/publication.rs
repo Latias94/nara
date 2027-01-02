@@ -123,6 +123,7 @@ pub(super) fn publish(
     attempt: Attempt,
 ) -> Result<(), ModelSceneError> {
     let source = Arc::clone(&model.source);
+    let explicit_springs = model.explicit_springs;
     let request = attempt.request.clone();
     let assets = Arc::clone(&attempt.assets);
     if plan.patch {
@@ -145,10 +146,12 @@ pub(super) fn publish(
         live.request = request;
         live.assets = assets;
         live.owned_pose_buffer = next_owned;
+        live.explicit_springs = explicit_springs;
         world
             .entity_mut(root)
             .insert((attempt, plan.diff))
             .remove::<(ModelSceneFailure, WaitingForProducts)>();
+        auto_spring::bind(world, root);
         return Ok(());
     }
     let spawned = model.spawn(world, root)?;
@@ -208,6 +211,8 @@ pub(super) fn publish(
         roots: instance.roots().to_vec(),
         owns_root_animation_binding: animation_root == root,
         owned_pose_buffer,
+        explicit_springs,
+        auto_spring_entities: Vec::new(),
         root_properties,
         propagated,
     };
@@ -227,5 +232,6 @@ pub(super) fn publish(
     } else {
         root_entity.remove::<ModelSkeletalClips3d>();
     }
+    auto_spring::bind(world, root);
     Ok(())
 }

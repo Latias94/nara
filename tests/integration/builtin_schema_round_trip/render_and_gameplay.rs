@@ -570,6 +570,24 @@ schema_test!(
         ..WaterFloater3d::box_pontoons(Vec3::ONE, -0.5, 0.35)
     }
 );
+// Water-2A
+schema_test!(
+    water_lens,
+    nara_render_data_3d::WaterLensSettings3d {
+        enabled: true,
+        meniscus_enabled: true,
+        meniscus_thickness_px: 16.0,
+        meniscus_refraction: 0.5,
+        meniscus_chromatic_aberration: 0.4,
+        meniscus_lip_highlight: 1.25,
+        wet_lens_enabled: true,
+        wet_lens_intensity: 0.9,
+        wet_lens_duration_s: 5.0,
+        wet_lens_refraction: 0.4,
+        wet_lens_rivulet_speed: 1.1,
+        center_clear_radius: 0.3,
+    }
+);
 
 #[test]
 fn builtin_schema_round_trip_water_floater_covers_all_models_and_rejects_invalid_hull() {

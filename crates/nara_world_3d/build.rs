@@ -166,6 +166,11 @@ const SHADERS: &[BuiltinShader] = &[
         features: &water2b_features(false, true),
         ..BuiltinShader::stock("WATERFALL_REACTIVE", "world3d::waterfall")
     },
+    // Water-2A
+    BuiltinShader {
+        features: PBR_FEATURES,
+        ..BuiltinShader::stock("WATER_CAUSTICS", "world3d::water_caustics")
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
