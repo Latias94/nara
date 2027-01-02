@@ -563,18 +563,18 @@ impl FontCorpusCollector {
         kind: FontCorpusSourceKind,
     ) -> Result<&mut Self, FontCorpusError> {
         let path = path.as_ref();
-        let meta = fs::symlink_metadata(path).map_err(|source| FontCorpusError::Io {
+        let is_link = nara_core::fs::is_link_at(path).map_err(|source| FontCorpusError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        if nara_core::fs::is_link(&meta) {
+        if is_link {
             return Err(FontCorpusError::LinkRejected {
                 path: path.to_path_buf(),
             });
         }
         let label = normalize_label(path);
         let mut file = nara_core::vfs::open_regular(path).map_err(|source| {
-            if fs::symlink_metadata(path).is_ok_and(|m| nara_core::fs::is_link(&m)) {
+            if nara_core::fs::is_link_at(path).unwrap_or(false) {
                 FontCorpusError::LinkRejected {
                     path: path.to_path_buf(),
                 }
@@ -593,8 +593,9 @@ impl FontCorpusCollector {
     /// entry order and ingests every recognized corpus file.
     ///
     /// Rejects symlinks and Windows junctions/reparse points at `root` and anywhere encountered
-    /// during traversal, skips `.git`, `.nara`, `target`, and `node_modules` directories, and
-    /// enforces [`Self::with_max_scan_depth`]. Returns the number of ingested files.
+    /// during traversal, skips `.git`, `.nara`, `node_modules` (ASCII case-insensitively) and
+    /// top-level `target` directories, and enforces [`Self::with_max_scan_depth`]. Returns the
+    /// number of ingested files.
     pub fn scan_directory(&mut self, root: impl AsRef<Path>) -> Result<usize, FontCorpusError> {
         let root = root.as_ref();
         let root_dir = SafeDir::open_root(root).map_err(|error| map_safe_dir_error(root, error))?;
@@ -611,18 +612,21 @@ impl FontCorpusCollector {
                 return Err(FontCorpusError::LinkRejected { path: child_path });
             }
             if entry.is_dir {
-                if entry.name.to_str().is_some_and(|name| {
-                    matches!(name, ".git" | ".nara" | "target" | "node_modules")
-                }) {
+                if entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| should_skip_scan_dir(name, frame.depth))
+                {
                     continue;
                 }
-                let next_depth = frame.depth.saturating_add(1);
-                if next_depth > self.max_scan_depth {
-                    return Err(FontCorpusError::DepthLimitExceeded {
-                        path: child_path,
+                let next_depth = frame
+                    .depth
+                    .checked_add(1)
+                    .filter(|&depth| depth <= self.max_scan_depth)
+                    .ok_or_else(|| FontCorpusError::DepthLimitExceeded {
+                        path: child_path.clone(),
                         limit: self.max_scan_depth,
-                    });
-                }
+                    })?;
                 let name = entry.name.to_str().ok_or_else(|| FontCorpusError::Io {
                     path: child_path.clone(),
                     source: io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 directory name"),
@@ -634,13 +638,12 @@ impl FontCorpusCollector {
                 stack.push(ScanFrame::new(child_path, child_dir, next_depth)?);
                 continue;
             }
+            let Some(name) = entry.name.to_str() else {
+                continue;
+            };
             let Some(kind) = FontCorpusSourceKind::from_path(&child_path) else {
                 continue;
             };
-            let name = entry.name.to_str().ok_or_else(|| FontCorpusError::Io {
-                path: child_path.clone(),
-                source: io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 file name"),
-            })?;
             let mut file = frame
                 .dir
                 .open_file(name)
@@ -772,6 +775,13 @@ fn strip_bom(text: &str) -> &str {
 
 fn normalize_label(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+fn should_skip_scan_dir(name: &str, depth: usize) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".nara")
+        || name.eq_ignore_ascii_case("node_modules")
+        || (depth == 0 && name.eq_ignore_ascii_case("target"))
 }
 
 struct ScanFrame {
@@ -1229,11 +1239,26 @@ struct InlineScanners {
     open_bracket: MonotonicScanner,
     close_bracket: MonotonicScanner,
     close_paren: MonotonicScanner,
+    dest_invalid: MonotonicScanner,
+    angle_dest_invalid: MonotonicScanner,
     bold_star: MonotonicScanner,
     em_star: MonotonicScanner,
     bold_under: MonotonicScanner,
     em_under: MonotonicScanner,
     strike: MonotonicScanner,
+}
+
+fn is_invalid_bare_dest_char(input: &str, bytes: &[u8], pos: usize) -> bool {
+    let byte = bytes[pos];
+    byte == b'('
+        || byte <= 0x20
+        || byte == 0x7f
+        || (byte >= 0x80
+            && input.is_char_boundary(pos)
+            && input[pos..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch.is_control()))
 }
 
 fn prev_char(input: &str, byte_idx: usize) -> Option<char> {
@@ -1341,7 +1366,8 @@ fn strip_markdown_inline_depth(input: &str, depth: usize) -> String {
             }
         }
 
-        // Standard Markdown link `[label](url)` -> keep visible stripped label.
+        // Standard Markdown link `[label](url)` -> keep visible stripped label only when the
+        // candidate destination is a valid CommonMark link destination (never drop prose).
         if depth < MAX_INLINE_DEPTH
             && bytes[i] == b'['
             && let Some(cb) =
@@ -1358,10 +1384,28 @@ fn strip_markdown_inline_depth(input: &str, depth: usize) -> String {
                     .close_paren
                     .next_at_or_after(input, &code_spans, cb + 2, |_, b, p| b[p] == b')')
         {
-            let label = strip_markdown_inline_depth(&input[i + 1..cb], depth + 1);
-            out.push_str(&label);
-            i = cp + 1;
-            continue;
+            let dest_start = cb + 2;
+            let is_valid_dest = if dest_start < cp && bytes[dest_start] == b'<' {
+                cp >= dest_start + 2
+                    && bytes[cp - 1] == b'>'
+                    && scanners.angle_dest_invalid.next_at_or_after(
+                        input,
+                        &[],
+                        dest_start + 1,
+                        |_, b, p| matches!(b[p], b'<' | b'>' | b'\r' | b'\n'),
+                    ) == Some(cp - 1)
+            } else {
+                scanners
+                    .dest_invalid
+                    .next_at_or_after(input, &[], dest_start, is_invalid_bare_dest_char)
+                    .is_none_or(|pos| pos >= cp)
+            };
+            if is_valid_dest {
+                let label = strip_markdown_inline_depth(&input[i + 1..cb], depth + 1);
+                out.push_str(&label);
+                i = cp + 1;
+                continue;
+            }
         }
 
         // Strikethrough `~~...~~`
@@ -1601,14 +1645,14 @@ impl<'a> FtlScanner<'a> {
                 Some(b'\r' | b'\n') => {
                     self.pos += 1;
                 }
-                Some(b'#') => {
+                Some(b'#') if !indented => {
                     self.skip_to_next_line();
                 }
                 Some(b'.') if indented => {
                     if let Some(eq_offset) = self.find_attr_equals_on_line() {
                         self.pos += eq_offset + 1;
                         self.skip_horizontal_ws();
-                        self.parse_pattern(false, 0);
+                        self.parse_pattern(false, false, 0);
                     } else {
                         self.skip_to_next_line();
                     }
@@ -1617,7 +1661,7 @@ impl<'a> FtlScanner<'a> {
                     if let Some(eq_offset) = self.find_entry_equals_on_line() {
                         self.pos += eq_offset + 1;
                         self.skip_horizontal_ws();
-                        self.parse_pattern(false, 0);
+                        self.parse_pattern(false, false, 0);
                     } else {
                         self.skip_to_next_line();
                     }
@@ -1661,7 +1705,7 @@ impl<'a> FtlScanner<'a> {
     }
 
     /// Parses a Fluent pattern either at message/attribute level or inside a select variant.
-    fn parse_pattern(&mut self, in_variant: bool, depth: usize) {
+    fn parse_pattern(&mut self, in_variant: bool, inline_select: bool, depth: usize) {
         let mut current = String::new();
         let mut prev_was_ws_or_start = true;
 
@@ -1712,7 +1756,7 @@ impl<'a> FtlScanner<'a> {
                                         return;
                                     }
                                 } else {
-                                    if !is_indented || next == b'#' {
+                                    if !is_indented {
                                         self.pos = line_begin;
                                         return;
                                     }
@@ -1743,7 +1787,12 @@ impl<'a> FtlScanner<'a> {
                     self.push_segment(&current);
                     return;
                 }
-                b'*' | b'[' if in_variant && prev_was_ws_or_start => {
+                b'*' | b'['
+                    if in_variant
+                        && inline_select
+                        && prev_was_ws_or_start
+                        && !current.is_empty() =>
+                {
                     if match_variant_header(self.rest()).is_some() {
                         self.push_segment(&current);
                         return;
@@ -1838,8 +1887,14 @@ impl<'a> FtlScanner<'a> {
     }
 
     fn parse_variant_list(&mut self, depth: usize) {
+        let mut saw_newline_before_first = false;
+        let mut inline_select: Option<bool> = None;
         while self.pos < self.src.len() {
+            let ws_start = self.pos;
             self.skip_ws_and_newlines();
+            if inline_select.is_none() && self.src[ws_start..self.pos].contains('\n') {
+                saw_newline_before_first = true;
+            }
             match self.peek() {
                 None => return,
                 Some(b'}') => {
@@ -1848,9 +1903,10 @@ impl<'a> FtlScanner<'a> {
                 }
                 Some(_) => {
                     if let Some(header_len) = match_variant_header(self.rest()) {
+                        let is_inline = *inline_select.get_or_insert(!saw_newline_before_first);
                         self.pos += header_len;
                         self.skip_horizontal_ws();
-                        self.parse_pattern(true, depth);
+                        self.parse_pattern(true, is_inline, depth);
                     } else if self.peek() == Some(b'{') {
                         self.pos += 1;
                         self.parse_placeable(depth + 1);
@@ -2338,6 +2394,32 @@ author: 陈寿_忽略
             strip_markdown_inline("**bold *and italic* end** _em_ __strong__ ~~strike~~ A_B"),
             "bold and italic end em strong strike A_B"
         );
+        // Invalid Markdown link destinations (spaces, control chars, unclosed `(`, malformed `<...>`)
+        // must remain intact so visible dialogue glyphs are never silently dropped.
+        assert_eq!(
+            strip_markdown_inline("张辽：获得[秘籍](前往 鄄城 找 荀彧) 后出发"),
+            "张辽：获得[秘籍](前往 鄄城 找 荀彧) 后出发"
+        );
+        assert_eq!(
+            strip_markdown_inline(
+                "张辽：获得[秘籍](注(曹操)云) 与[战报](https://example.invalid/url)"
+            ),
+            "张辽：获得[秘籍](注(曹操)云) 与战报"
+        );
+        assert_eq!(
+            strip_markdown_inline(
+                "见[战报](<https://example.invalid/my report>) 与[笔记](<未闭合)"
+            ),
+            "见战报 与[笔记](<未闭合)"
+        );
+        assert_eq!(
+            strip_markdown_inline("见[笔记](<跨行\n鄄城>) 与[笔记](<a<b>) 与[代码](`前往 鄄城`)"),
+            "见[笔记](<跨行\n鄄城>) 与[笔记](<a<b>) 与[代码](前往 鄄城)"
+        );
+        assert_eq!(
+            strip_markdown_inline(r"转义[战报](https://example.invalid/a\(b\)) 正常剥离"),
+            "转义战报 正常剥离"
+        );
 
         // Adversarial pathological inputs that trigger O(N^2) in naive delimiter scanners
         // must finish in strict linear time.
@@ -2358,6 +2440,10 @@ author: 陈寿_忽略
             "_a ".repeat(40_000),
             "[[a".repeat(40_000),
             "[a](".repeat(40_000),
+            format!("{})", "[a]( ".repeat(40_000)),
+            format!("{})", "[a]((".repeat(40_000)),
+            format!("{}>)", "[a](<".repeat(40_000)),
+            format!("{}>)", "[a](<\n".repeat(40_000)),
             "\\".repeat(100_000),
         ];
         let start = std::time::Instant::now();
@@ -2454,6 +2540,49 @@ ui-split = A{ $mid }V
         let mut deep_collector = FontCorpusCollector::new();
         deep_collector.add_ftl("deep.ftl", &deep_braces).unwrap();
         assert!(deep_collector.build().is_empty());
+    }
+
+    #[test]
+    fn ftl_scanner_preserves_multiline_bracketed_tokens_and_indented_hash_continuations() {
+        let ftl = r#"
+# Top-level comment should never leak: 顶层注释禁入
+ui-controls = { $mode ->
+    [pc] 按 [Esc] 退出，按 [F1] 查看第 [10] 关
+   *[gamepad] [B] 退出
+}
+ui-inline-with-leading-bracket = { $mode -> [pc] [Esc] 退出 *[gamepad] [B] 返回 }
+ui-bulletin =
+    战报摘要：
+    #42 鄄城战报
+    .note =
+        #99 附注留存
+"#;
+        let mut collector = FontCorpusCollector::new();
+        collector.add_ftl("locales/ui.ftl", ftl).unwrap();
+        let report = collector.build();
+
+        for expected in [
+            "按 [Esc] 退出，按 [F1] 查看第 [10] 关",
+            "[B] 退出",
+            "[Esc] 退出",
+            "[B] 返回",
+            "战报摘要：",
+            "#42 鄄城战报",
+            "#99 附注留存",
+        ] {
+            assert!(
+                report.runs.iter().any(|r| r == expected),
+                "missing expected FTL run '{expected}' in {:?}",
+                report.runs
+            );
+        }
+        for forbidden in ["顶层注释禁入", "pc", "gamepad", "$mode"] {
+            assert!(
+                !report.runs.iter().any(|r| r.contains(forbidden)),
+                "unexpected FTL token '{forbidden}' in {:?}",
+                report.runs
+            );
+        }
     }
 
     #[test]
@@ -2575,6 +2704,33 @@ ui-split = A{ $mid }V
         ));
     }
 
+    #[test]
+    fn scan_directory_skips_build_dirs_case_insensitively_and_preserves_nested_target_content() {
+        let dir = tempfile::tempdir().unwrap();
+        for skipped in [".GIT", ".NARA", "Node_Modules", "TARGET"] {
+            let skipped_dir = dir.path().join(skipped);
+            fs::create_dir_all(&skipped_dir).unwrap();
+            fs::write(skipped_dir.join("ignored.lexicon"), "忽略字").unwrap();
+        }
+        // Nested `target/` inside content directories MUST still be scanned.
+        let nested_target = dir.path().join("assets").join("quests").join("target");
+        fs::create_dir_all(&nested_target).unwrap();
+        fs::write(
+            nested_target.join("boss.dialogue.md"),
+            "---\nid: target_boss\nentry: start\n---\n## start\n张辽: 斩将夺旗！\n-> END\n",
+        )
+        .unwrap();
+
+        let mut collector = FontCorpusCollector::new();
+        let ingested = collector.scan_directory(dir.path()).unwrap();
+        assert_eq!(ingested, 1);
+        let report = collector.build();
+        assert!(!report.scalars.contains(&'忽'));
+        for ch in ['张', '辽', '斩', '将', '夺', '旗'] {
+            assert!(report.codepoints.contains(&(ch as u32)), "missing {ch}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn scan_directory_rejects_symlinked_root_file_and_subdir() {
@@ -2586,13 +2742,43 @@ ui-split = A{ $mid }V
         let secret_file = outside.join("secret.po");
         fs::write(&secret_file, "msgid \"s\"\nmsgstr \"机密\"\n").unwrap();
 
-        // 1. Symlinked root directory is rejected.
+        // 1. Symlinked root directory is rejected (including with trailing slashes).
         let root_link = sandbox.path().join("root_link");
         symlink(&outside, &root_link).unwrap();
+        let mut root_link_slash = root_link.as_os_str().to_owned();
+        root_link_slash.push("/");
+        let mut root_link_multi_slash = root_link.as_os_str().to_owned();
+        root_link_multi_slash.push("///");
+        for candidate in [
+            root_link.as_path(),
+            Path::new(&root_link_slash),
+            Path::new(&root_link_multi_slash),
+        ] {
+            assert!(
+                matches!(
+                    FontCorpusCollector::new().scan_directory(candidate),
+                    Err(FontCorpusError::LinkRejected { .. })
+                ),
+                "expected LinkRejected for {}",
+                candidate.display()
+            );
+        }
         assert!(matches!(
-            FontCorpusCollector::new().scan_directory(&root_link),
+            FontCorpusCollector::new().add_file_with_kind(
+                Path::new(&root_link_slash),
+                FontCorpusSourceKind::RawLexicon,
+            ),
             Err(FontCorpusError::LinkRejected { .. })
         ));
+        // Real directory with trailing slash still scans cleanly.
+        let mut outside_slash = outside.as_os_str().to_owned();
+        outside_slash.push("/");
+        assert_eq!(
+            FontCorpusCollector::new()
+                .scan_directory(Path::new(&outside_slash))
+                .unwrap(),
+            1
+        );
 
         // 2. Symlinked file inside scanned directory is rejected.
         let project_file_link = sandbox.path().join("proj_file_link");

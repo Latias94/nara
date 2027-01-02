@@ -138,17 +138,22 @@ impl RuntimeUndo {
         if needed > max_cap {
             return false;
         }
+        let midpoint = needed + (max_cap - needed) / 2;
         if self.writes.capacity() > max_cap {
-            self.writes.shrink_to(needed);
+            self.writes.shrink_to(midpoint);
+            if self.retained_bytes() > limit {
+                self.writes.shrink_to(needed);
+            }
             return self.retained_bytes() <= limit;
         }
         if self.writes.capacity() < needed {
             let geometric = self.writes.capacity().saturating_mul(2).max(needed);
-            let target = geometric.min(max_cap);
+            let target = geometric.min(midpoint);
             self.writes
                 .reserve_exact(target.saturating_sub(self.writes.len()));
             if self.retained_bytes() > limit {
-                return false;
+                self.writes.shrink_to(needed);
+                return self.retained_bytes() <= limit;
             }
         }
         true
@@ -569,5 +574,103 @@ impl RuntimeTransaction<'_> {
         }
         self.undo.capture(self.caps, self.world, self.undo_budget);
         Ok(self.undo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_write(entity: Entity) -> UndoWrite {
+        UndoWrite {
+            entity,
+            component: ComponentTypeId::new("test.Counter"),
+            native: TypeId::of::<()>(),
+            path: "value".parse().unwrap(),
+            canonical: None,
+            previous: 0u32.into(),
+            post: None,
+        }
+    }
+
+    #[test]
+    fn reserve_bounded_avoids_sawtooth_thrashing_with_payloads_under_tight_budget() {
+        const COUNT: usize = 10_000;
+        let write_size = size_of::<UndoWrite>();
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+
+        // 1. Uniform non-zero payload == size_of::<UndoWrite>() under an exact tight budget.
+        let payload_per_write = write_size;
+        let limit = size_of::<RuntimeUndo>() + COUNT * (write_size + payload_per_write);
+        let mut undo = RuntimeUndo {
+            world: world.id(),
+            writes: Vec::new(),
+            payload: 0,
+            available: true,
+        };
+        let mut reallocs = 0usize;
+        let mut last_cap = undo.writes.capacity();
+        for _ in 0..COUNT {
+            undo.payload += payload_per_write;
+            assert!(undo.reserve_bounded(1, limit));
+            assert!(undo.retained_bytes() <= limit);
+            let cap = undo.writes.capacity();
+            if cap != last_cap {
+                reallocs += 1;
+                last_cap = cap;
+            }
+            undo.writes.push(dummy_write(entity));
+        }
+        assert_eq!(undo.writes.len(), COUNT);
+        assert!(undo.retained_bytes() <= limit);
+        assert!(
+            reallocs <= 64,
+            "expected O(log N) reallocations for {COUNT} writes, got {reallocs}"
+        );
+        // One more write exceeds the exact tight budget and must be rejected cleanly.
+        undo.payload += payload_per_write;
+        assert!(!undo.reserve_bounded(1, limit));
+
+        // 2. Back-loaded payload bursts force repeated `capacity > max_cap` shrinks as well as
+        // grows; midpoint targeting must keep total reallocations strictly O(log N).
+        let burst_payloads = |index: usize| {
+            if index < COUNT / 2 {
+                write_size / 4
+            } else {
+                write_size * 4
+            }
+        };
+        let total_burst_payload: usize = (0..COUNT).map(burst_payloads).sum();
+        let burst_limit = size_of::<RuntimeUndo>() + COUNT * write_size + total_burst_payload;
+        let mut burst_undo = RuntimeUndo {
+            world: world.id(),
+            writes: Vec::new(),
+            payload: 0,
+            available: true,
+        };
+        let mut burst_reallocs = 0usize;
+        let mut shrinks = 0usize;
+        let mut burst_cap = burst_undo.writes.capacity();
+        for index in 0..COUNT {
+            burst_undo.payload += burst_payloads(index);
+            assert!(burst_undo.reserve_bounded(1, burst_limit));
+            assert!(burst_undo.retained_bytes() <= burst_limit);
+            let cap = burst_undo.writes.capacity();
+            if cap != burst_cap {
+                if cap < burst_cap {
+                    shrinks += 1;
+                }
+                burst_reallocs += 1;
+                burst_cap = cap;
+            }
+            burst_undo.writes.push(dummy_write(entity));
+        }
+        assert_eq!(burst_undo.writes.len(), COUNT);
+        assert!(shrinks > 0, "expected burst test to exercise shrink path");
+        assert!(
+            burst_reallocs <= 64,
+            "expected O(log N) reallocations under bursty payloads, got {burst_reallocs} ({shrinks} shrinks)"
+        );
     }
 }
