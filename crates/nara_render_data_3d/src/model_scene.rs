@@ -29,6 +29,8 @@ use nara_render_data::{Camera, CameraProjection, RenderLayers};
 use crate::{LodGroup3d, LodSettings3d, NotShadowCaster, NotShadowReceiver};
 
 mod assets;
+mod auto_spring;
+pub use auto_spring::{ModelAutoSpring3d, ModelAutoSpringState3d};
 mod prepare;
 mod publication;
 use publication::{plan_update, publish, publish_deferred};
@@ -61,6 +63,7 @@ pub struct Render3dPrepStats {
 /// Instantiates the cooked model hierarchy under the entity carrying this component.
 /// The renderer plugin requests the linked products through the asset server and waits for their
 /// publication before replacing the live instance.
+/// Add [`ModelAutoSpring3d`] on the same entity to bind secondary motion by joint name.
 #[derive(Clone, Debug, PartialEq, Component)]
 #[require(Transform)]
 pub struct ModelScene3d {
@@ -513,6 +516,8 @@ struct OwnedModelHierarchy {
     roots: Vec<Entity>,
     owns_root_animation_binding: bool,
     owned_pose_buffer: Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)>,
+    explicit_springs: bool,
+    auto_spring_entities: Vec<Entity>,
     root_properties: RootRenderProperties,
     propagated: Vec<PropagatedEntity>,
 }
@@ -562,7 +567,12 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
     register_skeletal_asset_loaders(app)?;
     app.add_systems(
         CoreStage::TaskUpdate,
-        (source::hydrate, refresh, sync_render_properties)
+        (
+            source::hydrate,
+            refresh,
+            auto_spring::sync,
+            sync_render_properties,
+        )
             .chain()
             .in_set(ModelSceneUpdateSet)
             .in_set(nara_scene::spatial::SpatialTaskSet::Models)
@@ -571,8 +581,11 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
     )?;
     app.add_systems(
         CoreStage::PostUpdate,
-        sync_render_properties
-            .in_set(nara_scene::spatial::SpatialConsumerSet::SyncRenderProperties),
+        (
+            auto_spring::sync_channels.before(nara_animation::PosePostProcessSet::SecondaryMotion),
+            sync_render_properties
+                .in_set(nara_scene::spatial::SpatialConsumerSet::SyncRenderProperties),
+        ),
     )?;
     Ok(())
 }
@@ -844,6 +857,7 @@ fn retire(world: &mut World, root: Entity) {
         };
         entity.remove::<(
             ModelInstance3d,
+            ModelAutoSpringState3d,
             ModelAnimations,
             ModelCharacterRig3d,
             ModelSkeletalClips3d,
@@ -865,7 +879,11 @@ fn retire(world: &mut World, root: Entity) {
             pose.remove::<crate::skinning::ModelPoseRoot>();
         }
     }
-    for child in ownership.roots {
+    for child in ownership
+        .auto_spring_entities
+        .into_iter()
+        .chain(ownership.roots)
+    {
         world.despawn(child);
     }
 }
