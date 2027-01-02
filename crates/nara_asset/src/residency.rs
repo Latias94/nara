@@ -160,6 +160,13 @@ mod pressure {
         pub(crate) fn slot_checks(&self) -> usize {
             self.slot_checks
         }
+
+        pub(crate) fn scratch_capacities(&self) -> (usize, usize) {
+            (
+                self.scratch_changed.capacity(),
+                self.scratch_stale.capacity(),
+            )
+        }
     }
 
     pub(crate) fn record(
@@ -287,6 +294,12 @@ mod pressure {
             for id in scratch_stale.drain(..) {
                 revisions.remove(&id);
                 tracker.remove(id);
+            }
+            if scratch_changed.is_empty() && scratch_changed.capacity() > 256 {
+                scratch_changed.shrink_to_fit();
+            }
+            if scratch_stale.is_empty() && scratch_stale.capacity() > 256 {
+                scratch_stale.shrink_to_fit();
             }
             *frame = frame.saturating_add(1);
         });
@@ -439,4 +452,18 @@ fn lazy_sweep_skips_idle_slot_scans_and_reconciles_direct_removals_before_evicti
     let stats = app.world().resource::<TypedResidency>().stats();
     assert_eq!(stats.resident_count, 300);
     assert_eq!(stats.evicted_count, 200);
+    assert!(
+        app.world()
+            .resource::<TypedResidency>()
+            .scratch_capacities()
+            .0
+            <= 256
+    );
+    assert!(
+        app.world()
+            .resource::<TypedResidency>()
+            .scratch_capacities()
+            .1
+            <= 256
+    );
 }

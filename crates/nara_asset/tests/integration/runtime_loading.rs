@@ -1489,3 +1489,1018 @@ fn transient_io_busy_requeues_and_succeeds_without_rejection_once_sibling_releas
     assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
     assert!(b_busy_hits.load(Ordering::Acquire) >= 1);
 }
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn stale_io_busy_and_not_resident_do_not_misclassify_subsequent_permanent_errors() {
+    use std::sync::{Condvar, Mutex};
+
+    #[derive(Debug)]
+    struct ErasedError(String);
+    impl std::fmt::Display for ErasedError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for ErasedError {}
+
+    #[derive(Debug)]
+    enum LoaderFailure {
+        Erased(ErasedError),
+        Explicit(AssetLoadError),
+    }
+    impl std::fmt::Display for LoaderFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Erased(error) => error.fmt(f),
+                Self::Explicit(error) => error.fmt(f),
+            }
+        }
+    }
+    impl std::error::Error for LoaderFailure {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::Erased(_) => None,
+                Self::Explicit(error) => Some(error),
+            }
+        }
+    }
+
+    struct ColdAndMemoryBackend {
+        inner: RuntimeAssetSource,
+        cold: nara_core::AssetId,
+    }
+    impl nara_asset::RuntimeAssetBackend for ColdAndMemoryBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Source
+        }
+        fn estimated_read_bytes(&self, reference: nara_asset::AssetProductRef) -> Option<u64> {
+            if reference.source_id() == self.cold {
+                return Some(2);
+            }
+            self.inner.backend().estimated_read_bytes(reference)
+        }
+        fn read_asset(
+            &self,
+            id: nara_core::AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if id == self.cold {
+                return Err(AssetLoadError::NotResident {
+                    reference: nara_asset::AssetProductRef::primary(id),
+                });
+            }
+            self.inner.backend().read_asset(id, expected)
+        }
+        fn read_resident(
+            &self,
+            reference: nara_asset::AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<nara_asset::RuntimeAssetPayload, AssetLoadError> {
+            let bytes = self.read_asset(reference.source_id(), expected)?;
+            Ok(nara_asset::RuntimeAssetPayload {
+                mode: RuntimeAssetMode::Source,
+                bytes,
+                dependencies: Vec::new(),
+                dependency_edges: Vec::new(),
+            })
+        }
+        fn validate_product_kind(
+            &self,
+            _: nara_asset::AssetProductRef,
+            _: NpakEntryKind,
+        ) -> Result<(), AssetError> {
+            Ok(())
+        }
+    }
+
+    struct ChildRecoversLoader {
+        cold: nara_core::AssetId,
+    }
+    impl AssetLoader for ChildRecoversLoader {
+        type Asset = Vec<u8>;
+        type Error = ErasedError;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, ErasedError> {
+            let _ = context.read_dependency(self.cold, None);
+            Ok(bytes.to_vec())
+        }
+    }
+
+    struct StaleTransientLoader {
+        id_holder: nara_core::AssetId,
+        id_busy_then_erased_admission: nara_core::AssetId,
+        id_busy_then_ok_then_decode: nara_core::AssetId,
+        id_not_resident_then_explicit_admission: nara_core::AssetId,
+        id_not_resident_then_validate_then_decode: nara_core::AssetId,
+        id_child_ok_then_decode: nara_core::AssetId,
+        id_genuine_erased_busy: nara_core::AssetId,
+        id_dep_busy: nara_core::AssetId,
+        id_dep_oversized: nara_core::AssetId,
+        id_dep_tiny: nara_core::AssetId,
+        id_cold: nara_core::AssetId,
+        holder_entered: Arc<(Mutex<bool>, Condvar)>,
+        holder_release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl AssetLoader for StaleTransientLoader {
+        type Asset = Text;
+        type Error = LoaderFailure;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Text, LoaderFailure> {
+            let id = context.id();
+            if id == self.id_holder {
+                {
+                    let mut entered = self.holder_entered.0.lock().unwrap();
+                    *entered = true;
+                    self.holder_entered.1.notify_all();
+                }
+                let mut released = self.holder_release.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !*released {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "timed out waiting to release holder");
+                    let (guard, _) = self
+                        .holder_release
+                        .1
+                        .wait_timeout(released, remaining)
+                        .unwrap();
+                    released = guard;
+                }
+                return Ok(Text(bytes.to_vec()));
+            }
+            if id == self.id_busy_then_erased_admission {
+                // First hit transient IoBusy (2 + 5 = 7 <= 10, free = 2 < 5).
+                assert!(matches!(
+                    context.read_dependency(self.id_dep_busy, None),
+                    Err(AssetLoadError::IoBusy { .. })
+                ));
+                // Then hit permanent IoAdmission (2 + 12 = 14 > 10) and erase it to a string.
+                let err = context
+                    .read_dependency(self.id_dep_oversized, None)
+                    .unwrap_err();
+                assert!(matches!(err, AssetLoadError::IoAdmission { .. }));
+                return Err(LoaderFailure::Erased(ErasedError(err.to_string())));
+            }
+            if id == self.id_busy_then_ok_then_decode {
+                assert!(matches!(
+                    context.read_dependency(self.id_dep_busy, None),
+                    Err(AssetLoadError::IoBusy { .. })
+                ));
+                // Subsequent successful read must clear stale IoBusy.
+                let _ = context
+                    .read_dependency(self.id_dep_tiny, None)
+                    .expect("tiny dep should fit");
+                return Err(LoaderFailure::Erased(ErasedError("corrupt payload".into())));
+            }
+            if id == self.id_not_resident_then_explicit_admission {
+                assert!(matches!(
+                    context.read_dependency(self.id_cold, None),
+                    Err(AssetLoadError::NotResident { .. })
+                ));
+                // Directly returning explicit IoAdmission without another context call must win.
+                return Err(LoaderFailure::Explicit(AssetLoadError::IoAdmission {
+                    reference: nara_asset::AssetProductRef::primary(self.id_dep_oversized),
+                    estimated_bytes: 99,
+                    limits: nara_asset::IoLimits {
+                        max_in_flight_reads: 2,
+                        max_in_flight_bytes: 10,
+                    },
+                }));
+            }
+            if id == self.id_not_resident_then_validate_then_decode {
+                assert!(matches!(
+                    context.read_dependency(self.id_cold, None),
+                    Err(AssetLoadError::NotResident { .. })
+                ));
+                context
+                    .validate_dependency_kind(self.id_dep_tiny, NpakEntryKind::Raw)
+                    .unwrap();
+                return Err(LoaderFailure::Erased(ErasedError(
+                    "permanent decode error after validate".into(),
+                )));
+            }
+            if id == self.id_child_ok_then_decode {
+                let child = ChildRecoversLoader { cold: self.id_cold };
+                let _ = context
+                    .decode_product_dependency(
+                        nara_asset::AssetProductRef::primary(self.id_dep_tiny),
+                        &child,
+                    )
+                    .unwrap();
+                return Err(LoaderFailure::Erased(ErasedError(
+                    "parent failed after child recovered from NotResident".into(),
+                )));
+            }
+            if id == self.id_genuine_erased_busy {
+                return match context.read_dependency(self.id_dep_busy, None) {
+                    Ok(dep) => Ok(Text([bytes, dep.as_slice()].concat())),
+                    Err(err) => Err(LoaderFailure::Erased(ErasedError(err.to_string()))),
+                };
+            }
+            Ok(Text(bytes.to_vec()))
+        }
+    }
+
+    let id_holder: nara_core::AssetId = "0193a100-1111-7000-8000-000000000201".parse().unwrap();
+    let id_busy_then_erased_admission: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000202".parse().unwrap();
+    let id_busy_then_ok_then_decode: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000203".parse().unwrap();
+    let id_not_resident_then_explicit_admission: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000204".parse().unwrap();
+    let id_not_resident_then_validate_then_decode: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000205".parse().unwrap();
+    let id_child_ok_then_decode: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000206".parse().unwrap();
+    let id_genuine_erased_busy: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000207".parse().unwrap();
+    let id_dep_busy: nara_core::AssetId = "0193a100-1111-7000-8000-000000000208".parse().unwrap();
+    let id_dep_oversized: nara_core::AssetId =
+        "0193a100-1111-7000-8000-000000000209".parse().unwrap();
+    let id_dep_tiny: nara_core::AssetId = "0193a100-1111-7000-8000-00000000020a".parse().unwrap();
+    let id_cold: nara_core::AssetId = "0193a100-1111-7000-8000-00000000020b".parse().unwrap();
+
+    let mut mem = MemoryAssetSource::new();
+    mem.insert(&asset_id_path(id_holder), b"hhhhhh").unwrap(); // 6 bytes
+    mem.insert(&asset_id_path(id_busy_then_erased_admission), b"aa")
+        .unwrap(); // 2 bytes
+    mem.insert(&asset_id_path(id_busy_then_ok_then_decode), b"bb")
+        .unwrap(); // 2 bytes
+    mem.insert(
+        &asset_id_path(id_not_resident_then_explicit_admission),
+        b"cc",
+    )
+    .unwrap();
+    mem.insert(
+        &asset_id_path(id_not_resident_then_validate_then_decode),
+        b"dd",
+    )
+    .unwrap();
+    mem.insert(&asset_id_path(id_child_ok_then_decode), b"ee")
+        .unwrap();
+    mem.insert(&asset_id_path(id_genuine_erased_busy), b"ff")
+        .unwrap();
+    mem.insert(&asset_id_path(id_dep_busy), b"55555").unwrap(); // 5 bytes
+    mem.insert(&asset_id_path(id_dep_oversized), b"123456789012")
+        .unwrap(); // 12 bytes
+    mem.insert(&asset_id_path(id_dep_tiny), b"t").unwrap(); // 1 byte
+
+    let holder_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let holder_release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(ColdAndMemoryBackend {
+        inner: RuntimeAssetSource::from_memory(RuntimeAssetMode::Source, mem),
+        cold: id_cold,
+    }))
+    .unwrap();
+    app.register_asset_loader(StaleTransientLoader {
+        id_holder,
+        id_busy_then_erased_admission,
+        id_busy_then_ok_then_decode,
+        id_not_resident_then_explicit_admission,
+        id_not_resident_then_validate_then_decode,
+        id_child_ok_then_decode,
+        id_genuine_erased_busy,
+        id_dep_busy,
+        id_dep_oversized,
+        id_dep_tiny,
+        id_cold,
+        holder_entered: Arc::clone(&holder_entered),
+        holder_release: Arc::clone(&holder_release),
+    })
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_io_limits(nara_asset::IoLimits {
+            max_in_flight_reads: 2,
+            max_in_flight_bytes: 10,
+        });
+
+    // Park holder holding 6 of 10 bytes.
+    let holder_handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_holder)
+        .unwrap();
+    app.update().unwrap();
+    {
+        let mut entered = holder_entered.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !*entered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "holder never entered loader");
+            let (guard, _) = holder_entered.1.wait_timeout(entered, remaining).unwrap();
+            entered = guard;
+        }
+    }
+
+    // 1. Stale IoBusy followed by string-erased IoAdmission -> permanent Decode (not IoBusy).
+    let h1 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_busy_then_erased_admission)
+        .unwrap();
+    update_until_settled(&mut app, h1);
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(h1.id())
+            .unwrap()
+            .load_state(),
+        LoadState::Failed { .. }
+    ));
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(h1.id())
+            .as_deref(),
+        Some(AssetLoadError::Decode { .. })
+    ));
+
+    // 2. Stale IoBusy followed by successful dep read + genuine Decode -> permanent Decode.
+    let h2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_busy_then_ok_then_decode)
+        .unwrap();
+    update_until_settled(&mut app, h2);
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(h2.id())
+            .as_deref(),
+        Some(AssetLoadError::Decode { .. })
+    ));
+
+    // 3. Stale NotResident followed by explicit IoAdmission -> IoAdmission wins over NotResident.
+    let h3 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_not_resident_then_explicit_admission)
+        .unwrap();
+    update_until_settled(&mut app, h3);
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(h3.id())
+            .unwrap()
+            .load_state(),
+        LoadState::Failed { .. }
+    ));
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(h3.id())
+            .as_deref(),
+        Some(AssetLoadError::IoAdmission {
+            estimated_bytes: 99,
+            ..
+        })
+    ));
+
+    // 4. Stale NotResident cleared by validate_dependency_kind -> permanent Decode.
+    let h4 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_not_resident_then_validate_then_decode)
+        .unwrap();
+    update_until_settled(&mut app, h4);
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(h4.id())
+            .as_deref(),
+        Some(AssetLoadError::Decode { .. })
+    ));
+
+    // 5. Stale NotResident inside nested decode_product_dependency cleared on Ok exit -> Decode.
+    let h5 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_child_ok_then_decode)
+        .unwrap();
+    update_until_settled(&mut app, h5);
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(h5.id())
+            .as_deref(),
+        Some(AssetLoadError::Decode { .. })
+    ));
+
+    // 6. Positive control: string-erased genuine IoBusy is still retried and succeeds after release.
+    let h6 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_genuine_erased_busy)
+        .unwrap();
+    app.update().unwrap();
+    {
+        let mut released = holder_release.0.lock().unwrap();
+        *released = true;
+        holder_release.1.notify_all();
+    }
+    update_until_settled(&mut app, holder_handle);
+    update_until_settled(&mut app, h6);
+    assert_eq!(
+        app.world().resource::<Assets<Text>>().get(h6).unwrap().0,
+        b"ff55555"
+    );
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn symmetric_io_busy_requeue_avoids_livelock_with_min_admit_bytes() {
+    use std::sync::{Condvar, Mutex};
+
+    let id_a: nara_core::AssetId = "0193a100-1111-7000-8000-000000000301".parse().unwrap();
+    let id_b: nara_core::AssetId = "0193a100-1111-7000-8000-000000000302".parse().unwrap();
+    let dep_a: nara_core::AssetId = "0193a100-1111-7000-8000-000000000303".parse().unwrap();
+    let dep_b: nara_core::AssetId = "0193a100-1111-7000-8000-000000000304".parse().unwrap();
+
+    let mut source = MemoryAssetSource::new();
+    source.insert(&asset_id_path(id_a), b"aaaaa").unwrap();
+    source.insert(&asset_id_path(id_b), b"bbbbb").unwrap();
+    source.insert(&asset_id_path(dep_a), b"11111").unwrap();
+    source.insert(&asset_id_path(dep_b), b"22222").unwrap();
+
+    // Synchronize both assets before AND after their first dependency read so both still hold
+    // 5/10 bytes when each calls read_dependency and both deterministically hit IoBusy (total=10).
+    let before_dep = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let after_dep = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let a_attempts = Arc::new(AtomicUsize::new(0));
+    let b_attempts = Arc::new(AtomicUsize::new(0));
+
+    fn wait_pair(gate: &(Mutex<usize>, Condvar), label: &str) {
+        let mut arrived = gate.0.lock().unwrap();
+        *arrived += 1;
+        if *arrived == 2 {
+            gate.1.notify_all();
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while *arrived < 2 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for {label}");
+                let (guard, _) = gate.1.wait_timeout(arrived, remaining).unwrap();
+                arrived = guard;
+            }
+        }
+    }
+
+    struct SymmetricLoader {
+        id_a: nara_core::AssetId,
+        id_b: nara_core::AssetId,
+        dep_a: nara_core::AssetId,
+        dep_b: nara_core::AssetId,
+        before_dep: Arc<(Mutex<usize>, Condvar)>,
+        after_dep: Arc<(Mutex<usize>, Condvar)>,
+        a_attempts: Arc<AtomicUsize>,
+        b_attempts: Arc<AtomicUsize>,
+    }
+
+    impl AssetLoader for SymmetricLoader {
+        type Asset = Text;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Text, AssetLoadError> {
+            let (dep, attempt) = if context.id() == self.id_a {
+                (self.dep_a, self.a_attempts.fetch_add(1, Ordering::AcqRel))
+            } else {
+                assert_eq!(context.id(), self.id_b);
+                (self.dep_b, self.b_attempts.fetch_add(1, Ordering::AcqRel))
+            };
+            if attempt == 0 {
+                wait_pair(&self.before_dep, "symmetric pre-dep rendezvous");
+            }
+            let dep_result = context.read_dependency(dep, None);
+            if attempt == 0 {
+                assert!(
+                    matches!(dep_result, Err(AssetLoadError::IoBusy { .. })),
+                    "both symmetric assets must hit IoBusy on attempt 0"
+                );
+                wait_pair(&self.after_dep, "symmetric post-dep rendezvous");
+            }
+            let dep_bytes = dep_result?;
+            Ok(Text([bytes, dep_bytes.as_slice()].concat()))
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        source,
+    ))
+    .unwrap();
+    app.register_asset_loader(SymmetricLoader {
+        id_a,
+        id_b,
+        dep_a,
+        dep_b,
+        before_dep,
+        after_dep,
+        a_attempts: Arc::clone(&a_attempts),
+        b_attempts: Arc::clone(&b_attempts),
+    })
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_io_limits(nara_asset::IoLimits {
+            max_in_flight_reads: 2,
+            max_in_flight_bytes: 10,
+        });
+
+    let handle_a = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_a)
+        .unwrap();
+    let handle_b = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_b)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.update().unwrap();
+        let states = app.world().resource::<AssetStates>();
+        let a_ready = matches!(
+            states.state(handle_a.id()).map(|s| s.load_state()),
+            Some(LoadState::Loaded)
+        );
+        let b_ready = matches!(
+            states.state(handle_b.id()).map(|s| s.load_state()),
+            Some(LoadState::Loaded)
+        );
+        if a_ready && b_ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "symmetric assets livelocked (a_attempts={}, b_attempts={})",
+            a_attempts.load(Ordering::Acquire),
+            b_attempts.load(Ordering::Acquire),
+        );
+        std::thread::yield_now();
+    }
+
+    let assets = app.world().resource::<Assets<Text>>();
+    assert_eq!(assets.get(handle_a).unwrap().0, b"aaaaa11111");
+    assert_eq!(assets.get(handle_b).unwrap().0, b"bbbbb22222");
+    assert_eq!(a_attempts.load(Ordering::Acquire), 2);
+    assert_eq!(b_attempts.load(Ordering::Acquire), 2);
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(stats.rejected_requests, 0);
+    assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn io_busy_records_min_admit_bytes_preventing_root_thrash_and_starvation() {
+    use std::sync::{Condvar, Mutex};
+
+    let id_a: nara_core::AssetId = "0193a100-1111-7000-8000-000000000401".parse().unwrap();
+    let id_b: nara_core::AssetId = "0193a100-1111-7000-8000-000000000402".parse().unwrap();
+    let id_dep: nara_core::AssetId = "0193a100-1111-7000-8000-000000000403".parse().unwrap();
+    let id_low: nara_core::AssetId = "0193a100-1111-7000-8000-000000000404".parse().unwrap();
+
+    let mut mem = MemoryAssetSource::new();
+    mem.insert(&asset_id_path(id_a), b"aaaaaa").unwrap(); // 6 bytes
+    mem.insert(&asset_id_path(id_b), b"bb").unwrap(); // 2 bytes
+    mem.insert(&asset_id_path(id_dep), b"ccccc").unwrap(); // 5 bytes
+    mem.insert(&asset_id_path(id_low), b"ll").unwrap(); // 2 bytes
+
+    let b_root_reads = Arc::new(AtomicUsize::new(0));
+    let low_reads = Arc::new(AtomicUsize::new(0));
+
+    struct CountingBackend {
+        inner: RuntimeAssetSource,
+        id_b: nara_core::AssetId,
+        id_low: nara_core::AssetId,
+        b_root_reads: Arc<AtomicUsize>,
+        low_reads: Arc<AtomicUsize>,
+    }
+
+    impl nara_asset::RuntimeAssetBackend for CountingBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Source
+        }
+        fn estimated_read_bytes(&self, reference: nara_asset::AssetProductRef) -> Option<u64> {
+            self.inner.backend().estimated_read_bytes(reference)
+        }
+        fn read_asset(
+            &self,
+            id: nara_core::AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if id == self.id_b {
+                self.b_root_reads.fetch_add(1, Ordering::AcqRel);
+            } else if id == self.id_low {
+                self.low_reads.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.backend().read_asset(id, expected)
+        }
+        fn read_resident(
+            &self,
+            reference: nara_asset::AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<nara_asset::RuntimeAssetPayload, AssetLoadError> {
+            let bytes = self.read_asset(reference.source_id(), expected)?;
+            Ok(nara_asset::RuntimeAssetPayload {
+                mode: RuntimeAssetMode::Source,
+                bytes,
+                dependencies: Vec::new(),
+                dependency_edges: Vec::new(),
+            })
+        }
+    }
+
+    let a_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let a_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let b_busy_hits = Arc::new(AtomicUsize::new(0));
+
+    struct BarrierLoader {
+        id_a: nara_core::AssetId,
+        id_b: nara_core::AssetId,
+        id_dep: nara_core::AssetId,
+        a_entered: Arc<(Mutex<bool>, Condvar)>,
+        a_release: Arc<(Mutex<bool>, Condvar)>,
+        b_busy_hits: Arc<AtomicUsize>,
+    }
+
+    impl AssetLoader for BarrierLoader {
+        type Asset = Text;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Text, AssetLoadError> {
+            if context.id() == self.id_a {
+                {
+                    let mut entered = self.a_entered.0.lock().unwrap();
+                    *entered = true;
+                    self.a_entered.1.notify_all();
+                }
+                let mut released = self.a_release.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !*released {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "timed out waiting to release task A");
+                    let (guard, _) = self.a_release.1.wait_timeout(released, remaining).unwrap();
+                    released = guard;
+                }
+                return Ok(Text(bytes.to_vec()));
+            }
+            if context.id() == self.id_b {
+                return match context.read_dependency(self.id_dep, None) {
+                    Ok(dep) => Ok(Text([bytes, dep.as_slice()].concat())),
+                    Err(error) => {
+                        if matches!(error, AssetLoadError::IoBusy { .. }) {
+                            self.b_busy_hits.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Err(error)
+                    }
+                };
+            }
+            Ok(Text(bytes.to_vec()))
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(CountingBackend {
+        inner: RuntimeAssetSource::from_memory(RuntimeAssetMode::Source, mem),
+        id_b,
+        id_low,
+        b_root_reads: Arc::clone(&b_root_reads),
+        low_reads: Arc::clone(&low_reads),
+    }))
+    .unwrap();
+    app.register_asset_loader(BarrierLoader {
+        id_a,
+        id_b,
+        id_dep,
+        a_entered: Arc::clone(&a_entered),
+        a_release: Arc::clone(&a_release),
+        b_busy_hits: Arc::clone(&b_busy_hits),
+    })
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_io_limits(nara_asset::IoLimits {
+            max_in_flight_reads: 2,
+            max_in_flight_bytes: 10,
+        });
+
+    let handle_a = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_a)
+        .unwrap();
+    let handle_b = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_b)
+        .unwrap();
+
+    // Update 1: admits A (6) and B (2). B discovers total=7, hits IoBusy once, drops its 2-byte permit.
+    app.update().unwrap();
+    {
+        let mut entered = a_entered.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !*entered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "task A never entered loader");
+            let (guard, _) = a_entered.1.wait_timeout(entered, remaining).unwrap();
+            entered = guard;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while b_busy_hits.load(Ordering::Acquire) == 0
+        || app
+            .world()
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .in_flight_reads
+            > 1
+    {
+        assert!(Instant::now() < deadline, "task B never hit IoBusy");
+        std::thread::yield_now();
+    }
+    assert_eq!(b_root_reads.load(Ordering::Acquire), 1);
+
+    // Pump 4 updates while A still holds 6 bytes: B must requeue with min_admit_bytes=7,
+    // NEVER re-read its root, and engage aged capacity reservation after AGING_INTERVAL ticks.
+    for _ in 0..4 {
+        app.update().unwrap();
+        assert_eq!(
+            b_root_reads.load(Ordering::Acquire),
+            1,
+            "B must not re-read its root while sibling holds 6 of 10 bytes"
+        );
+    }
+
+    // Enqueue a small Low-priority asset that would fit in the remaining 4 bytes;
+    // B's aged reservation must prevent the lower-priority stream from starving B.
+    let handle_low = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_product_with_priority::<Text>(
+            nara_asset::AssetProductRef::primary(id_low),
+            nara_asset::IoPriority::Low,
+        )
+        .unwrap();
+    for _ in 0..3 {
+        app.update().unwrap();
+        assert_eq!(b_root_reads.load(Ordering::Acquire), 1);
+        assert_eq!(
+            low_reads.load(Ordering::Acquire),
+            0,
+            "aged reservation for B must block lower-priority requests"
+        );
+    }
+
+    // Release A: B completes on its single retry, then low-priority completes too.
+    {
+        let mut released = a_release.0.lock().unwrap();
+        *released = true;
+        a_release.1.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.update().unwrap();
+        let states = app.world().resource::<AssetStates>();
+        let all_ready = [handle_a, handle_b, handle_low].into_iter().all(|h| {
+            matches!(
+                states.state(h.id()).map(|s| s.load_state()),
+                Some(LoadState::Loaded)
+            )
+        });
+        if all_ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tasks did not finish");
+        std::thread::yield_now();
+    }
+
+    let assets = app.world().resource::<Assets<Text>>();
+    assert_eq!(assets.get(handle_a).unwrap().0, b"aaaaaa");
+    assert_eq!(assets.get(handle_b).unwrap().0, b"bbccccc");
+    assert_eq!(assets.get(handle_low).unwrap().0, b"ll");
+    assert_eq!(b_root_reads.load(Ordering::Acquire), 2);
+    assert_eq!(b_busy_hits.load(Ordering::Acquire), 1);
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(stats.rejected_requests, 0);
+    assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn load_product_dependency_sync_drops_pre_admitted_permit_before_joining_worker() {
+    use std::sync::{Condvar, Mutex};
+
+    let id_root: nara_core::AssetId = "0193a100-1111-7000-8000-000000000501".parse().unwrap();
+    let id_dep: nara_core::AssetId = "0193a100-1111-7000-8000-000000000502".parse().unwrap();
+
+    let mut mem = MemoryAssetSource::new();
+    mem.insert(&asset_id_path(id_root), b"rrrr").unwrap(); // 4 bytes
+    mem.insert(&asset_id_path(id_dep), b"dddd").unwrap(); // 4 bytes
+
+    struct ImportedLikeBackend(RuntimeAssetSource);
+    impl nara_asset::RuntimeAssetBackend for ImportedLikeBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Source
+        }
+        fn import_kind(&self, _: nara_asset::AssetProductRef) -> Option<Option<NpakEntryKind>> {
+            Some(Some(NpakEntryKind::Raw))
+        }
+        fn product_kind(
+            &self,
+            _: nara_asset::AssetProductRef,
+        ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            Ok(Some(NpakEntryKind::Raw))
+        }
+        fn validate_product_kind(
+            &self,
+            _: nara_asset::AssetProductRef,
+            _: NpakEntryKind,
+        ) -> Result<(), AssetError> {
+            Ok(())
+        }
+        fn estimated_read_bytes(&self, reference: nara_asset::AssetProductRef) -> Option<u64> {
+            self.0.backend().estimated_read_bytes(reference)
+        }
+        fn read_asset(
+            &self,
+            id: nara_core::AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.0.backend().read_asset(id, expected)
+        }
+        fn read_resident(
+            &self,
+            reference: nara_asset::AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<nara_asset::RuntimeAssetPayload, AssetLoadError> {
+            let bytes = self.read_asset(reference.source_id(), expected)?;
+            Ok(nara_asset::RuntimeAssetPayload {
+                mode: RuntimeAssetMode::Source,
+                bytes,
+                dependencies: Vec::new(),
+                dependency_edges: Vec::new(),
+            })
+        }
+    }
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct JoinLoader {
+        id_dep: nara_core::AssetId,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl AssetLoader for JoinLoader {
+        type Asset = Text;
+        type Error = AssetLoadError;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Text, AssetLoadError> {
+            {
+                let mut flag = self.entered.0.lock().unwrap();
+                *flag = true;
+                self.entered.1.notify_all();
+            }
+            let mut released = self.release.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting to release worker");
+                let (guard, _) = self.release.1.wait_timeout(released, remaining).unwrap();
+                released = guard;
+            }
+            let dep = context.read_dependency(self.id_dep, Some(NpakEntryKind::Raw))?;
+            Ok(Text([bytes, dep.as_slice()].concat()))
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(ImportedLikeBackend(
+        RuntimeAssetSource::from_memory(RuntimeAssetMode::Source, mem),
+    )))
+    .unwrap();
+    app.register_asset_loader(JoinLoader {
+        id_dep,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })
+    .unwrap();
+    // Exact byte budget for root (4) + dep (4) = 8; holding a duplicate 4-byte permit
+    // while joining the worker would cause self-inflicted IoBusy (free = 0 < 4).
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_io_limits(nara_asset::IoLimits {
+            max_in_flight_reads: 2,
+            max_in_flight_bytes: 8,
+        });
+
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_root)
+        .unwrap();
+    app.update().unwrap();
+    {
+        let mut flag = entered.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !*flag {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "worker never entered loader");
+            let (guard, _) = entered.1.wait_timeout(flag, remaining).unwrap();
+            flag = guard;
+        }
+    }
+
+    // Release the worker shortly after load_product_dependency_sync begins blocking on it.
+    let releaser = Arc::clone(&release);
+    let release_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut flag = releaser.0.lock().unwrap();
+        *flag = true;
+        releaser.1.notify_all();
+    });
+
+    let synced = nara_asset::load_product_dependency_sync(
+        app.world_mut().unwrap(),
+        nara_asset::AssetProductRef::primary(id_root),
+    )
+    .expect("joining worker must release duplicate pre-admitted permit first");
+    release_thread.join().unwrap();
+
+    assert_eq!(synced, handle.id());
+    assert_eq!(
+        app.world()
+            .resource::<Assets<Text>>()
+            .get(handle)
+            .unwrap()
+            .0,
+        b"rrrrdddd"
+    );
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+}
