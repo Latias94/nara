@@ -279,7 +279,25 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         Ok(self.generation)
     }
     pub fn device_lost(&mut self) -> Result<StreamGeneration, VideoError> {
-        self.seek(self.position)
+        self.active()?;
+        if self.state == VideoState::Ended {
+            self.flush().map_err(|e| self.fail(e))?;
+            self.eos = true;
+            return Ok(self.generation);
+        }
+        if self.suspended || self.poster {
+            self.flush().map_err(|e| self.fail(e))?;
+            self.state = VideoState::Paused;
+            return Ok(self.generation);
+        }
+        let state = if self.paused {
+            VideoState::Paused
+        } else {
+            VideoState::Seeking
+        };
+        let generation = self.restart_at(self.position, state)?;
+        self.recovering = true;
+        Ok(generation)
     }
     pub fn background(&mut self, suspended: bool) -> Result<(), VideoError> {
         self.active()?;

@@ -1330,3 +1330,107 @@ fn late_registration_rejects_before_any_writes_without_taint() {
         app.restore_fixed_timeline(&current).unwrap();
     }
 }
+
+#[test]
+fn panicking_restore_prune_or_verify_taints_world_fail_closed() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Component, Clone)]
+    struct PanicOnPrune(u32);
+    impl FixedCheckpoint for PanicOnPrune {
+        const KEY: &'static str = "test.panic_on_prune";
+        fn same_fixed_state(&self, saved: &Self) -> bool {
+            self.0 == saved.0
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.u64(u64::from(self.0));
+        }
+        fn prune(&mut self) -> bool {
+            panic!("simulated panic during Prune phase");
+        }
+    }
+
+    #[derive(Component, Clone)]
+    struct PanicOnVerify {
+        value: u32,
+        calls: Arc<AtomicUsize>,
+    }
+    impl FixedCheckpoint for PanicOnVerify {
+        const KEY: &'static str = "test.panic_on_verify";
+        fn same_fixed_state(&self, saved: &Self) -> bool {
+            // 1st call happens in Write; 2nd call happens in post-restore verify.
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                panic!("simulated panic during post-restore verify");
+            }
+            self.value == saved.value
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.u64(u64::from(self.value));
+        }
+    }
+
+    // Case 1: panic during FixedRestorePhase::Prune leaves world fail-closed tainted.
+    {
+        let mut app = App::new();
+        app.register_fixed_checkpoint::<PanicOnPrune>().unwrap();
+        app.world_mut().unwrap().spawn(PanicOnPrune(1));
+        let snapshot = app.capture_fixed_timeline().unwrap();
+        app.step_fixed_simulation(crate::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        app.world_mut().unwrap().spawn(PanicOnPrune(2));
+        let unwound = catch_unwind(AssertUnwindSafe(|| app.restore_fixed_timeline(&snapshot)));
+        assert!(unwound.is_err());
+        assert!(app.is_checkpoint_tainted());
+        assert!(!app.rollback_admission().admitted);
+        assert_eq!(
+            app.capture_fixed_timeline().err(),
+            Some(FixedCheckpointError::TaintedWorld)
+        );
+        assert_eq!(
+            app.restore_fixed_timeline(&snapshot),
+            Err(FixedCheckpointError::TaintedWorld)
+        );
+    }
+
+    // Case 2: panic during post-restore verify pass leaves world fail-closed tainted.
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new();
+        app.register_fixed_checkpoint::<PanicOnVerify>().unwrap();
+        let owner = app
+            .world_mut()
+            .unwrap()
+            .spawn(PanicOnVerify {
+                value: 1,
+                calls: calls.clone(),
+            })
+            .id();
+        let snapshot = app.capture_fixed_timeline().unwrap();
+        app.step_fixed_simulation(crate::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<PanicOnVerify>(owner)
+            .unwrap()
+            .value = 99;
+        let unwound = catch_unwind(AssertUnwindSafe(|| app.restore_fixed_timeline(&snapshot)));
+        assert!(unwound.is_err());
+        // Confirm Write ran (1st call) and verify triggered the panic (2nd call).
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(app.is_checkpoint_tainted());
+        assert!(!app.rollback_admission().admitted);
+        assert_eq!(
+            app.capture_fixed_timeline().err(),
+            Some(FixedCheckpointError::TaintedWorld)
+        );
+        assert_eq!(
+            app.restore_fixed_timeline(&snapshot),
+            Err(FixedCheckpointError::TaintedWorld)
+        );
+    }
+}

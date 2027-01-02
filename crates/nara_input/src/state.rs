@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
@@ -104,9 +105,9 @@ impl ActionMaps {
     }
 
     pub(crate) fn discarding_buffer_on_pause(&self) -> impl Iterator<Item = InputSeatId> + '_ {
-        let gameplay = ActionContext::gameplay();
         self.maps.iter().filter_map(move |(&seat, map)| {
-            (map.pause_policy(&gameplay) == Some(PausePolicy::Discard)).then_some(seat)
+            (map.pause_policy(ActionContext::GAMEPLAY_NAME) == Some(PausePolicy::Discard))
+                .then_some(seat)
         })
     }
 
@@ -485,13 +486,12 @@ impl ActionMaps {
             self.seat_revisions.clear();
         }
         self.effective = EffectiveContexts::project(&self.stack);
-        let gameplay = ActionContext::gameplay();
         // A seat without a map or local pushes sees just the global projection.
         let previous_global = self.global_modal;
         let blocking = self
             .input_block
             .is_some_and(|mode| mode != nara_app::SessionPauseMode::MultiplayerKeepSim)
-            || self.blocked_by_layers(None, &gameplay);
+            || self.blocked_by_layers(None, ActionContext::GAMEPLAY_NAME);
         if blocking != previous_global.blocking {
             self.global_modal = ModalFence {
                 blocking,
@@ -505,7 +505,7 @@ impl ActionMaps {
             .chain([InputSeatId::PRIMARY])
             .collect();
         for seat in seats {
-            let blocking = self.blocked(seat, &gameplay);
+            let blocking = self.blocked(seat, ActionContext::GAMEPLAY_NAME);
             let previous = self
                 .barriers
                 .get(&seat)
@@ -534,7 +534,7 @@ impl ActionMaps {
         self.reclaim_inactive();
     }
 
-    fn entry(&self, seat: Option<InputSeatId>, context: &ActionContext) -> Option<&Entry> {
+    fn entry(&self, seat: Option<InputSeatId>, context: &str) -> Option<&Entry> {
         let slot = self.effective.slots(seat).get(context)?;
         Some(&self.stack.entries[slot.latest])
     }
@@ -550,15 +550,19 @@ impl ActionMaps {
     ) -> (std::cmp::Reverse<i32>, &'a ActionContext) {
         (
             std::cmp::Reverse(
-                self.entry(Some(seat), context)
+                self.entry(Some(seat), context.as_str())
                     .map_or(0, |e| e.layer.priority),
             ),
             context,
         )
     }
 
-    pub(crate) fn consumes(&self, seat: InputSeatId, context: &ActionContext) -> bool {
-        self.entry(Some(seat), context)
+    pub(crate) fn consumes(
+        &self,
+        seat: InputSeatId,
+        context: &(impl Borrow<str> + ?Sized),
+    ) -> bool {
+        self.entry(Some(seat), context.borrow())
             .is_some_and(|e| e.layer.policy == ModalPolicy::ConsumeMatched)
     }
 
@@ -573,11 +577,11 @@ impl ActionMaps {
         )
     }
 
-    pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
-        self.policy_blocks(seat) || self.blocked_by_layers(Some(seat), context)
+    pub(crate) fn blocked(&self, seat: InputSeatId, context: &(impl Borrow<str> + ?Sized)) -> bool {
+        self.policy_blocks(seat) || self.blocked_by_layers(Some(seat), context.borrow())
     }
 
-    fn blocked_by_layers(&self, seat: Option<InputSeatId>, context: &ActionContext) -> bool {
+    fn blocked_by_layers(&self, seat: Option<InputSeatId>, context: &str) -> bool {
         let priority = self.entry(seat, context).map_or(0, |e| e.layer.priority);
         self.effective
             .slots(seat)
@@ -585,8 +589,8 @@ impl ActionMaps {
             .filter_map(|slot| slot.blocker)
             .any(|index| {
                 let layer = &self.stack.entries[index].layer;
-                &layer.context != context
-                    && (std::cmp::Reverse(layer.priority), &layer.context)
+                layer.context.as_str() != context
+                    && (std::cmp::Reverse(layer.priority), layer.context.as_str())
                         < (std::cmp::Reverse(priority), context)
                     && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
                         || seat.and_then(|id| self.get(id)).is_some_and(|map| {

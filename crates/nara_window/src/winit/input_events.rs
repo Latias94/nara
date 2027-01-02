@@ -22,7 +22,8 @@ use super::{
 struct HeldKeys<D> {
     owners: BTreeMap<D, BTreeSet<KeyCode>>,
     counts: BTreeMap<KeyCode, usize>,
-    // Win32 window events carry an aggregate device. Only these events own text/IME.
+    // Win32 window events and browser DOM events carry an aggregate device.
+    // Only these events own text/IME.
     logical: BTreeSet<KeyCode>,
 }
 impl<D: Ord> Default for HeldKeys<D> {
@@ -65,11 +66,11 @@ impl<D: Ord + Copy> HeldKeys<D> {
     fn window_transition(
         &mut self,
         aggregate: bool,
-        device: D,
+        device: Option<D>,
         key: KeyCode,
         state: ElementState,
     ) -> bool {
-        if !aggregate {
+        if !aggregate && let Some(device) = device {
             return self.transition(device, key, state);
         }
         match state {
@@ -112,22 +113,23 @@ fn windows_aggregate_key_uses_raw_owners_in_either_order() {
     use ElementState::*;
     let mut held = HeldKeys::default();
     for key in [KeyCode::Backspace, KeyCode::ArrowLeft, KeyCode::ShiftLeft] {
-        assert!(held.window_transition(true, 0, key, Pressed));
+        assert!(held.window_transition(true, Some(0), key, Pressed));
         assert!(!held.raw_transition(41, key, Pressed));
         assert!(!held.raw_transition(42, key, Pressed));
-        assert!(!held.window_transition(true, 0, key, Released));
+        assert!(!held.window_transition(true, Some(0), key, Released));
         assert!(held.disconnect_keyboard(41, true).is_empty());
         assert_eq!(held.disconnect_keyboard(42, true), [key]);
         assert!(!held.logical.contains(&key));
         assert!(!held.raw_transition(41, key, Pressed));
-        assert!(held.window_transition(true, 0, key, Pressed));
+        assert!(held.window_transition(true, Some(0), key, Pressed));
         assert!(held.raw_transition(41, key, Released));
-        assert!(!held.window_transition(true, 0, key, Released));
+        assert!(!held.window_transition(true, Some(0), key, Released));
     }
 }
 
 pub(super) struct WindowInput {
     keyboards: HeldKeys<DeviceId>,
+    aggregate_keyboard: bool,
     pub(super) lifecycle: WindowInputLifecycle,
     mouse: Option<CapturedMouse>,
     touches: BTreeMap<(DeviceId, u64), CapturedTouch>,
@@ -166,12 +168,16 @@ impl CapturedTouch {
 impl WindowInput {
     pub(super) fn key_transition(
         &mut self,
-        device: DeviceId,
+        device: Option<DeviceId>,
         key: KeyCode,
         state: ElementState,
     ) -> bool {
         self.keyboards
-            .window_transition(cfg!(target_os = "windows"), device, key, state)
+            .window_transition(self.aggregate_keyboard, device, key, state)
+    }
+
+    pub(super) fn clear_held_keys(&mut self) {
+        self.keyboards = Default::default();
     }
     pub(super) fn note_cursor_entered(&mut self) {
         if let Some(mouse) = self.mouse.as_mut() {
@@ -214,6 +220,7 @@ impl WinitApp {
             WindowInput {
                 lifecycle,
                 keyboards: Default::default(),
+                aggregate_keyboard: cfg!(any(target_os = "windows", target_arch = "wasm32")),
                 mouse: None,
                 touches: BTreeMap::new(),
                 native_ime: None,
@@ -304,10 +311,9 @@ impl WinitApp {
         key: KeyCode,
         state: ElementState,
     ) -> Result<(), AppRunError> {
-        let focused = self
-            .platform_windows
-            .iter()
-            .find_map(|(&id, w)| (w.has_focus() && self.accepts_focused_input(id)).then_some(id));
+        let focused = self.platform_windows.keys().copied().find(|&id| {
+            self.platform_window_has_focus(id) == Some(true) && self.accepts_focused_input(id)
+        });
         if let Some(id) = focused
             && self
                 .window_input_state(id)
@@ -330,7 +336,7 @@ impl WinitApp {
             let input = self.window_input_state(id);
             let released = input
                 .keyboards
-                .disconnect_keyboard(device, cfg!(target_os = "windows"));
+                .disconnect_keyboard(device, input.aggregate_keyboard);
             let mouse = input.mouse.as_ref().is_some_and(|m| m.device == device);
             let contacts = input
                 .touches
@@ -459,6 +465,10 @@ impl WinitApp {
 
     pub(super) fn cancel_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
         self.revoke_input(id, InputRevocation::new(Reason::GeometryChanged, true))
+    }
+
+    pub(super) fn release_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
+        self.revoke_input(id, InputRevocation::new(Reason::CaptureLost, true))
     }
 
     /// The event-loop borrow fences callbacks. Detach every token before sending

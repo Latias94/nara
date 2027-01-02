@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use nara_core::Vec2;
@@ -111,7 +111,9 @@ impl ActionContext {
 
     #[must_use]
     pub fn gameplay() -> Self {
-        Self(Self::GAMEPLAY_NAME.into())
+        static GAMEPLAY: LazyLock<ActionContext> =
+            LazyLock::new(|| ActionContext(Arc::from(ActionContext::GAMEPLAY_NAME)));
+        GAMEPLAY.clone()
     }
 }
 
@@ -314,5 +316,23 @@ impl ActionValue {
             ActionValueKind::Axis => Self::Axis(AxisValue::ZERO),
             ActionValueKind::Axis2d => Self::Axis2d(Vec2::ZERO),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_contexts_are_interned_without_reallocation() {
+        let g1 = ActionContext::gameplay();
+        let g2 = ActionContext::gameplay();
+        assert!(Arc::ptr_eq(&g1.0, &g2.0));
+        assert_eq!(g1.as_str(), ActionContext::GAMEPLAY_NAME);
+
+        let n1 = ActionContext::navigation();
+        let n2 = ActionContext::navigation();
+        assert!(Arc::ptr_eq(&n1.0, &n2.0));
+        assert_eq!(n1.as_str(), crate::NAVIGATION_CONTEXT);
     }
 }

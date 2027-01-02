@@ -1152,3 +1152,433 @@ fn held_movement_survives_resize_but_not_zero_extent_or_rebinding() {
         assert!(!held(&app));
     }
 }
+
+#[test]
+fn wasm_canvas_and_textarea_share_aggregate_held_keys() {
+    use crate::winit::app_events::KeyEventDisposition;
+    let mut keys = HeldKeys::default();
+    assert!(keys.window_transition(true, Some(1u8), KeyCode::KeyW, ElementState::Pressed));
+    assert!(!keys.window_transition(true, None, KeyCode::KeyW, ElementState::Pressed));
+    assert!(keys.window_transition(true, None, KeyCode::KeyW, ElementState::Released));
+    assert!(!keys.window_transition(true, Some(1u8), KeyCode::KeyW, ElementState::Released));
+    assert!(keys.window_transition(true, Some(1u8), KeyCode::KeyW, ElementState::Pressed));
+    assert!(keys.window_transition(true, None, KeyCode::KeyA, ElementState::Pressed));
+    assert!(keys.window_transition(true, Some(1u8), KeyCode::KeyA, ElementState::Released));
+    assert!(!keys.window_transition(true, None, KeyCode::KeyA, ElementState::Released));
+
+    let mut app = resumed_input_app();
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.window_input_state(window).aggregate_keyboard = true;
+    let pressed = |app: &WinitApp, key| {
+        app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(key)
+    };
+    let raw = |physical_key, state| RawKeyEvent {
+        physical_key: PhysicalKey::Code(physical_key),
+        state,
+    };
+
+    // Canvas press -> textarea duplicate press suppressed -> textarea release -> canvas re-press.
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(WinitKeyCode::KeyW, ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyW)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(pressed(&app, KeyCode::KeyW));
+
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            None,
+            raw(WinitKeyCode::KeyW, ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Suppressed
+    ));
+
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            None,
+            raw(WinitKeyCode::KeyW, ElementState::Released),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyW)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!pressed(&app, KeyCode::KeyW));
+
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(WinitKeyCode::KeyW, ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyW)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(pressed(&app, KeyCode::KeyW));
+
+    // Textarea press -> canvas release -> orphan textarea release suppressed.
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            None,
+            raw(WinitKeyCode::KeyA, ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyA)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(pressed(&app, KeyCode::KeyA));
+
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(WinitKeyCode::KeyA, ElementState::Released),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyA)
+        }
+    ));
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            None,
+            raw(WinitKeyCode::KeyA, ElementState::Released),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Suppressed
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!pressed(&app, KeyCode::KeyA));
+}
+
+#[test]
+fn canceled_close_requested_clears_held_keys_without_dead_keys() {
+    use crate::WindowCloseRequests;
+    use crate::winit::app_events::{KeyEventDisposition, configured_window_target};
+    use crate::winit::window_controls::NativeWindowControls;
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    config
+        .add_systems(
+            CoreStage::Update,
+            |mut close: ResMut<WindowCloseRequests>| close.cancel(WindowId::PRIMARY),
+        )
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let (entity, win) = configured_window_target(&app.runtime).unwrap();
+    let window = win.id;
+    app.window_controls = Some(NativeWindowControls::new(win, entity, None, 1.0));
+    let device = DeviceId::dummy();
+    let raw = |state| RawKeyEvent {
+        physical_key: PhysicalKey::Code(WinitKeyCode::KeyW),
+        state,
+    };
+
+    // Hold KeyW before CloseRequested arrives.
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyW)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(
+        app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
+
+    // CloseRequested clears HeldKeys while preserving lifecycle focus for finish_canceled_close.
+    app.handle_mapped_window_event(window, WinitWindowEvent::CloseRequested)
+        .unwrap();
+    assert!(app.window_close_pending(window));
+    assert!(app.is_window_focused(window));
+
+    // A release during close_pending is fenced out.
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(ElementState::Released),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver { paired_key: None }
+    ));
+
+    // A full frame that stays live cancels the close request and restores focused input.
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!app.window_close_pending(window));
+    assert!(app.is_window_focused(window));
+    assert!(
+        !app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
+
+    // Orphan release after canceled close is suppressed; next press works immediately.
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(ElementState::Released),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Suppressed
+    ));
+    assert!(matches!(
+        app.apply_window_keyboard_event(
+            window,
+            Some(device),
+            raw(ElementState::Pressed),
+            false,
+            false,
+            false,
+        )
+        .unwrap(),
+        KeyEventDisposition::Deliver {
+            paired_key: Some(KeyCode::KeyW)
+        }
+    ));
+    app.run_frame_transition(Duration::ZERO);
+    assert!(
+        app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
+}
+
+#[test]
+fn set_activity_resume_probes_platform_focus_without_spurious_blur_or_ime_loss() {
+    use nara_input::InputWindowEvent;
+    let mut app = resumed_input_app();
+    let window = WindowId::PRIMARY;
+    app.apply_focus_driver_event(window, true).unwrap();
+
+    // Suspend -> unfocused at OS/DOM level -> resume must NOT emit spurious Focused(false).
+    app.update_suspended_input().unwrap();
+    assert!(!app.is_window_focused(window));
+    app.test_platform_focus.insert(window, false);
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.set_activity(true).unwrap();
+    assert!(!app.is_window_focused(window));
+    let resumed_edges = &messages::<InputEdge>(&app)[edge_start..];
+    assert!(!resumed_edges.iter().any(|edge| matches!(
+        edge.kind,
+        InputEdgeKind::Window(InputWindowEvent::Focused(_))
+    )));
+
+    // Suspend -> focused at OS/DOM level -> resume emits exactly one Focused(true) and no blur.
+    app.update_suspended_input().unwrap();
+    app.test_platform_focus.insert(window, true);
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.set_activity(true).unwrap();
+    assert!(app.is_window_focused(window));
+    let focus_edges: Vec<_> = messages::<InputEdge>(&app)[edge_start..]
+        .iter()
+        .filter_map(|edge| match edge.kind {
+            InputEdgeKind::Window(InputWindowEvent::Focused(focused)) => Some(focused),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(focus_edges, [true]);
+
+    // Active IME composition survives redundant resume probes when focus is unchanged.
+    let client = WindowImeClient::allocate();
+    app.sync_ime_client(window, client).unwrap();
+    app.apply_winit_ime(window, Ime::Enabled).unwrap();
+    app.apply_winit_ime(window, Ime::Preedit("かな".into(), None))
+        .unwrap();
+    let composition = app
+        .window_input_state(window)
+        .lifecycle
+        .composition()
+        .unwrap();
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.set_activity(true).unwrap();
+    assert!(
+        app.window_input_state(window)
+            .lifecycle
+            .accepts_preedit(composition)
+    );
+    assert!(messages::<InputEdge>(&app)[edge_start..].is_empty());
+}
+
+#[test]
+fn escape_releases_pointer_capture_only_when_focused_and_non_repeat() {
+    let mut app = resumed_input_app();
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    let client = WindowImeClient::allocate();
+    app.sync_ime_client(window, client).unwrap();
+    app.window_input_state(window)
+        .lifecycle
+        .set_candidate_rect(client, Some(Default::default()));
+
+    // Establish mouse capture, active touch contact, active IME composition, and held KeyW.
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let contact = Touch {
+        device_id: device,
+        id: 11,
+        phase: WinitTouchPhase::Started,
+        location: PhysicalPosition::new(12.0, 18.0),
+        force: None,
+    };
+    app.handle_mapped_window_event(window, WinitWindowEvent::Touch(contact))
+        .unwrap();
+    app.apply_winit_ime(window, Ime::Enabled).unwrap();
+    app.apply_winit_ime(window, Ime::Preedit("漢".into(), None))
+        .unwrap();
+    app.apply_window_keyboard_event(
+        window,
+        Some(device),
+        RawKeyEvent {
+            physical_key: PhysicalKey::Code(WinitKeyCode::KeyW),
+            state: ElementState::Pressed,
+        },
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let capture = app.window_input_state(window).lifecycle.capture().unwrap();
+    let composition = app
+        .window_input_state(window)
+        .lifecycle
+        .composition()
+        .unwrap();
+    let escape = RawKeyEvent {
+        physical_key: PhysicalKey::Code(WinitKeyCode::Escape),
+        state: ElementState::Pressed,
+    };
+
+    // Repeat Escape and synthetic Escape must NOT revoke pointer capture.
+    app.apply_window_keyboard_event(window, Some(device), escape.clone(), true, false, false)
+        .unwrap();
+    app.apply_window_keyboard_event(window, Some(device), escape.clone(), false, true, false)
+        .unwrap();
+    assert_eq!(
+        app.window_input_state(window).lifecycle.capture(),
+        Some(capture)
+    );
+
+    // Unfocused/fenced Escape must NOT revoke pointer capture.
+    app.suspended_at = Some(bevy_platform::time::Instant::now());
+    assert!(!app.accepts_focused_input(window));
+    app.apply_window_keyboard_event(window, Some(device), escape.clone(), false, false, false)
+        .unwrap();
+    assert_eq!(
+        app.window_input_state(window).lifecycle.capture(),
+        Some(capture)
+    );
+    app.suspended_at = None;
+    assert!(app.accepts_focused_input(window));
+
+    // Focused, non-repeat Escape releases pointer capture ONLY:
+    // touch contacts, IME composition, candidate rect, and held keys remain intact.
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.apply_window_keyboard_event(window, Some(device), escape, false, false, false)
+        .unwrap();
+    let input = app.window_input_state(window);
+    assert!(input.lifecycle.capture().is_none());
+    assert!(input.mouse.is_none());
+    assert_eq!(input.touches.len(), 1);
+    assert!(input.lifecycle.accepts_preedit(composition));
+    assert!(input.lifecycle.candidate_rect().is_some());
+
+    let emitted = &messages::<InputEdge>(&app)[edge_start..];
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e.kind, InputEdgeKind::PointerCaptureLost { .. }))
+    );
+    assert!(!emitted.iter().any(|e| matches!(
+        e.kind,
+        InputEdgeKind::Touch {
+            phase: TouchPhase::Cancelled,
+            ..
+        }
+    )));
+    assert!(
+        !emitted
+            .iter()
+            .any(|e| matches!(e.kind, InputEdgeKind::Ime(ImeEventKind::Disabled)))
+    );
+
+    // KeyW remained held in HeldKeys across Escape capture release.
+    app.run_frame_transition(Duration::ZERO);
+    assert!(
+        app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
+}

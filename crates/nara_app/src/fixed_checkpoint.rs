@@ -525,6 +525,8 @@ impl App {
             .iter()
             .map(|part| part.extra_owners(&self.world))
             .collect();
+        // Fail closed across both Err returns and panics once world mutation begins.
+        self.checkpoint_tainted = true;
         self.restore_fixed_clock(snapshot.clock)?;
         for clear in &self.clear_fixed_messages {
             clear(&mut self.world);
@@ -539,15 +541,11 @@ impl App {
             FixedRestorePhase::Finalize,
         ] {
             for (part, extra) in snapshot.components.iter().zip(&extras) {
-                if let Err(error) = (part.restore)(&mut self.world, phase, extra) {
-                    self.checkpoint_tainted = true;
-                    return Err(error);
-                }
+                (part.restore)(&mut self.world, phase, extra)?;
             }
         }
         // Apply after plugin finalizers so a plugin cannot turn policy pause into user intent.
         let Some(mut settings) = self.world.get_resource_mut::<RuntimeTimeSettings>() else {
-            self.checkpoint_tainted = true;
             return Err(missing_settings);
         };
         let restored = settings.with_local_controls(
@@ -557,7 +555,7 @@ impl App {
         settings.set_if_neq(restored);
         // A later finalizer can invalidate a component that an earlier hook restored.
         // Only publish the generation after a read-only pass over the final world.
-        let verified = snapshot
+        snapshot
             .components
             .iter()
             .try_for_each(|part| part.verify(&self.world))
@@ -565,14 +563,11 @@ impl App {
                 self.rollback_messages
                     .iter()
                     .try_for_each(|log| (log.verify)(&self.world))
-            });
-        if let Err(error) = verified {
-            self.checkpoint_tainted = true;
-            return Err(error);
-        }
+            })?;
         self.world
             .get_resource_or_insert_with(FixedRestoreGeneration::default)
             .bump();
+        self.checkpoint_tainted = false;
         Ok(())
     }
 

@@ -178,12 +178,12 @@ impl ActionMap {
     }
 
     #[must_use]
-    pub fn is_context_enabled(&self, context: &ActionContext) -> bool {
+    pub fn is_context_enabled(&self, context: &(impl Borrow<str> + ?Sized)) -> bool {
         self.context_token(context).is_some()
     }
 
     #[must_use]
-    pub fn pause_policy(&self, context: &ActionContext) -> Option<PausePolicy> {
+    pub fn pause_policy(&self, context: &(impl Borrow<str> + ?Sized)) -> Option<PausePolicy> {
         Some(self.definition().contexts()[self.definition().context_index(context)?].pause_policy)
     }
 
@@ -195,7 +195,10 @@ impl ActionMap {
             })
     }
 
-    pub(crate) fn context_token(&self, context: &ActionContext) -> Option<BindingRevision> {
+    pub(crate) fn context_token(
+        &self,
+        context: &(impl Borrow<str> + ?Sized),
+    ) -> Option<BindingRevision> {
         self.enabled[self.definition().context_index(context)?]
     }
 

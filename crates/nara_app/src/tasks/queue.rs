@@ -1,5 +1,9 @@
 use std::{
-    collections::VecDeque,
+    collections::{
+        HashMap, VecDeque,
+        hash_map::{Entry, RandomState},
+    },
+    hash::{BuildHasher, Hash},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
@@ -121,6 +125,7 @@ pub struct CompletedTask<T, K = ()> {
 struct Request<K> {
     id: TaskId,
     key: Option<K>,
+    key_hash: Option<u64>,
     generation: u64,
     token: CancellationToken,
 }
@@ -160,6 +165,8 @@ pub struct ScopedTaskQueue<T, K = ()> {
     in_flight: TaskEntries<K, Task<TaskResult<T>>>,
     // Results leave through &mut self, so even Send-only values can travel through a Resource.
     ready: TaskEntries<K, SyncCell<TaskResult<T>>>,
+    key_hasher: RandomState,
+    key_hashes: HashMap<u64, usize>,
 }
 
 impl<T, K> Default for ScopedTaskQueue<T, K> {
@@ -172,6 +179,8 @@ impl<T, K> Default for ScopedTaskQueue<T, K> {
             last_polls: 0,
             in_flight: VecDeque::new(),
             ready: VecDeque::new(),
+            key_hasher: RandomState::new(),
+            key_hashes: HashMap::new(),
         }
     }
 }
@@ -202,17 +211,18 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
         build: impl FnOnce(CancellationToken) -> Fut,
     ) -> Result<TaskId, TaskCapacityError>
     where
-        K: Eq,
+        K: Eq + Hash,
         Fut: ConditionalSendFuture<Output = T> + 'static,
     {
-        self.cancel_key(&key);
-        self.spawn(pool, Some(key), build)
+        let hash = self.hash_key(&key);
+        self.cancel_key_with_hash(&key, hash);
+        self.spawn(pool, Some((key, hash)), build)
     }
 
     fn spawn<Fut>(
         &mut self,
         pool: TaskPoolKind,
-        key: Option<K>,
+        key: Option<(K, u64)>,
         build: impl FnOnce(CancellationToken) -> Fut,
     ) -> Result<TaskId, TaskCapacityError>
     where
@@ -225,13 +235,19 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
         }
         let id = TaskId(self.next_id);
         self.next_id = self.next_id.checked_add(1).expect("task IDs exhausted");
+        let (key, key_hash) = match key {
+            Some((key, hash)) => (Some(key), Some(hash)),
+            None => (None, None),
+        };
         let request = Request {
             id,
             key,
+            key_hash,
             generation: self.generation,
             token: CancellationToken::new(),
         };
         let Ok(future) = catch_unwind(AssertUnwindSafe(|| build(request.token.clone()))) else {
+            self.insert_key_hash(key_hash);
             self.ready
                 .push_back((request, SyncCell::new(Err(TaskFailure::BuildPanicked))));
             return Ok(id);
@@ -245,6 +261,7 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
         let task = pool.spawn(future);
         #[cfg(target_arch = "wasm32")]
         let task = pool.spawn_local(future);
+        self.insert_key_hash(key_hash);
         self.in_flight.push_back((request, task));
         Ok(id)
     }
@@ -292,6 +309,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
             let (request, mut task) = self.in_flight.pop_front().expect("one entry per poll");
             if request.generation != self.generation || request.token.is_cancelled() {
                 request.token.cancel();
+                self.remove_key_hash(request.key_hash);
                 discard_entry((request, task));
                 continue;
             }
@@ -300,6 +318,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
                 continue;
             };
             if request.token.is_cancelled() {
+                self.remove_key_hash(request.key_hash);
                 discard_entry((request, value));
             } else {
                 self.ready.push_back((request, SyncCell::new(value)));
@@ -314,63 +333,115 @@ impl<T, K> ScopedTaskQueue<T, K> {
             return Vec::new();
         }
         self.poll_ready();
-        std::iter::from_fn(|| self.ready.pop_front())
-            .filter_map(|(request, value)| {
-                if request.generation != self.generation || request.token.is_cancelled() {
-                    request.token.cancel();
-                    discard_entry((request, value));
-                    None
-                } else {
-                    Some((request, value))
-                }
-            })
-            .take(max_results)
-            .map(|(request, value)| CompletedTask {
+        let mut drained = Vec::new();
+        while drained.len() < max_results
+            && let Some((request, value)) = self.ready.pop_front()
+        {
+            self.remove_key_hash(request.key_hash);
+            if request.generation != self.generation || request.token.is_cancelled() {
+                request.token.cancel();
+                discard_entry((request, value));
+                continue;
+            }
+            drained.push(CompletedTask {
                 id: request.id,
                 key: request.key,
                 generation: request.generation,
                 result: SyncCell::to_inner(value).map(TaskOutput::into_inner),
-            })
-            .collect()
+            });
+        }
+        drained
     }
 
     /// Cancels a request if the queue still owns its handle or result.
     pub fn cancel(&mut self, id: TaskId) -> bool {
-        self.cancel_matching(|request| request.id == id)
+        self.cancel_one(|request| request.id == id)
     }
 
     /// Cancels the current request for a key, including a buffered result.
     pub fn cancel_key(&mut self, key: &K) -> bool
     where
-        K: Eq,
+        K: Eq + Hash,
     {
-        self.cancel_matching(|request| request.key.as_ref() == Some(key))
+        if self.key_hashes.is_empty() {
+            return false;
+        }
+        let hash = self.hash_key(key);
+        self.cancel_key_with_hash(key, hash)
     }
 
-    fn cancel_matching(&mut self, matches: impl Fn(&Request<K>) -> bool) -> bool {
-        fn extract<K, V>(
-            entries: &mut TaskEntries<K, V>,
-            matches: &impl Fn(&Request<K>) -> bool,
-        ) -> Vec<(Request<K>, V)> {
-            let mut removed = Vec::new();
-            for _ in 0..entries.len() {
-                let (request, value) = entries.pop_front().expect("one rotation per entry");
-                if matches(&request) {
-                    request.token.cancel();
-                    removed.push((request, value));
-                } else {
-                    entries.push_back((request, value));
-                }
-            }
-            removed
+    fn hash_key(&self, key: &K) -> u64
+    where
+        K: Hash,
+    {
+        self.key_hasher.hash_one(key)
+    }
+
+    fn insert_key_hash(&mut self, hash: Option<u64>) {
+        if let Some(hash) = hash {
+            *self.key_hashes.entry(hash).or_insert(0) += 1;
         }
+    }
+
+    fn remove_key_hash(&mut self, hash: Option<u64>) {
+        if let Some(hash) = hash
+            && let Entry::Occupied(mut entry) = self.key_hashes.entry(hash)
+        {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+
+    fn cancel_key_with_hash(&mut self, key: &K, hash: u64) -> bool
+    where
+        K: Eq,
+    {
+        if !self.key_hashes.contains_key(&hash) {
+            return false;
+        }
+        self.cancel_one(|request| {
+            request.key_hash == Some(hash) && request.key.as_ref() == Some(key)
+        })
+    }
+
+    fn cancel_one(&mut self, matches: impl Fn(&Request<K>) -> bool) -> bool {
+        if let Some(index) = self
+            .in_flight
+            .iter()
+            .position(|(request, _)| matches(request))
+        {
+            let (request, task) = self.in_flight.remove(index).expect("located entry");
+            request.token.cancel();
+            self.remove_key_hash(request.key_hash);
+            discard_entry((request, task));
+            return true;
+        }
+        if let Some(index) = self.ready.iter().position(|(request, _)| matches(request)) {
+            let (request, output) = self.ready.remove(index).expect("located entry");
+            request.token.cancel();
+            self.remove_key_hash(request.key_hash);
+            discard_entry((request, output));
+            return true;
+        }
+        false
+    }
+
+    fn cancel_all(&mut self) {
         // Finish both queue updates and signal every token before releasing any result.
-        let tasks = extract(&mut self.in_flight, &matches);
-        let outputs = extract(&mut self.ready, &matches);
-        let cancelled = !tasks.is_empty() || !outputs.is_empty();
+        let tasks = std::mem::take(&mut self.in_flight);
+        let outputs = std::mem::take(&mut self.ready);
+        self.key_hashes.clear();
+        for (request, _) in &tasks {
+            request.token.cancel();
+        }
+        for (request, _) in &outputs {
+            request.token.cancel();
+        }
         tasks.into_iter().for_each(discard_entry);
         outputs.into_iter().for_each(discard_entry);
-        cancelled
     }
 
     /// Cancels all outstanding requests and returns the new generation.
@@ -379,14 +450,14 @@ impl<T, K> ScopedTaskQueue<T, K> {
             .generation
             .checked_add(1)
             .expect("task generations exhausted");
-        self.cancel_matching(|_| true);
+        self.cancel_all();
         self.generation
     }
 }
 
 impl<T, K> Drop for ScopedTaskQueue<T, K> {
     fn drop(&mut self) {
-        self.cancel_matching(|_| true);
+        self.cancel_all();
     }
 }
 
@@ -414,7 +485,7 @@ fn bounded_rotation_and_combined_admission() {
 
 #[test]
 fn panicking_key_drop_cannot_interrupt_scope_invalidation() {
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq, Hash)]
     struct Key(u8);
     impl Drop for Key {
         fn drop(&mut self) {
@@ -461,4 +532,150 @@ fn drain_skips_stale_generation_even_with_a_live_token() {
         .push_back((request, SyncCell::new(Ok(TaskOutput(Some(()))))));
     queue.generation += 1;
     assert!(queue.drain_ready(1).is_empty());
+}
+
+#[test]
+fn distinct_keyed_spawns_preserve_fifo_capacity_collisions_and_drop_isolation() {
+    use std::hash::{Hash, Hasher};
+
+    // 1,024 distinct keyed tasks maintain exact FIFO order and clean index bookkeeping.
+    let mut queue = ScopedTaskQueue::<(), usize>::new();
+    let ids: Vec<_> = (0..1024)
+        .map(|key| {
+            queue
+                .spawn_keyed(TaskPoolKind::AsyncCompute, key, |_| std::future::pending())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(queue.in_flight_count(), 1024);
+    assert_eq!(queue.key_hashes.values().sum::<usize>(), 1024);
+    for (index, &expected_id) in ids.iter().enumerate() {
+        assert_eq!(queue.in_flight[index].0.id, expected_id);
+        assert_eq!(queue.in_flight[index].0.key, Some(index));
+    }
+
+    // Full-capacity replacement succeeds for an existing key and rejects a new key.
+    let mut replaced_token = None;
+    let first_id = queue.in_flight[0].0.id;
+    let replacement = queue
+        .spawn_keyed(TaskPoolKind::AsyncCompute, 0, |token| {
+            replaced_token = Some(token);
+            std::future::pending()
+        })
+        .unwrap();
+    assert_ne!(replacement, first_id);
+    assert_eq!(queue.in_flight_count(), 1024);
+    assert_eq!(queue.in_flight.front().unwrap().0.key, Some(1));
+    assert_eq!(queue.in_flight.back().unwrap().0.key, Some(0));
+    assert_eq!(
+        queue.spawn_keyed(TaskPoolKind::AsyncCompute, 9999, |_| {
+            std::future::pending()
+        }),
+        Err(TaskCapacityError { capacity: 1024 })
+    );
+    assert_eq!(queue.key_hashes.values().sum::<usize>(), 1024);
+
+    // Cancelling all keys empties the hash index cleanly.
+    for key in 0..1024 {
+        assert!(queue.cancel_key(&key));
+    }
+    assert!(queue.is_empty());
+    assert!(queue.key_hashes.is_empty());
+
+    // Hash-colliding keys coexist and cancel independently without losing siblings.
+    #[derive(PartialEq, Eq, Debug)]
+    struct CollidingKey(u8);
+    impl Hash for CollidingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            0u8.hash(state);
+        }
+    }
+    let mut colliding = ScopedTaskQueue::<(), CollidingKey>::new();
+    let mut token_a = None;
+    let mut token_b = None;
+    let a = colliding
+        .spawn_keyed(TaskPoolKind::AsyncCompute, CollidingKey(1), |t| {
+            token_a = Some(t);
+            std::future::pending()
+        })
+        .unwrap();
+    let b = colliding
+        .spawn_keyed(TaskPoolKind::AsyncCompute, CollidingKey(2), |t| {
+            token_b = Some(t);
+            std::future::pending()
+        })
+        .unwrap();
+    assert_eq!(colliding.in_flight_count(), 2);
+    assert_eq!(colliding.key_hashes.len(), 1);
+    assert_eq!(colliding.key_hashes.values().sum::<usize>(), 2);
+    assert!(colliding.cancel_key(&CollidingKey(1)));
+    assert!(token_a.unwrap().is_cancelled());
+    assert!(!token_b.as_ref().unwrap().is_cancelled());
+    assert_eq!(colliding.in_flight_count(), 1);
+    assert_eq!(colliding.in_flight[0].0.id, b);
+    assert!(!colliding.cancel(a));
+    assert!(colliding.cancel_key(&CollidingKey(2)));
+    assert!(token_b.unwrap().is_cancelled());
+    assert!(colliding.key_hashes.is_empty());
+
+    // Panicking Drop on K during duplicate-key replacement and cancel_key is isolated.
+    struct PanicKey {
+        id: u8,
+        panic_on_drop: bool,
+    }
+    impl PartialEq for PanicKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for PanicKey {}
+    impl Hash for PanicKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+    impl Drop for PanicKey {
+        fn drop(&mut self) {
+            assert!(!self.panic_on_drop, "panicking key drop");
+        }
+    }
+    let mut isolated = ScopedTaskQueue::<(), PanicKey>::new();
+    let mut old_token = None;
+    isolated
+        .spawn_keyed(
+            TaskPoolKind::AsyncCompute,
+            PanicKey {
+                id: 0,
+                panic_on_drop: true,
+            },
+            |t| {
+                old_token = Some(t);
+                std::future::pending()
+            },
+        )
+        .unwrap();
+    let mut next_token = None;
+    isolated
+        .spawn_keyed(
+            TaskPoolKind::AsyncCompute,
+            PanicKey {
+                id: 0,
+                panic_on_drop: true,
+            },
+            |t| {
+                next_token = Some(t);
+                std::future::pending()
+            },
+        )
+        .unwrap();
+    assert!(old_token.unwrap().is_cancelled());
+    assert!(!next_token.as_ref().unwrap().is_cancelled());
+    assert_eq!(isolated.in_flight_count(), 1);
+    assert!(isolated.cancel_key(&PanicKey {
+        id: 0,
+        panic_on_drop: false,
+    }));
+    assert!(next_token.unwrap().is_cancelled());
+    assert!(isolated.is_empty());
+    assert!(isolated.key_hashes.is_empty());
 }
