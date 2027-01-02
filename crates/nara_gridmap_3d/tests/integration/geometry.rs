@@ -1204,3 +1204,56 @@ fn hex_raycast_all_12_directions_corridor_and_chunk_boundary_ties() {
         assert!(hit_count > 20, "{t:?}");
     }
 }
+
+#[test]
+fn hex_raycast_cross_chunk_tie_break_at_large_axial_coord() {
+    let a = P::new(-80, 0, 160);
+    let b = P::new(-79, 0, 159);
+    assert_ne!(a.chunk_coord(), b.chunk_coord());
+
+    // 45° cross-chunk tie-break at c = 10: A and B share the top corner at (0, 1, 239);
+    // lowest (coord, face) tie-breaker must return A, not prematurely exit after B.
+    let mut map = GridMap3d::new(
+        Vec3::ONE,
+        GridTopology::HexPointyPrism,
+        hex_palette(GridTopology::HexPointyPrism),
+    )
+    .unwrap();
+    put(&mut map, &[a, b], 1);
+    let ray = Ray3d::new(
+        Vec3::new(0.0, 2.0, 238.0),
+        Vec3::new(0.0, -1.0, 1.0).normalize(),
+    )
+    .unwrap();
+    let hit = raycast_hex_grid(&map, ray, 10.0, None).unwrap().unwrap();
+    assert_eq!(hit.coord, a);
+}
+
+#[test]
+fn hex_raycast_steep_ray_hits_closer_solid_over_farther_slab_across_chunks() {
+    let a = P::new(-80, 0, 160);
+    let b = P::new(-79, 0, 159);
+    assert_ne!(a.chunk_coord(), b.chunk_coord());
+
+    // Steep ray closer solid vs farther slab at c = 10: A (Solid, top y = 1.0) is strictly
+    // closer than B (Slab { height: 0.99995 }, top y = 0.99995) and must not be skipped.
+    let mut pal = GridCellPalette::for_topology(GridTopology::HexPointyPrism);
+    pal.insert(GridPaletteEntry::new(pid(1), "solid", Solid))
+        .unwrap();
+    pal.insert(GridPaletteEntry::new(
+        pid(2),
+        "slab",
+        Slab { height: 0.99995 },
+    ))
+    .unwrap();
+    let mut map = GridMap3d::new(Vec3::ONE, GridTopology::HexPointyPrism, pal).unwrap();
+    put(&mut map, &[a], 1);
+    put(&mut map, &[b], 2);
+    let ray = Ray3d::new(
+        Vec3::new(0.0, 10001.0, 239.0 - 1.0 / 32768.0),
+        Vec3::new(0.0, -10000.0, 1.0 / 32768.0).normalize(),
+    )
+    .unwrap();
+    let hit = raycast_hex_grid(&map, ray, 20000.0, None).unwrap().unwrap();
+    assert_eq!(hit.coord, a);
+}

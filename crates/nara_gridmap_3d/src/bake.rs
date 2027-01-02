@@ -313,6 +313,14 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
 
 /// Extract only the welded walkable surface for Cube or Hex chunks, skipping vertex AO,
 /// render streams, kit instances, collision geometry, and navigation source geometry.
+///
+/// # Validation Contract
+///
+/// Validates chunk metadata, walkable-surface memory budgets, and the emitted walkable polygons
+/// only. Intentionally omits render-only streams, side-face degeneration checks, and
+/// collider-thickness ([`MIN_SOLID_THICKNESS_3D`]) checks—matching Cube [`bake_chunk`], which
+/// delegates collider thickness validation to collision synthesis
+/// ([`synthesize_chunk_collision`]).
 pub fn bake_walkable_surface(
     s: &ResolvedChunkSnapshot,
 ) -> Result<WalkableSurfaceProduct, GridMap3dError> {
