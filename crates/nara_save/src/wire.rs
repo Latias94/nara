@@ -170,7 +170,15 @@ impl<'a> SaveFile<'a> {
         if self.schema.hash != expected.hash {
             return Err(SaveError::SchemaHashMismatch);
         }
-        T::decode_postcard_with_limits(self.payload(), limits.postcard()).map_err(|source| {
+        Self::decode_payload(self.payload(), limits, location)
+    }
+
+    pub(super) fn decode_payload<T: Schema>(
+        payload: &[u8],
+        limits: SaveLimits,
+        location: impl FnOnce() -> SaveLocation,
+    ) -> Result<T, SaveError> {
+        T::decode_postcard_with_limits(payload, limits.postcard()).map_err(|source| {
             let path = location();
             match source {
                 ComponentCodecError::ElementBudgetExceeded { .. } => {

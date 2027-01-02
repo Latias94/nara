@@ -90,7 +90,7 @@ impl IndexedDbSaveBackend {
             limits: WebSaveLimits::default(),
             database: format!("nara.save.{namespace}"),
             namespace: namespace.to_owned(),
-            role: SaveSlotKey::new(role)?,
+            role: SaveSlotKey::component(role)?,
             persistence: SavePersistence::Unknown,
             write_unavailable: Arc::default(),
         })

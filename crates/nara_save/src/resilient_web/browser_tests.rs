@@ -96,6 +96,50 @@ pub(crate) fn block_open(backend: &IndexedDbSaveBackend) -> Function {
     report_blocked_open(&backend.database)
 }
 
+async fn chain_commit_keeps_embedded_source(database: &IndexedDbSaveBackend) {
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "test.WebSaveProgress", version = 2)]
+    struct Current {
+        checkpoint: u16,
+    }
+
+    let key = SaveSlotKey::new("chain").unwrap();
+    let store = crate::SaveStore::with_backend(database.clone());
+    store
+        .commit_async(
+            &key,
+            None,
+            database.new_operation_id().unwrap(),
+            &Progress {
+                checkpoint: CHECKPOINT,
+            },
+        )
+        .await
+        .unwrap();
+    let original = database.load_slot(&key).await.unwrap().unwrap();
+    let mut chain = crate::SaveMigrationChain::new();
+    chain
+        .register(crate::SaveMigrationStep::new(1, 2, Ok))
+        .unwrap();
+    let receipt = store
+        .commit_with_chain_async::<Current>(&key, database.new_operation_id().unwrap(), &chain)
+        .await
+        .unwrap()
+        .unwrap();
+    let current = database.load_slot(&key).await.unwrap().unwrap();
+    assert_eq!(current.revision, receipt.revision);
+    assert_eq!(current.backup(), original.primary());
+    assert_eq!(
+        current
+            .decode::<Current>()
+            .unwrap()
+            .value
+            .unwrap()
+            .checkpoint,
+        CHECKPOINT
+    );
+}
+
 /// Build the nara_save lib test artifact for wasm32 with web-save, generate web bindings,
 /// and await this export from a browser page. All writes use a dedicated test database.
 #[wasm_bindgen(
@@ -109,6 +153,7 @@ pub async fn run_indexed_db_browser_tests() {
         .parse::<DocumentId>()
         .unwrap();
     let indexed_db = IndexedDbSaveBackend::new(project, ROLE).unwrap();
+    chain_commit_keeps_embedded_source(&indexed_db).await;
     let key = SaveSlotKey::new("progress").unwrap();
     let mut backend = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
     let mut receipt = backend
