@@ -2305,7 +2305,10 @@ fn trail_scan_dispatches_cover_partial_groups_and_reuse_emitter_ranks() {
     assert_eq!(GPU_PARTICLES_CS_TRAIL_SCATTER_WORKGROUP_SIZE, lanes);
     assert_eq!(GPU_PARTICLES_CS_TRAIL_UPDATE_WORKGROUP_SIZE, lanes);
     assert_eq!(GPU_PARTICLES_CS_TRAIL_COMPACT_WORKGROUP_SIZE, lanes);
-    assert_eq!(GPU_PARTICLES_CS_TRAIL_PREFIX_WORKGROUP_SIZE, [1; 3]);
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_PREFIX_WORKGROUP_SIZE, [256, 1, 1]);
+    assert_eq!(GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE, [256, 1, 1]);
+    assert_eq!(GPU_PARTICLES_CS_PREFIX_ALIVE_WORKGROUP_SIZE, [256, 1, 1]);
+    assert_eq!(GPU_PARTICLES_CS_EXPAND_EVENTS_WORKGROUP_SIZE, [256, 1, 1]);
     let max = crate::MAX_GPU_PARTICLES_PER_EMITTER;
     for (count, capacity) in [(1, 1), (64, 64), (65, 129), (129, max), (max, max)] {
         let trail = crate::GpuParticleTrail3d {
@@ -2607,31 +2610,39 @@ fn first_event_queue_aborts_but_published_shared_stream_survives() {
         EventQueue::unpublished(buffers, 4, first)
     };
     let mut queue = fresh();
-    assert!(queue.settle(Some(other), false));
-    assert!(!queue.settle(Some(first), false));
-    assert!(!fresh().settle(None, false));
+    assert!(queue.settle_target(other, false));
+    assert!(!queue.settle_target(first, false));
+    assert!(!fresh().finish_submission(false));
     let mut published = fresh();
-    assert!(published.settle(Some(first), true));
+    assert!(published.settle_target(first, true));
+    assert!(published.finish_submission(true));
     published.generation = 17;
     let mut replacement = fresh();
     replacement.previous = Some(Box::new(published));
-    assert!(replacement.settle(Some(other), false));
+    assert!(replacement.settle_target(other, false));
     assert!(replacement.previous.is_some());
-    assert!(replacement.settle(Some(first), false));
+    assert!(replacement.settle_target(first, false));
     assert_eq!(replacement.generation, 17);
     assert!(replacement.previous.is_none());
-    assert!(replacement.writable_by(other));
+    assert!(replacement.resizable_by(other));
     let mut shared = fresh();
     shared.owner = Some(first);
     shared.stepped = true;
-    assert!(shared.settle(Some(first), true));
+    shared.stepped_targets.push(first);
+    assert!(shared.settle_target(first, true));
+    // Parity and step advance once at submission finish, not on an individual target settle.
+    assert_eq!(shared.step, 0);
+    assert_eq!(shared.parity, 0);
+    assert!(shared.finish_submission(true));
     assert_eq!(shared.step, 1);
+    assert_eq!(shared.parity, 1);
     shared.owner = Some(other);
     shared.stepped = true;
-    assert!(shared.settle(Some(first), false));
+    shared.stepped_targets.push(other);
+    assert!(shared.settle_target(first, false));
     assert_eq!(shared.owner, Some(other));
-    assert!(shared.settle(Some(other), false));
-    assert!(shared.settle(None, false));
+    assert!(shared.settle_target(other, false));
+    assert!(shared.finish_submission(false));
     assert_eq!(shared.step, 1);
     assert_eq!(shared.parity, 1);
 }
@@ -3477,6 +3488,320 @@ mod noop_budget {
             );
         }
     }
+
+    #[test]
+    fn multi_view_mesh_particle_budget_keeps_consistent_geometry_and_indirect_count() {
+        for index_count in [36usize, 3usize] {
+            for tight_budget in [true, false] {
+                let mut harness = Harness::noop();
+                let mut scene = small_scene();
+                let world = scene.app.world_mut().unwrap();
+                let mut emitter = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+                emitter.renderer = GpuParticleRenderer3d::Mesh;
+                world.entity_mut(scene.bounce).insert(crate::VfxLighting3d {
+                    lit: false,
+                    reactive: true,
+                });
+                // Partial submesh range forces CompactIndices upload against vfx_gpu_budget_bytes.
+                let mut raw_indices = vec![0u32, 1, 2];
+                for _ in 0..(index_count / 3) {
+                    raw_indices.extend_from_slice(&[0, 1, 2]);
+                }
+                let mesh = MeshAsset::from_streams(
+                    vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                    Indices::U32(raw_indices),
+                    MeshAttributes::default(),
+                    MeshTopology::TriangleList,
+                    vec![nara_asset::model::SubMeshRange {
+                        first_index: 3,
+                        index_count: index_count as u32,
+                    }],
+                )
+                .unwrap();
+                world.entity_mut(scene.bounce).insert(GpuParticleMesh3d(
+                    nara_asset::AssetSlot::inline(Arc::new(mesh)),
+                ));
+                let base = interactions::FieldsGpu::MIN_BYTES
+                    + EmitterGpu::storage_bytes(32).unwrap()
+                    + EventQueue::bytes(0)
+                    + 2 * size_of::<Params>() as u64;
+                let compact_bytes =
+                    (index_count as u64 * 4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+                let cap = if tight_budget {
+                    base
+                } else {
+                    base + compact_bytes
+                };
+                assert_eq!(harness.draw(&mut scene, cap), 1);
+                let state = harness.probe.0.lock().unwrap();
+                let gpu = state.device.gpu.as_ref().unwrap();
+                let expected_primitive = if tight_budget { 6 } else { index_count as u32 };
+                assert_eq!(
+                    gpu.emitters[&scene.bounce].last_primitive_count,
+                    Some(expected_primitive),
+                    "index_count={index_count} tight={tight_budget}"
+                );
+                // Reactive masks capture the exact Draw per view across both views in the submission.
+                assert_eq!(state.masks.len(), 2);
+                for view in scene.views.as_slice() {
+                    let draws = state.masks.remove(&view.id).unwrap();
+                    assert_eq!(draws.len(), 1);
+                    let mesh_count = draws[0].mesh.as_ref().map(|m| m.indices.count);
+                    if tight_budget {
+                        assert_eq!(mesh_count, None);
+                    } else {
+                        assert_eq!(mesh_count, Some(index_count as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_target_family_siblings_both_step_and_advance_queue_parity_once() {
+        let mut harness = Harness::noop();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        scene.images = scene
+            .images
+            .map(|image| image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled));
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.wall);
+        // Main camera (Target 0) sees layer 1; auxiliary camera (Target 1) sees layer 0.
+        let main_cam = scene.views.as_slice()[0].camera_entity;
+        world.get_mut::<Camera>(main_cam).unwrap().render_layers = RenderLayers::layer(1);
+        let mut updated_views = ExtractedViews::default();
+        for (idx, mut view) in scene.views.as_slice().iter().copied().enumerate() {
+            if idx == 0 {
+                view.view_layers = RenderLayers::layer(1).mask();
+            }
+            updated_views.push(view);
+        }
+        scene.views = updated_views;
+        let family = |index| crate::effect::Family {
+            owner: scene.bounce,
+            stream: scene.bounce,
+            index,
+            seed: 7,
+            cone: None,
+            analytical: true,
+            depth: false,
+            radius: 0.0,
+            ribbon_only: false,
+            budgets: nara_asset::vfx::VfxEffectBudgets3d::default(),
+        };
+        for (entity, index, layer) in [
+            (scene.bounce, 0, RenderLayers::layer(1)),
+            (scene.through, 1, RenderLayers::DEFAULT),
+        ] {
+            let mut settings = world.get_mut::<GpuParticleEmitter3d>(entity).unwrap();
+            settings.max_particles = 32;
+            settings.collision_camera = None;
+            world.entity_mut(entity).insert((family(index), layer));
+        }
+
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        harness.inspect(|gpu| {
+            // Both Target 0 (bounce) and Target 1 (through) stepped in the same submission!
+            assert!(gpu.emitters[&scene.bounce].clock.committed.is_some());
+            assert!(gpu.emitters[&scene.through].clock.committed.is_some());
+            let queue = &gpu.events[&scene.bounce];
+            assert_eq!(queue.step, 1);
+            assert_eq!(queue.parity, 1);
+            assert!(queue.owner.is_none());
+            assert!(queue.stepped_targets.is_empty());
+        });
+
+        // Second submission advances both siblings again and flips parity back to 0.
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        harness.inspect(|gpu| {
+            let b_frame = gpu.emitters[&scene.bounce].clock.committed.unwrap().0;
+            let t_frame = gpu.emitters[&scene.through].clock.committed.unwrap().0;
+            assert_eq!(b_frame, t_frame);
+            let queue = &gpu.events[&scene.bounce];
+            assert_eq!(queue.step, 2);
+            assert_eq!(queue.parity, 0);
+        });
+    }
+
+    #[test]
+    fn hidden_family_sibling_reset_advances_stream_generation_for_earlier_view() {
+        let mut harness = Harness::noop();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        scene.images = scene
+            .images
+            .map(|image| image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled));
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.wall);
+        let main_cam = scene.views.as_slice()[0].camera_entity;
+        world.get_mut::<Camera>(main_cam).unwrap().render_layers = RenderLayers::layer(1);
+        let mut updated_views = ExtractedViews::default();
+        for (idx, mut view) in scene.views.as_slice().iter().copied().enumerate() {
+            if idx == 0 {
+                view.view_layers = RenderLayers::layer(1).mask();
+            }
+            updated_views.push(view);
+        }
+        scene.views = updated_views;
+        let family = |index| crate::effect::Family {
+            owner: scene.bounce,
+            stream: scene.bounce,
+            index,
+            seed: 9,
+            cone: None,
+            analytical: true,
+            depth: false,
+            radius: 0.0,
+            ribbon_only: false,
+            budgets: nara_asset::vfx::VfxEffectBudgets3d::default(),
+        };
+        for (entity, index, layer) in [
+            (scene.bounce, 0, RenderLayers::layer(1)),
+            (scene.through, 1, RenderLayers::DEFAULT),
+        ] {
+            let mut settings = world.get_mut::<GpuParticleEmitter3d>(entity).unwrap();
+            settings.max_particles = 32;
+            settings.collision_camera = None;
+            world.entity_mut(entity).insert((family(index), layer));
+        }
+
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        let gen_before = harness.inspect(|gpu| gpu.events[&scene.bounce].generation);
+
+        // Restart ONLY `through` (invisible to View 0 / layer 1), then render View 0 first.
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticlePlayback>(scene.through)
+            .unwrap()
+            .restart();
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        harness.inspect(|gpu| {
+            assert!(gpu.resetting.contains(&scene.bounce));
+            assert_eq!(gpu.events[&scene.bounce].generation, gen_before + 1);
+        });
+    }
+
+    #[test]
+    fn rollback_rewind_triggers_in_place_reset_without_burst_or_freeze() {
+        assert!(
+            crate::shader::builtin::GPU_PARTICLES()
+                .contains("select(0u, p.counts.y - args.emitted, p.counts.y >= args.emitted)")
+        );
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .spawn_rate = 100.0;
+        for _ in 0..4 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+        }
+        let (alloc_before, elapsed_before, total_before) = harness.inspect(|gpu| {
+            let state = &gpu.emitters[&scene.bounce];
+            (
+                state.storage.particles.0.allocation_id().unwrap(),
+                state.clock.committed.unwrap().1,
+                state.committed_total.unwrap(),
+            )
+        });
+        assert!(elapsed_before > 0.2);
+        assert!(total_before > 10);
+
+        // Simulate rollback/rewind: elapsed_seconds and total jump backward without replacing identity.
+        {
+            let world = scene.app.world_mut().unwrap();
+            let mut clock = world
+                .get_mut::<GpuParticleSpawnClock>(scene.bounce)
+                .unwrap();
+            clock.elapsed_seconds = 0.05;
+            clock.total = 4;
+            clock.current = 1;
+            clock.delta_seconds = 0.016;
+        }
+        // Build a frame packet directly without calling app.update_with_delta so the rewound clock is preserved.
+        let batch = {
+            let mut builder =
+                RenderFrameBuilder::new(scene.generation, harness.frame, &scene.views);
+            for image in scene.images {
+                builder.add_image(image);
+            }
+            harness.frame += 1;
+            builder.build().unwrap()
+        };
+        harness
+            .renderer
+            .render_frame(scene.app.world(), &batch, &[])
+            .unwrap();
+        harness.drain();
+        harness.inspect(|gpu| {
+            let state = &gpu.emitters[&scene.bounce];
+            // In-place reset: same particle storage buffer allocation, no freeze, updated clock & total.
+            assert_eq!(
+                state.storage.particles.0.allocation_id().unwrap(),
+                alloc_before
+            );
+            assert_eq!(state.clock.committed.unwrap().1, 0.05);
+            assert_eq!(state.committed_total, Some(4));
+            assert!(!state.rewind_reset);
+        });
+    }
+
+    #[test]
+    fn paused_trail_drawn_on_view_zero_survives_view_one_make_room() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let world = scene.app.world_mut().unwrap();
+        world
+            .entity_mut(scene.bounce)
+            .insert(crate::GpuParticleTrail3d {
+                max_trails: 4,
+                samples_per_trail: 4,
+                ..Default::default()
+            });
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 2);
+        harness.drain();
+
+        // Pause the emitter so state.clock.pending is None while View 0 still draws its trail.
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticlePlayback>(scene.bounce)
+            .unwrap()
+            .pause();
+
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 2);
+        {
+            let mut state = harness.probe.0.lock().unwrap();
+            let capture = state.capture;
+            let live = state.live_streams.clone();
+            let gpu = state.device.gpu.as_mut().unwrap();
+            assert!(gpu.emitters[&scene.bounce].clock.pending.is_none());
+            assert_eq!(gpu.emitters[&scene.bounce].last_used, capture);
+            assert!(gpu.emitters[&scene.bounce].trail.is_some());
+            // Pressure during the same capture (e.g. View 1 calling make_room) must not evict
+            // the paused trail already drawn on View 0.
+            let pressure = gpu.available() + 1;
+            gpu.make_room(pressure, &live, capture);
+            assert!(
+                gpu.emitters[&scene.bounce].trail.is_some(),
+                "paused trail drawn on View 0 must not be evicted during View 1 make_room"
+            );
+            // On a subsequent capture before the emitter is used, make_room may shed the trail.
+            gpu.make_room(pressure, &live, capture + 1);
+            assert!(gpu.emitters[&scene.bounce].trail.is_none());
+        }
+        harness.drain();
+    }
 }
 
 mod gpu_particles_budget {
@@ -3833,28 +4158,30 @@ fn emission_consumption_survives_eviction_abort_and_cache_reset() {
 }
 
 #[test]
-fn shared_queue_excludes_foreign_writers_and_retires_only_on_commit() {
+fn shared_queue_excludes_foreign_resizes_and_retires_only_on_commit() {
     let owner = RenderTarget::PrimaryWindow;
     let other = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     let buffers = std::array::from_fn(|_| {
         PoolBuffer(ResidentBuffer::new(LABEL, wgpu::BufferUsages::STORAGE).unwrap())
     });
     let mut queue = EventQueue::unpublished(buffers, 0, owner);
-    assert!(!queue.writable_by(other));
-    assert!(queue.settle(Some(owner), true));
+    assert!(!queue.resizable_by(other));
+    assert!(queue.settle_target(owner, true));
+    assert!(queue.finish_submission(true));
     queue.owner = Some(owner);
-    assert!(!queue.writable_by(other));
-    assert!(queue.writable_by(owner));
-    assert!(queue.settle(Some(owner), true));
-    assert!(queue.writable_by(other));
+    assert!(!queue.resizable_by(other));
+    assert!(queue.resizable_by(owner));
+    assert!(queue.settle_target(owner, true));
+    assert!(queue.finish_submission(true));
+    assert!(queue.resizable_by(other));
     let budget = GpuByteBudget::new(EventQueue::bytes(4096));
     let old = budget.reserve(EventQueue::bytes(0)).unwrap();
     assert!(!fits(&budget, EventQueue::bytes(4096)));
     queue.lifetime.retire_for = Some(owner);
-    assert!(queue.settle(Some(owner), false));
+    assert!(queue.settle_target(owner, false));
     queue.lifetime.retire_for = Some(owner);
-    assert!(queue.settle(Some(other), true));
-    assert!(!queue.settle(Some(owner), true));
+    assert!(queue.settle_target(other, true));
+    assert!(!queue.settle_target(owner, true));
     drop(old);
     assert!(fits(&budget, EventQueue::bytes(4096)));
 }

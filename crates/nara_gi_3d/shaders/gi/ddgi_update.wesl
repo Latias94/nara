@@ -154,10 +154,13 @@ fn box_hit(origin: vec3f, direction: vec3f, limit: f32) -> f32 {
             leave = min(leave, max(a, b));
         }
     }
-    if leave < enter {
+    if leave < enter || leave <= 0.0 {
         return -1.0;
     }
-    return select(leave, enter, enter > 0.0);
+    if enter <= 0.0 {
+        return min(leave, 0.01);
+    }
+    return enter;
 }
 
 fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
@@ -173,8 +176,15 @@ fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
         return -1.0;
     }
     let offset = sqrt(discriminant);
-    let enter = nearest - offset;
-    return select(nearest + offset, enter, enter > 0.0) / speed;
+    let enter = (nearest - offset) / speed;
+    let leave = (nearest + offset) / speed;
+    if leave <= 0.0 {
+        return -1.0;
+    }
+    if enter <= 0.0 {
+        return min(leave, 0.01);
+    }
+    return enter;
 }
 
 fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
@@ -335,7 +345,8 @@ fn begin_probe(slot: vec3u, lane: u32) -> ProbeRay {
     workgroupBarrier();
     let dirty = probe_dirty;
     // A new toroidal slot must be valid before the resolve can interpolate across it.
-    let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
+    let phase = (slot.x + 2u * slot.y + 3u * slot.z) & 3u;
+    let refresh = !retained || dirty.y != 0.0 || phase == lattice.oct_phase_valid.z;
     var direction = vec3f(0.0);
     if refresh {
         // Newly entered slots and camera cuts have a reproducible first sample.

@@ -190,7 +190,7 @@ impl DeviceParticles {
         }
         if !fits(&self.budget, base) {
             for state in self.emitters.values_mut() {
-                if state.clock.pending.is_some() {
+                if state.clock.pending.is_some() || state.last_used == capture {
                     continue;
                 }
                 if state.previous_trail.is_none() {
@@ -357,7 +357,7 @@ impl DeviceParticles {
         let stream = e.options.stream(e.entity);
         if let Some(queue) = self.events.get_mut(&stream)
             && queue.capacity != plan.events
-            && queue.writable_by(target)
+            && queue.resizable_by(target)
         {
             queue.lifetime.retire_for.get_or_insert(target);
         }

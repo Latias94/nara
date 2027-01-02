@@ -203,6 +203,7 @@ impl GpuVfx {
 
     pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
+        self.reactive.begin_frame();
         if let Some(gpu) = &mut self.device.gpu {
             let gpu = &mut gpu.value;
             gpu.view_groups.begin_frame();
@@ -221,7 +222,7 @@ impl GpuVfx {
     pub(super) fn clear_caches(&mut self) {
         self.abort_frame();
         self.device.gpu = None;
-        self.reactive.device.particles.clear();
+        self.reactive.clear_device_caches();
     }
 
     /// Prepares depth-ordered effects for the scene's shared transparent pass.
@@ -372,10 +373,13 @@ impl GpuVfx {
             self.reactive.device.packets.insert(
                 view.id,
                 MaskPacket {
-                    group: view_group.clone(),
+                    view_layout: gpu.pipelines.single_view_layout().clone(),
+                    empty_lut: gpu.empty_lut.clone(),
                     buffer: buffer.clone(),
+                    buffer_alloc,
                     end: self.bytes.len() as u64,
                     commands,
+                    group: None,
                 },
             );
         }
@@ -655,21 +659,60 @@ fn blend_state(blend: VfxBlendMode) -> wgpu::BlendState {
 // Sorted color draws and surface outputs are recorded through different renderer
 // interfaces. Retain only the prepared reactive draws until their view replays.
 struct MaskPacket {
-    group: wgpu::BindGroup,
+    view_layout: wgpu::BindGroupLayout,
+    empty_lut: wgpu::TextureView,
     buffer: wgpu::Buffer,
+    buffer_alloc: nara_render_core::gpu::GpuAllocationId,
     end: u64,
     commands: Vec<DrawCommand>,
+    group: Option<wgpu::BindGroup>,
 }
-#[derive(Clone, Default)]
+
+type MaskGroupCache = DeviceState<ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>>;
+
+#[derive(Default)]
 pub(super) struct ReactiveReplay {
+    world: Option<nara_ecs::bevy_ecs::world::WorldId>,
     views: std::collections::HashSet<nara_render_core::RenderViewId>,
+    scene: VfxScene,
+    queries: crate::vfx::VfxQueries,
+    reactive_query:
+        nara_ecs::CachedQuery<(nara_ecs::EntityRef<'static>, &'static crate::VfxLighting3d)>,
+    gpu_reactive_query: nara_ecs::CachedQuery<gpu_particles::EmitterQuery>,
+    gpu_reactive_sources: Vec<(nara_ecs::Entity, nara_render_data::RenderLayers)>,
     device: ReplayPackets,
+}
+
+impl Clone for ReactiveReplay {
+    fn clone(&self) -> Self {
+        Self {
+            views: self.views.clone(),
+            device: self.device.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl ReactiveReplay {
+    fn begin_frame(&self) {
+        if let Some(cache) = self.device.mask_groups.lock().as_mut() {
+            cache.value.begin_frame();
+        }
+    }
+
+    fn clear_device_caches(&self) {
+        self.device.packets.clear();
+        self.device.particles.clear();
+        let old = self.device.mask_groups.lock().take();
+        drop(old);
+    }
 }
 
 #[derive(Clone, Default)]
 struct ReplayPackets {
     particles: gpu_particles::MaskPackets,
     packets: Arc<PacketMailbox<nara_render_core::RenderViewId, MaskPacket>>,
+    mask_groups: Arc<common::SyncCell<Option<MaskGroupCache>>>,
 }
 impl nara_render_3d::RenderFeature3d for ReactiveReplay {
     fn name(&self) -> &'static str {
@@ -689,33 +732,51 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         world: &nara_ecs::World,
         frames: &[&nara_render_core::RenderFramePacket],
     ) {
+        if self
+            .world
+            .replace(world.id())
+            .is_some_and(|id| id != world.id())
+        {
+            self.scene = VfxScene::default();
+            self.queries = crate::vfx::VfxQueries::default();
+            self.reactive_query = Default::default();
+            self.gpu_reactive_query = Default::default();
+        }
         self.views.clear();
-        gpu_particles::reactive_views(world, frames, &mut self.views);
-        let Some(mut query) = world.try_query::<(nara_ecs::EntityRef, &crate::VfxLighting3d)>()
-        else {
-            return;
-        };
-        if !query
+        gpu_particles::reactive_views(
+            world,
+            frames,
+            &mut self.gpu_reactive_query,
+            &mut self.gpu_reactive_sources,
+            &mut self.views,
+        );
+        if !self
+            .reactive_query
             .iter(world)
             .any(|(e, style)| style.reactive && super::cpu_source(e))
         {
             return;
         }
-        let mut scene = VfxScene::default();
-        let mut queries = crate::vfx::VfxQueries::default();
         for view in frames.iter().flat_map(|f| f.views()) {
             if !self.views.contains(&view.id)
-                && super::inspect_cpu_view(world, view, &mut scene, &mut queries, |style| {
-                    style.reactive
-                })
+                && super::inspect_cpu_view(
+                    world,
+                    view,
+                    &mut self.scene,
+                    &mut self.queries,
+                    |style| style.reactive,
+                )
             {
                 self.views.insert(view.id);
             }
         }
+        self.scene.items.clear();
+        self.scene.styles.clear();
     }
     fn clear_caches(&mut self) {
-        self.device.packets.clear();
-        self.device.particles.clear();
+        self.clear_device_caches();
+        self.scene.items.clear();
+        self.scene.styles.clear();
     }
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.contains(&view.id)
@@ -727,6 +788,49 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         view: &nara_render_3d::RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
         if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+            if let Some(mut packet) = self.device.packets.remove(&view.view.id) {
+                let depth = view.raster_depth.ok_or(WgpuRenderError::InvalidTarget(
+                    "3D VFX reactive mask requires resolved depth",
+                ))?;
+                if depth.texture().sample_count() != 1 {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "3D VFX reactive mask requires single-sample depth",
+                    ));
+                }
+                let device = context.device();
+                let epoch = Some(context.gpu_context().epoch());
+                let group = {
+                    let mut guard = self.device.mask_groups.lock();
+                    let stale = guard
+                        .as_ref()
+                        .is_some_and(|state| state.stale(device, epoch));
+                    let dropped = stale.then(|| guard.take()).flatten();
+                    let state = guard.get_or_insert_with(|| {
+                        let mut state = DeviceState::new(device, group_cache());
+                        state.epoch = epoch;
+                        state
+                    });
+                    state.epoch = epoch;
+                    let group = state.value.optional(
+                        (packet.buffer.clone(), depth.clone()),
+                        [Some(packet.buffer_alloc), view.raster_depth_residency],
+                        || {
+                            pipeline::view_group_with_layout(
+                                device,
+                                &packet.view_layout,
+                                &packet.buffer,
+                                depth,
+                                &packet.empty_lut,
+                            )
+                        },
+                    );
+                    drop(guard);
+                    drop(dropped);
+                    group
+                };
+                packet.group = Some(group);
+                self.device.packets.insert(view.view.id, packet);
+            }
             context.record_draw_calls(self.device.particles.count(&view.view.id));
         }
         Ok(())
@@ -740,14 +844,16 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
             return Ok(());
         }
-        if let Some(packet) = self.device.packets.remove(&view.view.id) {
+        if let Some(packet) = self.device.packets.remove(&view.view.id)
+            && let Some(group) = &packet.group
+        {
             pass.set_vertex_buffer(
                 0,
                 packet
                     .buffer
                     .slice(size_of::<ViewUniform>() as u64..packet.end),
             );
-            pass.set_bind_group(0, &packet.group, &[]);
+            pass.set_bind_group(0, group, &[]);
             for command in packet.commands {
                 command.draw(pass, command.instances.clone());
             }

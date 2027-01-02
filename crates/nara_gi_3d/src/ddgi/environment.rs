@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Vec3};
-use nara_ecs::{Entity, World};
+use nara_ecs::{CachedQuery, Entity, EntityRef, World};
 use nara_render_3d::{
     EnvironmentMap, EnvironmentSettings3d, IrradianceProbe3d, Lightmap3d, Lightmap3dSource,
     ProceduralSky, Skybox,
@@ -13,14 +13,22 @@ use crate::AmbientCubeGrid3d;
 // A bounded coverage test for the material pass's static diffuse sources. No SH data
 // or lighting energy is copied into the screen pass.
 #[derive(Default)]
-pub(super) struct Environment {
+pub(super) struct ExtractedEnvironment {
+    lightmaps: CachedQuery<(EntityRef<'static>, &'static Lightmap3d)>,
+    lightmap_sources: CachedQuery<(EntityRef<'static>, &'static Lightmap3dSource)>,
+    probes: CachedQuery<(
+        EntityRef<'static>,
+        &'static GlobalTransform,
+        &'static IrradianceProbe3d,
+    )>,
+    grids: CachedQuery<(EntityRef<'static>, &'static AmbientCubeGrid3d)>,
+    baked: Vec<(Entity, RenderLayers)>,
     boxes: Vec<Volume>,
-    camera_map: bool,
-    baked: bool,
 }
 
 struct Volume {
     entity: Entity,
+    layers: RenderLayers,
     center: [f64; 3],
     inverse: Mat3,
     kind: VolumeKind,
@@ -51,123 +59,132 @@ fn indoor_fill(ambient: Vec3, static_diffuse: bool) -> f32 {
     (0.04 - ambient.max_element()).clamp(0.0, 0.04)
 }
 
-impl Environment {
-    pub(super) fn capture(
-        world: &World,
-        camera: Entity,
-        visibility: &nara_render_data_3d::ViewVisibility,
-    ) -> Self {
-        let ibl_enabled = world
-            .get::<EnvironmentSettings3d>(camera)
-            .is_none_or(|settings| settings.intensity > 0.0);
-        let has_environment = world
-            .get::<EnvironmentMap>(camera)
-            .is_some_and(|map| map.radiance().is_some() || map.image(world).is_some())
-            || world.get::<ProceduralSky>(camera).is_some()
-            || world.get::<Skybox>(camera).is_some_and(|sky| {
-                sky.procedural.is_some()
-                    || sky
-                        .image
-                        .as_ref()
-                        .is_some_and(|image| image.resolve(world).is_some())
-            })
-            || nara_render_3d::atmospheric_sky_for_view(world, camera).is_some();
-        let mut result = Self {
-            camera_map: ibl_enabled && has_environment,
-            ..Default::default()
-        };
-        let visible = |entity| {
-            world
-                .get::<InheritedVisibility>(entity)
-                .is_none_or(|v| v.get())
-                && visibility.sees(
-                    entity,
-                    world
-                        .get::<RenderLayers>(entity)
-                        .copied()
-                        .unwrap_or_default(),
-                )
-        };
-        if let Some(mut query) = world.try_query::<(Entity, &Lightmap3d)>() {
-            result.baked = query
-                .iter(world)
-                .any(|(entity, map)| visible(entity) && map.intensity > 0.0);
+pub(super) fn camera_has_environment(world: &World, camera: Entity) -> bool {
+    let ibl_enabled = world
+        .get::<EnvironmentSettings3d>(camera)
+        .is_none_or(|settings| settings.intensity > 0.0);
+    if !ibl_enabled {
+        return false;
+    }
+    world
+        .get::<EnvironmentMap>(camera)
+        .is_some_and(|map| map.radiance().is_some() || map.image(world).is_some())
+        || world.get::<ProceduralSky>(camera).is_some()
+        || world.get::<Skybox>(camera).is_some_and(|sky| {
+            sky.procedural.is_some()
+                || sky
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.resolve(world).is_some())
+        })
+        || nara_render_3d::atmospheric_sky_for_view(world, camera).is_some()
+}
+
+impl ExtractedEnvironment {
+    pub(super) fn capture(&mut self, world: &World, active: bool) {
+        self.baked.clear();
+        self.boxes.clear();
+        if !active {
+            return;
         }
-        if !result.baked
-            && let Some(mut query) = world.try_query::<(Entity, &Lightmap3dSource)>()
-        {
-            result.baked = query.iter(world).any(|(entity, map)| {
-                map.atlas.is_some()
-                    && map.intensity.is_finite()
-                    && map.intensity > 0.0
-                    && visible(entity)
-                    && world.get::<Lightmap3d>(entity).is_none()
-            });
+        for (entity, map) in self.lightmaps.iter(world) {
+            if map.intensity > 0.0 && entity.get::<InheritedVisibility>().is_none_or(|v| v.get()) {
+                self.baked.push((
+                    entity.id(),
+                    entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                ));
+            }
         }
-        if let Some(mut query) = world.try_query::<(Entity, &GlobalTransform, &IrradianceProbe3d)>()
-        {
-            for (entity, pose, probe) in query.iter(world) {
-                if !probe.enabled
-                    || !visible(entity)
-                    || !probe.intensity.is_finite()
-                    || probe.intensity <= 0.0
-                    || !probe.half_extents.cmpgt(Vec3::ZERO).all()
-                {
+        for (entity, map) in self.lightmap_sources.iter(world) {
+            if map.atlas.is_some()
+                && map.intensity.is_finite()
+                && map.intensity > 0.0
+                && !entity.contains::<Lightmap3d>()
+                && entity.get::<InheritedVisibility>().is_none_or(|v| v.get())
+            {
+                self.baked.push((
+                    entity.id(),
+                    entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                ));
+            }
+        }
+        for (entity, pose, probe) in self.probes.iter(world) {
+            if !probe.enabled
+                || entity
+                    .get::<InheritedVisibility>()
+                    .is_some_and(|v| !v.get())
+                || !probe.intensity.is_finite()
+                || probe.intensity <= 0.0
+                || !probe.half_extents.cmpgt(Vec3::ZERO).all()
+            {
+                continue;
+            }
+            let axes = Mat3::from_mat4(pose.matrix()) * Mat3::from_diagonal(probe.half_extents);
+            if pose.translation().is_finite()
+                && let Some(inverse) = nara_render_3d::ObbInverseAxes::new(axes)
+            {
+                self.boxes.push(Volume {
+                    entity: entity.id(),
+                    layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                    center: pose.translation().as_dvec3().to_array(),
+                    inverse: inverse.0,
+                    kind: VolumeKind::Probe,
+                });
+            }
+        }
+        for (entity, grid) in self.grids.iter(world) {
+            if grid.enabled
+                && entity.get::<InheritedVisibility>().is_none_or(|v| v.get())
+                && grid.is_valid()
+            {
+                let center = ((grid.min.as_dvec3() + grid.max.as_dvec3()) * 0.5).to_array();
+                let inv_half_extent = ((grid.max.as_dvec3() - grid.min.as_dvec3()) * 0.5)
+                    .recip()
+                    .as_vec3();
+                if !inv_half_extent.is_finite() {
                     continue;
                 }
-                let axes = Mat3::from_mat4(pose.matrix()) * Mat3::from_diagonal(probe.half_extents);
-                if pose.translation().is_finite()
-                    && let Some(inverse) = nara_render_3d::ObbInverseAxes::new(axes)
-                {
-                    result.boxes.push(Volume {
-                        entity,
-                        center: pose.translation().as_dvec3().to_array(),
-                        inverse: inverse.0,
-                        kind: VolumeKind::Probe,
-                    });
-                }
+                let inverse = Mat3::from_diagonal(inv_half_extent);
+                let absolute = !nara_render_3d::is_origin_exempt(world, entity.id());
+                self.boxes.push(Volume {
+                    entity: entity.id(),
+                    layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                    center,
+                    inverse,
+                    kind: if absolute {
+                        VolumeKind::AbsoluteGrid
+                    } else {
+                        VolumeKind::LocalGrid
+                    },
+                });
             }
         }
-        if let Some(mut query) = world.try_query::<(Entity, &AmbientCubeGrid3d)>() {
-            for (entity, grid) in query.iter(world) {
-                if grid.enabled && visible(entity) && grid.is_valid() {
-                    let center = ((grid.min.as_dvec3() + grid.max.as_dvec3()) * 0.5).to_array();
-                    let inv_half_extent = ((grid.max.as_dvec3() - grid.min.as_dvec3()) * 0.5)
-                        .recip()
-                        .as_vec3();
-                    if !inv_half_extent.is_finite() {
-                        continue;
-                    }
-                    let inverse = Mat3::from_diagonal(inv_half_extent);
-                    let absolute = !nara_render_3d::is_origin_exempt(world, entity);
-                    result.boxes.push(Volume {
-                        entity,
-                        center,
-                        inverse,
-                        kind: if absolute {
-                            VolumeKind::AbsoluteGrid
-                        } else {
-                            VolumeKind::LocalGrid
-                        },
-                    });
-                }
-            }
-        }
-        result
     }
 
-    pub(super) fn pack(&self, origin: Vec3, offset: [f64; 3], ambient: Vec3) -> Coverage {
+    pub(super) fn pack(
+        &self,
+        camera_map: bool,
+        visibility: &nara_render_data_3d::ViewVisibility,
+        origin: Vec3,
+        offset: [f64; 3],
+        ambient: Vec3,
+    ) -> Coverage {
         let mut coverage = Coverage::zeroed();
-        let overflow = self.boxes.len() > coverage.volumes.len();
-        coverage.info[1] = f32::from(u8::from(self.camera_map));
-        // Baked receivers are known only to PBR. Conservatively skip extra fill in
-        // baked views and when the compact coverage list cannot represent all probes.
-        coverage.info[2] = indoor_fill(ambient, self.camera_map || self.baked || overflow);
+        let baked = self
+            .baked
+            .iter()
+            .any(|&(entity, layers)| visibility.sees(entity, layers));
+        coverage.info[1] = f32::from(u8::from(camera_map));
         // Keep a sorted, fixed-size prefix without allocating in the resolve pass.
         // A single entity may provide both a probe and a grid.
         let mut nearest = [((0_u64, 0_u64, VolumeKind::Probe), 0_usize, [0_f64; 3]); CAPACITY];
         let mut count = 0;
+        let mut visible_boxes = 0usize;
         for (index, volume) in self.boxes.iter().enumerate() {
+            if !visibility.sees(volume.entity, volume.layers) {
+                continue;
+            }
+            visible_boxes += 1;
             let basis = if volume.kind == VolumeKind::AbsoluteGrid {
                 offset
             } else {
@@ -194,6 +211,10 @@ impl Environment {
                 nearest[at] = (key, index, relative);
             }
         }
+        let overflow = visible_boxes > coverage.volumes.len();
+        // Baked receivers are known only to PBR. Conservatively skip extra fill in
+        // baked views and when the compact coverage list cannot represent all probes.
+        coverage.info[2] = indoor_fill(ambient, camera_map || baked || overflow);
         for (&(_, index, relative), slot) in nearest[..count].iter().zip(&mut coverage.volumes) {
             let relative = Vec3::from_array(relative.map(|v| v as f32));
             let [x, y, z] = self.boxes[index]
@@ -229,13 +250,16 @@ fn grid_midpoint_is_rebased_before_narrowing_and_honors_camera_exclusions() {
         })
         .id();
     let camera = world.spawn_empty().id();
-    let coverage = |world: &World| {
-        Environment::capture(
-            world,
-            camera,
+    let mut extracted = ExtractedEnvironment::default();
+    let mut coverage = |world: &World| {
+        extracted.capture(world, true);
+        extracted.pack(
+            camera_has_environment(world, camera),
             &ViewVisibility::with_layers(world, camera, RenderLayers::DEFAULT),
+            Vec3::ZERO,
+            [16_777_216.; 3],
+            Vec3::ZERO,
         )
-        .pack(Vec3::ZERO, [16_777_216.; 3], Vec3::ZERO)
     };
     let packed = coverage(&world);
     assert_eq!(packed.info[0], 1.);
@@ -263,9 +287,17 @@ fn exempt_grids_inherit_the_scene_origin_policy() {
             },
         ))
         .id();
-    let center = |world: &World| {
-        Environment::capture(world, camera, &RenderLayers::DEFAULT.into())
-            .pack(Vec3::ONE, [100.; 3], Vec3::ZERO)
+    let mut extracted = ExtractedEnvironment::default();
+    let mut center = |world: &World| {
+        extracted.capture(world, true);
+        extracted
+            .pack(
+                camera_has_environment(world, camera),
+                &RenderLayers::DEFAULT.into(),
+                Vec3::ONE,
+                [100.; 3],
+                Vec3::ZERO,
+            )
             .volumes[0][3]
     };
     assert_eq!(center(&world), [-99., -99., -99., 0.]);
@@ -279,28 +311,26 @@ fn exempt_grids_inherit_the_scene_origin_policy() {
 #[test]
 fn subnormal_grid_does_not_claim_environment_coverage() {
     let mut world = World::new();
-    let camera = world.spawn_empty().id();
     world.spawn(AmbientCubeGrid3d {
         min: Vec3::ZERO,
         max: Vec3::splat(f32::from_bits(1)),
         ..Default::default()
     });
-    assert!(
-        Environment::capture(&world, camera, &RenderLayers::DEFAULT.into())
-            .boxes
-            .is_empty()
-    );
+    let mut extracted = ExtractedEnvironment::default();
+    extracted.capture(&world, true);
+    assert!(extracted.boxes.is_empty());
 }
 
 #[test]
 fn closest_sixteen_volumes_win_across_rebases_and_archetype_orders() {
     let mut world = World::new();
-    let mut environment = Environment::default();
+    let mut environment = ExtractedEnvironment::default();
     for distance in (1..=24).rev() {
         let absolute = distance % 2 == 0;
         let x = 5.0 + f64::from(distance) + if absolute { 1000.0 } else { 0.0 };
         environment.boxes.push(Volume {
             entity: world.spawn_empty().id(),
+            layers: RenderLayers::DEFAULT,
             center: [x, -0., 0.],
             inverse: Mat3::IDENTITY,
             kind: if absolute {
@@ -310,8 +340,16 @@ fn closest_sixteen_volumes_win_across_rebases_and_archetype_orders() {
             },
         });
     }
-    let pack =
-        |environment: &Environment| environment.pack(Vec3::X * 5., [1000., 0., 0.], Vec3::ZERO);
+    let visibility = RenderLayers::DEFAULT.into();
+    let pack = |environment: &ExtractedEnvironment| {
+        environment.pack(
+            false,
+            &visibility,
+            Vec3::X * 5.,
+            [1000., 0., 0.],
+            Vec3::ZERO,
+        )
+    };
     let first = pack(&environment);
     assert_eq!(first.info, [16., 0., 0., 0.]);
     assert_eq!(
@@ -325,4 +363,53 @@ fn closest_sixteen_volumes_win_across_rebases_and_archetype_orders() {
     let tied = pack(&environment);
     environment.boxes.reverse();
     assert_eq!(pack(&environment).volumes, tied.volumes);
+}
+
+#[test]
+fn extracted_environment_filters_layers_and_overflow_per_view_from_one_capture() {
+    let mut world = World::new();
+    for i in 0..17 {
+        world.spawn((
+            AmbientCubeGrid3d {
+                min: Vec3::new(i as f32 * 4.0, 0.0, 0.0),
+                max: Vec3::new(i as f32 * 4.0 + 2.0, 2.0, 2.0),
+                ..Default::default()
+            },
+            RenderLayers::layer(1),
+        ));
+    }
+    world.spawn((
+        AmbientCubeGrid3d {
+            min: Vec3::ZERO,
+            max: Vec3::splat(2.0),
+            ..Default::default()
+        },
+        RenderLayers::DEFAULT,
+    ));
+    let mut extracted = ExtractedEnvironment::default();
+    extracted.capture(&world, true);
+    // View on layer 0 sees only 1 volume (no overflow -> low-tier indoor fill active).
+    let layer0 = extracted.pack(
+        false,
+        &RenderLayers::DEFAULT.into(),
+        Vec3::ZERO,
+        [0.0; 3],
+        Vec3::ZERO,
+    );
+    assert_eq!(layer0.info[0], 1.0);
+    assert!(layer0.info[2] > 0.0);
+    // View on layer 1 sees 17 volumes (overflow -> low-tier indoor fill suppressed).
+    let layer1 = extracted.pack(
+        false,
+        &RenderLayers::layer(1).into(),
+        Vec3::ZERO,
+        [0.0; 3],
+        Vec3::ZERO,
+    );
+    assert_eq!(layer1.info[0], 16.0);
+    assert_eq!(layer1.info[2], 0.0);
+    // Inactive capture clears reusable buffers without panicking.
+    extracted.capture(&world, false);
+    assert!(extracted.boxes.is_empty());
+    assert!(extracted.baked.is_empty());
 }

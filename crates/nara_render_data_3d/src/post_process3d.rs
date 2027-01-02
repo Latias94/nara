@@ -282,6 +282,10 @@ impl Default for SsrSettings {
 }
 
 /// Adds Halton subpixel camera jitter when attached to a 3D camera.
+///
+/// When automatic temporal reconstruction (TAA or an upscaler) is enabled on the camera,
+/// the temporal sampling phase count is determined automatically from the render/display
+/// resolution ratio, overriding `sample_count` and `scale`.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.TemporalJitter3d",
@@ -298,8 +302,13 @@ impl Default for SsrSettings {
 pub struct TemporalJitter3d {
     pub enabled: bool,
     /// Number of samples in the cycle. Zero selects a single sample.
+    ///
+    /// Overridden by the automatic render/display resolution ratio phase count when
+    /// temporal reconstruction (TAA or an upscaler) is enabled.
     pub sample_count: u32,
     /// Multiplier in pixels. Non-finite values are treated as zero.
+    ///
+    /// Overridden when automatic temporal reconstruction (TAA or an upscaler) is enabled.
     pub scale: f32,
     /// Enables this jitter only while the camera's TAA pass is active.
     pub taa_only: bool,

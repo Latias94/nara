@@ -35,10 +35,6 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
                 sharpen_strength: 0.0,
                 ..Default::default()
             },
-            TemporalJitter3d {
-                enabled: false,
-                ..Default::default()
-            },
             PainterlySettings3d {
                 enabled: false,
                 ..Default::default()
@@ -740,7 +736,6 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             },
             TemporalJitter3d {
                 enabled: true,
-                sample_count: 3,
                 ..Default::default()
             },
             PainterlySettings3d {
@@ -776,8 +771,9 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             .get(view)
             .unwrap()
     };
+    let phase_count = nara_render_core::temporal_phase_count(extent.width, extent.width);
     let mut sample = frame(&mut runner);
-    for _ in 0..3 {
+    for _ in 0..phase_count {
         if jitter(&runner, &sample).sample_index == 1 {
             break;
         }
@@ -790,7 +786,7 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
     let offset = jitter(&runner, &output).current_pixels;
     assert!(offset.x > 0.0 && offset.x < 0.5, "{offset:?}");
     let next_cycle = |runner: &mut OffscreenRunner| {
-        for _ in 0..2 {
+        for _ in 0..phase_count - 1 {
             frame(runner);
         }
         let (output, pixels) = screenshot(runner, target);
