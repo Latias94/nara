@@ -225,3 +225,321 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
         after_release.translation
     );
 }
+
+#[test]
+fn application_suspended_and_viewport_metrics_changed_clear_stuck_camera_inputs() {
+    use nara_input::{InputWindowEvent, KeyCode};
+
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let generation = runtime.generation();
+    runtime.finish().unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((
+        InputPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        FlatViewPlugin,
+        CameraRigPlugin,
+    ))
+    .unwrap();
+    let win_a = Window {
+        resolution: WindowResolution::new(200, 100),
+        focused: true,
+        ..Default::default()
+    };
+    let win_b = Window {
+        id: nara_window::WindowId::new(2),
+        resolution: WindowResolution::new(200, 100),
+        focused: true,
+        ..Default::default()
+    };
+    app.insert_resource(PrimaryWindowId(win_a.id)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(win_a.clone());
+    world.spawn(win_b.clone());
+    let cam_a = world
+        .spawn((
+            Camera {
+                viewport: ViewportRect::new(0, 0, 200, 100),
+                ..Camera::pbr_3d()
+            },
+            FlyCamera3d::default()
+                .with_speed(10.0)
+                .with_move_damping(0.0)
+                .with_look_sensitivity(0.01),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let views = world.resource::<ExtractedViews>();
+    let view_a = views
+        .as_slice()
+        .iter()
+        .find(|v| v.camera_entity == cam_a)
+        .unwrap()
+        .id;
+    let packet_a = build_render_frame_packet_with_world_canvas(
+        generation,
+        1,
+        Some(win_a.id),
+        [&win_a],
+        views,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    publish_presented_world_frame(world, &packet_a, Some(WorldInputMapping2d::identity()));
+    world.entity_mut(cam_a).insert(CameraInputTarget::viewport(
+        win_a.id,
+        InputSeatId::PRIMARY,
+        view_a,
+    ));
+    let cam_b = world
+        .spawn((
+            Camera {
+                target: nara_render_data::RenderTarget::Window(win_b.id),
+                viewport: ViewportRect::new(0, 0, 200, 100),
+                ..Camera::pbr_3d()
+            },
+            FlyCamera3d::default()
+                .with_speed(10.0)
+                .with_move_damping(0.0)
+                .with_look_sensitivity(0.01),
+            CameraInputTarget::window(win_b.id, InputSeatId::PRIMARY),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let push = |app: &mut App, window: nara_window::WindowId, kind: InputEdgeKind| {
+        app.world_mut().unwrap().write_message(InputEdge::new(
+            InputWindowId::new(window.get()),
+            InputSeatId::PRIMARY,
+            kind,
+        ));
+    };
+
+    // Start dragging & holding W on both windows.
+    for win in [win_a.id, win_b.id] {
+        push(
+            &mut app,
+            win,
+            InputEdgeKind::PointerButton {
+                pointer: InputPointerId::PRIMARY,
+                button: MouseButton::Right,
+                phase: ButtonTransitionPhase::Pressed,
+                position: Some(Vec2::new(50.0, 50.0)),
+            },
+        );
+        push(
+            &mut app,
+            win,
+            InputEdgeKind::Key {
+                key: KeyCode::KeyW,
+                phase: ButtonTransitionPhase::Pressed,
+            },
+        );
+    }
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert!(app.world().get::<Transform>(cam_a).unwrap().translation.z < 0.0);
+    assert!(app.world().get::<Transform>(cam_b).unwrap().translation.z < 0.0);
+
+    // ViewportMetricsChanged on win_a cancels win_a's pointer drag so a jumped cursor causes zero rotation.
+    let rot_a_before = app.world().get::<Transform>(cam_a).unwrap().rotation;
+    push(
+        &mut app,
+        win_a.id,
+        InputEdgeKind::Window(InputWindowEvent::ViewportMetricsChanged {
+            geometry_revision: 2,
+            logical_width: 200.0,
+            logical_height: 100.0,
+            usable_min: [0.0, 0.0],
+            usable_max: [200.0, 100.0],
+        }),
+    );
+    push(
+        &mut app,
+        win_a.id,
+        InputEdgeKind::PointerMoved {
+            pointer: InputPointerId::PRIMARY,
+            position: Vec2::new(180.0, 90.0),
+        },
+    );
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(cam_a).unwrap().rotation,
+        rot_a_before
+    );
+
+    // Re-arm drag on win_a, then send ApplicationSuspended on win_a only -> MUST clear BOTH win_a and win_b!
+    push(
+        &mut app,
+        win_a.id,
+        InputEdgeKind::PointerButton {
+            pointer: InputPointerId::PRIMARY,
+            button: MouseButton::Right,
+            phase: ButtonTransitionPhase::Pressed,
+            position: Some(Vec2::new(50.0, 50.0)),
+        },
+    );
+    push(
+        &mut app,
+        win_a.id,
+        InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended),
+    );
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let pose_a_suspended = *app.world().get::<Transform>(cam_a).unwrap();
+    let pose_b_suspended = *app.world().get::<Transform>(cam_b).unwrap();
+
+    // Subsequent frame with moved pointers and no pressed buttons must keep BOTH cameras stationary.
+    for win in [win_a.id, win_b.id] {
+        push(
+            &mut app,
+            win,
+            InputEdgeKind::PointerMoved {
+                pointer: InputPointerId::PRIMARY,
+                position: Vec2::new(190.0, 10.0),
+            },
+        );
+    }
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        *app.world().get::<Transform>(cam_a).unwrap(),
+        pose_a_suspended
+    );
+    assert_eq!(
+        *app.world().get::<Transform>(cam_b).unwrap(),
+        pose_b_suspended
+    );
+}
+
+#[test]
+fn viewport_resize_scale_and_metrics_events_clear_held_movement_keys() {
+    use nara_input::{InputWindowEvent, KeyCode};
+
+    let events = [
+        InputWindowEvent::ViewportMetricsChanged {
+            geometry_revision: 2,
+            logical_width: 200.0,
+            logical_height: 100.0,
+            usable_min: [0.0, 0.0],
+            usable_max: [200.0, 100.0],
+        },
+        InputWindowEvent::Resized {
+            logical_size: Vec2::new(300.0, 150.0),
+        },
+        InputWindowEvent::ScaleFactorChanged { scale_factor: 2.0 },
+    ];
+
+    for event in events {
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let generation = runtime.generation();
+        runtime.finish().unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((
+            InputPlugin,
+            SpatialPlugin,
+            RenderPlugin::default(),
+            FlatViewPlugin,
+            CameraRigPlugin,
+        ))
+        .unwrap();
+        let window = Window {
+            resolution: WindowResolution::new(200, 100),
+            focused: true,
+            ..Default::default()
+        };
+        app.insert_resource(PrimaryWindowId(window.id)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(window.clone());
+        let cam = world
+            .spawn((
+                Camera {
+                    viewport: ViewportRect::new(0, 0, 200, 100),
+                    ..Camera::pbr_3d()
+                },
+                FlyCamera3d::default()
+                    .with_speed(10.0)
+                    .with_move_damping(0.0)
+                    .with_look_sensitivity(0.01),
+            ))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        let views = world.resource::<ExtractedViews>();
+        let view = views
+            .as_slice()
+            .iter()
+            .find(|v| v.camera_entity == cam)
+            .unwrap()
+            .id;
+        let packet = build_render_frame_packet_with_world_canvas(
+            generation,
+            1,
+            Some(window.id),
+            [&window],
+            views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+        world.entity_mut(cam).insert(CameraInputTarget::viewport(
+            window.id,
+            InputSeatId::PRIMARY,
+            view,
+        ));
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let push = |app: &mut App, kind: InputEdgeKind| {
+            app.world_mut().unwrap().write_message(InputEdge::new(
+                InputWindowId::new(window.id.get()),
+                InputSeatId::PRIMARY,
+                kind,
+            ));
+        };
+
+        // Hold RMB + W inside the viewport rig and verify forward motion starts.
+        push(
+            &mut app,
+            InputEdgeKind::PointerButton {
+                pointer: InputPointerId::PRIMARY,
+                button: MouseButton::Right,
+                phase: ButtonTransitionPhase::Pressed,
+                position: Some(Vec2::new(50.0, 50.0)),
+            },
+        );
+        push(
+            &mut app,
+            InputEdgeKind::Key {
+                key: KeyCode::KeyW,
+                phase: ButtonTransitionPhase::Pressed,
+            },
+        );
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let moved = *app.world().get::<Transform>(cam).unwrap();
+        assert!(
+            moved.translation.z < 0.0,
+            "viewport camera must move while holding RMB+W before {event:?}"
+        );
+
+        // Firing ViewportMetricsChanged / Resized / ScaleFactorChanged without releasing W
+        // or moving the pointer must clear held movement keys and stop immediately.
+        push(&mut app, InputEdgeKind::Window(event));
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert_eq!(
+            *app.world().get::<Transform>(cam).unwrap(),
+            moved,
+            "held movement must stop immediately on {event:?}"
+        );
+
+        // Subsequent frames without new key presses must remain stationary.
+        app.update_with_delta(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            *app.world().get::<Transform>(cam).unwrap(),
+            moved,
+            "held movement must stay cleared after {event:?}"
+        );
+    }
+}

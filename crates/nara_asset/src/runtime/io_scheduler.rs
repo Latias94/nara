@@ -145,11 +145,10 @@ impl IoScheduler {
 
     fn wake_all(waiters: impl IntoIterator<Item = Arc<Waker>>) {
         for waiter in waiters {
-            // Executor callbacks can panic, including during waker destruction.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                waiter.wake_by_ref();
-                drop(waiter);
-            }));
+            // Executor callbacks can panic during both wake and waker destruction.
+            // Isolate them separately so a wake panic followed by a drop panic cannot abort.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake_by_ref()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(waiter)));
         }
     }
     pub(super) fn epoch(&self) -> u64 {
@@ -192,12 +191,29 @@ impl IoScheduler {
         bytes: u64,
         order: Option<Order>,
     ) -> Result<Option<Permit>, AssetLoadError> {
-        self.try_acquire(reference, bytes, order, order.is_some(), None)
+        self.admit_with_headroom(reference, bytes, bytes, order)
+    }
+    pub(super) fn admit_with_headroom(
+        &self,
+        reference: AssetProductRef,
+        used_bytes: u64,
+        reserved_bytes: u64,
+        order: Option<Order>,
+    ) -> Result<Option<Permit>, AssetLoadError> {
+        self.try_acquire(
+            reference,
+            used_bytes,
+            reserved_bytes.max(used_bytes),
+            order,
+            order.is_some(),
+            None,
+        )
     }
     fn try_acquire(
         &self,
         reference: AssetProductRef,
-        bytes: u64,
+        used_bytes: u64,
+        reserved_bytes: u64,
         order: Option<Order>,
         frame_bound: bool,
         waker: Option<&Waker>,
@@ -209,11 +225,11 @@ impl IoScheduler {
         let mut admitted = None;
         let mut state = self.lock();
         let limits = state.limits;
-        if bytes > limits.max_in_flight_bytes || limits.max_in_flight_reads == 0 {
+        if reserved_bytes > limits.max_in_flight_bytes || limits.max_in_flight_reads == 0 {
             state.stats.rejected_requests += 1;
             return Err(AssetLoadError::IoAdmission {
                 reference,
-                estimated_bytes: bytes,
+                estimated_bytes: reserved_bytes,
                 limits,
             });
         }
@@ -245,13 +261,13 @@ impl IoScheduler {
             }
         }
         if state.stats.in_flight_reads >= limits.max_in_flight_reads
-            || bytes
+            || reserved_bytes
                 > limits
                     .max_in_flight_bytes
                     .saturating_sub(state.stats.in_flight_bytes)
             || frame_bound
                 && (state.dispatched >= limits.max_in_flight_reads
-                    || bytes > limits.max_in_flight_bytes.saturating_sub(state.bytes))
+                    || reserved_bytes > limits.max_in_flight_bytes.saturating_sub(state.bytes))
         {
             if let Some(order) = order
                 && waker.is_none()
@@ -277,10 +293,10 @@ impl IoScheduler {
         }
         if frame_bound {
             state.dispatched += 1;
-            state.bytes += bytes;
+            state.bytes += reserved_bytes;
         }
         state.stats.in_flight_reads += 1;
-        state.stats.in_flight_bytes += bytes;
+        state.stats.in_flight_bytes += reserved_bytes;
         let unblocked = (admitted.is_some() || released_reservation)
             && !state.waiting.is_empty()
             && state.stats.in_flight_reads < limits.max_in_flight_reads
@@ -291,7 +307,8 @@ impl IoScheduler {
             transfer: None,
             frame: frame_bound.then_some(epoch),
             io: self.clone(),
-            bytes,
+            reserved_bytes,
+            used_bytes,
         };
         if unblocked {
             self.notify();
@@ -300,16 +317,30 @@ impl IoScheduler {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ReserveError {
+    Busy {
+        reference: AssetProductRef,
+        required_bytes: u64,
+    },
+    Failed(AssetLoadError),
+}
+
 pub(super) struct Permit {
     #[cfg(feature = "cooked-portable")]
     transfer: Option<u64>,
     io: IoScheduler,
     frame: Option<u64>,
-    bytes: u64,
+    reserved_bytes: u64,
+    used_bytes: u64,
 }
 impl Permit {
-    pub(super) fn bytes(&self) -> u64 {
-        self.bytes
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.used_bytes
     }
 
     // Never wait for a second slot while holding the root read.
@@ -317,26 +348,71 @@ impl Permit {
         &mut self,
         reference: AssetProductRef,
         extra: u64,
-    ) -> Result<(), AssetLoadError> {
+    ) -> Result<(), ReserveError> {
+        if extra == 0 {
+            return Ok(());
+        }
+        let Some(new_used) = self.used_bytes.checked_add(extra) else {
+            let mut state = self.io.lock();
+            let limits = state.limits;
+            state.stats.rejected_requests += 1;
+            return Err(ReserveError::Failed(AssetLoadError::IoAdmission {
+                reference,
+                estimated_bytes: u64::MAX,
+                limits,
+            }));
+        };
+        #[cfg(feature = "cooked-portable")]
+        let is_transfer = self.transfer.is_some();
+        #[cfg(not(feature = "cooked-portable"))]
+        let is_transfer = false;
+        if !is_transfer && new_used <= self.reserved_bytes {
+            self.used_bytes = new_used;
+            return Ok(());
+        }
         let mut state = self.io.lock();
+        #[cfg(feature = "cooked-portable")]
+        if let Some(id) = self.transfer
+            && !state.transfers.contains_key(&id)
+        {
+            return Err(ReserveError::Failed(crate::SegmentError::Cancelled.into()));
+        }
+        if new_used <= self.reserved_bytes {
+            self.used_bytes = new_used;
+            return Ok(());
+        }
         let limits = state.limits;
-        if extra
+        if new_used > limits.max_in_flight_bytes {
+            state.stats.rejected_requests += 1;
+            return Err(ReserveError::Failed(AssetLoadError::IoAdmission {
+                reference,
+                estimated_bytes: new_used,
+                limits,
+            }));
+        }
+        let delta = new_used - self.reserved_bytes;
+        if delta
             > limits
                 .max_in_flight_bytes
                 .saturating_sub(state.stats.in_flight_bytes)
         {
-            state.stats.rejected_requests += 1;
-            return Err(AssetLoadError::IoAdmission {
+            return Err(ReserveError::Busy {
                 reference,
-                estimated_bytes: self.bytes.saturating_add(extra),
-                limits,
+                required_bytes: new_used,
             });
         }
-        state.stats.in_flight_bytes += extra;
+        state.stats.in_flight_bytes += delta;
         if self.frame == Some(state.epoch) {
-            state.bytes = state.bytes.saturating_add(extra);
+            state.bytes = state.bytes.saturating_add(delta);
         }
-        self.bytes += extra;
+        self.reserved_bytes = new_used;
+        self.used_bytes = new_used;
+        #[cfg(feature = "cooked-portable")]
+        if let Some(id) = self.transfer
+            && let Some((recorded, _)) = state.transfers.get_mut(&id)
+        {
+            *recorded = self.reserved_bytes;
+        }
         Ok(())
     }
 }
@@ -351,7 +427,7 @@ impl Drop for Permit {
             return;
         }
         state.stats.in_flight_reads -= 1;
-        state.stats.in_flight_bytes -= self.bytes;
+        state.stats.in_flight_bytes -= self.reserved_bytes;
         drop(state);
         self.io.notify();
     }
@@ -421,7 +497,14 @@ impl IoScheduler {
             }
             // Other subscriptions can warm a segment or release a lease while we wait.
             let bytes = super::catch_asset_load(reference, || Ok(charge(source, reference)))?;
-            match self.try_acquire(reference, bytes, Some(order), frame_bound, Some(cx.waker())) {
+            match self.try_acquire(
+                reference,
+                bytes,
+                bytes,
+                Some(order),
+                frame_bound,
+                Some(cx.waker()),
+            ) {
                 Ok(None) => {
                     // Both queues must be registered before the final state check.
                     if cancelled.as_mut().poll(cx).is_ready()
@@ -439,7 +522,7 @@ impl IoScheduler {
                     }
                     state
                         .transfers
-                        .insert(order.sequence, (bytes, cancel.clone()));
+                        .insert(order.sequence, (permit.reserved_bytes(), cancel.clone()));
                     permit.transfer = Some(order.sequence);
                     Poll::Ready(Ok(permit))
                 }
@@ -529,9 +612,16 @@ mod tests {
         let signal = Arc::new(Signal::default());
         let order = io.order(Normal);
         assert!(
-            io.try_acquire(key(), 1, Some(order), false, Some(&signal.clone().into()))
-                .unwrap()
-                .is_none()
+            io.try_acquire(
+                key(),
+                1,
+                1,
+                Some(order),
+                false,
+                Some(&signal.clone().into())
+            )
+            .unwrap()
+            .is_none()
         );
 
         assert!(std::panic::catch_unwind(|| io.remount(1)).is_err());
@@ -559,7 +649,7 @@ mod tests {
         let second = io.order(High);
         let signal = Arc::new(Signal::default());
         let poll = |order, waker: Waker| {
-            io.try_acquire(key(), 40, Some(order), false, Some(&waker))
+            io.try_acquire(key(), 40, 40, Some(order), false, Some(&waker))
                 .unwrap()
         };
         assert!(poll(first, Arc::new(Panics).into()).is_none());
@@ -661,7 +751,7 @@ mod tests {
         let order = io.order(Normal);
         let poll = || {
             let waker = Waker::from(Arc::new(Probe(io.clone())));
-            io.try_acquire(key(), 40, Some(order), false, Some(&waker))
+            io.try_acquire(key(), 40, 40, Some(order), false, Some(&waker))
                 .unwrap()
         };
         assert!(poll().is_none());
@@ -719,7 +809,7 @@ mod tests {
                 // from notify(), before the typed queue gets its turn.
                 assert!(
                     self.0
-                        .try_acquire(key(), 20, Some(self.1), false, Some(Waker::noop()))
+                        .try_acquire(key(), 20, 20, Some(self.1), false, Some(Waker::noop()))
                         .unwrap()
                         .is_none()
                 );
@@ -728,7 +818,7 @@ mod tests {
         drop(active);
         let waker = Waker::from(Arc::new(Competitor(io.clone(), newer)));
         assert!(
-            io.try_acquire(key(), 20, Some(newer), false, Some(&waker))
+            io.try_acquire(key(), 20, 20, Some(newer), false, Some(&waker))
                 .unwrap()
                 .is_none()
         );
@@ -744,7 +834,7 @@ mod tests {
         let active = io.admit(key(), 40, None).unwrap().unwrap();
         let order = io.order(Low);
         let poll = || {
-            io.try_acquire(key(), 40, Some(order), true, Some(Waker::noop()))
+            io.try_acquire(key(), 40, 40, Some(order), true, Some(Waker::noop()))
                 .unwrap()
         };
         assert!(poll().is_none());
@@ -830,5 +920,158 @@ mod tests {
             .is_err()
         );
         assert_eq!(io.lock().stats, IoSchedulerStats::default());
+    }
+
+    #[test]
+    fn try_reserve_additional_distinguishes_transient_busy_from_permanent_admission() {
+        let io = scheduler(2, 10);
+        let permit_a = io.admit(key(), 6, None).unwrap().unwrap();
+        let mut permit_b = io.admit(key(), 2, None).unwrap().unwrap();
+
+        // Total 2 + 5 = 7 <= 10, but only 2 bytes are free while permit_a holds 6.
+        assert!(matches!(
+            permit_b.try_reserve_additional(key(), 5),
+            Err(ReserveError::Busy {
+                required_bytes: 7,
+                ..
+            })
+        ));
+        assert_eq!(io.lock().stats.rejected_requests, 0);
+        assert_eq!(permit_b.used_bytes(), 2);
+        assert_eq!(permit_b.reserved_bytes(), 2);
+        assert_eq!(io.lock().stats.in_flight_bytes, 8);
+
+        // Total 2 + 9 = 11 > 10 can never fit even alone: permanent IoAdmission.
+        assert!(matches!(
+            permit_b.try_reserve_additional(key(), 9),
+            Err(ReserveError::Failed(AssetLoadError::IoAdmission {
+                estimated_bytes: 11,
+                ..
+            }))
+        ));
+        assert_eq!(io.lock().stats.rejected_requests, 1);
+
+        // Once sibling permit_a releases, permit_b reserves +5 cleanly.
+        drop(permit_a);
+        permit_b.try_reserve_additional(key(), 5).unwrap();
+        assert_eq!(permit_b.used_bytes(), 7);
+        assert_eq!(permit_b.reserved_bytes(), 7);
+        assert_eq!(io.lock().stats.in_flight_bytes, 7);
+        assert_eq!(io.lock().stats.rejected_requests, 1);
+
+        drop(permit_b);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn admit_with_headroom_draws_used_bytes_before_charging_delta() {
+        let io = scheduler(2, 10);
+        let mut permit = io.admit_with_headroom(key(), 2, 7, None).unwrap().unwrap();
+        assert_eq!(permit.used_bytes(), 2);
+        assert_eq!(permit.reserved_bytes(), 7);
+        assert_eq!(io.lock().stats.in_flight_bytes, 7);
+
+        // Drawing within pre-reserved headroom updates used_bytes without charging more capacity.
+        permit.try_reserve_additional(key(), 5).unwrap();
+        assert_eq!(permit.used_bytes(), 7);
+        assert_eq!(permit.reserved_bytes(), 7);
+        assert_eq!(io.lock().stats.in_flight_bytes, 7);
+
+        // Exceeding pre-reserved headroom charges only the delta above reserved_bytes.
+        permit.try_reserve_additional(key(), 2).unwrap();
+        assert_eq!(permit.used_bytes(), 9);
+        assert_eq!(permit.reserved_bytes(), 9);
+        assert_eq!(io.lock().stats.in_flight_bytes, 9);
+
+        drop(permit);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn wake_all_isolates_panicking_wake_and_panicking_waker_drop_without_aborting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DoublePanicWaker {
+            wake_ran: Arc<AtomicBool>,
+            drop_ran: Arc<AtomicBool>,
+        }
+        impl std::task::Wake for DoublePanicWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wake_ran.store(true, Ordering::Release);
+                panic!("wake callback panicked");
+            }
+        }
+        impl Drop for DoublePanicWaker {
+            fn drop(&mut self) {
+                self.drop_ran.store(true, Ordering::Release);
+                panic!("waker drop panicked");
+            }
+        }
+
+        let wake_ran = Arc::new(AtomicBool::new(false));
+        let drop_ran = Arc::new(AtomicBool::new(false));
+        let bad_waker = Arc::new(Waker::from(Arc::new(DoublePanicWaker {
+            wake_ran: Arc::clone(&wake_ran),
+            drop_ran: Arc::clone(&drop_ran),
+        })));
+        let signal = Arc::new(Signal::default());
+        let good_waker = Arc::new(Waker::from(Arc::clone(&signal)));
+
+        // bad_waker has strong count 1 here so drop(waiter) inside wake_all executes
+        // DoublePanicWaker::drop immediately after wake_by_ref() panics.
+        IoScheduler::wake_all([bad_waker, good_waker]);
+
+        assert!(
+            wake_ran.load(Ordering::Acquire),
+            "bad waker wake_by_ref should have executed"
+        );
+        assert!(
+            drop_ran.load(Ordering::Acquire),
+            "bad waker drop should have executed inside wake_all"
+        );
+        assert!(
+            signal.take(),
+            "subsequent waiter must still be woken after wake+drop double panic"
+        );
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    #[test]
+    fn remount_releases_updated_bytes_after_transfer_try_reserve_additional() {
+        use std::task::{Context, Poll};
+        let io = scheduler(2, 32 << 20);
+        let source = RuntimeAssetSource::from_memory(
+            crate::RuntimeAssetMode::Cooked,
+            crate::source::MemoryAssetSource::new(),
+        );
+        let cancel = crate::SegmentCancellation::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut request =
+            std::pin::pin!(io.prefetch(key(), &source, io.order(Normal), false, &cancel, 0));
+        let Poll::Ready(Ok(mut permit)) = request.as_mut().poll(&mut cx) else {
+            panic!("expected immediate admission");
+        };
+        let initial = permit.reserved_bytes();
+        permit.try_reserve_additional(key(), 1024).unwrap();
+        assert_eq!(io.lock().stats.in_flight_bytes, initial + 1024);
+
+        io.remount(1);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+        assert!(matches!(
+            permit.try_reserve_additional(key(), 64),
+            Err(ReserveError::Failed(AssetLoadError::Segment(
+                crate::SegmentError::Cancelled
+            )))
+        ));
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+        drop(permit);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
     }
 }

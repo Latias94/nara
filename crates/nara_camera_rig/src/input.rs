@@ -96,12 +96,18 @@ fn route_viewports(
         let endpoint = (edge.window, edge.seat);
         let window = WindowId::new(edge.window.get());
         let position = match edge.kind {
+            InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended) => {
+                pointers.clear();
+                views.push(None);
+                continue;
+            }
             InputEdgeKind::Window(
                 InputWindowEvent::Focused(false)
                 | InputWindowEvent::CloseRequested
                 | InputWindowEvent::SurfaceRetired
                 | InputWindowEvent::ScaleFactorChanged { .. }
-                | InputWindowEvent::Resized { .. },
+                | InputWindowEvent::Resized { .. }
+                | InputWindowEvent::ViewportMetricsChanged { .. },
             ) => {
                 pointers.retain(|&(window, _), _| window != edge.window);
                 views.push(None);
@@ -260,6 +266,20 @@ impl RoutedInput {
 
         let first_sample = self.sampled_frame.replace(input.time.frame) != Some(input.time.frame);
         for (index, edge) in frame.edges().iter().enumerate().filter(|_| first_sample) {
+            if matches!(
+                edge.kind,
+                InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended)
+            ) {
+                self.held = 0;
+                self.cancel_pointer(&mut controls);
+                raw_look = Vec2::ZERO;
+                raw_pan = Vec2::ZERO;
+                cursor_look = Vec2::ZERO;
+                cursor_pan = Vec2::ZERO;
+                saw_raw_look = false;
+                saw_raw_pan = false;
+                continue;
+            }
             if edge.window != window {
                 continue;
             }
@@ -280,8 +300,13 @@ impl RoutedInput {
                     saw_raw_pan = false;
                 }
                 InputEdgeKind::Window(
-                    InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. },
+                    InputWindowEvent::Resized { .. }
+                    | InputWindowEvent::ScaleFactorChanged { .. }
+                    | InputWindowEvent::ViewportMetricsChanged { .. },
                 ) => {
+                    if matches!(target, CameraInputTarget::Viewport { .. }) {
+                        self.held = 0;
+                    }
                     self.cancel_pointer(&mut controls);
                     raw_look = Vec2::ZERO;
                     raw_pan = Vec2::ZERO;

@@ -129,7 +129,10 @@ impl<K: Ord + Copy> AssetResidencyTracker<K> {
         entries.sort_unstable();
         entries
     }
-    fn pressured(&self, policy: AssetResidencyPolicy) -> bool {
+    /// Returns whether tracked residency currently exceeds `policy` (or is still draining
+    /// toward its low watermark from an earlier breach).
+    #[must_use]
+    pub fn is_pressured(&self, policy: AssetResidencyPolicy) -> bool {
         policy.over(
             self.bytes,
             self.entries.len(),
@@ -138,7 +141,7 @@ impl<K: Ord + Copy> AssetResidencyTracker<K> {
     }
     /// Preview the shortest LRU prefix, breaking ties by key. No storage is changed.
     pub fn collect_eviction_candidates(&self, frame: u64, policy: AssetResidencyPolicy) -> Vec<K> {
-        if !self.pressured(policy) {
+        if !self.is_pressured(policy) {
             return Vec::new();
         }
         let mut bytes = self.bytes;
@@ -160,7 +163,7 @@ impl<K: Ord + Copy> AssetResidencyTracker<K> {
         policy: AssetResidencyPolicy,
         mut remove: impl FnMut(K) -> Result<bool, E>,
     ) -> Result<(), E> {
-        self.draining = self.pressured(policy).then_some(policy);
+        self.draining = self.is_pressured(policy).then_some(policy);
         if self.draining.is_none() {
             return Ok(());
         }

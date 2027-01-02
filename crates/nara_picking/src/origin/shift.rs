@@ -84,6 +84,11 @@ impl<'a> PresentationShift<'a> {
     }
 
     #[cfg(feature = "physics-3d")]
+    pub(crate) fn has_exceptions(self) -> bool {
+        self.sample.is_some_and(|s| !s.changes.is_empty())
+    }
+
+    #[cfg(feature = "physics-3d")]
     pub(crate) fn exceptions(self) -> impl Iterator<Item = Entity> + 'a {
         self.sample
             .into_iter()

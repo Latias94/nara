@@ -1,5 +1,6 @@
 use super::coverage::{
-    finite_xy_affine, mask_contains_point, placed_affine, projected_affine, sprite_contains_point,
+    finite_xy_affine, mask_contains_point, placed_affine, projected_affine, sprite_alpha_allows,
+    sprite_obb_hit,
 };
 use super::hierarchy::{Hierarchy, PickHierarchy, visible_on};
 use super::mesh::MeshPickItem;
@@ -156,26 +157,21 @@ impl PickSources<'_, '_> {
         let server = self.assets.server.as_deref();
         let sprite_hits = self.sprites.iter().filter_map(
             |(entity, sprite, global, visibility, sprite_layers, locked)| {
-                let projected = projection_for(entity)?;
-                if (policy.skip_locked && locked)
-                    || !visible_on(layers, visibility, sprite_layers)
-                    || (policy.respect_masks
-                        && !self.masks_allow(entity, &projection_for, has_parallax))
+                if (policy.skip_locked && locked) || !visible_on(layers, visibility, sprite_layers)
                 {
                     return None;
                 }
+                let projected = projection_for(entity)?;
                 let pose = has_parallax
                     .then(|| self.parallax.placement(entity, projected.mapping))
                     .flatten();
                 let affine = placed_affine(projected_affine(global)?, pose);
-                if !sprite_contains_point(
-                    sprite,
-                    affine,
-                    projected.world_position,
-                    images,
-                    server,
-                    policy,
-                ) {
+                let (relative, half_size) =
+                    sprite_obb_hit(sprite, affine, projected.world_position)?;
+                if (policy.respect_masks
+                    && !self.masks_allow(entity, &projection_for, has_parallax))
+                    || !sprite_alpha_allows(sprite, relative, half_size, images, server, policy)
+                {
                     return None;
                 }
                 let order = sprite_order(
@@ -203,14 +199,10 @@ impl PickSources<'_, '_> {
         );
         let tile_hits = self.tile_layers.iter().filter_map(
             |(entity, tile_layer, global, visibility, tile_layers, locked)| {
-                let projected = projection_for(entity)?;
-                if (policy.skip_locked && locked)
-                    || !visible_on(layers, visibility, tile_layers)
-                    || (policy.respect_masks
-                        && !self.masks_allow(entity, &projection_for, has_parallax))
-                {
+                if (policy.skip_locked && locked) || !visible_on(layers, visibility, tile_layers) {
                     return None;
                 }
+                let projected = projection_for(entity)?;
                 let pose = has_parallax
                     .then(|| self.parallax.placement(entity, projected.mapping))
                     .flatten();
@@ -221,19 +213,20 @@ impl PickSources<'_, '_> {
                     policy.skip_empty_tiles,
                     (self.hierarchy.scene_order(entity), -displacement(entity)[1]),
                 )?;
+                if policy.respect_masks && !self.masks_allow(entity, &projection_for, has_parallax)
+                {
+                    return None;
+                }
                 Some((entity, order))
             },
         );
         let mesh_hits = self.meshes.iter().filter_map(|(item, locked)| {
             let entity = item.0;
-            let projected = projection_for(entity)?;
-            if (policy.skip_locked && locked)
-                || (policy.respect_masks
-                    && !self.masks_allow(entity, &projection_for, has_parallax))
-            {
+            if (policy.skip_locked && locked) || !visible_on(layers, item.3, item.4) {
                 return None;
             }
-            mesh::hit_order(
+            let projected = projection_for(entity)?;
+            let hit = mesh::hit_order(
                 self.assets.mesh_assets.as_deref()?,
                 item,
                 projected.world_position,
@@ -246,7 +239,11 @@ impl PickSources<'_, '_> {
                         .map(|pose| pose.presented)
                 },
                 |entity, host, mesh| self.skin_scene.palette(entity, host, mesh).ok(),
-            )
+            )?;
+            if policy.respect_masks && !self.masks_allow(entity, &projection_for, has_parallax) {
+                return None;
+            }
+            Some(hit)
         });
         sprite_hits
             .chain(tile_hits)

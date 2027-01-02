@@ -247,7 +247,7 @@ enum AncestorState {
     Visiting,
     Clean(SpatialValue),
     Dirty,
-    Cyclic,
+    Invalid,
 }
 
 type AncestorLocal = (
@@ -288,13 +288,16 @@ impl PropagationWork {
                 };
                 if let Some(&state) = self.ancestors.get(&ancestor) {
                     break match state {
-                        AncestorState::Visiting => AncestorState::Cyclic,
+                        AncestorState::Visiting => AncestorState::Invalid,
                         state => state,
                     };
                 }
                 let Ok((parent, _, transform, exact, visibility)) = nodes.get(ancestor) else {
-                    self.invalid.push(ancestor);
-                    break AncestorState::Clean(SpatialValue::default());
+                    self.ancestors.insert(ancestor, AncestorState::Invalid);
+                    if !self.path.is_empty() {
+                        self.invalid.push(ancestor);
+                    }
+                    break AncestorState::Invalid;
                 };
                 self.ancestors.insert(ancestor, AncestorState::Visiting);
                 self.path.push((
@@ -322,7 +325,7 @@ impl PropagationWork {
                 }
                 self.ancestors.insert(ancestor, state);
             }
-            if matches!(state, AncestorState::Cyclic) {
+            if matches!(state, AncestorState::Invalid) {
                 self.invalid.push(entity);
             }
         }

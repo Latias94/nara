@@ -59,6 +59,23 @@ struct MeshBvh {
     triangles: Vec<Triangle>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BVH_DROP_PROBE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Drop for MeshBvh {
+    fn drop(&mut self) {
+        let _ = BVH_DROP_PROBE.try_with(|slot| {
+            if let Some(callback) = slot.borrow().as_ref() {
+                callback();
+            }
+        });
+    }
+}
+
 impl MeshBvh {
     fn new(mesh: &MeshAsset) -> Self {
         let mut tree = Self {
@@ -228,7 +245,13 @@ impl BvhCache {
         }
     }
 
-    fn publish(&mut self, key: usize, build: &Arc<Build>, tree: &Arc<MeshBvh>) -> bool {
+    fn publish(
+        &mut self,
+        key: usize,
+        build: &Arc<Build>,
+        tree: &Arc<MeshBvh>,
+        evicted: &mut Vec<Resident>,
+    ) -> bool {
         if !self.remove_pending(key, build) {
             // A waiter or a stale build after clear must not refresh the newer entry.
             return self
@@ -249,6 +272,7 @@ impl BvhCache {
                 tree: Arc::clone(tree),
             },
             bytes,
+            evicted,
         );
         if !retained {
             self.over_budget_builds += 1;
@@ -258,24 +282,34 @@ impl BvhCache {
     }
 }
 
+static CACHE: LazyLock<Mutex<BvhCache>> =
+    LazyLock::new(|| Mutex::new(BvhCache::new(64 * 1024 * 1024)));
+
 fn cache() -> MutexGuard<'static, BvhCache> {
-    static CACHE: LazyLock<Mutex<BvhCache>> =
-        LazyLock::new(|| Mutex::new(BvhCache::new(64 * 1024 * 1024)));
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Changes the process-wide BVH budget (default 64 MiB), evicting oldest entries immediately.
 /// A zero budget disables retention. Active queries keep their immutable trees.
 pub fn set_mesh_bvh_cache_budget_bytes(bytes: usize) {
-    cache().trees.set_budget(bytes);
+    let mut evicted = Vec::new();
+    {
+        let mut guard = cache();
+        guard.trees.set_budget(bytes, &mut evicted);
+    }
+    drop(evicted);
 }
 
 /// Drops resident trees and resets counters, preserving the budget. Builds already in progress
 /// may finish for their callers but cannot repopulate the cleared cache.
 pub fn clear_mesh_bvh_cache() {
     super::multi::clear_caches();
-    let mut cache = cache();
-    *cache = BvhCache::new(cache.trees.budget);
+    let old = {
+        let mut guard = cache();
+        let budget = guard.trees.budget;
+        std::mem::replace(&mut *guard, BvhCache::new(budget))
+    };
+    drop(old);
 }
 
 /// Returns a consistent snapshot of the process-wide mesh picking cache.
@@ -341,23 +375,67 @@ fn acquire(owner: Weak<()>, build_tree: impl FnOnce() -> MeshBvh) -> (Arc<MeshBv
         guard.armed = false;
         tree
     });
-    let retained = cache().publish(key, &build, tree);
+    let mut evicted = Vec::new();
+    let retained = {
+        let mut guard = cache();
+        guard.publish(key, &build, tree, &mut evicted)
+    };
+    drop(evicted);
     (Arc::clone(tree), retained)
 }
+
+const INLINE_PINNED: usize = 8;
+const MAX_PINNED: usize = 64;
 
 /// Keep a bounded set of coarse hits alive. Once full, new identities use the
 /// exact linear visitor, so no geometry can trigger a second build in this ray.
 #[derive(Default)]
 pub(super) struct QueryBvhs {
     // One pin per distinct coarse hit for this ray, independent of global LRU eviction.
-    pinned: HashMap<usize, Resident>,
+    // Common rays hit <= 8 distinct meshes without heap allocation.
+    inline: [Option<(usize, Resident)>; INLINE_PINNED],
+    inline_len: usize,
+    overflow: Option<HashMap<usize, Resident>>,
 }
 impl QueryBvhs {
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.as_ref().map_or(0, HashMap::len)
+    }
+
+    fn contains(&self, key: usize) -> bool {
+        self.inline[..self.inline_len]
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+            || self
+                .overflow
+                .as_ref()
+                .is_some_and(|map| map.contains_key(&key))
+    }
+
     fn tree(&mut self, mesh: &MeshAsset) -> &MeshBvh {
         let owner = mesh.geometry_identity();
+        let key = owner.as_ptr() as usize;
+        if let Some(pos) = self.inline[..self.inline_len]
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+        {
+            let entry = &self.inline[pos].as_ref().unwrap().1;
+            debug_assert!(entry.owner.ptr_eq(&owner));
+            return &entry.tree;
+        }
+        if self.inline_len < INLINE_PINNED {
+            let (tree, _) = acquire(owner.clone(), || MeshBvh::new(mesh));
+            let pos = self.inline_len;
+            self.inline[pos] = Some((key, Resident { owner, tree }));
+            self.inline_len += 1;
+            let entry = &self.inline[pos].as_ref().unwrap().1;
+            debug_assert!(entry.owner.ptr_eq(&mesh.geometry_identity()));
+            return &entry.tree;
+        }
         let entry = self
-            .pinned
-            .entry(owner.as_ptr() as usize)
+            .overflow
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
             .or_insert_with(|| {
                 let (tree, _) = acquire(owner.clone(), || MeshBvh::new(mesh));
                 Resident { owner, tree }
@@ -373,12 +451,8 @@ impl QueryBvhs {
         mut limit: f64,
         mut test: impl FnMut(u32, [u32; 3], &mut f64),
     ) {
-        const MAX_PINNED: usize = 64;
-        if self.pinned.len() >= MAX_PINNED
-            && !self
-                .pinned
-                .contains_key(&(mesh.geometry_identity().as_ptr() as usize))
-        {
+        let key = mesh.geometry_identity().as_ptr() as usize;
+        if self.len() >= MAX_PINNED && !self.contains(key) {
             for (ordinal, vertices) in mesh.draw_triangles().enumerate() {
                 test(ordinal as u32, vertices, &mut limit);
             }

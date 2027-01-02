@@ -104,6 +104,8 @@ fn webgpu_core_post_process_layouts() {
     let camera = assert_webgpu_core("camera", crate::builtin::CAMERA_POST(), false);
     for (name, counts) in [
         ("fs_ssr", [6, 0, 0, 0, 1]),
+        ("fs_motion_tiles_h", [1, 0, 0, 0, 1]),
+        ("fs_motion_tiles_v", [1, 0, 0, 0, 1]),
         ("fs_dof_prefilter", [2, 0, 0, 0, 1]),
         ("fs_dof_gather", [3, 1, 0, 0, 1]),
         ("fs_depth_of_field", [4, 1, 0, 0, 1]),
@@ -231,7 +233,16 @@ fn webgpu_core_multi_pass_rejects_excess_texture_bindings() {
         output: None,
     }];
     let mut effect = MultiPassEffect::new("at_budget", "", 16, &[], AT_BUDGET).unwrap();
-    assert_eq!(AT_BUDGET[0].layout_entries(16).len(), 18);
+    let entries = AT_BUDGET[0].layout_entries(16);
+    assert_eq!(entries.len(), 18);
+    assert!(matches!(
+        entries[0].ty,
+        BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            ..
+        }
+    ));
     effect.begin_frame();
     effect.abort_frame();
     effect.begin_frame();

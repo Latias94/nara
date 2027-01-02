@@ -28,25 +28,30 @@ pub(super) fn placed_affine(
     affine
 }
 
-pub(super) fn sprite_contains_point(
+pub(super) fn sprite_obb_hit(
     sprite: &Sprite,
     affine: Affine2,
     world_position: Vec2,
-    images: Option<&Assets<ImageAsset>>,
-    server: Option<&AssetServer>,
-    policy: Pick2dPolicy,
-) -> bool {
+) -> Option<(Vec2, Vec2)> {
     let half_size = sprite.visible_size().abs() * 0.5;
     if !half_size.is_finite() || half_size.min_element() <= 0.0 {
-        return false;
+        return None;
     }
     let relative = (affine.matrix2.as_dmat2().inverse()
         * (world_position.as_dvec2() - affine.translation.as_dvec2()))
     .as_vec2()
         - sprite.local_center();
-    if !relative.is_finite() || !relative.abs().cmple(half_size).all() {
-        return false;
-    }
+    (relative.is_finite() && relative.abs().cmple(half_size).all()).then_some((relative, half_size))
+}
+
+pub(super) fn sprite_alpha_allows(
+    sprite: &Sprite,
+    relative: Vec2,
+    half_size: Vec2,
+    images: Option<&Assets<ImageAsset>>,
+    server: Option<&AssetServer>,
+    policy: Pick2dPolicy,
+) -> bool {
     policy.alpha_threshold.is_none_or(|threshold| {
         sprite_alpha_passes(sprite, relative, half_size, threshold, images, server)
     })

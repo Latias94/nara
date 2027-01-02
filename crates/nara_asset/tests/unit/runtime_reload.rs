@@ -1411,3 +1411,103 @@ fn rejected_candidate_recovers_when_only_its_missing_companion_appears() {
     );
     assert!(!resident_project_import_sources(world, Some(&old)).contains(&id));
 }
+
+#[test]
+fn hot_reloaded_asset_remains_tracked_by_typed_residency_and_evicts_under_pressure() {
+    let (_directory, entry, source) = project(compound_registry(), b"v1|sub");
+    let id_a: AssetId = ENTRY.parse().unwrap();
+    let id_c: AssetId = COMPANION.parse().unwrap();
+    let mut app = manual_reload_app(&source, BytesLoader);
+    // Project sources without an explicit byte quote charge 8 MiB per product.
+    let unit = 8usize << 20;
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(crate::AssetResidencyPolicy {
+            bytes: Some((unit + (unit / 2), unit)),
+            count: None,
+            grace_frames: 0,
+        });
+
+    let handle_a = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), id_a).unwrap();
+    app.update().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<crate::residency::TypedResidency>()
+            .stats()
+            .resident_bytes,
+        unit
+    );
+
+    // Hot-reload A and verify the next sweep keeps it tracked under its new slot revision.
+    fs::write(&entry, b"v2-reloaded|sub").unwrap();
+    refresh_project_import(app.world_mut().unwrap(), &source, id_a).unwrap();
+    app.update().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<Assets<Vec<u8>>>()
+            .get(handle_a)
+            .unwrap(),
+        b"v2-reloaded"
+    );
+    let after_reload = app
+        .world()
+        .resource::<crate::residency::TypedResidency>()
+        .stats();
+    assert_eq!(after_reload.resident_count, 1);
+    assert_eq!(after_reload.resident_bytes, unit);
+    assert_eq!(after_reload.evicted_count, 0);
+
+    // Advance one frame so A is strictly older than C, then load C to breach the 12 MiB ceiling.
+    app.update().unwrap();
+    let handle_c = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), id_c).unwrap();
+    app.update().unwrap();
+
+    let assets = app.world().resource::<Assets<Vec<u8>>>();
+    assert!(!assets.contains(handle_a));
+    assert!(assets.contains(handle_c));
+    let stats = app
+        .world()
+        .resource::<crate::residency::TypedResidency>()
+        .stats();
+    assert_eq!(stats.evicted_count, 1);
+    assert_eq!(stats.evicted_bytes, unit as u64);
+    assert_eq!(stats.resident_count, 1);
+    assert_eq!(stats.resident_bytes, unit);
+}
+
+#[test]
+fn hot_reloaded_externally_governed_asset_is_not_recorded_or_evicted_by_typed_residency() {
+    let (_directory, entry, source) = project(compound_registry(), b"v1|sub");
+    let id_a: AssetId = ENTRY.parse().unwrap();
+    let mut app = manual_reload_app(&source, BytesLoader);
+    {
+        let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+        server.claim_typed_residency::<Vec<u8>>();
+        server.set_residency_policy(crate::AssetResidencyPolicy {
+            bytes: Some((1, 0)),
+            count: Some((0, 0)),
+            grace_frames: 0,
+        });
+    }
+    let handle_a = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), id_a).unwrap();
+    app.update().unwrap();
+    fs::write(&entry, b"v2|sub").unwrap();
+    refresh_project_import(app.world_mut().unwrap(), &source, id_a).unwrap();
+    app.update().unwrap();
+    app.update().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<Assets<Vec<u8>>>()
+            .get(handle_a)
+            .unwrap(),
+        b"v2"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<crate::residency::TypedResidency>()
+            .stats()
+            .resident_count,
+        0
+    );
+}

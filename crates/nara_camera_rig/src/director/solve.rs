@@ -472,8 +472,10 @@ fn advance_brains(
     if brains.is_empty() {
         // Consume timeline edges even when no brain is present to receive them.
         cuts.discard::<false>();
+        origins.eyes.prune_confiners();
         return;
     }
+    origins.eyes.prune_confiners();
     index_shots(&shots, &mut index);
     cuts.for_each::<false>(|cut| route_cut(&mut brains, cut));
     for (camera, binding, global, visibility, mut brain, entity) in &mut brains {
@@ -568,6 +570,7 @@ pub(crate) fn resample_active_brains<const AFTER_COMMIT: bool>(
     mut index: Local<ShotIndex>,
     mut origins: ShotOrigins3d,
 ) {
+    origins.eyes.prune_confiners();
     let mut indexed = false;
     for (camera, binding, global, visibility, mut brain, entity) in &mut brains {
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visibility), false) {
@@ -669,6 +672,7 @@ pub(crate) fn refresh_active_brains(
     lenses: LensTracks,
     mut origins: ShotOrigins3d,
 ) {
+    origins.eyes.prune_confiners();
     for (camera, binding, global, visibility, mut brain, entity) in &mut brains {
         if camera.pbr().is_some() && camera.is_active(binding, Some(visibility), false) {
             let fallback = lens_shot(entity, global, camera.projection, &lenses);
@@ -771,7 +775,8 @@ pub(crate) fn publish_brain_poses(
     Ok(())
 }
 
-type InheritedBounds = nara_ecs::bevy_ecs::entity::EntityHashMap<crate::CameraBounds>;
+type InheritedBounds =
+    nara_ecs::bevy_ecs::entity::EntityHashMap<std::sync::Arc<crate::confiner::PreparedBounds>>;
 type ConfinedEyes<'w, 's> = Query<
     'w,
     's,
@@ -792,6 +797,7 @@ fn confine_physical_eyes(
     mut eyes: crate::controls::EyeSolver,
     mut poses: nara_ecs::ResMut<CameraPresentationPoses>,
 ) -> InheritedBounds {
+    eyes.prune_confiners();
     let mut inherited = InheritedBounds::default();
     for (e, camera, binding, visibility, global, brain, child) in &cameras {
         if camera.pbr().is_none()
