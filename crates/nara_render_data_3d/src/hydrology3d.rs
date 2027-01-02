@@ -939,15 +939,36 @@ impl HydrologyField3d {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
-        self.frozen_channel(world, self.excluded_layers(world))
+        self.frozen_channel(
+            world,
+            nara_render_data::RenderLayers::ALL,
+            self.excluded_layers(world),
+        )
+    }
+
+    /// Samples the nearest river channel at `world` visible on `visible_layers` and not excluded
+    /// by either this field's own exclusion volumes or `extra_excluded`, with zero allocations.
+    #[must_use]
+    pub fn sample_river_filtered(
+        &self,
+        world: [f64; 3],
+        visible_layers: nara_render_data::RenderLayers,
+        extra_excluded: nara_render_data::RenderLayers,
+    ) -> Option<WaterSample3d> {
+        if !world.into_iter().all(f64::is_finite) || !self.river_layers.intersects(visible_layers) {
+            return None;
+        }
+        let excluded = self.excluded_layers(world).union(extra_excluded);
+        self.frozen_channel(world, visible_layers, excluded)
     }
 
     fn frozen_channel(
         &self,
         world: [f64; 3],
+        visible: nara_render_data::RenderLayers,
         excluded: nara_render_data::RenderLayers,
     ) -> Option<WaterSample3d> {
-        let mut sample = self.sample_channel(world, excluded)?;
+        let mut sample = self.sample_channel(world, visible, excluded)?;
         sample.surface_y +=
             f64::from(sample.ice_thickness) * f64::from(WaterSample3d::ICE_FREEBOARD_RATIO);
         Some(sample)
@@ -956,6 +977,7 @@ impl HydrologyField3d {
     fn sample_channel(
         &self,
         world: [f64; 3],
+        visible: nara_render_data::RenderLayers,
         excluded: nara_render_data::RenderLayers,
     ) -> Option<WaterSample3d> {
         let point = [world[0], world[2]];
@@ -965,15 +987,21 @@ impl HydrologyField3d {
         }
         let [x, z] = self.cell(point);
         let Some(index) = &self.index else {
-            return self.nearest(world, excluded, 0..self.segments.len());
+            return self.nearest(world, visible, excluded, 0..self.segments.len());
         };
         let cell = &index.cells[z * self.resolution + x];
-        self.nearest(world, excluded, cell.iter().chain(&index.overflow).copied())
+        self.nearest(
+            world,
+            visible,
+            excluded,
+            cell.iter().chain(&index.overflow).copied(),
+        )
     }
 
     fn nearest(
         &self,
         world: [f64; 3],
+        visible: nara_render_data::RenderLayers,
         excluded: nara_render_data::RenderLayers,
         candidates: impl Iterator<Item = usize>,
     ) -> Option<WaterSample3d> {
@@ -981,7 +1009,8 @@ impl HydrologyField3d {
         let mut nearest: Option<(f32, usize, WaterSample3d)> = None;
         for index in candidates {
             let segment = self.segments[index];
-            if self.channel_layers[segment.river].intersects(excluded) {
+            let layers = self.channel_layers[segment.river];
+            if !layers.intersects(visible) || layers.intersects(excluded) {
                 continue;
             }
             let [anchor_x, anchor_y, anchor_z] = self.anchors[segment.river];
@@ -1083,7 +1112,7 @@ impl HydrologyField3d {
                 sample.apply_freeze(self.potential, 0.5);
                 Some(sample)
             })
-            .chain(self.sample_channel(world, excluded))
+            .chain(self.sample_channel(world, nara_render_data::RenderLayers::ALL, excluded))
             .chain(self.sample_shallow_domains(world, excluded))
             .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
     }
@@ -1100,7 +1129,7 @@ impl WaterSurfaceQuery for HydrologyField3d {
             .iter()
             .filter(|body| !body.body.water.render_layers.intersects(excluded))
             .filter_map(|body| body.sample_frozen(world, self.potential))
-            .chain(self.frozen_channel(world, excluded))
+            .chain(self.frozen_channel(world, nara_render_data::RenderLayers::ALL, excluded))
             .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y));
         let shallow = self.sample_shallow_domains(world, excluded);
         match (base, shallow) {
@@ -1234,8 +1263,13 @@ mod tests {
         for world in [[0.0; 3], [0.5, 0.0, 1.0], [-12.0, 1.0, 5.0], [110.0; 3]] {
             let excluded = field.excluded_layers(world);
             assert_eq!(
-                field.sample_channel(world, excluded),
-                field.nearest(world, excluded, 0..field.segments.len())
+                field.sample_channel(world, nara_render_data::RenderLayers::ALL, excluded),
+                field.nearest(
+                    world,
+                    nara_render_data::RenderLayers::ALL,
+                    excluded,
+                    0..field.segments.len()
+                )
             );
         }
         field.rebuild([&River3d::default()], [], EnvironmentFrame3d::default());
@@ -1257,8 +1291,12 @@ mod tests {
             assert_eq!(index.overflow.len(), SUBDIVISIONS);
             assert!(index.cells.iter().any(|cell| !cell.is_empty()));
             let point = [0.0, 0.0, 4.0];
-            let expected =
-                field.nearest(point, field.excluded_layers(point), 0..field.segments.len());
+            let expected = field.nearest(
+                point,
+                nara_render_data::RenderLayers::ALL,
+                field.excluded_layers(point),
+                0..field.segments.len(),
+            );
             assert_eq!(field.sample_river(point), expected);
             assert_eq!(
                 expected.unwrap().surface_y,

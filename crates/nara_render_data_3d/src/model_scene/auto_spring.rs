@@ -4,12 +4,18 @@ use std::{
 };
 
 use nara_animation::{
-    AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet, MeshSkin3d, ModelInstance3d,
-    PoseEntity3d, SpringBone3d, TimeScaleChannel, build_spring_rig_from_joints,
+    AutoColliderRule, AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet, MeshSkin3d,
+    ModelInstance3d, PoseEntity3d, SpringBone3d, SpringCollider3d, TimeScaleChannel,
+    build_spring_rig_from_joints,
 };
+use nara_asset::model::SkeletonJoint;
+use nara_core::Vec3;
 use nara_ecs::{
-    Changed, Commands, Component, Entity, Query, QueryState, RemovedComponents, World,
-    bevy_ecs::query::{Or, With, Without},
+    Added, Changed, Commands, Component, Disabled, Entity, Has, Query, RemovedComponents, World,
+    bevy_ecs::{
+        query::{Allow, Or, With, Without},
+        system::SystemState,
+    },
 };
 use nara_scene::spatial::{ChildOf, Transform};
 
@@ -73,31 +79,102 @@ pub struct ModelAutoSpringState3d {
     applied: ModelAutoSpring3d,
 }
 
-type SpringChanges = QueryState<
-    Entity,
-    (
-        With<OwnedModelHierarchy>,
-        Or<(
-            Changed<ModelAutoSpring3d>,
-            (Without<ModelAutoSpring3d>, With<ModelAutoSpringState3d>),
-        )>,
-    ),
->;
+type Removed<T> = RemovedComponents<'static, 'static, T>;
+type SpringChanges = SystemState<(
+    Query<
+        'static,
+        'static,
+        Entity,
+        (
+            With<OwnedModelHierarchy>,
+            Allow<Disabled>,
+            Or<(
+                Changed<ModelAutoSpring3d>,
+                (Without<ModelAutoSpring3d>, With<ModelAutoSpringState3d>),
+            )>,
+        ),
+    >,
+    Query<'static, 'static, Entity, (With<OwnedModelHierarchy>, With<Disabled>, Added<Disabled>)>,
+    Removed<ModelAutoSpring3d>,
+    Removed<ModelAutoSpringState3d>,
+    Removed<Disabled>,
+)>;
 
 pub(super) fn sync(world: &mut World, changes: &mut SpringChanges) {
-    let roots: Vec<_> = changes.iter(world).collect();
-    for root in roots {
+    let Ok((changed, added_disabled, mut removed_config, mut removed_state, mut removed_disabled)) =
+        changes.get(world)
+    else {
+        return;
+    };
+    let mut seen_bind = HashSet::new();
+    let bind_roots: Vec<_> = changed
+        .iter()
+        .chain(removed_config.read())
+        .chain(removed_state.read())
+        .filter(|&root| seen_bind.insert(root))
+        .collect();
+    let mut seen_disabled = HashSet::new();
+    let disabled_roots: Vec<_> = added_disabled
+        .iter()
+        .chain(removed_disabled.read())
+        .filter(|&root| seen_disabled.insert(root))
+        .collect();
+    for root in bind_roots {
         bind(world, root);
+    }
+    for root in disabled_roots {
+        sync_disabled_for_root(world, root);
     }
 }
 
-/// Apply channel edits made during gameplay before the solver samples the owner's clock.
+fn sync_disabled_for_root(world: &mut World, root: Entity) {
+    let Some(live) = world.get::<OwnedModelHierarchy>(root) else {
+        return;
+    };
+    if live.auto_spring_entities.is_empty() {
+        return;
+    }
+    let disabled = world.get::<Disabled>(root).is_some();
+    let children = live.auto_spring_entities.clone();
+    for child in children {
+        let Ok(mut entity) = world.get_entity_mut(child) else {
+            continue;
+        };
+        if disabled {
+            if !entity.contains::<Disabled>() {
+                entity.insert(Disabled);
+            }
+        } else if entity.contains::<Disabled>() {
+            entity.remove::<Disabled>();
+        }
+    }
+}
+
+type ChangedChannelQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static OwnedModelHierarchy, &'static TimeScaleChannel),
+    (Changed<TimeScaleChannel>, Allow<Disabled>),
+>;
+type ClearedChannelQuery<'w, 's> =
+    Query<'w, 's, &'static OwnedModelHierarchy, (Without<TimeScaleChannel>, Allow<Disabled>)>;
+type SpringChannelQuery<'w, 's> =
+    Query<'w, 's, Option<&'static TimeScaleChannel>, (With<SpringBone3d>, Allow<Disabled>)>;
+type AddedDisabledQuery<'w, 's> =
+    Query<'w, 's, &'static OwnedModelHierarchy, (With<Disabled>, Added<Disabled>)>;
+
+/// Apply channel and `Disabled` edits made during gameplay before the solver samples the owner's clock.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_channels(
     mut commands: Commands,
-    changed: Query<(&OwnedModelHierarchy, &TimeScaleChannel), Changed<TimeScaleChannel>>,
+    changed: ChangedChannelQuery<'_, '_>,
     mut removed: RemovedComponents<TimeScaleChannel>,
-    cleared: Query<&OwnedModelHierarchy, Without<TimeScaleChannel>>,
-    springs: Query<Option<&TimeScaleChannel>, With<SpringBone3d>>,
+    cleared: ClearedChannelQuery<'_, '_>,
+    springs: SpringChannelQuery<'_, '_>,
+    added_disabled: AddedDisabledQuery<'_, '_>,
+    mut removed_disabled: RemovedComponents<Disabled>,
+    enabled_roots: Query<&OwnedModelHierarchy, Without<Disabled>>,
+    child_disabled: Query<Has<Disabled>, Allow<Disabled>>,
 ) {
     for (live, channel) in &changed {
         for &child in &live.auto_spring_entities {
@@ -113,6 +190,22 @@ pub(super) fn sync_channels(
             for &child in &live.auto_spring_entities {
                 if let Ok(Some(_)) = springs.get(child) {
                     commands.entity(child).remove::<TimeScaleChannel>();
+                }
+            }
+        }
+    }
+    for live in &added_disabled {
+        for &child in &live.auto_spring_entities {
+            if matches!(child_disabled.get(child), Ok(false)) {
+                commands.entity(child).insert(Disabled);
+            }
+        }
+    }
+    for root in removed_disabled.read() {
+        if let Ok(live) = enabled_roots.get(root) {
+            for &child in &live.auto_spring_entities {
+                if matches!(child_disabled.get(child), Ok(true)) {
+                    commands.entity(child).remove::<Disabled>();
                 }
             }
         }
@@ -155,6 +248,67 @@ pub(super) fn bind(world: &mut World, root: Entity) {
     }
 }
 
+fn humanoid_name(name: &str) -> String {
+    let base = name.rsplit([':', '|']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match cleaned.as_str() {
+        "pelvis" => "hips",
+        "headtopend" => "headend",
+        "spine01" | "jbipcspine" => "spine",
+        "spine1" | "spine001" | "spine02" | "jbipcchest" => "chest",
+        "jbipchips" => "hips",
+        "jbipchead" => "head",
+        "leftupleg" | "leftupperleg" | "leftthigh" | "thighl" | "lthigh" | "jbiplupperleg" => {
+            "thigh_l"
+        }
+        "rightupleg" | "rightupperleg" | "rightthigh" | "thighr" | "rthigh" | "jbiprupperleg" => {
+            "thigh_r"
+        }
+        "leftleg" | "leftlowerleg" | "leftcalf" | "calfl" | "lcalf" | "shinl" | "lshin"
+        | "jbipllowerleg" => "calf_l",
+        "rightleg" | "rightlowerleg" | "rightcalf" | "calfr" | "rcalf" | "shinr" | "rshin"
+        | "jbiprlowerleg" => "calf_r",
+        _ => return cleaned,
+    }
+    .into()
+}
+
+fn matched_collider_rule_index(
+    joints: &[SkeletonJoint],
+    bone: usize,
+    rules: &[AutoColliderRule],
+) -> usize {
+    let Some(joint) = joints.get(bone) else {
+        return rules.len();
+    };
+    let name = humanoid_name(&joint.name);
+    if name.is_empty() {
+        return rules.len();
+    }
+    rules
+        .iter()
+        .position(|rule| {
+            if humanoid_name(&rule.start) != name {
+                return false;
+            }
+            let Some(end) = rule.end.as_deref() else {
+                return true;
+            };
+            let end_name = humanoid_name(end);
+            joints.iter().any(|child| {
+                child.parent == Some(bone as u32) && humanoid_name(&child.name) == end_name && {
+                    let len = Vec3::from(child.local_transform.translation).length_squared();
+                    len.is_finite() && len > 1e-12
+                }
+            })
+        })
+        .unwrap_or(rules.len())
+}
+
 fn spawn(
     world: &mut World,
     root: Entity,
@@ -188,29 +342,58 @@ fn spawn(
         }
         path.iter().copied().find(|node| roots.contains(node))
     };
+    let disabled = world.get::<Disabled>(root).is_some();
     let mut reports = Vec::with_capacity(skins.len());
-    let mut colliders = HashSet::new();
-    let mut partners = HashMap::<Entity, Vec<PoseEntity3d>>::new();
+    let mut collider_candidates = Vec::new();
     let mut candidates = Vec::new();
     for (slot, (mesh, skin)) in skins.iter().enumerate() {
-        let report = build_spring_rig_from_joints(skin.skeleton().joints(), &applied.0);
+        let joints = skin.skeleton().joints();
+        let report = build_spring_rig_from_joints(joints, &applied.0);
         let palette = skin.joints();
-        for index in 0..report.rig().colliders.len() {
+        for (index, collider) in report.rig().colliders.iter().enumerate() {
             if let Some((joint, shape)) = report.collider(index, palette)
                 && let Some(rig) = group(world, joint)
-                && colliders.insert(joint)
             {
-                let child = world
-                    .spawn((ChildOf(joint), Transform::IDENTITY, shape))
-                    .id();
-                owned.push(child);
-                partners.entry(rig).or_default().push(child.into());
+                let is_sphere_fallback = matches!(shape, SpringCollider3d::Sphere { .. });
+                let rule_index = matched_collider_rule_index(
+                    joints,
+                    usize::from(collider.bone),
+                    &applied.0.colliders,
+                );
+                collider_candidates.push((
+                    (
+                        is_sphere_fallback,
+                        rule_index,
+                        Reverse(palette.len()),
+                        slot,
+                        index,
+                    ),
+                    joint,
+                    rig,
+                    shape,
+                ));
             }
         }
         for (index, chain) in report.rig().springs.iter().enumerate() {
             candidates.push((Reverse(chain.joints.len()), slot, index));
         }
         reports.push((*mesh, report));
+    }
+
+    // Prefer capsules over sphere fallbacks, earlier rules, larger palettes, then draw/collider order.
+    collider_candidates.sort_unstable_by_key(|(priority, ..)| *priority);
+    let mut colliders = HashSet::new();
+    let mut partners = HashMap::<Entity, Vec<PoseEntity3d>>::new();
+    for (_, joint, rig, shape) in collider_candidates {
+        if colliders.insert(joint) {
+            let mut entity = world.spawn((ChildOf(joint), Transform::IDENTITY, shape));
+            if disabled {
+                entity.insert(Disabled);
+            }
+            let child = entity.id();
+            owned.push(child);
+            partners.entry(rig).or_default().push(child.into());
+        }
     }
 
     // Prefer complete chains over sub-palettes, then break ties by draw and chain order.
@@ -225,9 +408,21 @@ fn spawn(
         let Some(first) = chain.joints.first() else {
             continue;
         };
-        let Some(rig) = group(world, palette[usize::from(first.bone)]) else {
+        let Some(&first_entity) = palette.get(usize::from(first.bone)) else {
             continue;
         };
+        let Some(rig) = group(world, first_entity) else {
+            continue;
+        };
+        // Reject broken or cross-armature chains before claiming pivots or spawning solvers.
+        if !chain.joints.iter().all(|j| {
+            palette
+                .get(usize::from(j.bone))
+                .and_then(|&joint| group(world, joint))
+                == Some(rig)
+        }) {
+            continue;
+        }
         // Passive tips may be another chain's pivot. Only rotating joints are exclusive.
         let rotating = chain
             .joints
@@ -251,6 +446,9 @@ fn spawn(
             let mut owner = world.spawn((ChildOf(root), Transform::IDENTITY, spring));
             if let Some(channel) = channel {
                 owner.insert(channel);
+            }
+            if disabled {
+                owner.insert(Disabled);
             }
             owned.push(owner.id());
             bound_chains += 1;
