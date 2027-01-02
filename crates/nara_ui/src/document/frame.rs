@@ -337,28 +337,29 @@ impl UiDocument {
         self.restore_atlas_bindings_for_flush(
             metrics_changed || self.inner.tree.has_dirty_surface_visuals(input.root),
         );
+        let inner = &mut *self.inner;
         #[cfg(feature = "wgpu")]
         let atlas = ViewportAtlasRestore {
-            tree: &mut self.inner.tree,
-            scratch: &mut self.inner.atlas_scratch,
+            tree: &mut inner.tree,
+            scratch: &mut inner.atlas_scratch,
         };
         #[cfg(feature = "wgpu")]
         let tree = &mut *atlas.tree;
         #[cfg(not(feature = "wgpu"))]
-        let tree = &mut self.inner.tree;
+        let tree = &mut inner.tree;
         let mut runtime = UiSurfaceRuntime::new(
             SurfaceFrame {
                 tree,
-                store: &mut self.inner.data,
-                text: &mut self.inner.text,
-                paint_cache: &mut self.inner.paint,
-                draw_list: &mut self.inner.scratch_draw_list,
+                store: &mut inner.data,
+                text: &mut inner.text,
+                paint_cache: &mut inner.paint,
+                draw_list: &mut inner.scratch_draw_list,
             },
-            &mut self.inner.controls,
+            &mut inner.controls,
         )
-        .with_clock(self.inner.clock);
+        .with_clock(inner.clock);
         runtime.advance(Duration::ZERO);
-        let mount = self.inner.mount.as_mut().expect("live document mount");
+        let mount = inner.mount.as_mut().expect("live document mount");
         let mount = mount.mounted_mut();
         let settled = if metrics_changed {
             runtime.refresh_for_input(input, [&mut *mount]).map(|_| ())
@@ -370,14 +371,18 @@ impl UiDocument {
             runtime.frame.tree,
             runtime.frame.store,
             mount,
-            &mut self.inner.contract_revision,
+            &mut inner.contract_revision,
         )?;
         settled?;
         let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
         #[cfg(feature = "wgpu")]
         let original_atlas_nodes = &mut *atlas.scratch;
         #[cfg(feature = "wgpu")]
-        let sprite_resources = &mut self.inner.sprite_resources;
+        let sprite_resources = &mut inner.sprite_resources;
+        #[cfg(feature = "wgpu")]
+        let atlas_regions = &inner.atlas_regions;
+        let draw_list = &inner.draw_list;
+        let scratch_synced = &mut inner.scratch_synced;
         let result = runtime.finish_with_layout_feedback(
             input,
             (),
@@ -389,7 +394,7 @@ impl UiDocument {
                     map_atlas_nodes(
                         tree,
                         input.root,
-                        &self.inner.atlas_regions,
+                        atlas_regions,
                         sprite_resources,
                         original_atlas_nodes,
                     );
@@ -401,34 +406,47 @@ impl UiDocument {
                     runtime.frame.tree,
                     runtime.frame.store,
                     mount,
-                    &mut self.inner.contract_revision,
+                    &mut inner.contract_revision,
                 )?;
                 settled
             },
-            |(), _| Ok(None),
+            |(), frame| {
+                // Only sync the published draw list into scratch when an idle frame will
+                // report it to an observer; active repaints overwrite scratch directly.
+                let will_repaint = input.force_extract
+                    || frame.tree.has_dirty_surface_visuals(input.root)
+                    || frame.draw_list.font_scope() != frame.text.font_scope();
+                if !will_repaint && frame.tree.observer().is_some() && !*scratch_synced {
+                    *frame.draw_list = draw_list.clone();
+                    *scratch_synced = true;
+                }
+                Ok(None)
+            },
         )?;
         #[cfg(feature = "wgpu")]
         {
             let mapped = !atlas.scratch.originals.is_empty();
             drop(atlas);
             if mapped {
-                self.inner.tree.clear_surface_visuals(input.root);
-                self.inner.tree.clear_dirty();
+                inner.tree.clear_surface_visuals(input.root);
+                inner.tree.clear_dirty();
             }
         }
         let geometry_changed = metrics_changed
             || fonts_changed
             || geometry_dirty
-            || self.inner.tree.settled_layout_revision() != before;
+            || inner.tree.settled_layout_revision() != before;
         if result.repainted {
             // Hover can dirty paint without changing the commands passed to the renderer.
-            let fingerprint = self.inner.scratch_draw_list.fingerprint();
-            if self.inner.draw_fingerprint != fingerprint
-                || self.inner.draw_list.font_scope() != self.inner.scratch_draw_list.font_scope()
+            let fingerprint = inner.scratch_draw_list.fingerprint();
+            if inner.draw_fingerprint != fingerprint
+                || inner.draw_list.font_scope() != inner.scratch_draw_list.font_scope()
             {
-                mem::swap(&mut self.inner.draw_list, &mut self.inner.scratch_draw_list);
-                self.inner.draw_fingerprint = fingerprint;
-                self.inner.scratch_draw_list = self.inner.draw_list.clone();
+                mem::swap(&mut inner.draw_list, &mut inner.scratch_draw_list);
+                inner.draw_fingerprint = fingerprint;
+                inner.scratch_synced = false;
+            } else {
+                inner.scratch_synced = true;
             }
         }
         // Paint-only updates must preserve world-space captures. Rejoin the two

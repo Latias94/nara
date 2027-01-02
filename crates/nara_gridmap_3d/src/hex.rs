@@ -8,7 +8,7 @@ mod ray;
 pub use dual::*;
 pub(crate) use envelope::facets;
 pub use mesh::bake_hex_chunk;
-pub(crate) use mesh::{bake_prepared, collision_faces, kit_transform};
+pub(crate) use mesh::{bake_prepared, bake_walkable, collision_faces, kit_transform};
 pub(crate) use ray::raycast_hex_grid_filtered;
 pub use ray::{HexRayHit, raycast_hex_grid, raycast_hex_grid_los};
 

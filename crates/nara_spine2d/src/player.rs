@@ -124,6 +124,13 @@ pub enum SpinePublishMode {
     /// Publish only the final fixed pose in PostUpdate. Simulation and events still run each tick.
     Coalesced,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroDeltaWork {
+    None,
+    Definite,
+    ConditionalInnerMix,
+}
+
 #[derive(Component)]
 #[require(DynamicMesh2d)]
 #[component(on_discard = restore_mesh)]
@@ -135,6 +142,8 @@ pub struct SpinePlayer {
     publication: Option<MeshPublication>,
     source: Option<(Handle<SpineAsset>, Option<AssetSlotRevision>)>,
     bindings_dirty: bool,
+    pose_dirty: bool,
+    held_mix_quiescent: bool,
     pose_revision: u64,
     published_mesh_revision: u64,
     publish_attempted: bool,
@@ -157,6 +166,8 @@ impl SpinePlayer {
             publication: None,
             source: None,
             bindings_dirty: false,
+            pose_dirty: true,
+            held_mix_quiescent: false,
             pose_revision: 0,
             published_mesh_revision: 0,
             publish_attempted: false,
@@ -249,6 +260,8 @@ impl SpinePlayer {
         self.skeleton = skeleton;
         self.state = state;
         self.asset = asset;
+        self.pose_dirty = true;
+        self.held_mix_quiescent = false;
         Ok(())
     }
 
@@ -263,6 +276,96 @@ impl SpinePlayer {
         }
         self.frame_clock = Some((frame, self.clock));
         self.clock
+    }
+
+    fn owns_mesh(&self, mesh: &DynamicMesh2d) -> bool {
+        self.publication.as_ref().is_some_and(|p| p.owns(mesh))
+    }
+
+    fn classify_zero_delta_work(&self) -> ZeroDeltaWork {
+        if self.state.pending_event_count() > 0 {
+            return ZeroDeltaWork::Definite;
+        }
+        let mut conditional_inner_mix = false;
+        for track in self.state.tracks().flatten() {
+            let Some(entry) = track.entry(&self.state) else {
+                return ZeroDeltaWork::Definite;
+            };
+            if entry.delay() > 0.0 {
+                continue;
+            }
+            if !entry.was_applied() || track.is_next_ready(&self.state) {
+                return ZeroDeltaWork::Definite;
+            }
+            let mut to = track;
+            let mut has_mixing_from = false;
+            let mut all_mixes_complete = true;
+            let mut any_mix_complete = false;
+            while let Some(from) = to.mixing_from(&self.state) {
+                has_mixing_from = true;
+                let Some(to_entry) = to.entry(&self.state) else {
+                    return ZeroDeltaWork::Definite;
+                };
+                let mix_complete = to_entry.mix_time() >= to_entry.mix_duration();
+                if mix_complete && to_entry.mix_duration() == 0.0 {
+                    return ZeroDeltaWork::Definite;
+                }
+                all_mixes_complete &= mix_complete;
+                any_mix_complete |= mix_complete;
+                to = from;
+            }
+            if has_mixing_from {
+                if all_mixes_complete {
+                    return ZeroDeltaWork::Definite;
+                }
+                if any_mix_complete {
+                    conditional_inner_mix = true;
+                }
+            } else if track.next(&self.state).is_none() && entry.track_time() >= entry.track_end() {
+                // spine2d clears any track (looped or non-looped) once applied
+                // mixed_out at or past track_end; normal animations default to
+                // track_end == f32::MAX while empty animations use mix_duration.
+                return ZeroDeltaWork::Definite;
+            }
+        }
+        if conditional_inner_mix && !self.held_mix_quiescent {
+            ZeroDeltaWork::ConditionalInnerMix
+        } else {
+            ZeroDeltaWork::None
+        }
+    }
+
+    fn mixing_link_count(&self) -> usize {
+        let mut count = 0;
+        for track in self.state.tracks().flatten() {
+            let mut to = track;
+            while let Some(from) = to.mixing_from(&self.state) {
+                count += 1;
+                to = from;
+            }
+        }
+        count
+    }
+
+    fn has_pending_zero_delta_transition(&self) -> bool {
+        self.classify_zero_delta_work() != ZeroDeltaWork::None
+    }
+
+    fn needs_step(&self, delta: f32) -> bool {
+        !delta.is_finite()
+            || delta < 0.0
+            || delta * self.time_scale() != 0.0
+            || self.pose_dirty
+            || !self.commands.is_empty()
+            || self.pose_revision == 0
+            || self.has_pending_zero_delta_transition()
+    }
+
+    fn needs_publish(&self, mesh: Option<&DynamicMesh2d>) -> bool {
+        self.pose_revision > 0
+            && (self.bindings_dirty
+                || self.published_mesh_revision != self.pose_revision
+                || !mesh.is_some_and(|mesh| self.owns_mesh(mesh)))
     }
 
     fn publish(
@@ -296,10 +399,15 @@ impl SpinePlayer {
         &self.skeleton
     }
     pub fn skeleton_mut(&mut self) -> &mut Skeleton {
+        self.pose_dirty = true;
         &mut self.skeleton
     }
     pub fn state(&self) -> &AnimationState {
         &self.state
+    }
+    #[cfg(all(test, feature = "json"))]
+    pub(crate) fn state_mut(&mut self) -> &mut AnimationState {
+        &mut self.state
     }
     pub fn time_scale(&self) -> f32 {
         self.state.time_scale()
@@ -315,13 +423,16 @@ impl SpinePlayer {
     /// per-pair mix overrides as edited (preserving $O(1)$ hot-reload).
     pub fn set_default_mix(&mut self, duration: f32) -> Result<(), SpineError> {
         self.state.data_mut().set_default_mix(duration)?;
+        self.pose_dirty = true;
         Ok(())
     }
     pub fn mix_data_mut(&mut self) -> spine2d::AnimationStateDataMut<'_> {
         self.mix_data_edited = true;
+        self.pose_dirty = true;
         self.state.data_mut()
     }
     pub fn queue(&mut self, command: SpineCommand) {
+        self.pose_dirty = true;
         self.commands.push_back(command);
     }
     pub fn set_animation(&mut self, track: usize, animation: impl Into<String>, looped: bool) {
@@ -371,6 +482,18 @@ impl SpinePlayer {
         result
     }
     fn advance(&mut self, delta: f32, scaled_delta: f32) -> Result<(), SpineError> {
+        let had_mutations = self.pose_dirty || !self.commands.is_empty();
+        let probe_links = if scaled_delta == 0.0
+            && !had_mutations
+            && self.classify_zero_delta_work() == ZeroDeltaWork::ConditionalInnerMix
+        {
+            Some(self.mixing_link_count())
+        } else {
+            None
+        };
+        if scaled_delta != 0.0 || had_mutations {
+            self.held_mix_quiescent = false;
+        }
         self.state.capture_events(&mut self.events, |state| {
             while let Some(command) = self.commands.pop_front() {
                 command.apply(state)?;
@@ -383,6 +506,12 @@ impl SpinePlayer {
         self.skeleton.update(scaled_delta);
         self.skeleton.update_world_transform(Physics::Update);
         self.pose_revision += 1;
+        self.pose_dirty = false;
+        if let Some(before_links) = probe_links
+            && self.mixing_link_count() == before_links
+        {
+            self.held_mix_quiescent = true;
+        }
         Ok(())
     }
 }
@@ -445,12 +574,13 @@ fn publish_dirty_meshes<const BEFORE_EXTRACT: bool>(
     }
     for (entity, mut player, mut mesh) in &mut players {
         let attempted = std::mem::take(&mut player.publish_attempted);
-        // Source changes can arrive on a frame without a fixed step, in either mode.
-        // Skip re-publishing if `EveryStep` already attempted this pose in the same frame
-        // and no newer source rebind dirtied bindings afterwards.
-        let needs_publish = player.bindings_dirty
-            || (!attempted && player.pose_revision != player.published_mesh_revision);
-        if needs_publish && let Err(error) = player.publish(&mut scratch, mesh.as_deref_mut()) {
+        // Source changes and host mesh replacements can arrive on a frame without
+        // a fixed step, in either mode. Skip re-publishing if `EveryStep` already
+        // attempted publication in this frame.
+        if !attempted
+            && player.needs_publish(mesh.as_deref())
+            && let Err(error) = player.publish(&mut scratch, mesh.as_deref_mut())
+        {
             failures.write(SpineFailure { entity, error });
         }
     }
@@ -597,18 +727,19 @@ fn advance_players<const FIXED: bool>(
             SimClock::Real => real.delta_seconds(),
             SimClock::Virtual => scaled.delta_seconds(),
         };
-        let result = player
-            .step(delta, |record| {
+        let mut result = Ok(());
+        if player.needs_step(delta) {
+            result = player.step(delta, |record| {
                 events.write(SpineEvent { entity, record });
-            })
-            .and_then(|()| {
-                if FIXED && player.publish_mode == SpinePublishMode::Coalesced {
-                    Ok(())
-                } else {
-                    player.publish_attempted = true;
-                    player.publish(&mut scratch, mesh.as_deref_mut())
-                }
             });
+        }
+        if result.is_ok()
+            && !(FIXED && player.publish_mode == SpinePublishMode::Coalesced)
+            && player.needs_publish(mesh.as_deref())
+        {
+            player.publish_attempted = true;
+            result = player.publish(&mut scratch, mesh.as_deref_mut());
+        }
         if let Err(error) = result {
             failures.write(SpineFailure { entity, error });
         }

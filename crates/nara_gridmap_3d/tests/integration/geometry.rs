@@ -714,3 +714,546 @@ fn tactical_line_of_sight_origin_distinguishes_direct_and_corner_peek() {
         Some(peek_origin)
     );
 }
+
+fn assert_walkable_bit_exact(actual: &WalkableSurfaceProduct, expected: &WalkableSurfaceProduct) {
+    assert_eq!(actual.indices, expected.indices);
+    assert_eq!(actual.vertices.len(), expected.vertices.len());
+    for (a, b) in actual.vertices.iter().zip(&expected.vertices) {
+        assert_eq!(
+            a.to_array().map(f32::to_bits),
+            b.to_array().map(f32::to_bits),
+            "vertex bits differ: actual={a:?} expected={b:?}"
+        );
+    }
+}
+
+#[test]
+fn walkable_surface_bake_matches_full_bake_bit_for_bit_cube_and_hex() {
+    use nara_core::source::AssetProductRef;
+    let mesh = AssetProductRef::from_bytes([42; 32]).unwrap();
+
+    // 1. Cube: solid, slab, slope, stairs, bridge deck, corners, kits,
+    //    multi-cell open gate, non-walkable blockers, halo ceiling occluders,
+    //    and rotated / reflected / upside-down orientations.
+    let mut cpal = palette();
+    let mut kit_walk = GridPaletteEntry::new(pid(20), "kit_walk", Solid);
+    kit_walk.footprint = [2, 1, 1];
+    kit_walk.visual = VisualRepr::KitMesh {
+        mesh,
+        pivot_offset: Vec3::ZERO,
+        visual_bounds_overshoot: Vec3::ZERO,
+        double_sided: false,
+    };
+    cpal.insert(kit_walk).unwrap();
+    let mut kit_nowalk = GridPaletteEntry::new(pid(21), "kit_nowalk", Solid);
+    kit_nowalk.walkable_nav = false;
+    kit_nowalk.visual = VisualRepr::KitMesh {
+        mesh,
+        pivot_offset: Vec3::ZERO,
+        visual_bounds_overshoot: Vec3::ZERO,
+        double_sided: false,
+    };
+    cpal.insert(kit_nowalk).unwrap();
+    let mut nowalk = GridPaletteEntry::new(pid(22), "nowalk", Solid);
+    nowalk.walkable_nav = false;
+    cpal.insert(nowalk).unwrap();
+
+    let mut cube = GridMap3d::new(Vec3::new(1.25, 0.75, 1.5), GridTopology::Cube, cpal).unwrap();
+    let mut patch = GridMap3dPatch::new();
+    let orientations = [
+        GridOrientation::IDENTITY,
+        GridOrientation::from_yaw4(Yaw4::Rot90),
+        GridOrientation::from_yaw4(Yaw4::Rot180).with_mirror_x(true),
+        GridOrientation::from_raw_cube(4).unwrap(), // inverted Y
+        GridOrientation::from_raw_cube(8).unwrap(), // pitched
+    ];
+    for (i, shape_id) in (1u16..=7).enumerate() {
+        for (j, &r) in orientations.iter().enumerate() {
+            let mut v = value(shape_id);
+            v.orientation = r;
+            patch
+                .set_cell(&cube, P::new((i * 2) as i32, 0, (j * 2) as i32), v)
+                .unwrap();
+        }
+    }
+    // Stacked solid cell + halo ceiling occluder at y = 16 (chunk (0, 1, 0)).
+    patch.set_cell(&cube, P::new(0, 1, 0), value(22)).unwrap();
+    patch.set_cell(&cube, P::new(15, 15, 15), value(1)).unwrap();
+    patch.set_cell(&cube, P::new(15, 16, 15), value(1)).unwrap();
+    patch.set_cell(&cube, P::new(14, 15, 15), value(5)).unwrap();
+    // Multi-cell gate with open middle cell and walkable/non-walkable kits.
+    patch
+        .place_piece(&cube, P::new(1, 5, 1), value(8), Reject)
+        .unwrap();
+    patch
+        .place_piece(&cube, P::new(6, 5, 6), value(20), Reject)
+        .unwrap();
+    patch.set_cell(&cube, P::new(9, 5, 6), value(21)).unwrap();
+    patch.apply(&mut cube).unwrap();
+
+    let snap = cube.snapshot(C::default()).unwrap();
+    let full = bake_chunk(&snap).unwrap().walkable_surface;
+    let fast = bake_walkable_surface(&snap).unwrap();
+    assert!(!fast.indices.is_empty());
+    assert_walkable_bit_exact(&fast, &full);
+
+    // 2. HexPointyPrism & HexFlatPrism: solid, slab, stairs, bridge deck,
+    //    rotated/flipped/reflected orientations, halo ceiling occluders, and kits.
+    for t in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut hpal = hex_palette(t);
+        let mut hkit_walk = GridPaletteEntry::new(pid(20), "hex_kit_walk", Solid);
+        hkit_walk.visual = VisualRepr::KitMesh {
+            mesh,
+            pivot_offset: Vec3::ZERO,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        hpal.insert(hkit_walk).unwrap();
+        let mut hkit_nowalk = GridPaletteEntry::new(pid(21), "hex_kit_nowalk", Solid);
+        hkit_nowalk.walkable_nav = false;
+        hkit_nowalk.visual = VisualRepr::KitMesh {
+            mesh,
+            pivot_offset: Vec3::ZERO,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        hpal.insert(hkit_nowalk).unwrap();
+
+        let mut hex = GridMap3d::new(Vec3::new(1.1, 0.9, 1.3), t, hpal).unwrap();
+        let mut hpatch = GridMap3dPatch::new();
+        let hex_orientations = [
+            GridOrientation::from_raw_hex(0).unwrap(),
+            GridOrientation::from_raw_hex(2).unwrap(),
+            GridOrientation::from_raw_hex(5)
+                .unwrap()
+                .with_mirror_x(true),
+            GridOrientation::from_raw_hex(7).unwrap(), // flipped upside down
+            GridOrientation::from_raw_hex(9)
+                .unwrap()
+                .with_mirror_x(true),
+        ];
+        for (i, shape_id) in [1u16, 2, 4, 5, 20, 21].into_iter().enumerate() {
+            for (j, &r) in hex_orientations.iter().enumerate() {
+                let mut v = value(shape_id);
+                v.orientation = r;
+                hpatch
+                    .set_cell(&hex, P::new((i * 2) as i32, 0, (j * 2) as i32), v)
+                    .unwrap();
+            }
+        }
+        // Halo ceiling occluder on chunk top edge + adjacent stacked solid.
+        hpatch.set_cell(&hex, P::new(0, 1, 0), value(1)).unwrap();
+        hpatch.set_cell(&hex, P::new(15, 15, 15), value(1)).unwrap();
+        hpatch.set_cell(&hex, P::new(15, 16, 15), value(1)).unwrap();
+        hpatch.apply(&mut hex).unwrap();
+
+        let hsnap = hex.snapshot(C::default()).unwrap();
+        let hfull = bake_hex_chunk(&hsnap).unwrap().walkable_surface;
+        let hfast = bake_walkable_surface(&hsnap).unwrap();
+        assert!(!hfast.indices.is_empty(), "{t:?}");
+        assert_walkable_bit_exact(&hfast, &hfull);
+    }
+}
+
+#[test]
+fn walkable_surface_bake_ignores_render_only_budget_and_enforces_walkable_budget() {
+    use nara_core::source::AssetProductRef;
+    let mesh = AssetProductRef::from_bytes([99; 32]).unwrap();
+
+    for t in [
+        GridTopology::Cube,
+        GridTopology::HexPointyPrism,
+        GridTopology::HexFlatPrism,
+    ] {
+        let mut pal = GridCellPalette::for_topology(t);
+        pal.insert(GridPaletteEntry::new(pid(1), "floor", Solid))
+            .unwrap();
+        let mut heavy_render = GridPaletteEntry::new(pid(2), "decor", Stairs { steps: 255 });
+        heavy_render.walkable_nav = false;
+        heavy_render.solid_collider = false;
+        pal.insert(heavy_render).unwrap();
+        let mut kit = GridPaletteEntry::new(pid(3), "prop", Solid);
+        kit.walkable_nav = false;
+        kit.solid_collider = false;
+        kit.visual = VisualRepr::KitMesh {
+            mesh,
+            pivot_offset: Vec3::ZERO,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        pal.insert(kit).unwrap();
+
+        let mut m = GridMap3d::new(Vec3::splat(2.), t, pal).unwrap();
+        let decor: Vec<_> = (0..CHUNK_VOLUME)
+            .map(|i| C::default().cell(i).unwrap())
+            .filter(|p| (p.x + p.y + p.z) % 2 == 0)
+            .take(1000)
+            .collect();
+        put(&mut m, &decor, 2);
+        put(&mut m, &[P::new(1, 0, 0), P::new(3, 0, 0)], 3);
+        put(&mut m, &[P::new(1, 0, 2)], 1);
+
+        let snap = m.snapshot(C::default()).unwrap();
+        // Full bake blows BAKE_BYTES due to render streams on non-walkable stairs.
+        assert!(matches!(bake_chunk(&snap), Err(E::BakeBudgetExceeded(_))));
+        // Walkable-only bake succeeds and matches an isolated map with just the floor cell.
+        let extracted = bake_walkable_surface(&snap).unwrap();
+        let mut solo =
+            GridMap3d::new(Vec3::splat(2.), t, GridCellPalette::for_topology(t)).unwrap();
+        solo.insert_palette_entry(GridPaletteEntry::new(pid(1), "floor", Solid))
+            .unwrap();
+        put(&mut solo, &[P::new(1, 0, 2)], 1);
+        let expected = bake_chunk(&solo.snapshot(C::default()).unwrap())
+            .unwrap()
+            .walkable_surface;
+        assert_walkable_bit_exact(&extracted, &expected);
+    }
+
+    // Walkable-only budget is still enforced when walkable surfaces alone exceed BAKE_BYTES.
+    let mut hmap = GridMap3d::new(
+        Vec3::splat(2.),
+        GridTopology::HexPointyPrism,
+        GridCellPalette::for_topology(GridTopology::HexPointyPrism),
+    )
+    .unwrap();
+    hmap.insert_palette_entry(GridPaletteEntry::new(
+        pid(1),
+        "walk_stairs",
+        Stairs { steps: 255 },
+    ))
+    .unwrap();
+    let cells: Vec<_> = (0..2048).map(|i| C::default().cell(i).unwrap()).collect();
+    put(&mut hmap, &cells, 1);
+    let mut heavy_snap = hmap.snapshot(C::default()).unwrap();
+    assert!(matches!(
+        bake_walkable_surface(&heavy_snap),
+        Err(E::BakeBudgetExceeded(_))
+    ));
+
+    // Invalid metadata is rejected before iteration.
+    heavy_snap.token.chunk = C::new(i32::MAX, 0, 0);
+    assert!(matches!(
+        bake_walkable_surface(&heavy_snap),
+        Err(E::CoordinateOverflow)
+    ));
+    heavy_snap.token.chunk = C::default();
+    heavy_snap.cell_size = Vec3::NAN;
+    assert!(matches!(
+        bake_walkable_surface(&heavy_snap),
+        Err(E::InvalidCellSize)
+    ));
+}
+
+#[test]
+fn cube_raycast_all_26_directions_corridor_and_chunk_boundary_ties() {
+    // 1. Multi-chunk -X corridor regression: raycast must hit the nearest chunk first.
+    let mut corridor = grid();
+    for cx in -2..=3 {
+        put(&mut corridor, &[P::new(cx * 16 + 8, 0, 0)], 1);
+    }
+    let ray_neg_x = Ray3d::new(Vec3::new(62.5, 0.5, 0.5), Vec3::NEG_X).unwrap();
+    for expected_cx in (0..=3).rev() {
+        let hit = raycast_grid(&corridor, ray_neg_x, 200., None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.coord, P::new(expected_cx * 16 + 8, 0, 0));
+        GridMap3dPatch::new()
+            .clear_cell(&corridor, hit.coord)
+            .unwrap()
+            .apply(&mut corridor)
+            .unwrap();
+    }
+
+    // 2. Differential test across all 26 Cube directions against single-chunk brute force.
+    let mut m = grid();
+    let mut patch = GridMap3dPatch::new();
+    let placements = [
+        (P::new(-17, -1, -17), 1),
+        (P::new(-16, 0, 0), 2),
+        (P::new(-1, 0, 0), 1),
+        (P::new(0, 0, 0), 3),
+        (P::new(15, 0, 0), 1),
+        (P::new(16, 0, 0), 1),
+        (P::new(15, 0, 15), 4),
+        (P::new(16, 0, 16), 1),
+        (P::new(15, 15, 15), 5),
+        (P::new(16, 16, 16), 6),
+        (P::new(-1, 16, 16), 7),
+        (P::new(16, -1, 16), 1),
+        (P::new(31, 0, 0), 1),
+        (P::new(32, 0, 0), 2),
+        (P::new(0, 16, 0), 1),
+        (P::new(0, -16, 0), 1),
+        (P::new(0, 0, 16), 1),
+        (P::new(0, 0, -16), 1),
+    ];
+    for &(p, shape) in &placements {
+        patch.set_cell(&m, p, value(shape)).unwrap();
+    }
+    patch.apply(&mut m).unwrap();
+
+    // Build an order-independent per-chunk map set for the brute-force oracle.
+    let mut by_chunk: std::collections::BTreeMap<C, Vec<(P, u16)>> = Default::default();
+    for &(p, shape) in &placements {
+        by_chunk
+            .entry(p.chunk_coord())
+            .or_default()
+            .push((p, shape));
+    }
+    let chunk_maps: Vec<GridMap3d> = by_chunk
+        .values()
+        .map(|cells| {
+            let mut solo = grid();
+            let mut p = GridMap3dPatch::new();
+            for &(coord, shape) in cells {
+                p.set_cell(&solo, coord, value(shape)).unwrap();
+            }
+            p.apply(&mut solo).unwrap();
+            solo
+        })
+        .collect();
+
+    let origins = [
+        Vec3::new(8.5, 0.5, 8.5),
+        Vec3::new(16.0, 0.5, 16.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(20.25, 4.75, -3.5),
+        Vec3::new(-4.0, 8.0, 8.0),
+    ];
+    let mut hit_count = 0usize;
+    for origin in origins {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let dir = Vec3::new(dx as f32, dy as f32, dz as f32).normalize();
+                    let ray = Ray3d::new(origin, dir).unwrap();
+                    let actual = raycast_grid(&m, ray, 200., None).unwrap();
+                    let mut expected: Option<GridRayHit> = None;
+                    for solo in &chunk_maps {
+                        if let Some(h) = raycast_grid(solo, ray, 200., None).unwrap()
+                            && expected.is_none_or(|prev| {
+                                h.distance < prev.distance
+                                    || (h.distance == prev.distance && h.coord < prev.coord)
+                            })
+                        {
+                            expected = Some(h);
+                        }
+                    }
+                    assert_eq!(actual, expected, "origin={origin:?} dir=({dx},{dy},{dz})");
+                    if actual.is_some() {
+                        hit_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(hit_count > 30);
+
+    // 3. Exact-distance cross-chunk boundary tie: deterministic lowest coord wins.
+    let mut tie_map = grid();
+    // Slope at (15, 15, 0) in chunk (0,0,0) has its top edge along x=16, y=16;
+    // Solid at (16, 16, 0) in chunk (1,1,0) shares that exact corner (16, 16, 0.5).
+    put(&mut tie_map, &[P::new(15, 15, 0)], 3);
+    put(&mut tie_map, &[P::new(16, 16, 0)], 1);
+    let ray_to_edge = Ray3d::new(Vec3::new(15.0, 16.0, 0.5), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let hit = raycast_grid(&tie_map, ray_to_edge, 10., None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.coord, P::new(16, 16, 0));
+
+    // Symmetric grazing ray hitting (15, 0, 16) in chunk (0,0,1) and (16, 0, 15) in chunk (1,0,0)
+    // when cast from (15.5, 0.5, 15.5) toward (+1, 0, +1)? No, cast from (16.5, 0.5, 16.5) toward (-1, 0, -1)
+    // where both chunks have identical entry_t and hit distance at the corner (16, 0.5, 16).
+    let mut corner_map = grid();
+    put(&mut corner_map, &[P::new(15, 0, 16), P::new(16, 0, 15)], 1);
+    let corner_ray = Ray3d::new(
+        Vec3::new(16.5, 0.5, 16.5),
+        Vec3::new(-1.0, 0.0, -1.0).normalize(),
+    )
+    .unwrap();
+    let mut solo_a = grid();
+    put(&mut solo_a, &[P::new(15, 0, 16)], 1);
+    let mut solo_b = grid();
+    put(&mut solo_b, &[P::new(16, 0, 15)], 1);
+    let ha = raycast_grid(&solo_a, corner_ray, 10., None).unwrap();
+    let hb = raycast_grid(&solo_b, corner_ray, 10., None).unwrap();
+    let expected_corner = [ha, hb].into_iter().flatten().min_by(|x, y| {
+        x.distance
+            .total_cmp(&y.distance)
+            .then_with(|| x.coord.cmp(&y.coord))
+    });
+    assert_eq!(
+        raycast_grid(&corner_map, corner_ray, 10., None).unwrap(),
+        expected_corner
+    );
+}
+
+#[test]
+fn hex_raycast_all_12_directions_corridor_and_chunk_boundary_ties() {
+    for t in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        // 1. Multi-chunk -X corridor regression.
+        let mut corridor = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
+        for cx in -1..=2 {
+            put(&mut corridor, &[P::new(cx * 16 + 4, 0, 0)], 1);
+        }
+        let start = t.hex_center(P::new(40, 0, 0), Vec3::ONE).unwrap();
+        let end = t.hex_center(P::new(-20, 0, 0), Vec3::ONE).unwrap();
+        let origin = Vec3::from_array(start.map(|v| v as f32));
+        let dir = (Vec3::from_array(end.map(|v| v as f32)) - origin).normalize();
+        let ray = Ray3d::new(origin, dir).unwrap();
+        for expected_cx in (-1..=2).rev() {
+            let hit = raycast_hex_grid(&corridor, ray, 200., None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.coord, P::new(expected_cx * 16 + 4, 0, 0), "{t:?}");
+            GridMap3dPatch::new()
+                .clear_cell(&corridor, hit.coord)
+                .unwrap()
+                .apply(&mut corridor)
+                .unwrap();
+        }
+
+        // 2. Multi-chunk differential test across all 12 horizontal Hex directions
+        //    (6 face normals + 6 corner directions) and tilted 3D directions.
+        let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
+        let placements = [
+            (P::new(15, 0, 0), 1),
+            (P::new(16, 0, 0), 1),
+            (P::new(15, 0, 15), 2),
+            (P::new(16, 0, 16), 4),
+            (P::new(15, 0, -1), 5),
+            (P::new(-1, 0, 0), 1),
+            (P::new(-1, 0, -1), 2),
+            (P::new(0, 0, 16), 1),
+            (P::new(0, 0, -16), 1),
+            (P::new(16, 1, 0), 1),
+            (P::new(-16, 0, 16), 1),
+            (P::new(32, 0, 0), 1),
+        ];
+        let mut patch = GridMap3dPatch::new();
+        for &(p, shape) in &placements {
+            patch.set_cell(&m, p, value(shape)).unwrap();
+        }
+        patch.apply(&mut m).unwrap();
+
+        let mut by_chunk: std::collections::BTreeMap<C, Vec<(P, u16)>> = Default::default();
+        for &(p, shape) in &placements {
+            by_chunk
+                .entry(p.chunk_coord())
+                .or_default()
+                .push((p, shape));
+        }
+        let chunk_maps: Vec<GridMap3d> = by_chunk
+            .values()
+            .map(|cells| {
+                let mut solo = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
+                let mut p = GridMap3dPatch::new();
+                for &(coord, shape) in cells {
+                    p.set_cell(&solo, coord, value(shape)).unwrap();
+                }
+                p.apply(&mut solo).unwrap();
+                solo
+            })
+            .collect();
+
+        let test_origins = [
+            t.hex_center(P::new(8, 0, 4), Vec3::ONE).unwrap(),
+            t.hex_center(P::new(15, 0, 1), Vec3::ONE).unwrap(),
+            t.hex_center(P::new(16, 0, -1), Vec3::ONE).unwrap(),
+        ];
+        let mut hit_count = 0usize;
+        for o in test_origins {
+            let origin = Vec3::from_array(o.map(|v| v as f32));
+            for step in 0..12 {
+                let angle = (step as f32) * std::f32::consts::FRAC_PI_6;
+                for dy in [-0.15_f32, 0.0, 0.15] {
+                    let dir = Vec3::new(angle.cos(), dy, angle.sin()).normalize();
+                    let ray = Ray3d::new(origin, dir).unwrap();
+                    let actual = raycast_hex_grid(&m, ray, 200., None).unwrap();
+                    let mut expected: Option<HexRayHit> = None;
+                    for solo in &chunk_maps {
+                        if let Some(h) = raycast_hex_grid(solo, ray, 200., None).unwrap() {
+                            let better = match expected {
+                                None => true,
+                                Some(prev) => {
+                                    let tol = 32. * f64::EPSILON * prev.distance.max(1.);
+                                    h.distance < prev.distance - tol
+                                        || ((h.distance - prev.distance).abs() <= tol
+                                            && (h.coord, h.face as u8)
+                                                < (prev.coord, prev.face as u8))
+                                }
+                            };
+                            if better {
+                                expected = Some(h);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "{t:?} origin={origin:?} step={step} dy={dy}"
+                    );
+                    if actual.is_some() {
+                        hit_count += 1;
+                    }
+                }
+            }
+        }
+        assert!(hit_count > 20, "{t:?}");
+    }
+}
+
+#[test]
+fn hex_raycast_cross_chunk_tie_break_at_large_axial_coord() {
+    let a = P::new(-80, 0, 160);
+    let b = P::new(-79, 0, 159);
+    assert_ne!(a.chunk_coord(), b.chunk_coord());
+
+    // 45° cross-chunk tie-break at c = 10: A and B share the top corner at (0, 1, 239);
+    // lowest (coord, face) tie-breaker must return A, not prematurely exit after B.
+    let mut map = GridMap3d::new(
+        Vec3::ONE,
+        GridTopology::HexPointyPrism,
+        hex_palette(GridTopology::HexPointyPrism),
+    )
+    .unwrap();
+    put(&mut map, &[a, b], 1);
+    let ray = Ray3d::new(
+        Vec3::new(0.0, 2.0, 238.0),
+        Vec3::new(0.0, -1.0, 1.0).normalize(),
+    )
+    .unwrap();
+    let hit = raycast_hex_grid(&map, ray, 10.0, None).unwrap().unwrap();
+    assert_eq!(hit.coord, a);
+}
+
+#[test]
+fn hex_raycast_steep_ray_hits_closer_solid_over_farther_slab_across_chunks() {
+    let a = P::new(-80, 0, 160);
+    let b = P::new(-79, 0, 159);
+    assert_ne!(a.chunk_coord(), b.chunk_coord());
+
+    // Steep ray closer solid vs farther slab at c = 10: A (Solid, top y = 1.0) is strictly
+    // closer than B (Slab { height: 0.99995 }, top y = 0.99995) and must not be skipped.
+    let mut pal = GridCellPalette::for_topology(GridTopology::HexPointyPrism);
+    pal.insert(GridPaletteEntry::new(pid(1), "solid", Solid))
+        .unwrap();
+    pal.insert(GridPaletteEntry::new(
+        pid(2),
+        "slab",
+        Slab { height: 0.99995 },
+    ))
+    .unwrap();
+    let mut map = GridMap3d::new(Vec3::ONE, GridTopology::HexPointyPrism, pal).unwrap();
+    put(&mut map, &[a], 1);
+    put(&mut map, &[b], 2);
+    let ray = Ray3d::new(
+        Vec3::new(0.0, 10001.0, 239.0 - 1.0 / 32768.0),
+        Vec3::new(0.0, -10000.0, 1.0 / 32768.0).normalize(),
+    )
+    .unwrap();
+    let hit = raycast_hex_grid(&map, ray, 20000.0, None).unwrap().unwrap();
+    assert_eq!(hit.coord, a);
+}

@@ -485,7 +485,9 @@ fn raycast_grid_filtered(
         return Ok(None);
     }
     // Separate occupied bounds also skip arbitrarily large gaps between chunks.
-    let mut best = None;
+    // Clip first, then traverse intersecting chunks front-to-back so the first
+    // hit can terminate traversal immediately with deterministic tie-breaking.
+    let mut candidates = Vec::new();
     for (&c, ch) in &map.chunks {
         let base = c.origin().ok_or(E::CoordinateOverflow)?;
         if floors.is_some_and(|s| !s.intersects_chunk(base.y, map.palette().kit_y_offsets)) {
@@ -502,6 +504,15 @@ fn raycast_grid_filtered(
         }) {
             continue;
         }
+        candidates.push((range[0], range[1], c, base, ch));
+    }
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let mut best: Option<GridRayHit> = None;
+    for (entry_t, exit_t, c, base, ch) in candidates {
+        if entry_t > interval[1] {
+            break;
+        }
+        let range = [entry_t, exit_t.min(interval[1])];
         if let Some(hit) = ray.traverse(range, base, |[x, y, z], span| {
             let p = P::new(x, y, z);
             if p.chunk_coord() == c && ch.occupied(p.index()) {
@@ -509,7 +520,10 @@ fn raycast_grid_filtered(
             } else {
                 Ok(None)
             }
-        })? {
+        })? && best.is_none_or(|prev| {
+            hit.distance < prev.distance
+                || (hit.distance == prev.distance && hit.coord < prev.coord)
+        }) {
             interval[1] = hit.distance;
             best = Some(hit);
         }

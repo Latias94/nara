@@ -226,7 +226,20 @@ impl GridPaletteEntry {
                 }
             }
         }
+        debug_assert_eq!(span, self.kit_y_span(t));
         Ok(span)
+    }
+    pub(crate) fn kit_y_span(&self, t: GridTopology) -> [i32; 2] {
+        if self.visual.block().is_some() || self.footprint == [1; 3] {
+            return [0, 0];
+        }
+        let max_dim = if t == GridTopology::Cube {
+            self.footprint.into_iter().max().unwrap_or(1)
+        } else {
+            self.footprint[1]
+        };
+        let reach = i32::from(max_dim) - 1;
+        [-reach, reach]
     }
     pub(crate) fn offsets(&self) -> impl Iterator<Item = [i32; 3]> + use<> {
         let [x, y, z] = self.footprint.map(i32::from);
@@ -279,6 +292,15 @@ impl GridCellPalette {
         self.entries.insert(e.id, e);
         Ok(())
     }
+    pub(crate) fn insert_validated(&mut self, e: GridPaletteEntry) {
+        debug_assert!(e.validate(self.topology).is_ok());
+        debug_assert!(!self.entries.contains_key(&e.id));
+        let [lo, hi] = e.kit_y_span(self.topology);
+        self.kit_y_offsets[0] = self.kit_y_offsets[0].min(lo);
+        self.kit_y_offsets[1] = self.kit_y_offsets[1].max(hi);
+        self.has_logical_tiles |= matches!(e.visual, VisualRepr::AutoTileLogical { .. });
+        self.entries.insert(e.id, e);
+    }
     pub fn get(&self, id: PaletteId) -> Option<&GridPaletteEntry> {
         self.entries.get(&id)
     }
@@ -301,5 +323,74 @@ impl GridCellPalette {
                 cast_shadow: true,
                 vertex_alpha_as_ao: false,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_asset::AssetProductRef;
+
+    #[test]
+    fn insert_validated_matches_insert_across_topologies_and_footprints() {
+        let mesh = AssetProductRef::from_bytes([5; 32]).unwrap();
+        let topologies = [
+            GridTopology::Cube,
+            GridTopology::HexPointyPrism,
+            GridTopology::HexFlatPrism,
+        ];
+        let footprints = [[1, 1, 1], [3, 1, 1], [1, 5, 1], [2, 3, 7], [12, 2, 1]];
+        for t in topologies {
+            let mut checked = GridCellPalette::for_topology(t);
+            let mut fast = GridCellPalette::for_topology(t);
+            let mut next_id = 1u16;
+
+            let solid = GridPaletteEntry::new(
+                PaletteId::new(next_id).unwrap(),
+                "solid",
+                GridBlockShape::Solid,
+            );
+            next_id += 1;
+            checked.insert(solid.clone()).unwrap();
+            fast.insert_validated(solid);
+            assert_eq!(fast, checked);
+
+            let mut logical = GridPaletteEntry::new(
+                PaletteId::new(next_id).unwrap(),
+                "logical",
+                GridBlockShape::Solid,
+            );
+            next_id += 1;
+            logical.visual = VisualRepr::AutoTileLogical {
+                ruleset_id: 1,
+                fallback_shape: GridBlockShape::Solid,
+                faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+                uv_scale: 1.,
+            };
+            checked.insert(logical.clone()).unwrap();
+            fast.insert_validated(logical);
+            assert_eq!(fast, checked);
+            assert!(fast.has_logical_tiles);
+
+            for fp in footprints {
+                let mut kit = GridPaletteEntry::new(
+                    PaletteId::new(next_id).unwrap(),
+                    "kit",
+                    GridBlockShape::Solid,
+                );
+                next_id += 1;
+                kit.footprint = fp;
+                kit.visual = VisualRepr::KitMesh {
+                    mesh,
+                    pivot_offset: Vec3::ZERO,
+                    visual_bounds_overshoot: Vec3::ZERO,
+                    double_sided: false,
+                };
+                if checked.insert(kit.clone()).is_ok() {
+                    fast.insert_validated(kit);
+                    assert_eq!(fast, checked, "topology={t:?} footprint={fp:?}");
+                }
+            }
+        }
     }
 }

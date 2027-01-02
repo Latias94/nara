@@ -78,7 +78,7 @@ fn runtime(workers: usize, capacity: usize, delivery: ActionDeliveryPolicy) -> A
 pub(crate) fn simple() -> AiRuntime {
     runtime(2, 8, ActionDeliveryPolicy::Continuous)
 }
-fn agent(id: u64) -> AiAgent {
+pub(crate) fn agent(id: u64) -> AiAgent {
     AiAgent::new(AgentId(id), PhaseSlot(0))
 }
 fn step(rt: &mut AiRuntime, t: u64) -> [u8; 32] {
@@ -796,7 +796,7 @@ mod htn {
     }
 }
 #[cfg(feature = "spatial")]
-fn spatial(side: u16) -> SpatialAiWorld {
+pub(crate) fn spatial(side: u16) -> SpatialAiWorld {
     use krisix_spatial::prelude::*;
     let _fp = DeterministicFpGuard::enter();
     let tiles = usize::from(side).pow(2);
@@ -954,7 +954,7 @@ fn grid_bundle_uses_local_page_budget() {
     );
 }
 #[cfg(feature = "crowd")]
-fn crowd(count: usize, workers: usize) -> CrowdAiWorld {
+pub(crate) fn crowd(count: usize, workers: usize) -> CrowdAiWorld {
     use krisix_crowd::prelude::*;
     let cfg = CompiledCrowdConfig::bind_owned(OwnedCrowdConfigSpec {
         archetypes: vec![CrowdArchetypeDef {

@@ -26,6 +26,10 @@ fn families([q, y, r]: Point) -> [f64; 4] {
     [2. * q + r, q - r, -q - 2. * r, y]
 }
 
+fn hit_limit_slack(distance: f64) -> f64 {
+    (32. * f64::EPSILON * distance.max(1.)).max(1e-10)
+}
+
 struct Cast<'a> {
     map: &'a GridMap3d,
     origin: Point,
@@ -173,7 +177,11 @@ impl Cast<'_> {
                 }
             });
             let crossing = times.into_iter().fold(f64::INFINITY, f64::min);
-            if crossing > end || self.best.is_some_and(|hit| crossing > hit.distance + 1e-10) {
+            if crossing > end
+                || self
+                    .best
+                    .is_some_and(|hit| crossing > hit.distance + hit_limit_slack(hit.distance))
+            {
                 break;
             }
             for i in 0..4 {
@@ -264,32 +272,43 @@ pub(crate) fn raycast_hex_grid_filtered(
             Axis::new(families(o)[i], families(d)[i], 1.)
         }
     });
-    // Axial chunks have a serrated perimeter. Clip to the conservative skew
-    // parallelogram (corner reach 2/3), then restrict ownership to its 16³ cells.
+    // Axial chunks have a serrated perimeter. Clip to a conservatively padded
+    // skew parallelogram (corner reach 2/3 plus coordinate-cancellation and
+    // polygon-edge slack), sort front-to-back for early exit, and restrict
+    // ownership to each chunk's 16³ cells.
+    let mut candidates = Vec::new();
     for (&chunk, data) in &map.chunks {
         let base = chunk.origin().ok_or(Error::CoordinateOverflow)?;
         if floors.is_some_and(|s| !s.intersects_chunk(base.y, map.palette().kit_y_offsets)) {
             continue;
         }
         let mut span = range;
-        if let Some(hit) = cast.best {
-            span[1] = hit.distance;
-        }
         if axes
             .iter()
             .zip(base.array())
             .enumerate()
             .all(|(i, (&a, v))| {
                 let v = f64::from(v);
+                let pad = 32. * f64::EPSILON * (v.abs() + 16.).max(1.) + 1e-5;
                 if i == 1 {
-                    a.clip(v, v + 16., &mut span)
+                    a.clip(v - pad, v + 16. + pad, &mut span)
                 } else {
-                    a.clip(v - 2. / 3., v + 15. + 2. / 3., &mut span)
+                    a.clip(v - 2. / 3. - pad, v + 15. + 2. / 3. + pad, &mut span)
                 }
             })
         {
-            cast.traverse(base, data, axes, planes, span)?;
+            candidates.push((span[0], span[1], chunk, base, data));
         }
+    }
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (entry_t, exit_t, _chunk, base, data) in candidates {
+        let limit = cast.best.map_or(range[1], |hit| {
+            (hit.distance + hit_limit_slack(hit.distance)).min(range[1])
+        });
+        if entry_t > limit {
+            break;
+        }
+        cast.traverse(base, data, axes, planes, [entry_t, exit_t.min(limit)])?;
     }
     Ok(cast.best)
 }

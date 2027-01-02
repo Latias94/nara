@@ -776,3 +776,148 @@ export component Login() {
     }
     Ok(())
 }
+
+#[test]
+fn present_surface_alternates_two_draw_list_ids_without_cloning_and_keeps_noop_repaint_stable()
+-> Result<(), BlueprintError> {
+    use std::collections::HashSet;
+
+    let source = r#"@fret(1)
+extern active: Bool = "state.active"
+export component Panel() {
+    col(w: 160px, h: 80px, bg: active ? #224466 : #664422) {
+        text(active ? "Alpha" : "Beta", color: #ffffff)
+    }
+}"#;
+    let mut doc = UiDocument::new(parse_blueprint(source)?, "Panel")?;
+    let active = doc.data().find_path("state.active").unwrap();
+    let viewport = metrics();
+
+    assert!(doc.data_mut().set(active, UiValue::Bool(false)));
+    doc.prepare(viewport, 1.0, 0.0)?;
+    let mut prev_key = doc.draw_list().cache_key();
+    let mut seen_keys = HashSet::from([prev_key]);
+    let mut seen_ids = HashSet::from([prev_key.id]);
+    assert!(!doc.inner.scratch_synced);
+
+    for frame in 0..20 {
+        assert!(doc.data_mut().set(active, UiValue::Bool(frame % 2 == 0)));
+        doc.prepare(viewport, 1.0, 0.0)?;
+        let key = doc.draw_list().cache_key();
+        assert_ne!(key, prev_key, "frame {frame} must advance draw list key");
+        assert_ne!(
+            key.id, prev_key.id,
+            "frame {frame} must swap between the two reusable draw lists"
+        );
+        assert!(
+            seen_keys.insert(key),
+            "frame {frame} must produce a strictly distinct cache key"
+        );
+        seen_ids.insert(key.id);
+        prev_key = key;
+    }
+    assert_eq!(
+        seen_ids.len(),
+        2,
+        "double-buffering must ping-pong strictly between 2 DrawList IDs"
+    );
+
+    // Visually-identical repaints (such as hover invalidation with no style change) must
+    // repaint without disturbing the published DrawListCacheKey.
+    for _ in 0..2 {
+        let rev_before = doc.prepared_revision();
+        let root = doc.root();
+        doc.inner
+            .tree
+            .mark_dirty(root, fret_core::DirtyFlags::PAINT);
+        doc.prepare(viewport, 1.0, 0.0)?;
+        assert!(doc.prepared_revision() > rev_before);
+        assert_eq!(doc.draw_list().cache_key(), prev_key);
+        assert!(doc.inner.scratch_synced);
+    }
+    Ok(())
+}
+
+#[test]
+fn observer_idle_frame_after_visual_change_matches_published_draw_list()
+-> Result<(), BlueprintError> {
+    use std::sync::{Arc, Mutex};
+
+    use fret_core::observe::{CoreFrameStats, UiObserver};
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<CoreFrameStats>>);
+
+    impl UiObserver for RecordingObserver {
+        fn on_frame(&self, stats: CoreFrameStats) {
+            self.0.lock().unwrap().push(stats);
+        }
+    }
+
+    let source = r#"@fret(1)
+extern active: Bool = "state.active"
+export component Panel() {
+    col(w: 160px, h: 80px, bg: active ? #224466 : #664422) {
+        text(active ? "FrameOne" : "FrameZero", color: #ffffff)
+    }
+}"#;
+    let mut doc = UiDocument::new(parse_blueprint(source)?, "Panel")?;
+    let active = doc.data().find_path("state.active").unwrap();
+    let viewport = metrics();
+    let observer = Arc::new(RecordingObserver::default());
+    doc.focus_tree().set_observer(Some(observer.clone()));
+
+    // Frame 1: visual change -> repainted, swapped, scratch left unsynced.
+    assert!(doc.data_mut().set(active, UiValue::Bool(true)));
+    doc.prepare(viewport, 1.0, 0.0)?;
+    let expected_cmds = doc.draw_list().commands().len();
+    let expected_glyphs = doc.draw_list().glyphs().len();
+    let expected_fp = doc.draw_list().fingerprint();
+    assert!(expected_cmds > 0 && expected_glyphs > 0);
+    assert!(!doc.inner.scratch_synced);
+
+    // Frame 2: idle (!repainted) -> must lazily sync scratch so observer sees the published list.
+    let rev_after_frame_1 = doc.prepared_revision();
+    doc.prepare(viewport, 1.0, 0.0)?;
+    assert_eq!(doc.prepared_revision(), rev_after_frame_1);
+    assert!(doc.inner.scratch_synced);
+
+    // Frame 3: second consecutive idle frame reuses the already-synced scratch list.
+    doc.prepare(viewport, 1.0, 0.0)?;
+    assert_eq!(doc.prepared_revision(), rev_after_frame_1);
+
+    let frames = observer.0.lock().unwrap().clone();
+    assert_eq!(frames.len(), 3);
+    for (idx, stats) in frames.iter().enumerate() {
+        assert_eq!(stats.draw_commands, expected_cmds, "frame {idx} commands");
+        assert_eq!(stats.glyphs, expected_glyphs, "frame {idx} glyphs");
+        assert_eq!(
+            stats.draw_list_fingerprint, expected_fp,
+            "frame {idx} fingerprint"
+        );
+    }
+
+    // Attaching a fresh observer after a visual change (while scratch_synced == false)
+    // must still observe the published draw list on the immediately following idle frame.
+    doc.focus_tree().set_observer(None);
+    assert!(doc.data_mut().set(active, UiValue::Bool(false)));
+    doc.prepare(viewport, 1.0, 0.0)?;
+    assert!(!doc.inner.scratch_synced);
+    let late_observer = Arc::new(RecordingObserver::default());
+    doc.focus_tree().set_observer(Some(late_observer.clone()));
+    let rev_before_late_idle = doc.prepared_revision();
+    doc.prepare(viewport, 1.0, 0.0)?;
+    assert_eq!(doc.prepared_revision(), rev_before_late_idle);
+    let late_frames = late_observer.0.lock().unwrap().clone();
+    assert_eq!(late_frames.len(), 1);
+    assert_eq!(
+        late_frames[0].draw_commands,
+        doc.draw_list().commands().len()
+    );
+    assert_eq!(late_frames[0].glyphs, doc.draw_list().glyphs().len());
+    assert_eq!(
+        late_frames[0].draw_list_fingerprint,
+        doc.draw_list().fingerprint()
+    );
+    Ok(())
+}

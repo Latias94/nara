@@ -104,6 +104,22 @@ impl Draft<'_> {
         self.expire_effects()
     }
 
+    fn spawn(&mut self, key: ActorKey) -> Result<(), GameplayError> {
+        if self.state.actors.contains_key(&key) {
+            return Err(GameplayError::InvalidState);
+        }
+        check_roster(
+            self.state.actors.len() + 1,
+            self.catalog,
+            GameplayLimits::MAX,
+        )?;
+        let mut actor = GameplayActor::new(key, self.catalog);
+        attributes::recompute(self.catalog, &mut actor)?;
+        self.state.actors.insert(key, actor);
+        self.output.events.push(GameplayEvent::Spawned(key));
+        Ok(())
+    }
+
     fn despawn(&mut self, key: ActorKey) -> Result<(), GameplayError> {
         self.state
             .actors
@@ -139,16 +155,7 @@ impl Draft<'_> {
         let catalog = self.catalog;
         for cmd in commands {
             match cmd {
-                GameplayCommand::Spawn(key) => {
-                    if self.state.actors.contains_key(key) {
-                        return Err(GameplayError::InvalidState);
-                    }
-                    check_roster(self.state.actors.len() + 1, catalog, GameplayLimits::MAX)?;
-                    self.state
-                        .actors
-                        .insert(*key, GameplayActor::new(*key, catalog));
-                    self.output.events.push(GameplayEvent::Spawned(*key));
-                }
+                GameplayCommand::Spawn(key) => self.spawn(*key)?,
                 GameplayCommand::Despawn(key) => self.despawn(*key)?,
                 GameplayCommand::Grounded { actor, grounded } => {
                     let a = self.actor_mut(*actor)?;
