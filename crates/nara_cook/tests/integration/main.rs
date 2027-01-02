@@ -1,11 +1,21 @@
-#![cfg(all(
-    feature = "delivery",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+mod check;
+#[cfg(all(feature = "2d", feature = "3d"))]
+mod delivery;
+#[cfg(feature = "delivery")]
+mod fonts;
+#[cfg(feature = "3d")]
+mod graphs;
+mod import_2d;
+mod sprite_atlas;
+#[cfg(feature = "delivery")]
+mod streaming;
 
 #[cfg(feature = "2d")]
 #[path = "../fixtures/aseprite.rs"]
 mod aseprite;
+#[cfg(feature = "delivery")]
 mod asset_identity;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod authored_hot_reload;
@@ -19,8 +29,11 @@ mod cook_2d;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod delivery_material_uv;
 #[cfg(unix)]
+#[cfg(feature = "delivery")]
 mod external_companions;
+#[cfg(feature = "delivery")]
 mod external_validation;
+#[cfg(feature = "delivery")]
 mod gameplay_delivery;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
@@ -47,6 +60,7 @@ mod spine2d_hot_reload;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod sprite_delivery;
+#[cfg(feature = "delivery")]
 mod sprite_tools;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod tier2_material_delivery;

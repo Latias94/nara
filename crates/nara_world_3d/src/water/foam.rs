@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine3A, Mat3, Vec2, Vec3};
-use nara_ecs::{ChildOf, World, bevy_ecs::entity::EntityHashSet};
+use nara_ecs::{ChildOf, Entity, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_3d::RenderFeature3dPrepare;
+use nara_render_core::{RenderPresentationStamp, RenderTarget, RenderViewId};
 use nara_render_data_3d::world3d::horizontal;
 use nara_scene::{
     WorldOriginOffset3d,
@@ -318,13 +321,84 @@ pub(super) fn wake_affects_surface(
     start.min(end).cmple(bounds).all() && start.max(end).cmpge(-bounds).all()
 }
 
-// With no source the shader multiplies the wake channel by exp(-decay * dt).
-// Even a saturated wake falls below half a binary16 subnormal after 18 e-folds.
+pub(super) const CAP_DECAY_MULT: f32 = 3.36;
+pub(super) const AIR_DECAY_MULT: f32 = 0.49;
+// Emit decay to the RGBA16F history only once rate * dt >= 0.004 (> 8x FP16 half-ULP at 1.0)
+// so slow decay rates (e.g. 0.04 at 60 FPS) never stall on binary16 rounding.
+pub(super) const MIN_FP16_DECAY_STEP: f32 = 0.004;
+
+type TargetKey = (RenderTarget, RenderPresentationStamp);
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct FoamChannelHistory {
+    pub(super) cap_decay_accum: f32,
+    pub(super) air_decay_accum: f32,
+    pub(super) had_fft_crests: bool,
+}
+
+impl FoamChannelHistory {
+    pub(super) fn advance_decay(self, decay_rate: f32, delta: f32) -> (f32, f32, f32, f32) {
+        let cap_accum = self.cap_decay_accum + CAP_DECAY_MULT * decay_rate * delta;
+        let (cap_step, next_cap) = if cap_accum >= MIN_FP16_DECAY_STEP {
+            (cap_accum, 0.0)
+        } else {
+            (0.0, cap_accum)
+        };
+        let air_accum = self.air_decay_accum + AIR_DECAY_MULT * decay_rate * delta;
+        let (air_step, next_air) = if air_accum >= MIN_FP16_DECAY_STEP {
+            (air_accum, 0.0)
+        } else {
+            (0.0, air_accum)
+        };
+        (cap_step, air_step, next_cap, next_air)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FoamHistoryTracker {
+    committed: HashMap<(RenderViewId, Entity), FoamChannelHistory>,
+    staged: Vec<(TargetKey, (RenderViewId, Entity), FoamChannelHistory)>,
+}
+
+impl FoamHistoryTracker {
+    pub(super) fn current(&self, key: (RenderViewId, Entity)) -> FoamChannelHistory {
+        self.committed.get(&key).copied().unwrap_or_default()
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        target: TargetKey,
+        key: (RenderViewId, Entity),
+        state: FoamChannelHistory,
+    ) {
+        self.staged.push((target, key, state));
+    }
+
+    pub(super) fn finish_target(&mut self, target: TargetKey, submitted: bool) {
+        self.staged.retain(|&(owner, key, state)| {
+            if owner != target {
+                return true;
+            }
+            if submitted {
+                self.committed.insert(key, state);
+            }
+            false
+        });
+    }
+
+    pub(super) fn discard_unsubmitted(&mut self) {
+        self.staged.clear();
+    }
+}
+
+// With no source the shader multiplies the slow submerged_air channel by
+// exp(-0.49 * decay * dt). Even saturated foam falls below half a binary16
+// subnormal after 18 e-folds.
 pub(super) fn wake_lifetime(foam: &FoamUniform, previous: f32) -> f32 {
     if foam.layers[3] != 0 {
         18.0
     } else {
-        (previous - foam.patch_inv[3] * foam.drift_time[2]).max(0.0)
+        (previous - AIR_DECAY_MULT * foam.patch_inv[3] * foam.drift_time[2]).max(0.0)
     }
 }
 
@@ -337,8 +411,47 @@ fn wake_lifetime_preserves_paused_trails_and_expires_after_decay() {
     foam.layers[3] = 0;
     foam.patch_inv[3] = 2.0;
     assert_eq!(wake_lifetime(&foam, initial), initial);
-    foam.drift_time[2] = 5.0;
+    foam.drift_time[2] = 12.0;
     let fading = wake_lifetime(&foam, initial);
     assert!(fading > 0.0 && fading < initial);
     assert_eq!(wake_lifetime(&foam, fading), 0.0);
+}
+
+#[test]
+fn slow_submerged_air_decay_tracks_analytic_curve_in_fp16() {
+    fn quantize_fp16(value: f32) -> f32 {
+        // Exact IEEE-754 binary16 round-to-nearest-even for values in [0, 2).
+        if value <= 0.0 {
+            return 0.0;
+        }
+        let bits = value.to_bits();
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        if exp < -24 {
+            return 0.0;
+        }
+        let ulp = if exp < -14 {
+            2.0_f32.powi(-24)
+        } else {
+            2.0_f32.powi(exp - 10)
+        };
+        (value / ulp).round_ties_even() * ulp
+    }
+
+    let decay_rate = 0.04_f32;
+    let dt = 1.0_f32 / 60.0;
+    let frames = 600;
+    let initial = 0.625_f32;
+    let mut state = FoamChannelHistory::default();
+    let mut air = initial;
+    for _ in 0..frames {
+        let (_, air_step, next_cap, next_air) = state.advance_decay(decay_rate, dt);
+        state.cap_decay_accum = next_cap;
+        state.air_decay_accum = next_air;
+        air = quantize_fp16(air * (-air_step).exp());
+    }
+    let analytic = initial * (-AIR_DECAY_MULT * decay_rate * (frames as f32 * dt)).exp();
+    assert!(
+        air < initial - 0.08 && (air - analytic).abs() < 0.01,
+        "FP16 slow decay stalled or drifted: air={air} analytic={analytic}"
+    );
 }

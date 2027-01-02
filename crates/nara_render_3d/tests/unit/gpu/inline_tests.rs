@@ -53,37 +53,6 @@ fn producer_retains_inflight_versions_without_publishing_aborted_samples() {
 }
 
 #[test]
-fn cached_query_matches_new_archetypes_and_switches_worlds() {
-    #[derive(nara_ecs::Component)]
-    struct Value(u32);
-    #[derive(nara_ecs::Component)]
-    struct Marker;
-
-    let mut query = CachedQuery::<&Value>::default();
-    let mut first = World::new();
-    assert!(query.iter(&first).next().is_none());
-    first.spawn(Value(3));
-    assert_eq!(
-        query.iter(&first).map(|value| value.0).collect::<Vec<_>>(),
-        [3]
-    );
-    first.spawn((Value(5), Marker));
-    let mut values: Vec<_> = query.iter(&first).map(|value| value.0).collect();
-    values.sort_unstable();
-    assert_eq!(values, [3, 5]);
-
-    let mut second = World::new();
-    second.spawn(Marker);
-    assert!(query.iter(&second).next().is_none());
-    second.spawn(Value(8));
-    assert_eq!(
-        query.iter(&second).map(|value| value.0).collect::<Vec<_>>(),
-        [8]
-    );
-    assert_eq!(query.iter(&first).count(), 2);
-}
-
-#[test]
 fn image_capture_cache_restores_targets_in_dependency_order() {
     use nara_core::{Color, Mat4};
     use nara_ecs::Entity;
@@ -221,35 +190,6 @@ fn image_capture_cache_restores_targets_in_dependency_order() {
     pass.abort_frame();
     pass.begin_target(consumer.target());
     assert!(pass.target_captures.current().is_none());
-}
-
-#[test]
-fn viewport_must_be_nonempty_and_fit_its_attachment() {
-    let extent = Extent2d {
-        width: 128,
-        height: 64,
-    };
-    assert!(validate_viewport(ViewportRect::new(32, 16, 96, 48).unwrap(), extent).is_ok());
-
-    for (x, y, width, height) in [
-        (0, 0, 0, 1),
-        (0, 0, 1, 0),
-        (32, 16, 97, 48),
-        (32, 16, 96, 49),
-        (u32::MAX, 0, 2, 1),
-        (0, u32::MAX, 1, 2),
-    ] {
-        let viewport = ViewportRect {
-            physical_x: x,
-            physical_y: y,
-            physical_width: width,
-            physical_height: height,
-        };
-        assert!(matches!(
-            validate_viewport(viewport, extent),
-            Err(WgpuRenderError::InvalidTarget(_))
-        ));
-    }
 }
 
 include!("../../common/feature_frame.rs");

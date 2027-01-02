@@ -11,48 +11,7 @@ use super::*;
 use nara_ecs::{Entity, World};
 use nara_render_core::RenderTarget;
 
-fn view(camera: Entity, target: RenderTarget) -> ExtractedView {
-    ExtractedView::from_camera(
-        RenderViewId::try_acquire().unwrap(),
-        camera,
-        nara_render_core::RenderLayerMask::DEFAULT,
-        target,
-        ViewportRect::new(0, 0, 64, 64).unwrap(),
-        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-        0,
-        Some(Color::BLACK),
-    )
-}
-
-fn temporal(target: RenderTarget, index: u32) -> ViewTemporalContext {
-    ViewTemporalContext {
-        prev_world_to_clip: Mat4::IDENTITY,
-        prev_relative_world_to_clip: Mat4::IDENTITY,
-        prev_origin: Vec3::ZERO,
-        prev_forward: Vec3::NEG_Z,
-        world_origin_offset: [0.0; 3],
-        time_seconds: 0.0,
-        delta_seconds: 0.0,
-        frame_index: index,
-        reset_geometry: index == 0,
-        reset_lighting: index == 0,
-        target,
-        target_sequence: u64::from(index) + 1,
-    }
-}
-
-fn window_packet(view: ExtractedView, source: RenderFrameSourceGeneration) -> RenderFramePacket {
-    let mut views = ExtractedViews::default();
-    views.push(view);
-    let window = Window {
-        id: view.target.window_id(None).unwrap(),
-        resolution: WindowResolution::new(64, 64),
-        ..Window::default()
-    };
-    let mut builder = RenderFrameBuilder::new(source, 0, &views);
-    builder.add_window(&window, true);
-    builder.build().unwrap().packets()[0].clone()
-}
+include!("../common/jitter_frame.rs");
 
 #[test]
 fn second_disabled_frame_publishes_zero_during_recording() {
@@ -90,32 +49,6 @@ fn second_disabled_frame_publishes_zero_during_recording() {
     jitters.lock().finish(&packet, true);
     assert_eq!(jitters.get(view.id), None);
     assert!(!jitters.needs_sample(view.id, false));
-}
-
-#[test]
-fn view_retirement_during_extraction_requires_a_commit() {
-    let world = &mut World::new();
-    let target = RenderTarget::Window(WindowId::PRIMARY);
-    let view = view(world.spawn(Camera::pbr_3d()).id(), target);
-    let packet = window_packet(view, RenderFrameSourceGeneration::try_acquire().unwrap());
-    let mut history = nara_render_core::gpu::ViewHistory::default();
-    history.stage(&packet, &view, temporal(target, 0), 42);
-    history.finish(&packet, true);
-
-    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
-    assert_eq!(
-        history.previous(&packet, &view, temporal(target, 1)),
-        Some(&42)
-    );
-    history.finish_retirements(false);
-    assert_eq!(
-        history.previous(&packet, &view, temporal(target, 1)),
-        Some(&42)
-    );
-
-    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
-    history.finish_retirements(true);
-    assert_eq!(history.previous(&packet, &view, temporal(target, 1)), None);
 }
 
 #[test]

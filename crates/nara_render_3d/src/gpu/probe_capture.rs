@@ -158,8 +158,9 @@ impl Gpu3dPass {
         graph: ViewPassResources<'_>,
         time_seconds: f64,
     ) -> GpuResult {
+        self.scene.instances.morph.reset_previous();
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
-        let capture = self.target_captures.active();
+        let (capture, shared_upload) = self.target_captures.recording_parts();
         let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
         let Some(view) = environments.bake_view else {
             return Ok(());
@@ -193,6 +194,18 @@ impl Gpu3dPass {
             .instances
             .upload(context, &mut self.scene.instances)?
             .clone();
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let first = shared_upload.is_none();
+        let shared = super::SharedSceneUpload::ensure(
+            shared_upload,
+            context,
+            &self.scene.view(&capture.scene),
+            &mut self.upload_bytes,
+        )?;
+        #[cfg(all(test, not(target_family = "wasm")))]
+        {
+            shared.probe_first |= first;
+        }
         for (work, origin) in captures {
             gpu.capture_probe(
                 context,
@@ -204,6 +217,7 @@ impl Gpu3dPass {
                 ),
                 (
                     &draws,
+                    &*shared,
                     &wind,
                     &mut self.light_clusters,
                     &mut self.upload_bytes,
@@ -263,8 +277,9 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         (scene, pool, frame, view): (&Scene, &MeshPool, u64, RenderViewId),
-        (draws, wind, clusters, bytes): (
+        (draws, shared, wind, clusters, bytes): (
             &super::InstanceStreams,
+            &super::SharedSceneUpload,
             &WindField3d,
             &mut ClusterLists,
             &mut Vec<u8>,
@@ -331,7 +346,7 @@ impl DeviceData {
                 batches,
             });
         }
-        let ranges = super::append_geometry(bytes, &limits, scene, &indices)?;
+        let instances = append_storage(bytes, super::nonempty(&indices, &0), &limits)?;
         let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_probe_frame",
             wgpu::BufferUsages::COPY_SRC
@@ -344,11 +359,13 @@ impl DeviceData {
             self.pipelines.geometry()?,
             draws,
             (&buffer, residency),
-            ranges,
-            &scene.instances.morph,
+            shared,
+            (instances, None, &scene.instances.morph),
         )?;
         let mut data = FrameData {
-            surface_upload_bytes: ranges[2].size.get(),
+            surface_upload_bytes: 0,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            shared_source: (shared.residency, false, shared.probe_first),
             buffer,
             buffer_residency: residency,
             views: HashMap::new(),

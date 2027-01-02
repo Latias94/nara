@@ -214,7 +214,7 @@ fn three_consecutive_hosts_keep_five_independent_shadow_choices() {
             lod_commands: std::array::from_fn(|n| base + n as u32),
             lod_slot_bases: std::array::from_fn(|n| (base + n as u32) * 7),
             lod_thresholds: [1., 2., 3.],
-            max_lod_flags: 3 | ((i as u32 % 2) << 8),
+            max_lod_flags: 3 | ((i as u32 % 8) << 10),
             proxy_command: base + 4,
             proxy_slot_base: (base + 4) * 7,
             max_distance: 10.,
@@ -238,4 +238,21 @@ fn three_consecutive_hosts_keep_five_independent_shadow_choices() {
             assert_eq!(slot, cmd * 7);
         }
     }
+}
+
+#[test]
+fn dynamic_tail_upload_never_scans_or_writes_the_frozen_prefix() {
+    let mut cache = UploadCache::default();
+    let mut rows = vec![ShadowInstanceBounds::zeroed(); 4609];
+    cache.write_rows(&rows, |_, _| {});
+    // Poison the caller's prefix so an accidental full comparison is observable.
+    rows[0].draw_slot = 17;
+    rows[4608].minimum[0] = -1.;
+    let mut writes = Vec::new();
+    cache.write_rows_from_offset(&rows, 4608, |offset, bytes| {
+        writes.push((offset, bytes.len()))
+    });
+    assert_eq!(writes, [(4608 * 32, 4)]);
+    assert_eq!(&cache.bytes[..32], &[0; 32]);
+    cache.write_rows_from_offset(&rows, 4608, |_, _| panic!("unchanged tail"));
 }

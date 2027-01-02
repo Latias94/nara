@@ -3,7 +3,8 @@
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_render_data::RenderLayers;
 use nara_render_data_3d::{
-    OceanSpectrumConfig, River3d, RiverControlPoint3d, Water3d, WaterWaveModel, world3d::Gerstner,
+    OceanSpectrumConfig, River3d, RiverControlPoint3d, Water3d, WaterSample3d, WaterWaveModel,
+    compose_water_sample, finite_water_bank_distance, river_channel_profile, world3d::Gerstner,
 };
 use nara_scene::WorldWind3d;
 
@@ -169,6 +170,7 @@ impl WaterPreset3d {
                 foam_strength: 0.90,
                 caustic_strength: 0.28,
                 seed: 7,
+                ..Default::default()
             }),
             Self::StillPond | Self::PixelPond | Self::MountainRiver | Self::CoastalHarbor => None,
         }
@@ -245,21 +247,6 @@ impl From<WaterPreset3d> for Water3d {
     fn from(preset: WaterPreset3d) -> Self {
         preset.water()
     }
-}
-
-/// World-space surface evaluation returned by [`WaterSurfaceSampler3d`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WaterSurfaceSample3d {
-    /// World-space Y elevation of the water surface at the queried `(x, z)` coordinate.
-    pub height: f32,
-    /// Upward-facing unit surface normal in world space.
-    pub normal: Vec3,
-    /// World-space surface velocity combining wave orbital velocity and ambient current/river flow.
-    pub flow_velocity: Vec3,
-    /// Submergence depth (`height - query_y`) when submerged, or `None` when above water.
-    pub depth: Option<f32>,
-    /// `true` when `query_y <= height`.
-    pub submerged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -427,41 +414,32 @@ impl WaterSurfaceSampler3d {
         let amplitude = match water.wave_model {
             WaterWaveModel::Gerstner => Gerstner::new(water, 0.0).amplitude,
             WaterWaveModel::FftSpectrum(config) => {
-                let config = config.sanitized();
-                let wind_speed = if water.use_world_wind {
-                    self.wind
-                        .filter(|wind| wind.speed.is_finite())
-                        .map_or(config.wind_speed, |wind| wind.speed.clamp(0.0, 80.0))
-                } else {
-                    config.wind_speed
-                };
-                if wind_speed > 0.0 {
-                    let dk = std::f32::consts::TAU / config.patch_size;
-                    let peak = (0.877 * 9.81 / wind_speed.max(0.05)).max((1.5 * 9.81 * dk).sqrt());
-                    let alpha = 0.076 * (peak * wind_speed.max(0.05) / (22.0 * 9.81)).powf(0.66);
-                    ((alpha * 0.35).sqrt() * 9.81 * config.amplitude_scale / peak.powi(2)).min(8.0)
-                } else {
-                    0.0
+                let mut config = config.sanitized();
+                if water.use_world_wind
+                    && let Some(wind) = self.wind.filter(|wind| wind.speed.is_finite())
+                {
+                    config.wind_speed = wind.speed.clamp(0.0, 80.0);
                 }
+                config.max_crest_bound()
             }
         };
         base_y + amplitude * y_scale
     }
 
-    /// Evaluates exact world-space water surface height, upward unit normal, flow velocity,
-    /// and submergence at `(x, y, z)` and `time` seconds.
+    /// Evaluates exact world-space water surface height, upward unit normal, velocity, depth,
+    /// bank distance, and foam at `(x, y, z)` and `time` seconds.
     ///
     /// Returns `None` if `(x, y, z, time)` is non-finite or lies outside every configured
     /// finite water surface and river channel.
     #[must_use]
-    pub fn sample(&self, x: f32, y: f32, z: f32, time: f32) -> Option<WaterSurfaceSample3d> {
+    pub fn sample(&self, x: f32, y: f32, z: f32, time: f32) -> Option<WaterSample3d> {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() || !time.is_finite() {
             return None;
         }
-        let mut best = self.sample_water_body(x, y, z, time);
+        let mut best = self.sample_water_body(x, z, time);
         for river in &self.rivers {
-            if let Some(candidate) = self.sample_river_channel(river, x, y, z, time)
-                && best.is_none_or(|current| candidate.height > current.height)
+            if let Some(candidate) = self.sample_river_channel(river, x, z, time)
+                && best.is_none_or(|current| candidate.surface_y > current.surface_y)
             {
                 best = Some(candidate);
             }
@@ -471,32 +449,32 @@ impl WaterSurfaceSampler3d {
 
     /// Convenience wrapper around [`Self::sample`] taking a world-space [`Vec3`].
     #[must_use]
-    pub fn sample_point(&self, point: Vec3, time: f32) -> Option<WaterSurfaceSample3d> {
+    pub fn sample_point(&self, point: Vec3, time: f32) -> Option<WaterSample3d> {
         self.sample(point.x, point.y, point.z, time)
     }
 
     /// Evaluates [`Self::sample_point`], falling back to the calm base water plane if the
     /// query lies outside a finite surface or cannot be solved.
     #[must_use]
-    pub fn sample_or_flat(&self, point: Vec3, time: f32) -> WaterSurfaceSample3d {
+    pub fn sample_or_flat(&self, point: Vec3, time: f32) -> WaterSample3d {
         if let Some(sample) = self.sample_point(point, time) {
             return sample;
         }
         let height = Vec3::from(self.transform.translation).y + self.tide_offset;
-        let query_y = crate::sanitize::finite(point.y, height);
-        let submerged = query_y <= height;
-        WaterSurfaceSample3d {
-            height,
+        WaterSample3d {
+            surface_y: f64::from(height),
             normal: Vec3::Y,
-            flow_velocity: self.current_velocity,
-            depth: submerged.then_some((height - query_y).max(0.0)),
-            submerged,
+            velocity: self.current_velocity,
+            depth: 0.0,
+            bank_distance: 0.0,
+            ice_thickness: 0.0,
+            foam: 0.0,
         }
     }
 
     /// Evaluates a 4-probe vessel hull footprint (bow, stern, port, starboard) around
     /// `center_xz` rotated by `yaw` radians around `+Y`, returning a smooth hull elevation,
-    /// upward unit pitch/roll normal, and average surface flow velocity.
+    /// upward unit pitch/roll normal, and average surface velocity.
     #[must_use]
     pub fn sample_hull_plane(
         &self,
@@ -505,7 +483,7 @@ impl WaterSurfaceSampler3d {
         half_length: f32,
         half_beam: f32,
         yaw: f32,
-    ) -> Option<WaterSurfaceSample3d> {
+    ) -> Option<WaterSample3d> {
         if !center_xz.is_finite()
             || !time.is_finite()
             || !half_length.is_finite()
@@ -531,11 +509,12 @@ impl WaterSurfaceSampler3d {
         let starboard = self.sample(starboard_xz.x, 0.0, starboard_xz.y, time)?;
         let port = self.sample(port_xz.x, 0.0, port_xz.y, time)?;
 
-        let height = 0.25 * (bow.height + stern.height + starboard.height + port.height);
-        let bow_pos = Vec3::new(bow_xz.x, bow.height, bow_xz.y);
-        let stern_pos = Vec3::new(stern_xz.x, stern.height, stern_xz.y);
-        let starboard_pos = Vec3::new(starboard_xz.x, starboard.height, starboard_xz.y);
-        let port_pos = Vec3::new(port_xz.x, port.height, port_xz.y);
+        let surface_y =
+            0.25 * (bow.surface_y + stern.surface_y + starboard.surface_y + port.surface_y);
+        let bow_pos = Vec3::new(bow_xz.x, bow.surface_y as f32, bow_xz.y);
+        let stern_pos = Vec3::new(stern_xz.x, stern.surface_y as f32, stern_xz.y);
+        let starboard_pos = Vec3::new(starboard_xz.x, starboard.surface_y as f32, starboard_xz.y);
+        let port_pos = Vec3::new(port_xz.x, port.surface_y as f32, port_xz.y);
 
         let pitch_vec = bow_pos - stern_pos;
         let roll_vec = starboard_pos - port_pos;
@@ -545,22 +524,31 @@ impl WaterSurfaceSampler3d {
         } else {
             raw_normal
         };
-        let flow_velocity = 0.25
-            * (bow.flow_velocity
-                + stern.flow_velocity
-                + starboard.flow_velocity
-                + port.flow_velocity);
-        let submerged = 0.0 <= height;
-        Some(WaterSurfaceSample3d {
-            height,
+        let velocity = 0.25 * (bow.velocity + stern.velocity + starboard.velocity + port.velocity);
+        let depth = 0.25 * (bow.depth + stern.depth + starboard.depth + port.depth);
+        let bank_distance = bow
+            .bank_distance
+            .min(stern.bank_distance)
+            .min(starboard.bank_distance)
+            .min(port.bank_distance);
+        let ice_thickness = 0.25
+            * (bow.ice_thickness
+                + stern.ice_thickness
+                + starboard.ice_thickness
+                + port.ice_thickness);
+        let foam = 0.25 * (bow.foam + stern.foam + starboard.foam + port.foam);
+        Some(WaterSample3d {
+            surface_y,
             normal,
-            flow_velocity,
-            depth: submerged.then_some(height.max(0.0)),
-            submerged,
+            velocity,
+            depth,
+            bank_distance,
+            ice_thickness,
+            foam,
         })
     }
 
-    fn sample_water_body(&self, x: f32, y: f32, z: f32, time: f32) -> Option<WaterSurfaceSample3d> {
+    fn sample_water_body(&self, x: f32, z: f32, time: f32) -> Option<WaterSample3d> {
         let water = self.water.as_ref()?;
         if !water.has_surface() {
             return None;
@@ -569,25 +557,27 @@ impl WaterSurfaceSampler3d {
             .evaluator
             .as_ref()?
             .evaluate(Vec2::new(x, z), f64::from(time))?;
-        if !water.infinite_ocean {
-            let half = water.size * 0.5;
-            if !local_xz.abs().cmple(half).all() {
-                return None;
-            }
-        }
+        let world_from_local =
+            Affine3A::from_translation(Vec3::Y * self.tide_offset) * self.transform;
+        let bank = finite_water_bank_distance(water, world_from_local, local_xz)?;
         let normal = if sample.normal.y < 0.0 {
             -sample.normal
         } else {
             sample.normal
         }
         .normalize_or(Vec3::Y);
-        let submerged = y <= sample.height;
-        Some(WaterSurfaceSample3d {
-            height: sample.height,
+        Some(WaterSample3d {
+            surface_y: f64::from(sample.height),
             normal,
-            flow_velocity: sample.velocity + self.current_velocity,
-            depth: submerged.then_some((sample.height - y).max(0.0)),
-            submerged,
+            velocity: sample.velocity + self.current_velocity,
+            depth: if water.infinite_ocean {
+                64.0
+            } else {
+                bank.clamp(0.0, 4.0)
+            },
+            bank_distance: bank,
+            ice_thickness: 0.0,
+            foam: sample.foam,
         })
     }
 
@@ -595,15 +585,14 @@ impl WaterSurfaceSampler3d {
         &self,
         river: &CompiledRiverChannel,
         x: f32,
-        y: f32,
         z: f32,
         time: f32,
-    ) -> Option<WaterSurfaceSample3d> {
+    ) -> Option<WaterSample3d> {
         let local_xz = Vec2::new(
             (f64::from(x) - river.anchor[0]) as f32,
             (f64::from(z) - river.anchor[2]) as f32,
         );
-        let mut closest: Option<(f32, f32, Vec3, f32)> = None;
+        let mut closest: Option<(f32, f64, Vec3, f32, f32, f32, f32)> = None;
         for pair in river.stations.windows(2) {
             let a = pair[0];
             let b = pair[1];
@@ -623,16 +612,26 @@ impl WaterSurfaceSampler3d {
             if closest.is_some_and(|(best_across, ..)| across >= best_across) {
                 continue;
             }
-            let base_y = (river.anchor[1]
-                + f64::from(a.position.y + (b.position.y - a.position.y) * t))
-                as f32
-                + self.tide_offset;
+            let base_y = river.anchor[1]
+                + f64::from(a.position.y + (b.position.y - a.position.y) * t)
+                + f64::from(self.tide_offset);
             let tangent = (b.position - a.position).try_normalize().unwrap_or(Vec3::Z);
-            let flow_speed = a.flow_speed + (b.flow_speed - a.flow_speed) * t;
-            closest = Some((across, base_y, tangent, flow_speed));
+            let profile = river_channel_profile(across, half_width);
+            let flow_speed = (a.flow_speed + (b.flow_speed - a.flow_speed) * t) * profile;
+            let bed_depth = (a.bed_depth + (b.bed_depth - a.bed_depth) * t).max(0.0) * profile;
+            let rapids = (a.rapids + (b.rapids - a.rapids) * t).clamp(0.0, 1.0);
+            closest = Some((
+                across,
+                base_y,
+                tangent,
+                flow_speed,
+                bed_depth,
+                half_width - across,
+                rapids,
+            ));
         }
 
-        let (_, base_y, tangent, flow_speed) = closest?;
+        let (_, base_y, tangent, flow_speed, depth, bank_distance, foam) = closest?;
         let ripple_water = Water3d {
             wave_amplitude: RIVER_RIPPLE_AMPLITUDE,
             ..Default::default()
@@ -645,21 +644,22 @@ impl WaterSurfaceSampler3d {
         if slope_normal.y < 0.0 {
             slope_normal = -slope_normal;
         }
-        let mut normal =
-            (slope_normal + Vec3::new(ripple_normal.x, 0.0, ripple_normal.z)).normalize_or(Vec3::Y);
-        if normal.y < 0.0 {
-            normal = -normal;
-        }
-        let height = base_y + ripple_pos.y;
-        let flow_velocity = tangent * flow_speed + ripple_vel + self.current_velocity;
-        let submerged = y <= height;
-        Some(WaterSurfaceSample3d {
-            height,
-            normal,
-            flow_velocity,
-            depth: submerged.then_some((height - y).max(0.0)),
-            submerged,
-        })
+        let base_sample = WaterSample3d {
+            surface_y: base_y,
+            normal: slope_normal,
+            velocity: tangent * flow_speed + self.current_velocity,
+            depth,
+            bank_distance,
+            ice_thickness: 0.0,
+            foam,
+        };
+        let ripple_sample = WaterSample3d {
+            surface_y: f64::from(ripple_pos.y),
+            normal: ripple_normal,
+            velocity: ripple_vel,
+            ..Default::default()
+        };
+        Some(compose_water_sample(base_sample, ripple_sample))
     }
 }
 
@@ -723,26 +723,28 @@ mod tests {
             .sample_transformed_surface(expected_transform, query_xz, f64::from(time))
             .unwrap();
 
+        let above_y = expected.height + 1.5;
         let above = sampler
-            .sample(query_xz.x, expected.height + 1.5, query_xz.y, time)
+            .sample(query_xz.x, above_y, query_xz.y, time)
             .unwrap();
-        assert!((above.height - expected.height).abs() < 1e-5);
+        assert!((above.surface_y as f32 - expected.height).abs() < 1e-5);
         assert!(above.normal.is_normalized() && above.normal.y > 0.5);
         assert!(above.normal.abs_diff_eq(expected.normal, 1e-5));
         assert!(
             above
-                .flow_velocity
+                .velocity
                 .abs_diff_eq(expected.velocity + current, 1e-5)
         );
-        assert!(!above.submerged);
-        assert_eq!(above.depth, None);
+        assert!(!above.is_submerged(f64::from(above_y)));
+        assert_eq!(above.submersion(f64::from(above_y)), 0.0);
 
+        let below_y = expected.height - 0.85;
         let below = sampler
-            .sample(query_xz.x, expected.height - 0.85, query_xz.y, time)
+            .sample(query_xz.x, below_y, query_xz.y, time)
             .unwrap();
-        assert!(below.submerged);
-        assert!((below.depth.unwrap() - 0.85).abs() < 1e-5);
-        assert!(below.height <= sampler.max_crest_height() + 1e-4);
+        assert!(below.is_submerged(f64::from(below_y)));
+        assert!((below.submersion(f64::from(below_y)) as f32 - 0.85).abs() < 1e-5);
+        assert!(below.surface_y as f32 <= sampler.max_crest_height() + 1e-4);
     }
 
     #[test]
@@ -759,10 +761,10 @@ mod tests {
         ]);
         let river_sampler = WaterSurfaceSampler3d::from_river(river).with_tide_offset(0.5);
         let mid = river_sampler.sample(0.0, 8.0, 10.0, 2.0).unwrap();
-        assert!((mid.height - 9.5).abs() <= RIVER_RIPPLE_AMPLITUDE + 0.02);
+        assert!((mid.surface_y as f32 - 9.5).abs() <= RIVER_RIPPLE_AMPLITUDE + 0.02);
         assert!(mid.normal.is_normalized() && mid.normal.y > 0.9);
-        assert!(mid.flow_velocity.z > 1.5, "{:?}", mid.flow_velocity);
-        assert!(mid.submerged && mid.depth.unwrap() > 1.0);
+        assert!(mid.velocity.z > 1.5, "{:?}", mid.velocity);
+        assert!(mid.is_submerged(8.0) && mid.submersion(8.0) > 1.0);
         assert!(river_sampler.sample(20.0, 8.0, 10.0, 2.0).is_none());
 
         let harbor = WaterPreset3d::CoastalHarbor
@@ -772,15 +774,84 @@ mod tests {
         let hull = harbor
             .sample_hull_plane(Vec2::new(11.0, 12.0), 3.5, 2.6, 1.0, 0.4)
             .unwrap();
-        assert!(hull.height.is_finite());
+        assert!(hull.surface_y.is_finite());
         assert!(hull.normal.is_normalized() && hull.normal.y > 0.7);
-        assert!(hull.flow_velocity.is_finite());
+        assert!(hull.velocity.is_finite());
 
         let ocean = WaterPreset3d::OpenOcean.sampler();
         let ocean_sample = ocean.sample(15.0, -2.0, -8.0, 5.0).unwrap();
-        assert!(ocean_sample.height.is_finite());
+        assert!(ocean_sample.surface_y.is_finite());
         assert!(ocean_sample.normal.is_normalized() && ocean_sample.normal.y > 0.0);
-        assert!(ocean_sample.submerged);
+        assert!(ocean_sample.is_submerged(-2.0));
+    }
+
+    #[test]
+    fn swell_only_and_wind_plus_swell_crest_bounds_and_spray_are_conservative() {
+        let swell_only = Water3d {
+            infinite_ocean: true,
+            use_world_wind: false,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 0.0,
+                swell_strength: 1.0,
+                swell_wavelength: 32.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let swell_sampler = WaterSurfaceSampler3d::from_water(swell_only);
+        let swell_bound = swell_sampler.max_crest_height();
+        assert!(swell_bound > 0.5, "pure swell bound too low: {swell_bound}");
+        for i in 0..40 {
+            let sample = swell_sampler
+                .sample(
+                    i as f32 * 2.1 - 30.0,
+                    0.0,
+                    i as f32 * -1.7 + 15.0,
+                    i as f32 * 0.25,
+                )
+                .unwrap();
+            assert!(
+                (sample.surface_y as f32) <= swell_bound,
+                "pure swell sample {} exceeded max_crest_height {swell_bound}",
+                sample.surface_y
+            );
+        }
+        let mut emitter = swell_only.default_spray_emitter();
+        let spray_crest = swell_only.sync_spray_emitter(
+            &nara_scene::spatial::GlobalTransform::IDENTITY,
+            &WorldWind3d {
+                speed: 0.0,
+                ..Default::default()
+            },
+            &nara_render_data_3d::WorldInteractorState3d::default(),
+            &mut emitter,
+        );
+        assert!(spray_crest > 0.2 && emitter.spawn_rate > 0.0);
+
+        let wind_only = Water3d {
+            infinite_ocean: true,
+            use_world_wind: false,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 10.0,
+                swell_strength: 0.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wind_plus_swell = Water3d {
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 10.0,
+                swell_strength: 1.0,
+                swell_wavelength: 32.0,
+                ..Default::default()
+            }),
+            ..wind_only
+        };
+        let combined_bound = WaterSurfaceSampler3d::from_water(wind_plus_swell).max_crest_height();
+        assert!(
+            combined_bound > WaterSurfaceSampler3d::from_water(wind_only).max_crest_height()
+                && combined_bound > swell_bound
+        );
     }
 }
 
@@ -824,7 +895,77 @@ fn fft_sampler_refreshes_when_placement_or_wind_changes() {
         let xz = Vec2::new(i as f32 * 0.03, -1.25);
         let sample = sampler.sample(xz.x, 0., xz.y, 1.5).unwrap();
         let expected = reference.evaluate(xz, 1.5).unwrap().1;
-        assert_eq!(sample.height, expected.height);
+        assert_eq!(sample.surface_y as f32, expected.height);
         assert!(sample.normal.distance(expected.normal) < 1e-6);
     }
+}
+
+#[test]
+fn sampler_matches_hydrology_field_on_scaled_finite_water_and_river_bank_profile() {
+    use nara_render_data_3d::{HydrologyField3d, HydrologyWaterBody3d};
+    use nara_scene::EnvironmentFrame3d;
+
+    // 1. Scaled finite water body: world-space bank distance and depth must match exactly.
+    let water = Water3d {
+        size: Vec2::new(4.0, 4.0),
+        wave_amplitude: 0.0,
+        ..Default::default()
+    };
+    let transform = Affine3A::from_scale(Vec3::new(3.0, 1.0, 2.0));
+    let sampler = WaterSurfaceSampler3d::from_water(water).with_transform(transform);
+    let mut field = HydrologyField3d::default();
+    field.rebuild(
+        [],
+        [HydrologyWaterBody3d {
+            water,
+            world_from_local: transform,
+            origin_offset: [0.0; 3],
+            seconds: 0.0,
+            wind: None,
+        }],
+        EnvironmentFrame3d::default(),
+    );
+    // World point x = 5.0 is 1.0 m from the scaled X bank at x = 6.0 (vs 0.333 in local space).
+    let s_preset = sampler.sample(5.0, 0.0, 0.0, 0.0).unwrap();
+    let s_field = field.sample([5.0, 0.0, 0.0]).unwrap();
+    assert!((s_preset.bank_distance - 1.0).abs() < 1.0e-5);
+    assert!((s_preset.bank_distance - s_field.bank_distance).abs() < 1.0e-5);
+    assert!((s_preset.depth - s_field.depth).abs() < 1.0e-5);
+
+    // 2. River cross-section near bank: depth and flow speed both attenuate by parabolic profile.
+    let river = River3d {
+        points: vec![
+            RiverControlPoint3d {
+                position: Vec3::ZERO,
+                half_width: 4.0,
+                bed_depth: 2.0,
+                flow_speed: 2.0,
+                ..Default::default()
+            },
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 0.0, 20.0),
+                half_width: 4.0,
+                bed_depth: 2.0,
+                flow_speed: 2.0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let river_sampler = WaterSurfaceSampler3d::from_river(river.clone());
+    field.rebuild([&river], [], EnvironmentFrame3d::default());
+    // At x = 3.9 (0.1 m from bank), profile = 1 - (3.9/4)^2 = 0.049375.
+    let bank_preset = river_sampler.sample(3.9, 0.0, 10.0, 0.0).unwrap();
+    let bank_field = field.sample_river([3.9, 0.0, 10.0]).unwrap();
+    assert!((bank_preset.depth - bank_field.depth).abs() < 1.0e-4);
+    assert!((bank_preset.bank_distance - bank_field.bank_distance).abs() < 1.0e-4);
+    // Ripple orbital velocity is tiny (<= ~0.04 m/s), so bank velocity must be strongly attenuated
+    // matching HydrologyField3d (~0.10 m/s), NOT full 2.0 m/s centerline speed.
+    assert!(
+        (bank_preset.velocity.z - bank_field.velocity.z).abs() < 0.08
+            && bank_preset.velocity.z < 0.25,
+        "bank flow must attenuate by profile: preset={:?} field={:?}",
+        bank_preset.velocity,
+        bank_field.velocity
+    );
 }

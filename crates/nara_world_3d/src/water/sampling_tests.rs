@@ -254,7 +254,7 @@ fn water_and_fft_shader_buffer_layouts_match_rust() {
         &fft,
         0,
         size_of::<super::ocean::OceanUniform>(),
-        &[0, 4, 8, 12, 16, 24, 28, 32, 36, 48],
+        &[0, 4, 8, 12, 16, 24, 28, 32, 36, 40, 44, 48, 64],
     );
     check(
         &fft,
@@ -455,4 +455,116 @@ fn gerstner_height_matches_periodic_uniform_at_a_million_metres() {
         expected -= phase.sin() * waves.amplitude * [0.55, 0.29, 0.16][i];
     }
     assert!((waves.evaluate(xz).0.y - expected).abs() < 1e-6);
+}
+
+#[test]
+fn smooth_lee_face_redirection_is_positive_and_preserves_overhead_slopes() {
+    let redirect = |n: Vec3, v: Vec3| {
+        let nv = n.dot(v);
+        (n + v * ((nv * nv + 0.0064).sqrt() - nv)).normalize_or(Vec3::Y)
+    };
+    let min_ndv = 0.08_f32 / 1.0064_f32.sqrt();
+    for height in [0.02_f32, 0.08, 0.25, 0.6, 0.9, 1.0] {
+        let v = Vec3::new(0.0, height, (1.0 - height * height).sqrt()).normalize();
+        for slope in [-3.0_f32, -1.5, -0.8, -0.2, 0.0, 0.3, 1.2, 3.0] {
+            let n = Vec3::new(0.12, 1.0, slope).normalize();
+            let redirected = redirect(n, v);
+            assert!(redirected.is_normalized());
+            assert!(
+                redirected.dot(v) >= min_ndv - 1e-5,
+                "height={height} slope={slope} ndv={}",
+                redirected.dot(v)
+            );
+            assert!(redirected.y >= -1e-6);
+            // Overhead front-facing slopes remain within O(epsilon^2) of the authored normal.
+            if height >= 0.9 && n.dot(v) >= 0.85 {
+                assert!(
+                    redirected.distance(n) < 0.01,
+                    "overhead distortion too large: {}",
+                    redirected.distance(n)
+                );
+            }
+        }
+    }
+    // Check C-infinity continuity across the grazing horizon nv = 0.
+    let v = Vec3::new(0.0, 0.1, (1.0_f32 - 0.01).sqrt()).normalize();
+    let n_neg = Vec3::new(0.0, 0.9949874, -0.1005).normalize();
+    let n_pos = Vec3::new(0.0, 0.9949874, -0.0995).normalize();
+    assert!(n_neg.dot(v) < 0.0 && n_pos.dot(v) > 0.0);
+    assert!(redirect(n_neg, v).distance(redirect(n_pos, v)) < 0.002);
+}
+
+#[test]
+fn tma_fetch_swell_and_quality_tier_gating() {
+    use nara_render_data::RenderQualityTier;
+    use nara_render_data_3d::{OceanSpectrumConfig, WaterWaveModel};
+
+    // Shorter fetch raises JONSWAP peak frequency (shorter dominant wavelength).
+    let long_fetch = OceanSpectrumConfig {
+        fetch_km: 500.0,
+        wind_speed: 12.0,
+        patch_size: 256.0,
+        ..Default::default()
+    };
+    let short_fetch = OceanSpectrumConfig {
+        fetch_km: 5.0,
+        ..long_fetch
+    };
+    let (peak_long, alpha_long) = long_fetch.peak_and_alpha();
+    let (peak_short, alpha_short) = short_fetch.peak_and_alpha();
+    assert!(
+        peak_short > peak_long * 1.5 && alpha_short > alpha_long,
+        "fetch must shift peak ({peak_long} -> {peak_short}) and alpha ({alpha_long} -> {alpha_short})"
+    );
+
+    // Finite-depth TMA attenuates long swell in shallow water compared to deep ocean.
+    let deep =
+        Water3d::default().with_wave_model(WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+            water_depth: 1000.0,
+            wind_speed: 14.0,
+            patch_size: 128.0,
+            ..Default::default()
+        }));
+    let shallow =
+        Water3d::default().with_wave_model(WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+            water_depth: 1.5,
+            wind_speed: 14.0,
+            patch_size: 128.0,
+            ..Default::default()
+        }));
+    let rms = |w: Water3d| {
+        let eval = w.prepare_surface(Affine3A::IDENTITY, None).unwrap();
+        let sum: f32 = (0..64)
+            .map(|i| {
+                let p = Vec2::new(i as f32 * 1.7, i as f32 * -1.3);
+                eval.evaluate(p, 1.0).unwrap().1.height.powi(2)
+            })
+            .sum();
+        (sum / 64.0).sqrt()
+    };
+    assert!(
+        rms(shallow) < rms(deep) * 0.8,
+        "TMA shallow water must attenuate long swell: shallow={} deep={}",
+        rms(shallow),
+        rms(deep)
+    );
+
+    // Secondary remote crossing swell produces waves even at zero local wind.
+    let calm_with_swell =
+        Water3d::default().with_wave_model(WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+            wind_speed: 0.0,
+            swell_strength: 1.0,
+            swell_wavelength: 32.0,
+            ..Default::default()
+        }));
+    assert!(
+        rms(calm_with_swell) > 0.05,
+        "remote crossing swell must displace surface even at wind_speed == 0"
+    );
+
+    // Quality tier Low disables vertex wave self-shadowing; higher tiers preserve it.
+    assert!(!Water3d::for_quality_tier(RenderQualityTier::Low).wave_self_shadow);
+    assert!(Water3d::for_quality_tier(RenderQualityTier::Medium).wave_self_shadow);
+    assert!(Water3d::for_quality_tier(RenderQualityTier::High).wave_self_shadow);
+    assert!(Water3d::for_quality_tier(RenderQualityTier::Ultra).wave_self_shadow);
 }

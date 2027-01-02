@@ -74,7 +74,7 @@ fn ghibli_screen_ign(world_pos: vec3f) -> f32 {
     return blossom_noise(floor(pixel));
 }
 
-fn crown_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -> f32 {
+fn crown_alpha(shadow: bool, world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -> f32 {
     let evergreen = tree.z > 1.5;
     let flower = (u32(max(uv1.y, 0.0)) & 4u) != 0u;
     let cluster = floor(uv1.x) / 4096.0;
@@ -86,13 +86,15 @@ fn crown_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha
         shape_alpha = blossom_coverage(uv0, cluster);
     }
     if coverage >= 1.0 { return shape_alpha; }
-    // Distance-adaptive UV + IGN micro-erosion keeps depth, color, and shadow coverage identical
-    // while preventing limb-sized LOD2 cards from popping on season transitions.
-    let dist = distance(world_pos, view.eye.xyz);
-    let far = smoothstep(26.0, 92.0, dist);
+    // Cached shadow texels use only the card UV and the persistent cluster seed.
     let uv_micro = blossom_noise(floor(uv0 * 88.0) + cluster * 29.0);
-    let ign = ghibli_screen_ign(world_pos);
-    let micro = mix(uv_micro, ign, far);
+    var micro = uv_micro;
+    var far = 0.0;
+    if !shadow {
+        let dist = distance(world_pos, view.eye.xyz);
+        far = smoothstep(26.0, 92.0, dist);
+        micro = mix(uv_micro, ghibli_screen_ign(world_pos), far);
+    }
     let cluster_weight = 1.0 - far * 0.42;
     let spread = mix(0.22, 0.62, far);
     // Keep the dissolve window [lo, hi] strictly inside [0, 1] so residual canopy cards
@@ -107,7 +109,7 @@ fn crown_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha
 
 fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
     if input.instance_custom.w <= 0.0 { return input.base_color_alpha; }
-    return crown_alpha(input.world_position, input.uv0, input.uv1, input.instance_custom, input.base_color_alpha, crown_weights(input.instance_custom));
+    return crown_alpha(true, input.world_position, input.uv0, input.uv1, input.instance_custom, input.base_color_alpha, crown_weights(input.instance_custom));
 }
 
 fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
@@ -123,7 +125,7 @@ fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         tint = vec3f(0.35, 0.62, 0.08) * w.x + summer * w.y + maple * w.z;
     }
     let cluster = floor(input.uv1.x) / 4096.0;
-    let alpha = crown_alpha(input.world_position, input.uv0, input.uv1, tree, input.base_color.a, w);
+    let alpha = crown_alpha(false, input.world_position, input.uv0, input.uv1, tree, input.base_color.a, w);
     let pink = mix(vec3f(1.0, 0.28, 0.41), vec3f(1.0, 0.73, 0.77), cluster);
     let receptive = clamp((fract(input.uv1.y) - 0.0625) / 0.75, 0.0, 1.0);
     let snow = smoothstep(0.16, 0.59, receptive * 0.75 * view.globals.surface_targets.x);

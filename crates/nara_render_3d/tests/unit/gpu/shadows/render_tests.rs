@@ -4,19 +4,19 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
+    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{Transform, propagate_spatial, register_spatial},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::{
     CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    MultiMesh3dInstance, MultiMesh3dInstances, ShadowConfig3d, SpotLight, StandardMaterial,
+    geometry,
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
@@ -24,8 +24,7 @@ use crate::{
     },
 };
 
-use super::{CASCADE_COUNT, Cascades};
-use nara_render_data_3d::view_geometry::rebase_projection;
+use super::Cascades;
 
 include!("../../../common/cascade_scene.rs");
 
@@ -43,6 +42,40 @@ fn fit_scene(scene: &mut SceneWorld, world: &World, packet: &RenderFramePacket) 
         &[],
     )
     .unwrap()
+}
+
+#[test]
+fn dynamic_crowd_projects_only_occupied_cells_and_their_proxies() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let records = (0..10_000)
+        .map(|i| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(
+                (i % 100) as f32,
+                0.,
+                -(i / 100) as f32,
+            )),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let crowd = MultiMesh3d::from_mesh(
+        geometry::cuboid(Vec3::ONE).unwrap(),
+        MultiMesh3dInstances::new(records).unwrap(),
+    )
+    .with_shadow_proxy(geometry::cuboid(Vec3::splat(2.)).unwrap());
+    let owner = world.spawn((crowd, crate::ShadowMobility3d::Dynamic)).id();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut scene = SceneWorld::default();
+    for cache in [false, true] {
+        world.resource_mut::<ShadowConfig3d>().static_cascade_cache = cache;
+        let packet = cascade_frame(image, view, generation, 1 + u64::from(cache), Vec3::ZERO);
+        let result = fit_scene(&mut scene, &world, &packet);
+        assert_eq!(scene.instances.dynamic_caster_hosts.len(), 1);
+        assert_eq!(
+            scene.instances.multi_caster_buckets(owner).unwrap().len(),
+            64
+        );
+        assert_eq!(result.projection_visits, 2 * 64);
+    }
 }
 
 #[test]
@@ -324,6 +357,7 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
         filter: c0.filter,
         pcss: c0.pcss,
         visibility: ViewVisibility::default(),
+        static_bounds: c0.static_bounds.clone(),
         frozen: c0.frozen,
     };
 

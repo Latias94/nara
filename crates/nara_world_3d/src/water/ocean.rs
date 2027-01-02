@@ -7,25 +7,27 @@ use nara_render_data_3d::world3d::CASCADE_COUNT;
 
 use crate::{
     gpu::{
-        buffer_layout, compute_pipeline, shader_module, texture_entry, uniform_buffer,
-        uniform_entry,
+        buffer_layout, compute_pipeline, shader_module, texture_entry, texture_layout,
+        uniform_buffer, uniform_entry,
     },
     shader::builtin::FFT_OCEAN_3D,
 };
 
 use super::{
     OceanSpectrumConfig,
-    gpu::{ARRAY_VIEW, OCEAN_FORMAT, OCEAN_TEXTURE_USAGE, array_storage_layout},
+    gpu::{ARRAY_VIEW, FILTERED, OCEAN_FORMAT, OCEAN_TEXTURE_USAGE, array_storage_layout},
 };
 
 const OCEAN_LABEL: &str = "nara_ocean_spectrum";
+const OCEAN_MIP_LABEL: &str = "nara_ocean_normal_mips";
 
-fn ocean_array(
+fn ocean_texture(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     label: &str,
     resolution: u32,
+    mip_level_count: u32,
     usage: wgpu::TextureUsages,
-) -> wgpu::TextureView {
+) -> wgpu::Texture {
     gpu.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -33,16 +35,12 @@ fn ocean_array(
             height: resolution,
             depth_or_array_layers: CASCADE_COUNT,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: OCEAN_FORMAT,
         usage: usage | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    })
-    .create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(ARRAY_VIEW),
-        ..Default::default()
     })
 }
 
@@ -65,14 +63,16 @@ pub(super) struct OceanUniform {
     amplitude_scale: f32,
     foam_threshold: f32,
     displacement_limit: f32,
-    padding: [f32; 2],
+    fetch_m: f32,
+    water_depth: f32,
+    swell: [f32; 4],
     bands: [[f32; 4]; CASCADE_COUNT as usize],
 }
 
 const _: () = {
     use std::mem::offset_of;
 
-    assert!(size_of::<OceanUniform>() == 96);
+    assert!(size_of::<OceanUniform>() == 112);
     assert!(offset_of!(OceanUniform, resolution) == 0);
     assert!(offset_of!(OceanUniform, seed) == 4);
     assert!(offset_of!(OceanUniform, seconds) == 8);
@@ -82,11 +82,15 @@ const _: () = {
     assert!(offset_of!(OceanUniform, amplitude_scale) == 28);
     assert!(offset_of!(OceanUniform, foam_threshold) == 32);
     assert!(offset_of!(OceanUniform, displacement_limit) == 36);
-    assert!(offset_of!(OceanUniform, bands) == 48);
+    assert!(offset_of!(OceanUniform, fetch_m) == 40);
+    assert!(offset_of!(OceanUniform, water_depth) == 44);
+    assert!(offset_of!(OceanUniform, swell) == 48);
+    assert!(offset_of!(OceanUniform, bands) == 64);
 };
 
 impl OceanUniform {
     pub(super) fn new(config: OceanSpectrumConfig, seconds: f32) -> Self {
+        let config = config.sanitized();
         Self {
             resolution: config.resolution,
             seed: config.seed,
@@ -97,7 +101,14 @@ impl OceanUniform {
             amplitude_scale: config.amplitude_scale,
             foam_threshold: config.foam_threshold,
             displacement_limit: displacement_limit(config),
-            padding: [0.0; 2],
+            fetch_m: config.fetch_km * 1000.0,
+            water_depth: config.water_depth,
+            swell: [
+                config.swell_direction.x,
+                config.swell_direction.y,
+                config.swell_strength,
+                std::f32::consts::TAU / config.swell_wavelength,
+            ],
             bands: config.bands(),
         }
     }
@@ -105,9 +116,11 @@ impl OceanUniform {
 
 pub(super) struct OceanCompute {
     layout: wgpu::BindGroupLayout,
+    mip_layout: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
-    pipelines: [Option<wgpu::ComputePipeline>; 5],
+    mip_pipeline_layout: wgpu::PipelineLayout,
+    pipelines: [Option<wgpu::ComputePipeline>; 6],
 }
 
 pub(super) fn admit(
@@ -129,6 +142,13 @@ pub(super) fn admit(
             shared,
         )?;
     }
+    nara_render_core::gpu::PipelineTarget::admit_compute(
+        device,
+        OCEAN_MIP_LABEL,
+        &[&mip_layout_entries()],
+        FFT_OCEAN_3D_DOWNSAMPLE_OCEAN_NORMAL_WORKGROUP_SIZE,
+        0,
+    )?;
     Ok(())
 }
 
@@ -144,6 +164,13 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     ]
 }
 
+fn mip_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        texture_layout(12, wgpu::ShaderStages::COMPUTE, FILTERED, ARRAY_VIEW),
+        array_storage_layout(13),
+    ]
+}
+
 #[cfg(test)]
 #[test]
 fn webgpu_core_ocean_layout() {
@@ -154,6 +181,18 @@ fn webgpu_core_ocean_layout() {
         "Mali-like-3",
     );
     nara_render_3d::assert_webgpu_core_layout(OCEAN_LABEL, &[&layout_entries()]);
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_ocean_mip_layout() {
+    nara_render_core::gpu::adapter_matrix::check(
+        nara_render_core::gpu::PipelineTarget::Compute,
+        &[&mip_layout_entries()],
+        (0, 1),
+        "Restricted-1",
+    );
+    nara_render_3d::assert_webgpu_core_layout(OCEAN_MIP_LABEL, &[&mip_layout_entries()]);
 }
 
 #[test]
@@ -206,31 +245,143 @@ fn ocean_fft_requires_compute_sparse_index_and_full_workgroup() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn radix4_digit_reversal_and_inverse_dft_match_reference_for_64_128_256() {
+    use std::f64::consts::TAU;
+
+    fn digit_reverse_mixed(mut x: usize, mut rem: usize) -> usize {
+        let mut out = 0usize;
+        while rem >= 4 {
+            out = (out << 2) | (x & 3);
+            x >>= 2;
+            rem >>= 2;
+        }
+        if rem == 2 {
+            out = (out << 1) | (x & 1);
+        }
+        out
+    }
+
+    fn mul((ar, ai): (f64, f64), (br, bi): (f64, f64)) -> (f64, f64) {
+        (ar * br - ai * bi, ar * bi + ai * br)
+    }
+
+    for n in [64usize, 128, 256] {
+        let input: Vec<(f64, f64)> = (0..n)
+            .map(|k| {
+                let a = (k as f64 * 0.73 + 0.19).sin();
+                let b = (k as f64 * 1.17 - 0.41).cos();
+                (a, b)
+            })
+            .collect();
+
+        // Check digit_reverse_mixed is a bijection on 0..n.
+        let mut seen = vec![false; n];
+        let mut line = vec![(0.0, 0.0); n];
+        for (i, slot) in line.iter_mut().enumerate() {
+            let rev = digit_reverse_mixed(i, n);
+            assert!(rev < n && !seen[rev], "n={n} i={i} rev={rev}");
+            seen[rev] = true;
+            *slot = input[rev];
+        }
+
+        let mut m = 1usize;
+        let mut radix4_stages = 0usize;
+        while m * 4 <= n {
+            let width = m * 4;
+            for i in 0..(n / 4) {
+                let j = i % m;
+                let base = (i / m) * width + j;
+                let phase = TAU * j as f64 / width as f64;
+                let w1 = (phase.cos(), phase.sin());
+                let w2 = ((2.0 * phase).cos(), (2.0 * phase).sin());
+                let w3 = ((3.0 * phase).cos(), (3.0 * phase).sin());
+                let x0 = line[base];
+                let x1 = mul(line[base + m], w1);
+                let x2 = mul(line[base + 2 * m], w2);
+                let x3 = mul(line[base + 3 * m], w3);
+                let t0 = (x0.0 + x2.0, x0.1 + x2.1);
+                let t1 = (x0.0 - x2.0, x0.1 - x2.1);
+                let t2 = (x1.0 + x3.0, x1.1 + x3.1);
+                let t3 = (x1.0 - x3.0, x1.1 - x3.1);
+                line[base] = (t0.0 + t2.0, t0.1 + t2.1);
+                line[base + m] = (t1.0 - t3.1, t1.1 + t3.0);
+                line[base + 2 * m] = (t0.0 - t2.0, t0.1 - t2.1);
+                line[base + 3 * m] = (t1.0 + t3.1, t1.1 - t3.0);
+            }
+            m = width;
+            radix4_stages += 1;
+        }
+        if m < n {
+            for i in 0..(n / 2) {
+                let phase = TAU * i as f64 / n as f64;
+                let a = line[i];
+                let b = mul(line[i + m], (phase.cos(), phase.sin()));
+                line[i] = (a.0 + b.0, a.1 + b.1);
+                line[i + m] = (a.0 - b.0, a.1 - b.1);
+            }
+        }
+        if n == 256 {
+            assert_eq!(radix4_stages, 4);
+        }
+        let inv_n = 1.0 / n as f64;
+        for (idx, &(re, im)) in line.iter().enumerate() {
+            let mut ref_re = 0.0;
+            let mut ref_im = 0.0;
+            for (k, &(xr, xi)) in input.iter().enumerate() {
+                let angle = TAU * (idx * k) as f64 / n as f64;
+                let (s, c) = angle.sin_cos();
+                ref_re += xr * c - xi * s;
+                ref_im += xr * s + xi * c;
+            }
+            let err_re = (re * inv_n - ref_re * inv_n).abs();
+            let err_im = (im * inv_n - ref_im * inv_n).abs();
+            assert!(
+                err_re < 1e-11 && err_im < 1e-11,
+                "n={n} idx={idx} err=({err_re}, {err_im})"
+            );
+        }
+    }
+}
+
 impl OceanCompute {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(OCEAN_LABEL),
             entries: &layout_entries(),
         });
+        let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(OCEAN_MIP_LABEL),
+            entries: &mip_layout_entries(),
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(OCEAN_LABEL),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let mip_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(OCEAN_MIP_LABEL),
+            bind_group_layouts: &[Some(&mip_layout)],
+            immediate_size: 0,
+        });
         let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D());
         Self {
             layout,
+            mip_layout,
             shader,
             pipeline_layout,
+            mip_pipeline_layout,
             pipelines: Default::default(),
         }
     }
-    pub(super) const ENTRIES: [&str; 5] = [
+    pub(super) const ENTRIES: [&str; 6] = [
         "init_h0",
         "evolve_spectrum",
         "ifft_rows",
         "ifft_cols",
         "pack_ocean_maps",
+        "downsample_ocean_normal",
     ];
     pub(super) fn resident(&self, i: usize) -> bool {
         self.pipelines[i].is_some()
@@ -241,24 +392,22 @@ impl OceanCompute {
         cache: Option<&wgpu::PipelineCache>,
         i: usize,
     ) {
+        let layout = if i == 5 {
+            &self.mip_pipeline_layout
+        } else {
+            &self.pipeline_layout
+        };
         self.pipelines[i].get_or_insert_with(|| {
-            compute_pipeline(
-                device,
-                cache,
-                &self.shader,
-                Some(&self.pipeline_layout),
-                Self::ENTRIES[i],
-            )
+            compute_pipeline(device, cache, &self.shader, Some(layout), Self::ENTRIES[i])
         });
     }
 }
 
 // Bound each cascade's sampled displacement in local units. The envelope grows
-// quadratically with wind speed and includes the horizontal choppiness multiplier.
+// quadratically with wind speed, linearly with crossing swell, and includes choppiness.
 pub(super) fn displacement_limit(config: OceanSpectrumConfig) -> f32 {
-    (0.08
-        * config.wind_speed
-        * config.wind_speed
+    let config = config.sanitized();
+    ((0.08 * config.wind_speed * config.wind_speed + 2.0 * config.swell_strength)
         * config.amplitude_scale
         * config.choppiness.max(1.0))
     .min(nara_core::MAX_HALF_FLOAT)
@@ -275,6 +424,7 @@ pub(super) struct OceanMaps {
     pub(super) normal: wgpu::TextureView,
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
+    mip_bindings: Vec<wgpu::BindGroup>,
     pub(super) reservation: GpuByteReservation,
     pub(super) last_use: u64,
     updates: OceanUpdates,
@@ -295,6 +445,9 @@ struct SpectrumKey {
     bands: [[f32; 4]; CASCADE_COUNT as usize],
     wind_speed: f32,
     wind_direction: [f32; 2],
+    fetch_m: f32,
+    water_depth: f32,
+    swell: [f32; 4],
 }
 
 impl OceanUniform {
@@ -304,15 +457,21 @@ impl OceanUniform {
             bands: self.bands,
             wind_speed: self.wind_speed,
             wind_direction: self.wind_direction,
+            fetch_m: self.fetch_m,
+            water_depth: self.water_depth,
+            swell: self.swell,
         }
     }
 }
 
 impl OceanMaps {
     pub(super) fn bytes(resolution: u32) -> u64 {
-        // Spectrum and coefficient buffers, two RGBA16F arrays, and the uniform.
-        u64::from(CASCADE_COUNT * resolution * resolution) * (16 + 32 + 8 + 8)
-            + size_of::<OceanUniform>() as u64
+        // Spectrum and coefficient buffers, RGBA16F displacement array, full mip chain for
+        // the RGBA16F LEAN normal/Jacobian array, and the uniform.
+        let base_texels = u64::from(CASCADE_COUNT * resolution * resolution);
+        let normal_texels = u64::from(CASCADE_COUNT)
+            * ((4 * u64::from(resolution) * u64::from(resolution) - 1) / 3);
+        base_texels * (16 + 32 + 8) + normal_texels * 8 + size_of::<OceanUniform>() as u64
     }
 
     pub(super) fn new(
@@ -321,13 +480,42 @@ impl OceanMaps {
         resolution: u32,
         reservation: GpuByteReservation,
     ) -> Self {
-        let displacement = ocean_array(
+        let mip_count = resolution.trailing_zeros() + 1;
+        let displacement_tex = ocean_texture(
             gpu,
             "nara_ocean_displacement",
             resolution,
+            1,
             OCEAN_TEXTURE_USAGE,
         );
-        let normal = ocean_array(gpu, "nara_ocean_normal", resolution, OCEAN_TEXTURE_USAGE);
+        let displacement = displacement_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nara_ocean_displacement_view"),
+            dimension: Some(ARRAY_VIEW),
+            ..Default::default()
+        });
+        let normal_tex = ocean_texture(
+            gpu,
+            "nara_ocean_normal",
+            resolution,
+            mip_count,
+            OCEAN_TEXTURE_USAGE,
+        );
+        let normal = normal_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nara_ocean_normal_view"),
+            dimension: Some(ARRAY_VIEW),
+            ..Default::default()
+        });
+        let mip_views: Vec<wgpu::TextureView> = (0..mip_count)
+            .map(|level| {
+                normal_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("nara_ocean_normal_mip_view"),
+                    dimension: Some(ARRAY_VIEW),
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
         let uniform = uniform_buffer::<OceanUniform>(gpu, OCEAN_LABEL);
         let mut storage = |label, stride| {
             gpu.create_buffer(&wgpu::BufferDescriptor {
@@ -349,10 +537,23 @@ impl OceanMaps {
                     storage_entry(1, &spectrum),
                     storage_entry(2, &coefficients),
                     texture_entry(3, &displacement),
-                    texture_entry(4, &normal),
+                    texture_entry(4, &mip_views[0]),
                 ],
             },
         );
+        let mip_bindings: Vec<wgpu::BindGroup> = mip_views
+            .windows(2)
+            .map(|pair| {
+                nara_render_core::gpu::GpuContext::create_bind_group(
+                    gpu.device(),
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(OCEAN_MIP_LABEL),
+                        layout: &compute.mip_layout,
+                        entries: &[texture_entry(12, &pair[0]), texture_entry(13, &pair[1])],
+                    },
+                )
+            })
+            .collect();
         Self {
             allocation: Default::default(),
             resolution,
@@ -360,6 +561,7 @@ impl OceanMaps {
             normal,
             uniform,
             bindings,
+            mip_bindings,
             reservation,
             last_use: 0,
             updates: OceanUpdates::default(),
@@ -397,6 +599,7 @@ impl OceanMaps {
             size_of::<OceanUniform>() as u64,
         );
         use crate::shader::builtin::{
+            FFT_OCEAN_3D_DOWNSAMPLE_OCEAN_NORMAL_WORKGROUP_SIZE,
             FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE,
             FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
         };
@@ -419,7 +622,7 @@ impl OceanMaps {
             });
             // Each FFT workgroup processes one complete row or column.
             let fft = [self.resolution, 1, CASCADE_COUNT];
-            for (pipeline, [x, y, z]) in compute.pipelines[1..].iter().zip([
+            for (pipeline, [x, y, z]) in compute.pipelines[1..5].iter().zip([
                 dispatch::dispatch_workgroups_3d(
                     extent,
                     FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE,
@@ -433,6 +636,17 @@ impl OceanMaps {
             ]) {
                 pass.set_pipeline(pipeline.as_ref().unwrap());
                 pass.set_bind_group(0, &self.bindings, &[]);
+                pass.dispatch_workgroups(x, y, z);
+            }
+            let mip_pipeline = compute.pipelines[5].as_ref().unwrap();
+            pass.set_pipeline(mip_pipeline);
+            for (index, mip_bindings) in self.mip_bindings.iter().enumerate() {
+                let mip_res = (self.resolution >> (index as u32 + 1)).max(1);
+                let [x, y, z] = dispatch::dispatch_workgroups_3d(
+                    [mip_res, mip_res, CASCADE_COUNT],
+                    FFT_OCEAN_3D_DOWNSAMPLE_OCEAN_NORMAL_WORKGROUP_SIZE,
+                );
+                pass.set_bind_group(0, mip_bindings, &[]);
                 pass.dispatch_workgroups(x, y, z);
             }
         });

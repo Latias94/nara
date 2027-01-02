@@ -754,16 +754,14 @@ pub fn sync(world: &mut World) {
                         state.sim_seconds,
                     )
                 });
-            let current_push = Vec2::new(sample.flow_velocity.x, sample.flow_velocity.z)
-                .clamp_length_max(2.5)
-                * 0.22;
+            let current_push = sample.horizontal_velocity().clamp_length_max(2.5) * 0.22;
             let sway_phase = state.sim_seconds * 0.85 + boat.phase_seed;
             let surge = current_push + Vec2::new(sway_phase.cos() * 0.14, sway_phase.sin() * 0.18);
             let up = Vec3::Y.lerp(sample.normal, 0.85).normalize_or(Vec3::Y);
             if let Some(mut pose) = world.get_mut::<Transform>(boat.entity) {
                 pose.translation = Vec3::new(
                     boat.anchor_xz.x + surge.x,
-                    sample.height - boat.draft,
+                    sample.surface_y as f32 - boat.draft,
                     boat.anchor_xz.y + surge.y,
                 );
                 pose.rotation = Quat::from_rotation_arc(Vec3::Y, up)
@@ -775,15 +773,13 @@ pub fn sync(world: &mut World) {
                 Vec3::new(buoy.anchor_xz.x, 0.0, buoy.anchor_xz.y),
                 state.sim_seconds,
             );
-            let push = Vec2::new(sample.flow_velocity.x, sample.flow_velocity.z)
-                .clamp_length_max(2.5)
-                * 0.14;
+            let push = sample.horizontal_velocity().clamp_length_max(2.5) * 0.14;
             let sway = state.sim_seconds * 1.15 + buoy.phase_seed;
             let up = Vec3::Y.lerp(sample.normal, 0.90).normalize_or(Vec3::Y);
             if let Some(mut pose) = world.get_mut::<Transform>(buoy.entity) {
                 pose.translation = Vec3::new(
                     buoy.anchor_xz.x + push.x + sway.cos() * 0.06,
-                    sample.height - 0.10,
+                    sample.surface_y as f32 - 0.10,
                     buoy.anchor_xz.y + push.y + sway.sin() * 0.06,
                 );
                 pose.rotation =

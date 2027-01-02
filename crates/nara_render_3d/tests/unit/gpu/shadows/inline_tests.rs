@@ -297,3 +297,73 @@ fn e04_static_keys_survive_drs_and_count_real_invalidations() {
         Some(CascadeRedraw::Origin)
     );
 }
+
+#[test]
+fn anchored_cadence_truth_table_preempts_rigid_and_clears_both_departures() {
+    use CascadeAction::*;
+    for valid in [false, true] {
+        for was_rigid in [false, true] {
+            for was_anchored in [false, true] {
+                for rigid in [false, true] {
+                    for anchored in [false, true] {
+                        for interval in 1..=8 {
+                            for ticks in 0..=8 {
+                                let action = CascadeAction::resolve_with_cadence(
+                                    valid,
+                                    (was_rigid, was_anchored),
+                                    (rigid, anchored),
+                                    ticks,
+                                    interval,
+                                );
+                                let expected =
+                                    match (valid, rigid, anchored, was_rigid, was_anchored) {
+                                        (false, false, false, _, _) => RedrawStaticThenCopy,
+                                        (false, _, _, _, _) => RedrawStaticCopyDynamic,
+                                        (true, false, false, false, false) => ReuseFinal,
+                                        (true, false, false, _, _) => CopyStaticOnly,
+                                        (true, false, true, false, true)
+                                            if ticks < interval - 1 =>
+                                        {
+                                            ReuseFinal
+                                        }
+                                        _ => CopyThenDynamic,
+                                    };
+                                assert_eq!(action, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn static_environment_tracks_phenology_and_surface_but_excludes_wind() {
+    use nara_scene::EnvironmentFrame3d;
+    let summer = EnvironmentFrame3d::from_cyclic_phase(1.);
+    let key = env_static_key(summer);
+    let mut windy = summer;
+    windy.wind.speed += 2.;
+    windy.wind_phase = nara_scene::WindPhase3d::at_time(&windy.wind, 15.);
+    assert_eq!(key, env_static_key(windy));
+    assert_ne!(
+        key,
+        env_static_key(EnvironmentFrame3d::from_cyclic_phase(3.))
+    );
+    for change in [
+        |e: &mut EnvironmentFrame3d| e.surface_targets.snow = 1.,
+        |e: &mut EnvironmentFrame3d| e.surface_targets.wetness = 1.,
+        |e: &mut EnvironmentFrame3d| e.surface_targets.frost = 1.,
+        |e: &mut EnvironmentFrame3d| e.surface_targets.litter = 1.,
+        |e: &mut EnvironmentFrame3d| e.moisture = 1.,
+        |e: &mut EnvironmentFrame3d| e.precipitation = 1.,
+        |e: &mut EnvironmentFrame3d| e.temperature_c = -2.,
+        |e: &mut EnvironmentFrame3d| e.cyclic_phase += 0.1,
+        |e: &mut EnvironmentFrame3d| e.climate_weights[1] = 0.,
+    ] {
+        let mut changed = summer;
+        change(&mut changed);
+        assert_ne!(env_static_key(changed), key);
+    }
+}

@@ -95,13 +95,13 @@ pub use gpu::scene_lighting_layout_entries;
 pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    BindlessAdmissionStats, CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics,
-    Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
-    LightAtlasFallback, LightAtlasSource, MaterialSubmissionStats, MultiMesh3dUpdateMetrics,
-    PbrSpecialization, PbrSpecializationPolicy, PipelineSkip3d, ProducerHistory3d,
-    PsoPrewarmDemand, PsoPrewarmOutcome, PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats,
-    SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d, ViewVisibility,
-    configure_pso_prewarm,
+    BindlessAdmissionStats, CameraGeometry3d, CascadeAction, CascadeRedraw, CascadeStats,
+    DepthEffectDiagnostics, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
+    LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource,
+    MaterialSubmissionStats, MultiMesh3dUpdateMetrics, PbrSpecialization, PbrSpecializationPolicy,
+    PipelineSkip3d, ProducerHistory3d, PsoPrewarmDemand, PsoPrewarmOutcome, PsoPrewarmReport,
+    PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d,
+    ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{ObbInverseAxes, clusters, fog as view_fog, rt_scene::RtSceneAnchor};

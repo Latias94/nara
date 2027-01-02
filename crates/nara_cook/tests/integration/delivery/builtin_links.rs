@@ -139,7 +139,7 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
     .unwrap();
     let valid_stream = AudioStreamPlayer::new(ogg_id);
 
-    let schemas = crate::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    let schemas = nara_cook::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
 
     for as_prefab in [false, true] {
         let temp = tempfile::tempdir().unwrap();

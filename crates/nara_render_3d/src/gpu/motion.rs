@@ -260,12 +260,11 @@ impl DeviceData {
         // FrameData has uploaded the shared weights for all views of this target.
         motion.pose_upload_bytes += std::mem::take(&mut motion.pending_morph_bytes);
         let batches = record.batches.surface_batches(true);
-        let instances = instance_range(batches).map(|range| {
-            (
-                record.scene.instances,
-                &record.draw_indices[range.start as usize..range.end as usize],
-                range.start,
-            )
+        let instances = instance_range(batches).map(|range| history::MotionDraws {
+            table: record.scene.instances,
+            batches: record.batches,
+            indices: &record.draw_indices[range.start as usize..range.end as usize],
+            first: range.start,
         });
         let upload = motion.upload(
             context,

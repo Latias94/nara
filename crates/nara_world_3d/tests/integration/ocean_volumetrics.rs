@@ -20,6 +20,11 @@ fn ocean_spectrum_sanitizes_resolution_and_wind() {
         foam_strength: 2.0,
         caustic_strength: -1.0,
         seed: 42,
+        fetch_km: -5.0,
+        water_depth: 0.0,
+        swell_strength: 5.0,
+        swell_direction: Vec2::new(0.0, 0.0),
+        swell_wavelength: f32::NAN,
     }
     .sanitized();
     assert_eq!(config.resolution, 128);
@@ -32,6 +37,11 @@ fn ocean_spectrum_sanitizes_resolution_and_wind() {
     assert_eq!(config.foam_strength, 1.0);
     assert_eq!(config.caustic_strength, 0.0);
     assert_eq!(config.seed, 42);
+    assert_eq!(config.fetch_km, 0.1);
+    assert_eq!(config.water_depth, 0.25);
+    assert_eq!(config.swell_strength, 2.0);
+    assert_eq!(config.swell_direction, defaults.swell_direction);
+    assert_eq!(config.swell_wavelength, defaults.swell_wavelength);
     let large = OceanSpectrumConfig {
         resolution: u32::MAX,
         wind_direction: Vec2::splat(1.0e30),

@@ -306,7 +306,7 @@ fn capture(name: &str, light: Light, pixels: &[[u8; 4]]) {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
-    use nara_render_3d::{TaaSettings, TemporalJitter3d};
+    use nara_render_3d::TaaSettings;
     use nara_render_core::{ViewPipelineId, gpu::HdrSettings, graph::PassId};
 
     let mut fixture = Fixture::new();
@@ -320,6 +320,7 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
         .world
         .entity_mut(fixture.view.camera_entity)
         .insert(HdrSettings::linear());
+    // Temporal admission requires jitter. Use the camera default for this view.
     let temporal = fixture
         .world
         .spawn((
@@ -327,10 +328,6 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
             HdrSettings::linear(),
             TaaSettings {
                 sharpen_strength: 0.0,
-                ..Default::default()
-            },
-            TemporalJitter3d {
-                enabled: false,
                 ..Default::default()
             },
         ))

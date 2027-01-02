@@ -139,7 +139,9 @@ fn check_shadow_groups(probe: &mut Probe, view: ExtractedView, shared: bool, rea
     let gpu = probe.gpu.clone();
     let renderer = pass(probe);
     let driven = &renderer.driven;
-    let shadow = &driven.shadow_scratch;
+    let shadow = &driven.shadow_views[&(view.target, view.id)]
+        .csm_roster
+        .scratch;
     assert_eq!(shadow.bounds.len(), 64);
     assert_eq!(shadow.templates.len(), 64);
     for row in &shadow.bounds {
@@ -353,7 +355,14 @@ pub(in crate::gpu::gpu_driven) fn validate_atlas(gpu: GpuContext) {
             .view_has_shadow_buffers(view.target, view.id)
             .1
     );
-    assert_eq!(probe.driven().shadow_scratch.layers.len(), 2);
+    assert_eq!(
+        probe.driven().shadow_views[&(view.target, view.id)]
+            .atlas_roster
+            .scratch
+            .layers
+            .len(),
+        2
+    );
     let stats = pass(&mut probe)
         .view_submission_stats(view.target, view.id)
         .unwrap();

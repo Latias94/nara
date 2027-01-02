@@ -585,8 +585,8 @@ impl HydrologyScope {
                 WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT,
                 nara_core::MAX_HALF_FLOAT,
             ),
-            sample.flow_velocity.x,
-            sample.flow_velocity.y,
+            sample.velocity.x,
+            sample.velocity.z,
             sample.ice_thickness,
         ])
     }

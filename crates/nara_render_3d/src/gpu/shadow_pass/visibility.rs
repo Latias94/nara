@@ -7,14 +7,22 @@ pub(super) const REPLACEMENT_HOLD_BIT: u8 = 0x40;
 
 #[cfg(test)]
 #[inline]
-pub(super) fn pack_span_lod(base_lod: u8, is_static: bool) -> u8 {
-    pack_span_lod_with_hold(base_lod, is_static, false)
+pub(super) fn pack_span_lod(base_lod: u8, mask: StaticCascadeMask) -> u8 {
+    pack_span_lod_with_hold(base_lod, mask, false)
 }
 
 #[inline]
-pub(super) fn pack_span_lod_with_hold(base_lod: u8, is_static: bool, hold_replacement: bool) -> u8 {
+pub(super) fn pack_span_lod_with_hold(
+    base_lod: u8,
+    mask: StaticCascadeMask,
+    hold_replacement: bool,
+) -> u8 {
     (base_lod & 0x3f)
-        | if is_static { STATIC_SPAN_BIT } else { 0 }
+        | if mask == StaticCascadeMask::ALL {
+            STATIC_SPAN_BIT
+        } else {
+            0
+        }
         | if hold_replacement {
             REPLACEMENT_HOLD_BIT
         } else {

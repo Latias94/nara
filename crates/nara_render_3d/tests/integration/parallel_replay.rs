@@ -1,10 +1,11 @@
-use super::*;
+use nara_render_3d::Gpu3dPass;
+use nara_render_core::ExtractedView;
 
 #[test]
 fn parallel_camera_depth_and_cascades_match_serial_draw_stats() {
-    use crate::{CameraProjection, DirectionalLight, Mesh3d, ShadowConfig3d, geometry};
     use nara_core::{Color, Mat4, Vec3};
     use nara_ecs::{Schedule, World};
+    use nara_render_3d::{CameraProjection, DirectionalLight, Mesh3d, ShadowConfig3d, geometry};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         RenderLayerMask, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
@@ -96,10 +97,7 @@ fn parallel_camera_depth_and_cascades_match_serial_draw_stats() {
         renderer.check_errors().unwrap();
         assert_eq!(report.threading_status.effective, mode);
         if mode == RenderThreadingMode::SameFrameParallel {
-            assert_eq!(
-                report.threading_status.parallel_encoders,
-                2 * (crate::gpu::shadows::CASCADE_COUNT as u32 + 1)
-            );
+            assert_eq!(report.threading_status.parallel_encoders, 2 * (3 + 1));
         }
         let pass = renderer
             .passes_mut()

@@ -14,7 +14,10 @@ impl InstanceTable {
             .get::<nara_app::SpatialDiscontinuity>()
             .map_or(0, nara_app::SpatialDiscontinuity::generation);
         let no_shadow_caster = !cast || entity.contains::<NotShadowCaster>();
-        let shadow_mobility = entity.get::<ShadowMobility3d>().copied();
+        let shadow_mobility = entity
+            .get::<ShadowMobility3d>()
+            .copied()
+            .map(ShadowMobility3d::sanitized);
         let no_shadow_receiver = entity.contains::<NotShadowReceiver>() || !receive;
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
         let base = override_material.cloned().or_else(|| {

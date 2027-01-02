@@ -20,6 +20,7 @@ impl SpatialWork {
 
 #[derive(Default)]
 pub(super) struct CasterSummary {
+    pub(super) has_unknown_bounds: bool,
     pub(super) caster_buckets: Vec<Aabb3d>,
     pub(super) proxy_padding: f32,
     grid_domain: Option<GridDomain>,
@@ -28,6 +29,7 @@ pub(super) struct CasterSummary {
 
 #[derive(Default)]
 struct CasterChunk {
+    has_unknown_bounds: bool,
     overall: Option<Aabb3d>,
     proxy_expansion: f32,
     cells: Vec<(u8, Aabb3d)>,
@@ -92,7 +94,9 @@ impl CasterChunk {
         self.overall = None;
         self.proxy_expansion = 0.0;
         let mut cells = [None; GRID * GRID];
+        let mut known = 0;
         for (slot, b) in work.bounds(table, slots) {
+            known += 1;
             include(&mut self.overall, b);
             if let Some(local) = proxy {
                 self.proxy_expansion = self
@@ -103,6 +107,7 @@ impl CasterChunk {
                 grid.insert(&mut cells, b);
             }
         }
+        self.has_unknown_bounds = known != slots.len();
         if domain.is_some() {
             self.store_cells(cells);
         }
@@ -154,6 +159,7 @@ impl CasterSummary {
             0.0
         };
         self.caster_buckets.clear();
+        self.has_unknown_bounds = false;
         if slots.len() <= GRID * GRID {
             for (slot, b) in work.bounds(table, slots) {
                 self.caster_buckets.push(b);
@@ -161,6 +167,7 @@ impl CasterSummary {
                     raw = raw.max(proxy_expansion(table, slot, b, local));
                 }
             }
+            self.has_unknown_bounds = self.caster_buckets.len() != slots.len();
         } else {
             raw = raw.max(self.update_chunks(table, slots, proxy, dirty, work));
         }
@@ -195,6 +202,7 @@ impl CasterSummary {
             if let Some(bounds) = chunk.overall {
                 include(&mut overall, bounds);
             }
+            self.has_unknown_bounds |= chunk.has_unknown_bounds;
             raw = raw.max(chunk.proxy_expansion);
         }
         let Some(target) = overall.map(GridDomain::new) else {

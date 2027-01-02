@@ -521,10 +521,6 @@ mod tests {
         if quality.dyn_res {
             builder
                 .app_mut()
-                .add_systems(
-                    Update,
-                    crate::adapt_reflection.before(crate::tick_showcase_world),
-                )?
                 .add_systems(Update, refresh_readout.after(crate::tick_showcase_world))?;
         }
         let world = builder.app_mut().world_mut()?;

@@ -847,10 +847,25 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
         let input = RenderInput::capture(world, packet);
         let (output, report) = renderer.render_to_image(world, &input).unwrap();
         assert_eq!(report.world_instances(input.packet().target()), 2);
-        (read_image(&gpu, &output), report.work)
+        let pixels = read_image(&gpu, &output);
+        renderer.poll_gpu().unwrap();
+        (pixels, report.work)
     };
-    let (morphed, initial) = render(&mut renderer, &world, 1);
+    let (morphed, initial) = render(&mut renderer, &world, 0);
     assert!(initial.static_morph_uploaded_bytes > 0);
+    // The second transaction must acquire its own CSM page without re-uploading morphs.
+    let (second, lease) = render(&mut renderer, &world, 1);
+    assert!(second == morphed);
+    assert_eq!(lease.static_morph_uploaded_bytes, 0);
+    assert_eq!(lease.created_buffer_calls, 0);
+    assert_eq!(lease.created_texture_calls, 1);
+    let stats = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .cascade_stats(views.as_slice()[0].id)
+        .unwrap();
+    assert!(stats.final_page_allocated);
     for frame in 2..=9 {
         let (_, work) = render(&mut renderer, &world, frame);
         assert_eq!(work.static_morph_uploaded_bytes, 0);

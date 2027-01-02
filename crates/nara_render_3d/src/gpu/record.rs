@@ -175,7 +175,7 @@ impl Gpu3dPass {
                 .probe_specialization;
             return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
-        let capture = self.target_captures.active_mut();
+        let (capture, shared_upload) = self.target_captures.recording_parts();
         let batches = capture.draws.view(view.id)?;
         let settings = capture.scene.views.get(&view.id);
         let active_cascades = batches.shadows.cascades.as_ref();
@@ -596,6 +596,7 @@ impl Gpu3dPass {
                 &mut self.upload_bytes,
                 (
                     instances,
+                    shared_upload,
                     &self.view_jitters,
                     &mut gpu.geometry,
                     wind_noise.view(capture.wind.at_time(temporal.time_seconds)),
@@ -792,7 +793,3 @@ pub(super) fn add_draw_stats(
     total.custom_group_binds += delta.custom_group_binds;
     total.mesh_page_binds += delta.mesh_page_binds;
 }
-
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../tests/unit/gpu/parallel_replay.rs"]
-mod parallel_replay;

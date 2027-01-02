@@ -94,14 +94,11 @@ mod frame;
 mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
-pub(crate) mod history;
-pub(super) mod ibl;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
-mod ibl_capture_tests;
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../tests/unit/gpu/ibl_render_tests.rs"]
-mod ibl_render_tests;
+mod gpu_native;
+pub(crate) mod history;
+pub(super) mod ibl;
 mod instances;
 pub(crate) mod lighting;
 mod lightmap;
@@ -170,7 +167,7 @@ pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
 use shadows::ShadowFallback;
-pub use shadows::{CascadeRedraw, CascadeStats};
+pub use shadows::{CascadeAction, CascadeRedraw, CascadeStats};
 use view_pass::FrameTargets;
 
 /// Reports missing inputs for a registered HDR effect which consumes resolved depth.
@@ -630,6 +627,7 @@ impl Gpu3dPass {
             warm.invalidate_epoch();
         }
         self.target_captures.invalidate_pipelines();
+        self.target_captures.reset_fields();
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.motion = Default::default();
@@ -734,9 +732,7 @@ struct DeviceData {
     custom_bindings: CustomBindings,
     commands: Vec<DrawCommand>,
     shadow_commands: Vec<ShadowCommand>,
-    indirect_shadow_groups: Vec<shadow_pass::IndirectShadowGroup>,
     indirect_shadow_map: std::collections::HashMap<shadow_pass::IndirectShadowKey, usize>,
-    pending_shadow_groups: Vec<shadow_pass::PendingIndirectGroup>,
     shadow_fallback: Option<ShadowFallback>,
     empty_froxel_lut: Option<wgpu::TextureView>,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
@@ -812,9 +808,7 @@ impl DeviceData {
             custom_bindings: CustomBindings::default(),
             commands: Vec::new(),
             shadow_commands: Vec::new(),
-            indirect_shadow_groups: Vec::new(),
             indirect_shadow_map: Default::default(),
-            pending_shadow_groups: Vec::new(),
             shadow_fallback: None,
             empty_froxel_lut: binding_budget::storage(&[fog::froxel_lut_layout(21)], |f| {
                 binding_budget::formats(context, f)
@@ -843,9 +837,7 @@ impl DeviceData {
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
         self.shadow_commands = Vec::new();
-        self.indirect_shadow_groups = Vec::new();
         self.indirect_shadow_map.clear();
-        self.pending_shadow_groups = Vec::new();
     }
 }
 

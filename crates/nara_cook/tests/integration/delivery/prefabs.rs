@@ -143,7 +143,7 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000006",
     assert_eq!(transform.translation, Vec3::new(2.0, 3.0, 4.0));
     assert_eq!(order.sub_order, 2.5);
 
-    use crate::source::{Inspection, inspection_catalog, load_prefab, read_scene_document};
+    use nara_cook::source::{Inspection, inspection_catalog, load_prefab, read_scene_document};
     let index = Inspection::open(project).unwrap();
     let catalog = inspection_catalog(project, &mut Vec::new()).unwrap();
     let asset = index.resolve("entry.scene.ron").unwrap();

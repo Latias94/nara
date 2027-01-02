@@ -49,12 +49,12 @@ fn water_floater_drifts_downstream_and_rests_on_ice() {
     let [center, bank] = [0.0, 2.75].map(|x| {
         world
             .spawn((
-                Transform::from_xyz(x, 0.15, 8.0),
+                Transform::from_xyz(x, 0.25, 8.0),
                 RigidBody3d::Dynamic,
                 Collider3d::Sphere { radius: 0.06 },
                 MassProperties3d::mass(1.0),
                 WaterFloater3d {
-                    linear_drag: 24.0,
+                    linear_drag: 2.0,
                     ..WaterFloater3d::default()
                 },
             ))
@@ -153,8 +153,20 @@ fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
     let surface = water.sample_surface(Vec2::ZERO, 0.0);
     world.spawn((water, Transform::from_xyz(20.0, 0.0, 0.0)));
     let floater = WaterFloater3d::default();
-    let expected_draft =
-        9.81 * floater.max_submersion_depth / (floater.buoyancy_force * floater.fluid_density);
+    let pontoon_r = 0.12_f32;
+    let v_full = (4.0 / 3.0) * std::f32::consts::PI * pontoon_r.powi(3);
+    let target_fraction = (1.0 / floater.fluid_density) / v_full;
+    let mut lo = 0.0_f32;
+    let mut hi = 2.0_f32;
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        if 0.25 * mid * mid * (3.0 - mid) < target_fraction {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let expected_center_y = surface.height + pontoon_r - 0.5 * (lo + hi) * pontoon_r;
     let floating = world
         .spawn((
             Transform::from_xyz(20.0, 2.0, 0.0),
@@ -178,8 +190,9 @@ fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
         "{terrain_contact}"
     );
     assert!(
-        equilibrium.abs_diff_eq(Vec3::new(20.0, surface.height - expected_draft, 0.0), 0.01),
-        "{equilibrium}"
+        equilibrium.abs_diff_eq(Vec3::new(20.0, expected_center_y, 0.0), 0.01),
+        "{equilibrium} vs expected y={expected_center_y}"
     );
-    assert!(world.get::<Velocity3d>(floating).unwrap().linear.length() < 0.01);
+    let final_vel = *world.get::<Velocity3d>(floating).unwrap();
+    assert!(final_vel.linear.length() < 0.01, "{final_vel:?}");
 }

@@ -1,6 +1,6 @@
 use super::{
     GRAVITY, Gerstner, OceanSpectrumConfig, WaterWaveModel, WorldInteractorState3d, horizontal,
-    ocean::ocean_peak, surface_eval::xz_vector,
+    surface_eval::xz_vector,
 };
 use crate::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, sanitize::finite_or as finite};
 use nara_core::{Affine3A, Color, Vec2, Vec3};
@@ -12,61 +12,6 @@ use nara_scene::{
     spatial::{GlobalTransform, Transform},
 };
 use std::f32::consts::TAU;
-
-/// Samples water under a dynamic hull and applies hydrostatic buoyancy and drag through
-/// the physics step force accumulator.
-#[derive(Clone, Debug, Component, Schema)]
-#[schema(
-    id = "nara.WaterFloater3d",
-    version = 1,
-    group = "World",
-    default,
-    authoring_initial
-)]
-#[require(Transform)]
-pub struct WaterFloater3d {
-    pub sample_points: Vec<Vec3>,
-    /// Total buoyancy at the maximum draft, per unit fluid density.
-    pub buoyancy_force: f32,
-    /// Fluid density multiplier (1.0 for fresh water).
-    pub fluid_density: f32,
-    /// Point drag coefficient. It scales a combination of linear and quadratic drag.
-    pub linear_drag: f32,
-    pub angular_drag: f32,
-    pub max_submersion_depth: f32,
-    pub enabled: bool,
-}
-
-impl Default for WaterFloater3d {
-    fn default() -> Self {
-        Self {
-            sample_points: vec![Vec3::ZERO],
-            buoyancy_force: 30.0,
-            fluid_density: 1.0,
-            linear_drag: 5.0,
-            angular_drag: 2.0,
-            max_submersion_depth: 1.0,
-            enabled: true,
-        }
-    }
-}
-
-impl WaterFloater3d {
-    /// Four probes on a rectangle at local Y = `draft_offset_y`.
-    pub fn hull_box(half_extents: Vec3, draft_offset_y: f32) -> Self {
-        Self {
-            sample_points: [-1.0, 1.0]
-                .into_iter()
-                .flat_map(|x| {
-                    [-1.0, 1.0].into_iter().map(move |z| {
-                        Vec3::new(x * half_extents.x, draft_offset_y, z * half_extents.z)
-                    })
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-}
 
 /// Local dimensions before applying the full affine transform. Cylinders follow local Y.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
@@ -198,6 +143,10 @@ pub struct Water3d {
     /// Zero preserves smooth GGX specular shading.
     #[schema(default)]
     pub specular_steps: u32,
+    /// Raymarches FFT ocean crests at the vertex stage to self-shadow troughs and compute
+    /// optical thickness for Beer-Lambert crest translucency.
+    #[schema(default = true)]
+    pub wave_self_shadow: bool,
     pub render_layers: RenderLayers,
 }
 
@@ -226,6 +175,7 @@ impl Default for Water3d {
             planar_reflection_flip_x: true,
             pixel_ripple_texels_per_meter: 0.0,
             specular_steps: 0,
+            wave_self_shadow: true,
             render_layers: RenderLayers::DEFAULT,
         }
     }
@@ -255,6 +205,7 @@ impl Water3d {
         with_roughness(roughness: f32),
         with_pixel_ripple_texels_per_meter(pixel_ripple_texels_per_meter: f32),
         with_specular_steps(specular_steps: u32),
+        with_wave_self_shadow(wave_self_shadow: bool),
         with_render_layers(render_layers: RenderLayers),
     );
 
@@ -271,6 +222,9 @@ impl Water3d {
         let scaled =
             (f64::from(base) * f64::from(tier.reflection_resolution_scale())).round() as u32;
         self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
+        if matches!(tier, RenderQualityTier::Low) {
+            self.wave_self_shadow = false;
+        }
         self
     }
 
@@ -344,19 +298,22 @@ impl Water3d {
                 (waves.amplitude, (steepness - 0.22).clamp(0.0, 2.0))
             }
             WaterWaveModel::FftSpectrum(config) => {
-                let config = config.sanitized();
-                let speed = if self.use_world_wind {
-                    air_speed
-                } else {
-                    config.wind_speed
-                };
-                let (peak, alpha) = ocean_peak(speed, TAU / config.patch_size);
-                let crest = if speed > 0.0 {
+                let mut config = config.sanitized();
+                if self.use_world_wind {
+                    config.wind_speed = air_speed;
+                }
+                let (peak, alpha) = config.peak_and_alpha();
+                let wind_crest = if config.wind_speed > 0.0 {
                     (alpha * 0.35).sqrt() * GRAVITY * config.amplitude_scale / peak.powi(2)
                 } else {
                     0.0
                 };
-                let steepness = crest * peak.powi(2) / GRAVITY * config.choppiness;
+                let swell_crest = 0.45 * config.swell_strength * config.amplitude_scale;
+                let crest = wind_crest + swell_crest;
+                let wind_steepness = wind_crest * peak.powi(2) / GRAVITY * config.choppiness;
+                let swell_steepness =
+                    swell_crest * (TAU / config.swell_wavelength) * config.choppiness;
+                let steepness = wind_steepness + swell_steepness;
                 (crest, (steepness * 7.0).min(2.0) * config.foam_strength)
             }
         };

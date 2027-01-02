@@ -7,7 +7,7 @@ use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING};
 use nara_render_core::{
-    RenderViewId,
+    RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{
         BindGroupKind, RenderPassContext, WgpuRenderError, binding, buffer_binding,
         sampler_binding, texture_binding,
@@ -101,11 +101,13 @@ impl InstanceBuffer {
                     probe[slot].bake_deformation();
                 }
             }
-            streams.draws = context.upload_buffer(
+            let (draws, residency) = context.upload_buffer_with_allocation(
                 "nara_probe_draws",
                 wgpu::BufferUsages::STORAGE,
                 bytemuck::cast_slice(&probe),
             )?;
+            streams.draws = draws;
+            streams.probe_residency = Some(residency);
         }
         Ok(streams)
     }
@@ -142,6 +144,8 @@ pub(super) mod probe_capture;
 
 pub(super) struct FrameData {
     pub(super) surface_upload_bytes: u64,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    shared_source: (GpuAllocationId, bool, bool),
     buffer: wgpu::Buffer,
     pub(super) buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
@@ -349,18 +353,18 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, jitters, geometry, wind, extensions): (
+        (draws, shared_upload, jitters, geometry, wind, extensions): (
             &InstanceStreams,
+            &mut Option<SharedSceneUpload>,
             &crate::ViewJitters3d,
             &mut GeometryBindings,
             crate::WindField3d,
             impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
         ),
     ) -> GpuResult<Self> {
+        nara_app::profile_scope!("nara.render3d.frame_upload");
+        let shared = SharedSceneUpload::ensure(shared_upload, context, scene, bytes)?;
         bytes.clear();
-        if scene.instances.morph.capacity_exceeded {
-            return Err(WgpuRenderError::Capacity("3D morph streams"));
-        }
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
@@ -607,12 +611,11 @@ impl FrameData {
             );
         }
 
-        if std::mem::size_of_val(scene.instances.joints.as_slice()) as u64
-            > limits.max_storage_buffer_binding_size
-        {
-            return Err(WgpuRenderError::Capacity("3D skin palette"));
-        }
-        let ranges = append_geometry(bytes, &limits, scene, &view_draws.instances)?;
+        let instances = append_storage(bytes, nonempty(&view_draws.instances, &0), &limits)?;
+        let morph = &scene.instances.morph;
+        let target_morph = (morph.words.len() > shared.current_morph_words)
+            .then(|| append_storage(bytes, bytemuck::cast_slice(&morph.words), &limits))
+            .transpose()?;
 
         // Reserve every view's light/probe prefix and all other frame streams first.
         let mut budget = decals::target_budget(
@@ -677,8 +680,8 @@ impl FrameData {
                     pipelines.geometry()?,
                     draws,
                     (&buffer, residency),
-                    ranges,
-                    &scene.instances.morph,
+                    shared,
+                    (instances, target_morph, morph),
                 )
             })
             .transpose()?;
@@ -686,7 +689,9 @@ impl FrameData {
             buffer,
             raster_origins,
             irradiance_grids,
-            surface_upload_bytes: ranges[2].size.get(),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            shared_source: (shared.residency, target_morph.is_some(), shared.probe_first),
+            surface_upload_bytes: std::mem::take(&mut shared.unattributed_surface_bytes),
             buffer_residency: residency,
             views,
             shadow_views,
@@ -904,20 +909,67 @@ impl FrameData {
     }
 }
 
-fn append_geometry(
-    bytes: &mut Vec<u8>,
-    limits: &wgpu::Limits,
-    scene: &Scene,
-    indices: &[u32],
-) -> Result<[Binding; 4], WgpuRenderError> {
-    let table = scene.instances;
-    let mut storage = |data: &[u8]| append_storage(bytes, data, limits);
-    Ok([
-        storage(nonempty(&table.joints, &[[0.0f32; 4]; 4]))?,
-        storage(nonempty(indices, &0))?,
-        storage(nonempty(&table.materials.surfaces, &SurfaceData::zeroed()))?,
-        storage(nonempty(&table.morph.words, &0))?,
-    ])
+/// Owned by the first encoder that records the copy, including probe-only work.
+pub(super) struct SharedSceneUpload {
+    pub(super) owner: (RenderTarget, RenderPresentationStamp),
+    buffer: wgpu::Buffer,
+    residency: GpuAllocationId,
+    joints: Binding,
+    surfaces: Binding,
+    current_morph: Binding,
+    current_morph_words: usize,
+    unattributed_surface_bytes: u64,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    probe_first: bool,
+}
+
+impl SharedSceneUpload {
+    fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        context: &mut RenderPassContext<'_>,
+        scene: &Scene,
+        bytes: &mut Vec<u8>,
+    ) -> GpuResult<&'a mut Self> {
+        if let Some(upload) = slot {
+            return Ok(upload);
+        }
+        let table = scene.instances;
+        if table.morph.capacity_exceeded {
+            return Err(WgpuRenderError::Capacity("3D morph streams"));
+        }
+        let limits = context.device.limits();
+        if std::mem::size_of_val(table.joints.as_slice()) as u64
+            > limits.max_storage_buffer_binding_size
+        {
+            return Err(WgpuRenderError::Capacity("3D skin palette"));
+        }
+        bytes.clear();
+        let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
+        let joints = storage(nonempty(&table.joints, &[[0.0f32; 4]; 4]))?;
+        let surfaces = storage(nonempty(&table.materials.surfaces, &SurfaceData::zeroed()))?;
+        let current_morph_words = table.morph.current_words;
+        let current_morph = storage(nonempty(&table.morph.words[..current_morph_words], &0))?;
+        let (buffer, residency) = context.upload_buffer_with_allocation(
+            "nara_3d_scene_shared",
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE,
+            bytes,
+        )?;
+        Ok(slot.insert(Self {
+            owner: (
+                context.frame.target().logical_id(),
+                context.frame.presentation_stamp(),
+            ),
+            buffer,
+            residency,
+            joints,
+            surfaces,
+            current_morph,
+            current_morph_words,
+            unattributed_surface_bytes: surfaces.size.get(),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            probe_first: false,
+        }))
+    }
 }
 
 fn append_lighting(
@@ -991,8 +1043,8 @@ pub(super) fn append_storage(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Binding {
-    offset: u64,
-    size: NonZeroU64,
+    pub(super) offset: u64,
+    pub(super) size: NonZeroU64,
 }
 
 impl<T> From<nara_render_core::gpu::FrameUploadSlice<T>> for Binding {

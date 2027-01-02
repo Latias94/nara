@@ -1,4 +1,8 @@
-use super::*;
+use nara_asset::image::encode_rgba8_png;
+use nara_cook::sprite_atlas::*;
+use nara_core::Vec2;
+use nara_sprite_anim::{ClipError, PlaybackMode, SpriteAnimationSet};
+use std::time::Duration;
 
 fn sprite(name: &str, w: u32, h: u32) -> SpriteAtlasInput {
     SpriteAtlasInput::new(name, w, h, vec![255; (w * h * 4) as usize])

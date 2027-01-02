@@ -60,7 +60,10 @@ impl FrameMaterial {
 }
 /// The same material can require different pipelines for different targets.
 #[derive(Clone, Default)]
-pub(in crate::gpu) struct MaterialSelection(HashMap<MaterialId, ValidatedMaterial>);
+pub(in crate::gpu) struct MaterialSelection {
+    materials: HashMap<MaterialId, ValidatedMaterial>,
+    pub(in crate::gpu) static_shadow_key: u64,
+}
 
 #[derive(Clone)]
 struct ValidatedMaterial {
@@ -378,4 +381,4 @@ pub(super) fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3
 
 #[cfg(all(test, not(target_family = "wasm"), feature = "shader-reflect"))]
 #[path = "../../../tests/unit/gpu/extension_render_tests/pso/native_groups.rs"]
-mod tests;
+mod gpu_native;

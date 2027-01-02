@@ -167,6 +167,12 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
     let app = app();
     let runtime = component_registry(app.world()).unwrap();
     let catalog = ComponentSchemaCatalog::from_components(new_schemas()).unwrap();
+    check_postcard(
+        &check_schema::<ShadowMobility3d>(&catalog, runtime),
+        ShadowMobility3d::AnchoredDisplacement {
+            max_displacement: 0.28,
+        },
+    );
     let ids: BTreeSet<_> = catalog
         .components()
         .iter()
@@ -177,6 +183,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             $(check_default::<$component>(&catalog, runtime);)+
             assert_eq!(ids, BTreeSet::from([
                 $(<$component>::COMPONENT_ID,)+
+                RenderDebugView3d::COMPONENT_ID,
                 Mesh2dSource::COMPONENT_ID,
                 MultiMesh3d::COMPONENT_ID,
                 AudioClipSource::COMPONENT_ID,
@@ -347,6 +354,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         Tags,
     );
     assert_eq!(ids.len(), 164);
+    check_postcard(
+        &check_schema::<RenderDebugView3d>(&catalog, runtime),
+        RenderDebugView3d::default(),
+    );
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

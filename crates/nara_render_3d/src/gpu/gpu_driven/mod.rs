@@ -31,7 +31,7 @@ use super::{
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../../tests/unit/gpu/gpu_driven/render_tests.rs"]
-mod render_tests;
+mod gpu_native;
 
 // A camera and a shadow culler each own one layout and compile their stages lazily.
 struct CullProgram<const N: usize, const SHADOW: bool> {
@@ -326,6 +326,9 @@ pub(super) use hiz::hiz_storage;
 
 #[derive(Default)]
 struct ShadowCullView {
+    csm_stamp: Option<RenderPresentationStamp>,
+    csm_roster: super::shadow_pass::ShadowRosterCache,
+    atlas_roster: super::shadow_pass::ShadowRosterCache,
     csm: Option<ShadowCullBuffers>,
     atlas: Option<ShadowCullBuffers>,
 }
@@ -362,7 +365,6 @@ pub(super) struct GpuDriven {
     shadow_pipeline: Option<ShadowCullPipeline>,
     scratch: CullScratch,
     run_rows: Vec<[u32; 2]>,
-    pub(super) shadow_scratch: ShadowCullScratch,
     pub(super) pool: MeshPool,
 }
 
@@ -491,14 +493,33 @@ impl GpuDriven {
         self.cull_limits().filter(|_| self.config.shadow_indirect)
     }
 
-    pub(super) fn cull_shadows(
+    pub(super) fn shadow_roster(
         &mut self,
+        context: &RenderPassContext<'_>,
+        id: RenderViewId,
+        target: ShadowTarget,
+    ) -> &mut super::shadow_pass::ShadowRosterCache {
+        let entry = self.shadow_views.prepare(
+            (context.frame.target().logical_id(), id),
+            context.frame.presentation_stamp(),
+            |_| true,
+            ShadowCullView::default,
+        );
+        match target {
+            ShadowTarget::Csm => &mut entry.csm_roster,
+            ShadowTarget::Atlas => &mut entry.atlas_roster,
+        }
+    }
+
+    pub(super) fn cull_shadows<'a>(
+        &'a mut self,
+        scratch: &'a ShadowCullScratch,
         context: &mut RenderPassContext<'_>,
         id: RenderViewId,
         target: ShadowTarget,
         camera_origin: Vec3,
         lod_distance_scale: f32,
-    ) -> GpuResult<ShadowIndirectView<'_>> {
+    ) -> GpuResult<ShadowIndirectView<'a>> {
         let layout = self.command_layout();
         let device = context.device;
         let pipeline = self
@@ -513,12 +534,12 @@ impl GpuDriven {
             ShadowTarget::Csm => &mut entry.csm,
             ShadowTarget::Atlas => &mut entry.atlas,
         };
-        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, layout)?;
-        let command_count = self.shadow_scratch.templates.len() as u32;
-        let layer_count = self.shadow_scratch.layers.len() as u32;
-        let slots_per_layer = self.shadow_scratch.slots_per_layer;
+        let buffers = ShadowCullBuffers::fit(slot, context, scratch, layout)?;
+        let command_count = scratch.templates.len() as u32;
+        let layer_count = scratch.layers.len() as u32;
+        let slots_per_layer = scratch.slots_per_layer;
         let params = ShadowCullParams {
-            instance_count: self.shadow_scratch.bounds.len() as u32,
+            instance_count: scratch.bounds.len() as u32,
             command_count,
             layer_count,
             slots_per_layer,
@@ -526,7 +547,7 @@ impl GpuDriven {
             lod_distance_scale,
             multi_draw: self.multi_draw.into(),
             shared_first_instance: self.shared_first_instance.into(),
-            run_count: self.shadow_scratch.runs.len() as u32,
+            run_count: scratch.runs.len() as u32,
             padding: 0,
         };
         if layout == CommandLayout::RunCounts && params.run_count > 0 {
@@ -536,19 +557,22 @@ impl GpuDriven {
                 pipeline.run_pipeline(device),
                 &buffers.params.buffer,
                 &buffers.arguments,
-                &self.shadow_scratch.runs,
+                &scratch.runs,
                 &mut self.run_rows,
             );
         } else {
             buffers.runs = None;
         }
-        buffers.upload(context, &self.shadow_scratch, params);
+        buffers.upload(context, scratch, params);
         buffers.bind(device, pipeline);
         pipeline.dispatch(context, buffers, params)?;
+        if matches!(target, ShadowTarget::Csm) {
+            entry.csm_stamp = Some(stamp);
+        }
         Ok(ShadowIndirectView::new(
             buffers,
             params,
-            &self.shadow_scratch,
+            scratch,
             context.device.limits().max_bind_groups > 3,
         ))
     }
@@ -652,6 +676,22 @@ impl GpuDriven {
         Some(entry.pyramid.as_ref()?.seed_bind_groups_created())
     }
 
+    #[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
+    pub(super) fn csm_roster(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> (&ShadowCullScratch, Option<u64>) {
+        let entry = &self.shadow_views[&(target, view)];
+        (
+            &entry.csm_roster.scratch,
+            entry
+                .csm
+                .as_ref()
+                .and_then(ShadowCullBuffers::first_tail_write),
+        )
+    }
+
     /// Returns `(has_csm_shadow_buffers, has_atlas_shadow_buffers)` for a view.
     pub(super) fn view_has_shadow_buffers(
         &self,
@@ -663,6 +703,79 @@ impl GpuDriven {
             .map_or((false, false), |entry| {
                 (entry.csm.is_some(), entry.atlas.is_some())
             })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl super::Gpu3dPass {
+    /// Blocking diagnostic for GPU tests and opt-in render statistics. Returns the
+    /// number of surviving instances per source cascade, counting each submesh set once.
+    /// Call only after submission and before recording another frame for this view.
+    pub fn readback_shadow_cull_survival(
+        &self,
+        gpu: &GpuContext,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> GpuResult<[u32; 3]> {
+        if self.driven.epoch != Some(gpu.epoch()) {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        let mut counts = [0u32; 3];
+        let Some(entry) = self.driven.shadow_views.get(&(target, view)) else {
+            return Ok(counts);
+        };
+        let published = self
+            .driven
+            .views
+            .get(&(target, view))
+            .and_then(|v| v.published);
+        if published.is_none() || published != entry.csm_stamp {
+            return Ok(counts);
+        }
+        let scratch = &entry.csm_roster.scratch;
+        if scratch.is_empty() {
+            return Ok(counts);
+        }
+        let buffers = entry.csm.as_ref().ok_or(missing_cull_data())?;
+        // Compaction leaves the original indexed arguments at the front of the buffer.
+        let size = (scratch.layers.len() * scratch.templates.len()) as u64 * ARG_STRIDE;
+        let staging = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_3d_csm_survival"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.create_command_encoder("nara_3d_csm_survival");
+        encoder.copy_buffer_to_buffer(&buffers.arguments, 0, &staging, 0, size);
+        gpu.submit([encoder.finish()], &[])?;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+        nara_render_core::gpu::poll_gpu(gpu, None, std::time::Duration::from_secs(30))?;
+        receive
+            .try_recv()
+            .map_err(|e| WgpuRenderError::Device(e.to_string()))?
+            .map_err(|e| WgpuRenderError::Device(e.to_string()))?;
+        {
+            let mapped = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| WgpuRenderError::Device(e.to_string()))?;
+            let mut args = mapped.as_chunks::<{ ARG_STRIDE as usize }>().0.iter();
+            for layer in &scratch.layers {
+                for (template, arg) in scratch.templates.iter().zip(&mut args) {
+                    if template.submesh_count != 0 {
+                        counts[layer.source_layer as usize] +=
+                            u32::from_le_bytes(arg[4..8].try_into().unwrap());
+                    }
+                }
+            }
+        }
+        staging.unmap();
+        Ok(counts)
     }
 }
 

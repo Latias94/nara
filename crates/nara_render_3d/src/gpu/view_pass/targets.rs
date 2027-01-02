@@ -1,4 +1,6 @@
 use super::*;
+use crate::gpu::frame::SharedSceneUpload;
+use nara_render_core::gpu::GraphResourceKey;
 
 /// Planning is shared across graph declarations. Recording has exclusive access
 /// and can bypass the lock once all declarations have completed.
@@ -33,6 +35,8 @@ impl<T> PlanState<T> {
 pub(in crate::gpu) struct FrameTargets {
     pub(super) stamp: Option<(WorldId, Tick)>,
     active: Option<RenderTarget>,
+    world: Option<WorldId>,
+    pub(in crate::gpu) shared_upload: Option<SharedSceneUpload>,
     pub(super) targets: HashMap<RenderTarget, Box<CapturedTarget>>,
 }
 
@@ -41,6 +45,10 @@ pub(in crate::gpu) struct CapturedTarget {
     target: Option<RenderFrameTarget>,
     pub(super) views: Option<Arc<[ExtractedView]>>,
     outlines: bool,
+    // Only successful image submissions replace this snapshot. Planning can
+    // discard the recording multiple times before a single submission.
+    committed_fields: Vec<GraphResourceKey>,
+    retained: bool,
     pub(in crate::gpu) camera_layers: bool,
     override_generation: u64,
     pub(in crate::gpu) scene: CapturedScene,
@@ -115,9 +123,30 @@ impl FrameTargets {
     }
 
     pub(in crate::gpu) fn active_mut(&mut self) -> &mut CapturedTarget {
-        self.targets
+        self.recording_parts().0
+    }
+
+    pub(in crate::gpu) fn recording_parts(
+        &mut self,
+    ) -> (&mut CapturedTarget, &mut Option<SharedSceneUpload>) {
+        let capture = self
+            .targets
             .get_mut(&self.active.expect("selected target"))
-            .expect("captured target")
+            .expect("captured target");
+        (capture, &mut self.shared_upload)
+    }
+
+    pub(in crate::gpu) fn discard_shared_if_owner(
+        &mut self,
+        owner: (RenderTarget, RenderPresentationStamp),
+    ) {
+        if self
+            .shared_upload
+            .as_ref()
+            .is_some_and(|upload| upload.owner == owner)
+        {
+            self.shared_upload = None;
+        }
     }
 
     pub(in crate::gpu) fn invalidate_materials(&mut self, retired: impl Fn(RenderTarget) -> bool) {
@@ -131,6 +160,7 @@ impl FrameTargets {
     // Device handles must never survive a pipeline epoch change. Retain the CPU
     // capture and graph inputs in case device initialization occurs during recording.
     pub(in crate::gpu) fn invalidate_pipelines(&mut self) {
+        self.shared_upload = None;
         for capture in self.targets.values_mut() {
             capture.material_requests.get_mut().invalidate();
             capture.uploaded = None;
@@ -142,13 +172,62 @@ impl FrameTargets {
         }
     }
 
-    pub(in crate::gpu) fn clear(&mut self) {
-        // Retain allocations and material history for one extraction, keyed by identity.
-        self.targets.retain(|_, capture| {
-            let used = capture.views.is_some();
-            capture.reset();
-            used
+    pub(super) fn commit_fields(&mut self, frame: &RenderFramePacket) {
+        let target = frame.target();
+        if let RenderFrameTarget::Image(_) = target
+            && let Some(capture) = self.targets.get_mut(&target.logical_id())
+            && capture.matches(target)
+        {
+            capture.committed_fields.clear();
+            for plan in capture.plans.get_mut().values() {
+                // Only the local scope belongs to this view. Metadata also lists
+                // scopes visible to other consumers in the same submission.
+                let metadata = &plan.shared.metadata;
+                capture
+                    .committed_fields
+                    .extend(metadata.scopes.keys().map(|&key| metadata.field_key(key)));
+            }
+        }
+    }
+
+    pub(in crate::gpu) fn reset_fields(&mut self) {
+        for capture in self.targets.values_mut() {
+            capture.committed_fields.clear();
+        }
+    }
+
+    pub(super) fn retain_fields(&self, graph: &mut SubmissionGraph<'_>) {
+        for capture in self.targets.values().filter(|capture| capture.retained) {
+            for &key in &capture.committed_fields {
+                graph.retain_field(key);
+            }
+        }
+    }
+
+    pub(super) fn clear_retaining(
+        &mut self,
+        world: WorldId,
+        retained: impl Fn(RenderTarget) -> bool,
+    ) {
+        if self.world.replace(world).is_some_and(|old| old != world) {
+            self.targets.clear();
+        }
+        self.targets.retain(|&target, capture| {
+            let resuming = capture.retained;
+            capture.retained = retained(target);
+            if !capture.retained {
+                capture.committed_fields.clear();
+            }
+            capture.views.is_some() || capture.retained || resuming
         });
+        self.clear();
+    }
+
+    pub(in crate::gpu) fn clear(&mut self) {
+        self.shared_upload = None;
+        for capture in self.targets.values_mut() {
+            capture.reset();
+        }
         self.stamp = None;
         self.active = None;
     }
@@ -200,4 +279,40 @@ impl FrameTargets {
             }
         }
     }
+}
+
+#[test]
+fn retained_fields_survive_planning_retry_until_image_resumes() {
+    use nara_render_core::{Extent2d, RenderImagePacket, RenderImageTargets};
+    let mut world = World::new();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let target = RenderTarget::Image(image);
+    let mut images = RenderImageTargets::default();
+    images.insert(RenderImagePacket::new(image, Extent2d::new(32, 32).unwrap()).unwrap());
+    images.retain_target(image);
+    world.insert_resource(images);
+    let mut pass = Gpu3dPass::default();
+    let field = GraphResourceKey::new("test", "reflection.accumulation");
+    pass.target_captures
+        .targets
+        .entry(target)
+        .or_default()
+        .committed_fields
+        .push(field);
+    // The retry has no view or plan from which to reconstruct this field.
+    pass.begin_frame_extraction(&world, &[], true);
+    pass.abort_frame();
+    pass.finish_frame_extraction(false);
+    pass.begin_frame_extraction(&world, &[], true);
+    let capture = &pass.target_captures.targets[&target];
+    assert!(capture.retained);
+    assert_eq!(capture.committed_fields, [field]);
+    pass.finish_frame_extraction(true);
+    world
+        .resource_mut::<RenderImageTargets>()
+        .release_retained_target(image);
+    pass.begin_frame_extraction(&world, &[], true);
+    let capture = &pass.target_captures.targets[&target];
+    assert!(!capture.retained);
+    assert!(capture.committed_fields.is_empty());
 }

@@ -242,7 +242,9 @@ pub(in crate::gpu::gpu_driven) fn validate_profiles() {
                 assert_eq!(driven.eligible_indirect_draws, batches);
                 let driven = probe.driven();
                 let entry = &driven.views[&(view.target, view.id)];
-                let shadow = &driven.shadow_scratch;
+                let shadow = &driven.shadow_views[&(view.target, view.id)]
+                    .csm_roster
+                    .scratch;
                 assert_eq!(shadow.layers.len(), if warm { 2 } else { 3 });
                 let native = mdi && !tier1;
                 let shadow_entry = &driven.shadow_views[&(view.target, view.id)];
@@ -316,7 +318,9 @@ pub(in crate::gpu::gpu_driven) fn validate_mobility(gpu: GpuContext) {
     let output = probe.render(&world, [(image, view)]);
     probe.finish(output);
     let driven = probe.driven();
-    let shadow = &driven.shadow_scratch;
+    let shadow = &driven.shadow_views[&(view.target, view.id)]
+        .csm_roster
+        .scratch;
     assert_eq!(shadow.groups.len(), 8);
     // All three static layers are dirty. Only cascades intersecting dynamic
     // bounds need a separate overlay.

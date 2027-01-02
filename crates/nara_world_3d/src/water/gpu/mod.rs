@@ -146,12 +146,25 @@ impl WaterGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let anisotropy_clamp = if gpu
+            .gpu_context()
+            .adapter()
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+        {
+            4
+        } else {
+            1
+        };
         let ocean_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_ocean_repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp,
             ..Default::default()
         });
         let [flat_hydrology, flat_ocean] =

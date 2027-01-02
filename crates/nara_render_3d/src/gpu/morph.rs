@@ -18,7 +18,7 @@ struct CachedMorph {
 pub(super) struct MorphFrame {
     meshes: HashMap<MeshKey, Option<CachedMorph>>,
     pub(super) words: Vec<u32>,
-    current_words: usize,
+    pub(super) current_words: usize,
     static_words: u32,
     weight_base: u32,
     pub(super) capacity_exceeded: bool,
@@ -137,20 +137,26 @@ use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 use nara_render_data_3d::morph_packing::{MorphMesh, append_words, displaced_bounds};
 use std::sync::{Arc, Weak};
 
+pub(super) struct MorphSource<'a> {
+    pub(super) buffer: &'a wgpu::Buffer,
+    pub(super) binding: super::frame::Binding,
+    pub(super) current_only: bool,
+}
+
 #[derive(Default)]
 pub(super) struct MorphArena {
     buffer: Option<wgpu::Buffer>,
     // Weak identity prevents pointer reuse without pinning asset generations.
     resident: HashMap<u32, Weak<MeshAsset>>,
     pub(super) pending_copy: bool,
+    pub(super) copied_current_morph: bool,
 }
 impl MorphArena {
     pub(super) fn prepare(
         &mut self,
         context: &mut RenderPassContext<'_>,
         frame: &MorphFrame,
-        staging: &wgpu::Buffer,
-        offset: u64,
+        source: MorphSource<'_>,
     ) -> GpuResult<Option<wgpu::Buffer>> {
         if frame.capacity_exceeded {
             return Err(WgpuRenderError::Capacity("3D morph streams"));
@@ -164,7 +170,7 @@ impl MorphArena {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let start = u64::from(frame.static_words) * 4;
-        let bytes = frame.words.len() as u64 * 4;
+        let bytes = source.binding.size.get();
         let size = start + bytes;
         if size > max {
             return Err(WgpuRenderError::Capacity("3D morph arena"));
@@ -218,15 +224,18 @@ impl MorphArena {
             }
             self.resident = resident;
             self.buffer = Some(buffer);
+            self.copied_current_morph = false;
         }
-        if bytes != 0 {
+        // A history copy also populates the same current prefix.
+        if !source.current_only || !self.copied_current_morph {
             context.encoder.copy_buffer_to_buffer(
-                staging,
-                offset,
+                source.buffer,
+                source.binding.offset,
                 self.buffer.as_ref().expect("resident morph buffer"),
                 start,
                 bytes,
             );
+            self.copied_current_morph = true;
         }
         Ok(self.buffer.clone())
     }
