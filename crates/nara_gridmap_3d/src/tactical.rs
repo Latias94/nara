@@ -680,12 +680,7 @@ impl TacticalGridGraph {
             a: from.column.a.max(to.column.a),
             b: from.column.b.max(to.column.b),
         };
-        // Intersect the entire segment, including thin decks and steep shots through a
-        // single column. Sparse lookup bounds work by occupied columns even across huge gaps.
-        for (key, col) in self.columns.range(min..=max) {
-            if !(min.b..=max.b).contains(&key.b) {
-                continue;
-            }
+        let blocks = |key: ColumnCoord, col: &TacticalColumnSpans| -> bool {
             let a = i64::from(key.a) - i64::from(from.column.a);
             let b = i64::from(key.b) - i64::from(from.column.b);
             let mut ray = RayInterval {
@@ -700,12 +695,35 @@ impl TacticalGridGraph {
             } else {
                 ray.clip(2 * da, 2 * a - 1, 2 * a + 1) && ray.clip(2 * db, 2 * b - 1, 2 * b + 1)
             };
-            if hit
-                && col.volumes.iter().any(|v| {
-                    let mut segment = ray;
-                    v.blocks_los && segment.clip(dy, v.bottom - y, v.top - y)
-                })
-            {
+            hit && col.volumes.iter().any(|v| {
+                let mut segment = ray;
+                v.blocks_los && segment.clip(dy, v.bottom - y, v.top - y)
+            })
+        };
+        // Intersect the entire segment, including thin decks and steep shots through a
+        // single column. Scan a tight [b_lo, b_hi] band per `a` column when `a` spans
+        // at most the occupied column count; otherwise fall back to sparse range scan
+        // so huge-coordinate gaps stay bounded by occupied columns.
+        let span_a = u64::from(max.a.abs_diff(min.a)) + 1;
+        if span_a <= self.columns.len() as u64 {
+            for col_a in min.a..=max.a {
+                let a = i64::from(col_a) - i64::from(from.column.a);
+                let Some((b_lo, b_hi)) = los_b_band(hex, da, db, a, from.column.b, min.b, max.b)
+                else {
+                    continue;
+                };
+                let lo = ColumnCoord { a: col_a, b: b_lo };
+                let hi = ColumnCoord { a: col_a, b: b_hi };
+                for (&key, col) in self.columns.range(lo..=hi) {
+                    if blocks(key, col) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        for (&key, col) in self.columns.range(min..=max) {
+            if (min.b..=max.b).contains(&key.b) && blocks(key, col) {
                 return false;
             }
         }
@@ -776,5 +794,259 @@ impl RayInterval {
             self.hi = (b, d);
         }
         less(self.lo, self.hi)
+    }
+}
+
+/// Exact conservative `[b_lo, b_hi]` world-`b` bounds intersected by the segment
+/// at relative column `a`, derived directly from the Cube/Hex linear constraints
+/// in `i128` rational arithmetic so no grazing or boundary column is ever missed.
+fn los_b_band(
+    hex: bool,
+    da: i64,
+    db: i64,
+    a: i64,
+    from_b: i32,
+    min_b: i32,
+    max_b: i32,
+) -> Option<(i32, i32)> {
+    let mut t_span = RayInterval {
+        lo: (0, 1),
+        hi: (1, 1),
+    };
+    let in_a = if hex {
+        // Adding Hex constraints (2a+b-1 <= (2da+db)t <= 2a+b+1) and
+        // (a-b-1 <= (da-db)t <= a-b+1) eliminates b: 3a-2 <= 3*da*t <= 3a+2.
+        t_span.clip(3 * da, 3 * a - 2, 3 * a + 2)
+    } else {
+        t_span.clip(2 * da, 2 * a - 1, 2 * a + 1)
+    };
+    if !in_a {
+        return None;
+    }
+    // Bound integer `b` satisfying `c * b in [slope * t + off - 1, slope * t + off + 1]`
+    // for some `t in [t_span.lo, t_span.hi]`, where `c > 0`.
+    let bound = |c: i128, slope: i128, off: i128| -> (i128, i128) {
+        let (n_min, d_min) = if slope >= 0 { t_span.lo } else { t_span.hi };
+        let (n_max, d_max) = if slope >= 0 { t_span.hi } else { t_span.lo };
+        let lo_num = slope * i128::from(n_min) + (off - 1) * i128::from(d_min);
+        let lo_den = c * i128::from(d_min);
+        let hi_num = slope * i128::from(n_max) + (off + 1) * i128::from(d_max);
+        let hi_den = c * i128::from(d_max);
+        // Exact ceil_div and floor_div for strictly positive denominators.
+        let rel_lo = (lo_num + lo_den - 1).div_euclid(lo_den);
+        let rel_hi = hi_num.div_euclid(hi_den);
+        (rel_lo, rel_hi)
+    };
+    let (da128, db128, a128) = (i128::from(da), i128::from(db), i128::from(a));
+    let (rel_lo, rel_hi) = if hex {
+        let (lo1, hi1) = bound(1, 2 * da128 + db128, -2 * a128);
+        let (lo2, hi2) = bound(2, da128 + 2 * db128, -a128);
+        let (lo3, hi3) = bound(1, db128 - da128, a128);
+        (lo1.max(lo2).max(lo3), hi1.min(hi2).min(hi3))
+    } else {
+        bound(2, 2 * db128, 0)
+    };
+    let b_lo = (i128::from(from_b) + rel_lo).max(i128::from(min_b));
+    let b_hi = (i128::from(from_b) + rel_hi).min(i128::from(max_b));
+    (b_lo <= b_hi).then_some((b_lo as i32, b_hi as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GridCellPalette, GridCellValue, GridMap3dPatch, GridPaletteEntry, PaletteId};
+
+    fn brute_force_direct_los(
+        graph: &TacticalGridGraph,
+        from: TacticalSpanId,
+        to: TacticalSpanId,
+        eye: u32,
+    ) -> bool {
+        let da = i64::from(to.column.a) - i64::from(from.column.a);
+        let db = i64::from(to.column.b) - i64::from(from.column.b);
+        let hex = graph.topology != GridTopology::Cube;
+        let y = from.floor_substeps + i64::from(eye);
+        let dy = to.floor_substeps - from.floor_substeps;
+        let min_a = from.column.a.min(to.column.a);
+        let max_a = from.column.a.max(to.column.a);
+        let min_b = from.column.b.min(to.column.b);
+        let max_b = from.column.b.max(to.column.b);
+        for (&key, col) in &graph.columns {
+            if !(min_a..=max_a).contains(&key.a) || !(min_b..=max_b).contains(&key.b) {
+                continue;
+            }
+            let a = i64::from(key.a) - i64::from(from.column.a);
+            let b = i64::from(key.b) - i64::from(from.column.b);
+            let mut ray = RayInterval {
+                lo: (0, 1),
+                hi: (1, 1),
+            };
+            let hit = if hex {
+                ray.clip(2 * da + db, 2 * a + b - 1, 2 * a + b + 1)
+                    && ray.clip(da + 2 * db, a + 2 * b - 1, a + 2 * b + 1)
+                    && ray.clip(da - db, a - b - 1, a - b + 1)
+            } else {
+                ray.clip(2 * da, 2 * a - 1, 2 * a + 1) && ray.clip(2 * db, 2 * b - 1, 2 * b + 1)
+            };
+            if hit
+                && col.volumes.iter().any(|v| {
+                    let mut segment = ray;
+                    v.blocks_los && segment.clip(dy, v.bottom - y, v.top - y)
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn banded_direct_los_matches_brute_force_across_cube_and_hex() {
+        let id = |n| PaletteId::new(n).unwrap();
+        for topology in [
+            GridTopology::Cube,
+            GridTopology::HexPointyPrism,
+            GridTopology::HexFlatPrism,
+        ] {
+            let mut pal = GridCellPalette::for_topology(topology);
+            pal.insert(GridPaletteEntry::new(id(1), "floor", GridBlockShape::Solid))
+                .unwrap();
+            let mut wall = GridPaletteEntry::new(id(2), "wall", GridBlockShape::Solid);
+            wall.walkable_nav = false;
+            pal.insert(wall).unwrap();
+            let mut glass = GridPaletteEntry::new(id(3), "glass", GridBlockShape::Solid);
+            glass.blocks_los = false;
+            glass.walkable_nav = false;
+            pal.insert(glass).unwrap();
+            pal.insert(GridPaletteEntry::new(
+                id(4),
+                "deck",
+                GridBlockShape::BridgeDeck { thickness: 0.25 },
+            ))
+            .unwrap();
+            pal.insert(GridPaletteEntry::new(
+                id(5),
+                "slab",
+                GridBlockShape::Slab { height: 0.5 },
+            ))
+            .unwrap();
+
+            let mut map = GridMap3d::new(Vec3::ONE, topology, pal).unwrap();
+            let mut patch = GridMap3dPatch::new();
+            // Dense 9x9 grid spanning negative & positive coordinates so banded path runs.
+            for z in -4..=4 {
+                for x in -4..=4 {
+                    patch
+                        .set_cell(&map, GridCellCoord::new(x, 0, z), GridCellValue::new(id(1)))
+                        .unwrap();
+                }
+            }
+            // Scattered walls, pillars, glass, slabs, and second-floor bridge decks.
+            let obstacles = [
+                (-2, 1, -1, 2),
+                (-2, 2, -1, 2),
+                (0, 1, 0, 2),
+                (1, 1, -2, 2),
+                (2, 1, 2, 2),
+                (-1, 1, 2, 3), // glass
+                (0, 1, 2, 5),  // half-slab
+                (-3, 2, 1, 4), // bridge deck
+                (-2, 2, 1, 4),
+                (-1, 2, 1, 4),
+                (0, 2, 1, 4),
+                (1, 2, 1, 4),
+                (2, 2, -1, 4),
+                (3, 1, -3, 2),
+            ];
+            for (x, y, z, p) in obstacles {
+                patch
+                    .set_cell(&map, GridCellCoord::new(x, y, z), GridCellValue::new(id(p)))
+                    .unwrap();
+            }
+            patch.apply(&mut map).unwrap();
+
+            let graph = TacticalGridGraph::build_from_map(&map, &TacticalRules::default());
+            let mut spans = Vec::new();
+            for col in graph.columns.values() {
+                for floor in &col.floors {
+                    if floor.walkable {
+                        spans.push(floor.id);
+                    }
+                }
+            }
+            assert!(spans.len() > 60);
+            let mut seen_true = 0usize;
+            let mut seen_false = 0usize;
+            for &from in &spans {
+                for &to in &spans {
+                    for eye in [2u32, 6] {
+                        let actual = graph.has_direct_line_of_sight(from, to, eye);
+                        let expected = brute_force_direct_los(&graph, from, to, eye);
+                        assert_eq!(
+                            actual, expected,
+                            "topology={topology:?} from={from:?} to={to:?} eye={eye}"
+                        );
+                        if actual {
+                            seen_true += 1;
+                        } else {
+                            seen_false += 1;
+                        }
+                    }
+                }
+            }
+            assert!(seen_true > 0 && seen_false > 0);
+        }
+    }
+
+    #[test]
+    fn direct_los_sparse_fallback_handles_huge_coordinate_gaps() {
+        let id = |n| PaletteId::new(n).unwrap();
+        for topology in [GridTopology::Cube, GridTopology::HexPointyPrism] {
+            let mut pal = GridCellPalette::for_topology(topology);
+            pal.insert(GridPaletteEntry::new(id(1), "floor", GridBlockShape::Solid))
+                .unwrap();
+            let mut wall = GridPaletteEntry::new(id(2), "wall", GridBlockShape::Solid);
+            wall.walkable_nav = false;
+            pal.insert(wall).unwrap();
+
+            let mut map = GridMap3d::new(Vec3::ONE, topology, pal).unwrap();
+            let lo = GridCellCoord::new(-1_000_000_000, 0, -1_000_000_000);
+            let hi = GridCellCoord::new(1_000_000_000, 0, 1_000_000_000);
+            let mut patch = GridMap3dPatch::new();
+            patch
+                .set_cell(&map, lo, GridCellValue::new(id(1)))
+                .unwrap()
+                .set_cell(&map, hi, GridCellValue::new(id(1)))
+                .unwrap();
+            patch.apply(&mut map).unwrap();
+
+            let from = TacticalSpanId {
+                column: lo.into(),
+                floor_substeps: 8,
+            };
+            let to = TacticalSpanId {
+                column: hi.into(),
+                floor_substeps: 8,
+            };
+            let clear = TacticalGridGraph::build_from_map(&map, &TacticalRules::default());
+            assert!(clear.has_direct_line_of_sight(from, to, 6));
+            assert_eq!(
+                clear.has_direct_line_of_sight(from, to, 6),
+                brute_force_direct_los(&clear, from, to, 6)
+            );
+
+            // Place a single wall dead center on the 2-billion-cell diagonal.
+            GridMap3dPatch::new()
+                .set_cell(&map, GridCellCoord::new(0, 1, 0), GridCellValue::new(id(2)))
+                .unwrap()
+                .apply(&mut map)
+                .unwrap();
+            let blocked = TacticalGridGraph::build_from_map(&map, &TacticalRules::default());
+            assert!(!blocked.has_direct_line_of_sight(from, to, 6));
+            assert_eq!(
+                blocked.has_direct_line_of_sight(from, to, 6),
+                brute_force_direct_los(&blocked, from, to, 6)
+            );
+        }
     }
 }

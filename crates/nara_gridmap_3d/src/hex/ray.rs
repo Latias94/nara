@@ -173,7 +173,11 @@ impl Cast<'_> {
                 }
             });
             let crossing = times.into_iter().fold(f64::INFINITY, f64::min);
-            if crossing > end || self.best.is_some_and(|hit| crossing > hit.distance + 1e-10) {
+            if crossing > end
+                || self.best.is_some_and(|hit| {
+                    crossing > hit.distance + (32. * f64::EPSILON * hit.distance.max(1.)).max(1e-10)
+                })
+            {
                 break;
             }
             for i in 0..4 {
@@ -265,16 +269,15 @@ pub(crate) fn raycast_hex_grid_filtered(
         }
     });
     // Axial chunks have a serrated perimeter. Clip to the conservative skew
-    // parallelogram (corner reach 2/3), then restrict ownership to its 16³ cells.
+    // parallelogram (corner reach 2/3), sort front-to-back for early exit,
+    // and restrict ownership to each chunk's 16³ cells.
+    let mut candidates = Vec::new();
     for (&chunk, data) in &map.chunks {
         let base = chunk.origin().ok_or(Error::CoordinateOverflow)?;
         if floors.is_some_and(|s| !s.intersects_chunk(base.y, map.palette().kit_y_offsets)) {
             continue;
         }
         let mut span = range;
-        if let Some(hit) = cast.best {
-            span[1] = hit.distance;
-        }
         if axes
             .iter()
             .zip(base.array())
@@ -288,8 +291,18 @@ pub(crate) fn raycast_hex_grid_filtered(
                 }
             })
         {
-            cast.traverse(base, data, axes, planes, span)?;
+            candidates.push((span[0], span[1], chunk, base, data));
         }
+    }
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (entry_t, exit_t, _chunk, base, data) in candidates {
+        let limit = cast.best.map_or(range[1], |hit| {
+            (hit.distance + 32. * f64::EPSILON * hit.distance.max(1.)).min(range[1])
+        });
+        if entry_t > limit {
+            break;
+        }
+        cast.traverse(base, data, axes, planes, [entry_t, exit_t.min(limit)])?;
     }
     Ok(cast.best)
 }

@@ -227,12 +227,7 @@ pub(super) fn build_tiles(
         if snapshot.token != *token {
             return Err(GridMapNavError::Stale);
         }
-        let product = if frame.topology.is_hex() {
-            bake_hex_chunk(&snapshot)?
-        } else {
-            bake_chunk(&snapshot)?
-        }
-        .walkable_surface;
+        let product = bake_walkable_surface(&snapshot)?;
         let base = chunk.origin().ok_or(GridMap3dError::CoordinateOverflow)?;
         let offset = frame
             .topology

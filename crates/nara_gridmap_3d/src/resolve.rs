@@ -145,14 +145,20 @@ impl RuleTileResolver {
         })
     }
 }
-impl GridResolver for CompiledFaceRules {
-    fn resolve_cell(&self, ctx: &ResolverContext<'_>, p: P) -> ResolvedCell {
-        let original = ctx.authored(p);
+impl CompiledFaceRules {
+    pub(crate) fn resolve_authored(
+        &self,
+        palette: &GridCellPalette,
+        original: ResolvedCell,
+        p: P,
+        mut is_loaded: impl FnMut(GridChunkCoord) -> bool,
+        mut is_occupied: impl FnMut(P) -> bool,
+    ) -> ResolvedCell {
         let Some(mut a) = original.anchor() else {
             return original;
         };
         let Some(VisualRepr::AutoTileLogical { ruleset_id, .. }) =
-            ctx.palette().get(a.value.palette_id).map(|e| e.visual)
+            palette.get(a.value.palette_id).map(|e| e.visual)
         else {
             return original;
         };
@@ -163,9 +169,9 @@ impl GridResolver for CompiledFaceRules {
         let mut unknown = 0usize;
         for f in CubeFace::ALL {
             let Some(q) = p.neighbor(f) else { continue };
-            if ctx.map.residency(q.chunk_coord()) != ChunkResidency::Loaded {
+            if !is_loaded(q.chunk_coord()) {
                 unknown |= 1 << f as u8;
-            } else if ctx.map.cell(q).is_some() {
+            } else if is_occupied(q) {
                 bits |= 1 << f as u8;
             }
         }
@@ -180,7 +186,7 @@ impl GridResolver for CompiledFaceRules {
             }
             subset = (subset - 1) & unknown;
         }
-        if validate_face_target(ctx.palette(), target).is_err() {
+        if validate_face_target(palette, target).is_err() {
             return original;
         }
         a.value.palette_id = target;
@@ -189,6 +195,18 @@ impl GridResolver for CompiledFaceRules {
             anchor: a,
             local: [0; 3],
         }
+    }
+}
+impl GridResolver for CompiledFaceRules {
+    fn resolve_cell(&self, ctx: &ResolverContext<'_>, p: P) -> ResolvedCell {
+        let original = ctx.authored(p);
+        self.resolve_authored(
+            ctx.palette(),
+            original,
+            p,
+            |c| ctx.map.residency(c) == ChunkResidency::Loaded,
+            |q| ctx.map.cell(q).is_some(),
+        )
     }
 }
 impl GridMap3d {
@@ -441,10 +459,12 @@ impl ResolvedChunkSnapshot {
         resolver: &(impl GridResolver + ?Sized),
     ) -> Result<Self, E> {
         let ctx = map.resolver_context();
+        let token = map.publication_token(chunk)?;
+        let neighborhood = crate::snapshot::Neighborhood::new(map, chunk);
         // Read every decision from the immutable source, including halo cells
         // and followers whose anchors lie outside the sampling window.
-        map.snapshot_with(chunk, |p| {
-            let original = ctx.authored(p);
+        map.snapshot_with_token(token, |p| {
+            let original = neighborhood.authored(p);
             let Some(source) = original.anchor() else {
                 return Ok(original);
             };
