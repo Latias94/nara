@@ -63,7 +63,7 @@ pub(crate) struct SteeringScratch {
     carved: Vec<bool>,
     poses: PoseCache,
     entities: Vec<(crate::repath::Priority, (EntityOrderKey, Entity))>,
-    obstacle_order: Vec<Entity>,
+    obstacle_order: Vec<(EntityOrderKey, Entity)>,
     shapes: Vec<ShapeBody>,
     crowd: Crowd,
     moving: Vec<AgentFrame>,
@@ -182,13 +182,13 @@ pub(crate) fn update(
         let poses = transforms.p0();
         carves.clear();
         obstacle_order.clear();
-        obstacle_order.extend(obstacles.iter().map(|(entity, _, _)| entity));
-        obstacle_order.sort_unstable_by_key(|&entity| order(entity));
+        obstacle_order.extend(obstacles.iter().map(|(entity, _, _)| order(entity)));
+        obstacle_order.sort_unstable();
         let source_to_local = nav.source_to_local();
-        for (entity, obstacle, island) in obstacles
-            .iter_many(obstacle_order.iter().copied())
-            .flatten()
-        {
+        for &(entity_order, entity) in obstacle_order.iter() {
+            let Ok((_, obstacle, island)) = obstacles.get(entity) else {
+                continue;
+            };
             if !obstacle.enabled {
                 continue;
             }
@@ -219,7 +219,6 @@ pub(crate) fn update(
             };
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
-            let entity_order = order(entity).0;
             if active
                 && tiled.is_some_and(|g| {
                     !obstacle.carve || velocity != DVec3::ZERO || !g.obstacle_is_baked(entity)
@@ -266,8 +265,6 @@ pub(crate) fn update(
             }
         }
         std::mem::swap(attachments, bound);
-        let view = nav.view();
-        carves.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
         if nav.bypass_change_detection().update_carves(carves, carved) {
             nav.set_changed();
         }
@@ -333,7 +330,7 @@ pub(crate) fn update(
                 .or_else(|| previous.get(&entity).map(|&p| (p, DVec3::ZERO)));
             let external_edit = prior.is_some_and(|(applied, _)| applied != raw_position);
             let carry = if tiled.is_none() && agent.motion_mode != MotionMode::Manual {
-                agent.carry(&nav, raw_position, dt)
+                agent.carry(&nav, raw_position, dt, external_edit)
             } else {
                 super::platform::CarryOutcome::unchanged(raw_position)
             };
@@ -347,6 +344,8 @@ pub(crate) fn update(
             if tiled.is_none()
                 && agent.motion_mode != MotionMode::Manual
                 && agent.current_face.is_some()
+                && agent.resumed.is_none()
+                && agent.committed_progress.is_none()
                 && (external_edit || agent.motion_mode == MotionMode::Velocity)
                 && let Some((applied, remainder)) = prior
             {
@@ -400,12 +399,15 @@ pub(crate) fn update(
             } else {
                 None
             };
+            if agent.passenger.is_none() {
+                platform = None;
+            }
             if platform.is_none()
                 && tiled.is_none()
                 && can_move
                 && agent.current_face.is_some_and(|k| k.island.0 != 0)
             {
-                platform = agent.carry(&nav, position, dt).platform;
+                platform = agent.carry(&nav, position, dt, false).platform;
             }
             let radius = nonnegative(agent.radius);
             let height = nonnegative(agent.height);
@@ -645,6 +647,9 @@ pub(crate) fn update(
                     || agent.passenger.is_some()
                     || agent.retreat.is_some())
                 .then_some((applied, motion.to - applied.as_dvec3()));
+                if agent.motion_remainder.is_none() {
+                    previous.insert(motion.entity, applied);
+                }
             } else {
                 agent.velocity = Vec3::ZERO;
                 agent.motion_remainder = None;

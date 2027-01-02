@@ -147,6 +147,9 @@ macro_rules! traversal {
                     if self.finish_crossing(span.end) {
                         self.consume_waypoints(span.end);
                     }
+                    self.motion_remainder = self
+                        .has_path()
+                        .then_some((span.link.end, span.end - span.link.end.$as_double()));
                     return Ok(span.link.end);
                 }
                 span.pending_pose = false;

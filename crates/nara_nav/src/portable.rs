@@ -642,6 +642,7 @@ impl Prepare for TiledNavMesh3d {
                     return Err(Bundle);
                 }
                 g.bind_installed(old, r)?;
+                g.rebind_obstacle_order(world);
             }
             (None, None) => (),
             _ => return Err(Bundle),

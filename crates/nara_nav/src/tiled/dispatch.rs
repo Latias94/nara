@@ -334,7 +334,7 @@ impl fmt::Debug for BakeSource {
 #[derive(Default, Resource)]
 struct BakeState {
     active_obstacles: Vec<SourceObstacle>,
-    obstacle_order: Vec<Entity>,
+    obstacle_order: Vec<(EntityOrderKey, Entity)>,
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
 }
@@ -456,18 +456,19 @@ fn dispatch_bakes<const FIXED: bool>(
     } = &mut *state;
     pose_cache.clear();
     obstacle_order.clear();
-    obstacle_order.extend(obstacles.iter().map(|(entity, _, _)| entity));
-    obstacle_order.sort_unstable_by_key(|&entity| {
+    obstacle_order.extend(obstacles.iter().map(|(entity, _, _)| {
         (
             EntityOrderKey::new(entity, identities.get(entity).ok()),
             entity,
         )
-    });
+    }));
+    obstacle_order.sort_unstable();
     let source_to_local = grid.source_to_local;
-    let obstacles = obstacles
-        .iter_many(obstacle_order.iter().copied())
-        .flatten()
-        .filter_map(|(entity, obstacle, island)| {
+    let obstacles = obstacle_order
+        .iter()
+        .copied()
+        .filter_map(|(order_key, entity)| {
+            let (_, obstacle, island) = obstacles.get(entity).ok()?;
             if island.is_some_and(crate::NavObstacleIsland::is_moving) {
                 return None;
             }
@@ -478,6 +479,7 @@ fn dispatch_bakes<const FIXED: bool>(
                 pose.affine,
                 origins.source_position(pose, source_to_local),
             )
+            .map(|source| (order_key, source))
         });
     grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
     if FIXED && !settings.deterministic {

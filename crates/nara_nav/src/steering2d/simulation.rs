@@ -61,7 +61,7 @@ pub(crate) struct Scratch {
     staged: Vec<(Entity, Transform)>,
     orca: OrcaScratch,
     footprints: Vec<crate::runtime::Carve>,
-    obstacle_order: Vec<Entity>,
+    obstacle_order: Vec<(EntityOrderKey, Entity)>,
 }
 
 pub(crate) fn update(
@@ -133,12 +133,12 @@ pub(crate) fn update(
         let poses = transforms.p0();
         footprints.clear();
         obstacle_order.clear();
-        obstacle_order.extend(obstacles.iter().map(|(e, _, _)| e));
-        obstacle_order.sort_unstable_by_key(|&entity| order(entity));
-        for (entity, obstacle, island) in obstacles
-            .iter_many(obstacle_order.iter().copied())
-            .flatten()
-        {
+        obstacle_order.extend(obstacles.iter().map(|(e, _, _)| order(e)));
+        obstacle_order.sort_unstable();
+        for &(entity_order, entity) in obstacle_order.iter() {
+            let Ok((_, obstacle, island)) = obstacles.get(entity) else {
+                continue;
+            };
             if let Some(pose) = cache.resolve(entity, &poses)
                 && let Some((position, radius)) = nav.obstacle_pose(
                     entity,
@@ -157,7 +157,7 @@ pub(crate) fn update(
                 }
                 crowd.bodies.push(Body {
                     entity,
-                    order: order(entity).0,
+                    order: entity_order,
                     position: position.as_dvec2(),
                     radius,
                     velocity: observed_velocity(previous, entity, position, dt),
@@ -245,6 +245,8 @@ pub(crate) fn update(
                 && agent.has_path()
                 && agent.motion_mode != MotionMode::Manual
                 && agent.current_face.is_some()
+                && agent.resumed.is_none()
+                && agent.committed_progress.is_none()
             {
                 filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
                 agent.surface_step(
@@ -441,6 +443,9 @@ pub(crate) fn update(
                 agent.consume_waypoints(motion.to);
                 agent.motion_remainder = (resumed || agent.has_path() || agent.retreat.is_some())
                     .then_some((applied, motion.to - applied.as_dvec2()));
+                if agent.motion_remainder.is_none() {
+                    previous.insert(motion.entity, applied);
+                }
             } else {
                 agent.velocity = Vec2::ZERO;
                 agent.motion_remainder = None;
