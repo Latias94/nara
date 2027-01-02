@@ -26,6 +26,51 @@ struct DesktopWork<T, B> {
     write_request: bool,
 }
 
+/// Guards an active background task while it is being polled or awaited.
+/// On panic unwind, discards the poisoned task and transitions the slot to `session_lost`;
+/// on normal drop (such as cancelling `flush()`), reattaches the task to the slot.
+struct ActiveWorkGuard<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> {
+    slot: &'a mut DesktopSaveSlot<T, B>,
+    work: Option<DesktopWork<T, B>>,
+}
+
+impl<'a, T: Schema, B: SaveBackend + Send + Sync + 'static> ActiveWorkGuard<'a, T, B> {
+    fn new(slot: &'a mut DesktopSaveSlot<T, B>, work: DesktopWork<T, B>) -> Self {
+        Self {
+            slot,
+            work: Some(work),
+        }
+    }
+
+    fn work_mut(&mut self) -> &mut DesktopWork<T, B> {
+        self.work.as_mut().expect("active work guard holds task")
+    }
+
+    fn restore(mut self) {
+        if let Some(work) = self.work.take() {
+            self.slot.task = Some(work);
+        }
+    }
+
+    fn take_completed(mut self) -> DesktopWork<T, B> {
+        self.work.take().expect("active work guard holds task")
+    }
+}
+
+impl<T: Schema, B: SaveBackend + Send + Sync + 'static> Drop for ActiveWorkGuard<'_, T, B> {
+    fn drop(&mut self) {
+        let Some(work) = self.work.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            drop(work);
+            self.slot.mark_session_lost();
+        } else {
+            self.slot.task = Some(work);
+        }
+    }
+}
+
 /// A typed checkpoint slot driven asynchronously on the I/O task pool so desktop gameplay
 /// frames never block on filesystem locks or `fsync`.
 ///
@@ -152,12 +197,18 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             return;
         }
         self.retry_in = self.retry_in.saturating_sub(real_delta);
-        if let Some(work) = &mut self.task {
-            let Some(completed) = block_on(poll_once(&mut work.task)) else {
-                return;
+        if let Some(work) = self.task.take() {
+            let ((session, result), write_request) = {
+                let mut guard = ActiveWorkGuard::new(self, work);
+                let Some(completed) = block_on(poll_once(&mut guard.work_mut().task)) else {
+                    guard.restore();
+                    return;
+                };
+                let completed = completed.expect("worker owns session");
+                let write_request = guard.take_completed().write_request;
+                (completed, write_request)
             };
-            let (session, result) = completed.expect("worker owns session");
-            let write_request = work.write_request
+            let write_request = write_request
                 || self.queued.is_some() && !session.store.backend().capabilities().writable;
             if let Err(error) = self.finish_result(session, result)
                 && write_request
@@ -361,6 +412,16 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         }
     }
 
+    fn mark_session_lost(&mut self) {
+        self.task = None;
+        self.queued = None;
+        self.session_lost = true;
+        let message = SaveError::Aborted.to_string();
+        self.view.request_state = SaveRequestState::Rejected(message.clone());
+        self.view
+            .transition(&self.key, SaveSlotStatus::Error(message));
+    }
+
     fn advance_inline(&mut self, mut session: Session<T, B>) -> Completed<T, B> {
         // Publish the terminal state before propagating a backend or merge panic.
         // The partially advanced session must never be reused.
@@ -371,12 +432,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         match result {
             Ok(result) => (session, result),
             Err(payload) => {
-                self.session_lost = true;
-                self.queued = None;
-                let message = SaveError::Aborted.to_string();
-                self.view.request_state = SaveRequestState::Rejected(message.clone());
-                self.view
-                    .transition(&self.key, SaveSlotStatus::Error(message));
+                self.mark_session_lost();
                 std::panic::resume_unwind(payload)
             }
         }
@@ -390,7 +446,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     async fn complete_work(&mut self, blocking: bool) -> Result<(), SaveError> {
-        let Some(work) = &mut self.task else {
+        let Some(work) = self.task.take() else {
             return Ok(());
         };
         let claimed = if blocking {
@@ -404,11 +460,20 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let (session, result) = match claimed {
             Some(session) => {
                 // The worker can no longer take this session, even if a codec panics.
-                self.task = None;
+                drop(work);
                 self.advance_inline(session)
             }
-            None if blocking => crate::wait_for_io(&mut work.task).expect("worker owns session"),
-            None => (&mut work.task).await.expect("worker owns session"),
+            None => {
+                let mut guard = ActiveWorkGuard::new(self, work);
+                let completed = if blocking {
+                    crate::wait_for_io(&mut guard.work_mut().task)
+                } else {
+                    (&mut guard.work_mut().task).await
+                };
+                let completed = completed.expect("worker owns session");
+                drop(guard.take_completed());
+                completed
+            }
         };
         self.finish_result(session, result)
     }
@@ -540,4 +605,190 @@ fn check_inline_panic(queued: bool) {
                 }
             ))
     );
+}
+
+#[cfg(test)]
+fn assert_session_lost_and_closes_cleanly(
+    mut slot: DesktopSaveSlot<crate::memory_tests::Progress, crate::MemorySaveBackend>,
+) {
+    use super::SaveAppExt;
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    use nara_app::{App, RuntimeCloseCause, RuntimeInstance};
+
+    assert!(!slot.has_active_task());
+    // Subsequent polls must never double-poll or panic.
+    slot.poll(Duration::MAX);
+    slot.poll(Duration::ZERO);
+    assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+    assert!(matches!(slot.delete(), Err(SaveError::Aborted)));
+    assert!(matches!(block_on(slot.flush()), Err(SaveError::Aborted)));
+    assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+    assert!(matches!(
+        slot.request_state(),
+        SaveRequestState::Rejected(_)
+    ));
+    assert!(!slot.has_pending_write());
+
+    let mut app = App::new();
+    app.register_save_slot_close(|slot: &mut DesktopSaveSlot<Progress, MemorySaveBackend>| {
+        Some(slot)
+    })
+    .unwrap();
+    app.insert_resource(slot).unwrap();
+    let closing = RuntimeInstance::start(app).unwrap().finish().unwrap_err();
+    assert!(
+        closing
+            .close_evidence()
+            .causes()
+            .iter()
+            .any(|cause| matches!(
+                cause,
+                RuntimeCloseCause::ParticipantError {
+                    code: "save-rejected",
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn panicking_background_merge_under_poll_and_flush_blocking_recovers_cleanly() {
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    use std::sync::mpsc;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Poll,
+        FlushBlocking,
+        AsyncFlush,
+    }
+
+    for mode in [Mode::Poll, Mode::FlushBlocking, Mode::AsyncFlush] {
+        for queued in [false, true] {
+            let (started_tx, started_rx) = mpsc::channel();
+            let started_tx = Mutex::new(Some(started_tx));
+            let config = SaveManagerConfig::<Progress>::for_app("demo", "progress")
+                .unwrap()
+                .with_merge(move |_: &Progress, _: &Progress| {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    panic!("background merge failed");
+                });
+            let backend = MemorySaveBackend::default();
+            let store = SaveStore::with_backend(backend.clone());
+            store.save("progress", &Progress { checkpoint: 1 }).unwrap();
+            let mut slot = DesktopSaveSlot::with_store_blocking(config, store);
+            // Advance the backing store externally so the next checkpoint triggers `with_merge`
+            // on the background `io_pool` worker.
+            SaveStore::with_backend(backend)
+                .overwrite("progress", &Progress { checkpoint: 2 })
+                .unwrap();
+            slot.checkpoint(Progress { checkpoint: 3 }).unwrap();
+            // Wait until the background worker has claimed the session and entered `with_merge`.
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("background worker should enter merge");
+            if queued {
+                slot.checkpoint(Progress { checkpoint: 4 }).unwrap();
+            }
+
+            let panicked = match mode {
+                Mode::Poll => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            slot.poll(Duration::ZERO);
+                        }));
+                        if res.is_err() {
+                            break true;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for background panic via poll"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+                Mode::FlushBlocking => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.flush_blocking()))
+                        .is_err()
+                }
+                Mode::AsyncFlush => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    block_on(slot.flush())
+                }))
+                .is_err(),
+            };
+            assert!(panicked);
+            assert_session_lost_and_closes_cleanly(slot);
+        }
+    }
+}
+
+#[test]
+fn dropping_pending_flush_future_preserves_active_work_for_poll() {
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    use std::{
+        future::Future,
+        sync::mpsc,
+        task::{Context, Poll, Waker},
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    let config = SaveManagerConfig::<Progress>::for_app("demo", "progress")
+        .unwrap()
+        .with_merge(move |local: &Progress, remote: &Progress| {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test should release merge");
+            Progress {
+                checkpoint: local.checkpoint.max(remote.checkpoint) + 10,
+            }
+        });
+    let backend = MemorySaveBackend::default();
+    let store = SaveStore::with_backend(backend.clone());
+    store.save("progress", &Progress { checkpoint: 1 }).unwrap();
+    let mut slot = DesktopSaveSlot::with_store_blocking(config, store);
+    SaveStore::with_backend(backend)
+        .overwrite("progress", &Progress { checkpoint: 2 })
+        .unwrap();
+    slot.checkpoint(Progress { checkpoint: 3 }).unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background worker should enter merge");
+
+    {
+        let mut flush_future = std::pin::pin!(slot.flush());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(flush_future.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    // Normal cancellation must reattach the active task to the slot.
+    assert!(slot.has_active_task());
+    assert!(slot.has_pending_write());
+
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while slot.has_active_task() {
+        slot.poll(Duration::ZERO);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for preserved task to settle via poll"
+        );
+        std::thread::yield_now();
+    }
+
+    assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+    assert_eq!(slot.snapshot(), Some(&Progress { checkpoint: 13 }));
+    assert!(!slot.has_pending_write());
+    assert!(slot.last_receipt().is_some());
 }

@@ -39,8 +39,7 @@ pub fn register_spatial(world: &mut World) {
         );
     }
     if !world.contains_resource::<ActiveRenderOrders>() {
-        let mut orders = query_including_disabled::<Entity, With<RenderOrder2d>>(world);
-        let count = orders.iter(world).len();
+        let count = count_active_render_orders(world);
         world.insert_resource(ActiveRenderOrders(count));
     }
 }
@@ -48,8 +47,15 @@ pub fn register_spatial(world: &mut World) {
 /// Discard forward change cursors without reinstalling hierarchy observers.
 pub(super) fn restore_spatial(world: &mut World) -> Result<(), nara_ecs::error::BevyError> {
     reset_spatial_cursors(world);
+    let count = count_active_render_orders(world);
+    world.insert_resource(ActiveRenderOrders(count));
     world.run_system_cached(propagate_spatial)?;
     Ok(())
+}
+
+fn count_active_render_orders(world: &mut World) -> usize {
+    let mut orders = query_including_disabled::<Entity, With<RenderOrder2d>>(world);
+    orders.iter(world).len()
 }
 
 fn reset_spatial_cursors(world: &mut World) {
@@ -213,8 +219,8 @@ struct SpatialQueries<'w, 's> {
     commands: Commands<'w, 's>,
 }
 
-/// Publishes changed spatial branches. Relays inherit spatial values and cyclic branches keep
-/// their previous results until their relationships are repaired.
+/// Publishes changed spatial branches. Relays inherit spatial values and cyclic or dangling
+/// branches keep their previous results until their relationships are repaired.
 pub fn propagate_spatial(spatial: SpatialPropagation) {
     propagate_spatial_inner(spatial, true);
 }
