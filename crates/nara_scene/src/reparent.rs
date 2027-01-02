@@ -165,15 +165,15 @@ impl DetachSnapshot {
         let mut entity = world
             .get_entity_mut(child)
             .map_err(|_| ReparentError::InvalidHierarchy)?;
-        if let Some(local) = self.local {
-            entity.insert(local);
-        } else {
-            entity.remove::<Transform>();
-        }
         if let Some(affine) = self.affine {
             entity.insert(affine);
         } else {
             entity.remove::<SpatialAffineOverride>();
+        }
+        if let Some(local) = self.local {
+            entity.insert(local);
+        } else {
+            entity.remove::<Transform>();
         }
         if let Some(order) = self.order {
             entity.insert(order);
@@ -216,6 +216,7 @@ fn reparent(world: &mut World, child: Entity, parent: Option<Entity>) -> Result<
         return Err(OriginDomainConflict);
     }
     let had_local = world.get::<Transform>(child).is_some();
+    let had_override = world.get::<SpatialAffineOverride>(child).is_some();
     if world.get::<ChildOf>(child).map(ChildOf::parent) == parent {
         return validate_subtree(world, child, movable_parent, new_exempt, had_local);
     }
@@ -255,7 +256,10 @@ fn reparent(world: &mut World, child: Entity, parent: Option<Entity>) -> Result<
     }
     let mut entity = world.entity_mut(child);
     if has_local {
-        entity.insert(local).remove::<SpatialAffineOverride>();
+        entity.insert(local);
+    }
+    if had_override {
+        entity.remove::<SpatialAffineOverride>();
     }
     if let Some(order) = render_order {
         entity.insert(order);
@@ -397,5 +401,100 @@ mod tests {
             Some(original)
         );
         assert!(world.get::<Transform>(child).is_none());
+    }
+
+    #[test]
+    fn reparenting_affine_override_child_to_matching_parent_clears_override_without_doubling() {
+        let target_pose = Transform::from_xyz(4.0, -2.0, 7.0)
+            .with_rotation(Quat::from_rotation_y(0.5))
+            .with_scale(Vec3::new(2.0, 2.0, 2.0));
+        let target_affine = target_pose.affine();
+
+        // Case 1: Child spawned with SpatialAffineOverride(T) (auto-required Transform) reparented
+        // to a parent already at T.
+        let mut world = World::new();
+        let parent = world.spawn(target_pose).id();
+        let child = world
+            .spawn(SpatialAffineOverride(target_affine.as_daffine3()))
+            .id();
+        propagate_dirty_entities(&mut world, &[parent, child]).unwrap();
+        assert!(close(
+            world
+                .get::<GlobalTransform>(child)
+                .unwrap()
+                .affine()
+                .to_cols_array(),
+            target_affine.to_cols_array()
+        ));
+
+        set_parent_in_place(&mut world, child, parent).unwrap();
+        assert!(world.get::<SpatialAffineOverride>(child).is_none());
+        propagate_dirty_entities(&mut world, &[child]).unwrap();
+        assert!(close(
+            world
+                .get::<GlobalTransform>(child)
+                .unwrap()
+                .affine()
+                .to_cols_array(),
+            target_affine.to_cols_array()
+        ));
+
+        // Case 2: Child with ONLY SpatialAffineOverride(T) (no Transform, had_local == false)
+        // reparented between parents at the exact same world pose T so local == IDENTITY and
+        // has_local == false; SpatialAffineOverride must still be removed so future transforms do
+        // not compose T * T.
+        let old_parent = world.spawn(target_pose).id();
+        let new_parent = world.spawn(target_pose).id();
+        let override_only = world
+            .spawn((
+                ChildOf(old_parent),
+                SpatialAffineOverride(target_affine.as_daffine3()),
+            ))
+            .id();
+        world.entity_mut(override_only).remove::<Transform>();
+        assert!(world.get::<Transform>(override_only).is_none());
+        assert!(world.get::<SpatialAffineOverride>(override_only).is_some());
+
+        #[cfg(feature = "runtime")]
+        {
+            let snapshot = DetachSnapshot::capture(&world, override_only);
+            detach_parent_in_place(&mut world, override_only).unwrap();
+            assert!(world.get::<SpatialAffineOverride>(override_only).is_none());
+            snapshot.restore(&mut world, override_only).unwrap();
+            assert!(world.get::<Transform>(override_only).is_none());
+            assert_eq!(
+                world.get::<SpatialAffineOverride>(override_only),
+                Some(&SpatialAffineOverride(target_affine.as_daffine3()))
+            );
+            assert_eq!(
+                world.get::<ChildOf>(override_only).map(ChildOf::parent),
+                Some(old_parent)
+            );
+        }
+
+        set_parent_in_place(&mut world, override_only, new_parent).unwrap();
+        assert!(world.get::<SpatialAffineOverride>(override_only).is_none());
+        assert!(world.get::<Transform>(override_only).is_none());
+        propagate_dirty_entities(&mut world, &[override_only]).unwrap();
+        assert!(close(
+            world
+                .get::<GlobalTransform>(override_only)
+                .unwrap()
+                .affine()
+                .to_cols_array(),
+            target_affine.to_cols_array()
+        ));
+
+        // Adding an identity Transform afterwards must remain exact T (never T * T).
+        world.entity_mut(override_only).insert(Transform::IDENTITY);
+        propagate_dirty_entities(&mut world, &[override_only]).unwrap();
+        assert!(close(
+            world
+                .get::<GlobalTransform>(override_only)
+                .unwrap()
+                .affine()
+                .to_cols_array(),
+            target_affine.to_cols_array()
+        ));
     }
 }

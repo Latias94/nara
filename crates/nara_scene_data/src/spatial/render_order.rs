@@ -14,7 +14,7 @@ fn order_added(mut world: DeferredWorld<'_>, _: HookContext) {
 
 fn order_removed(mut world: DeferredWorld<'_>, _: HookContext) {
     if let Some(mut count) = world.get_resource_mut::<ActiveRenderOrders>() {
-        count.0 -= 1;
+        count.0 = count.0.saturating_sub(1);
     }
 }
 
