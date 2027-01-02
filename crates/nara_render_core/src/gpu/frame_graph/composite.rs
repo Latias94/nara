@@ -172,7 +172,7 @@ impl FramePlan {
                 }
                 ops.push(builtin(Params::OutputTransfer {
                     format,
-                    encode_srgb: format.is_srgb(),
+                    encode_srgb: format.has_srgb_suffix(),
                 }));
             }
             input.fusion.insert(

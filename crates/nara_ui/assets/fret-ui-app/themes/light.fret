@@ -1,51 +1,115 @@
 @fret(1)
 export enum SurfaceClip { PaddingBox, BorderBox }
 
+// The contrast lint needs a provable zero when background and foreground change together.
+export(package) const motion_instant: Duration = 0ms
+
 export tokens AppTokens as app {
+    motion {
+        instant: Duration = 0ms
+        fast: Duration = 80ms
+        normal: Duration = 120ms
+        slow: Duration = 200ms
+        border: Duration = 100ms
+        slide: Duration = 150ms
+        popup_enter: Duration = 150ms
+        popup_exit: Duration = 100ms
+        menu_enter: Duration = 120ms
+        combobox_enter: Duration = 100ms
+        tooltip_enter: Duration = 100ms
+        tooltip_exit: Duration = 80ms
+        modal_enter: Duration = 200ms
+        modal_exit: Duration = 120ms
+        edge_enter: Duration = 240ms
+        edge_exit: Duration = 180ms
+        drawer_enter: Duration = 260ms
+        sheet_enter: Duration = 240ms
+        sheet_exit: Duration = 180ms
+        disclosure: Duration = 200ms
+        spring_snappy_response: Duration = 180ms
+        spring_snappy_damping: Number = 1.0
+        spring_switch_response: Duration = 180ms
+        spring_switch_damping: Number = 1.0
+        spring_smooth_response: Duration = 300ms
+        spring_smooth_damping: Number = 1.0
+        spring_disclosure_response: Duration = 200ms
+        spring_disclosure_damping: Number = 1.0
+        spring_bouncy_response: Duration = 360ms
+        spring_bouncy_damping: Number = 0.78
+        press_scale: Number = 0.98
+        press_release_response: Duration = 150ms
+        spin: Duration = 1000ms
+        progress_sweep: Duration = 600ms
+        skeleton_pulse: Duration = 1000ms
+    }
     surface {
-        base: Color = #FAFAFA
+        dark: Bool = false
+        track: Color = #E5E5E5
+        placeholder: Color = #D4D4D4
+        base: Color = #FFFFFF
         raised: Color = #FFFFFF
+        outline: Color = $app.surface.raised
         elevated: Color = #F5F5F5
+        muted_subtle: Color = #F7F7F7
+        tab_tray: Color = $app.surface.elevated
+        tab_active: Color = $app.surface.raised
         overlay: Color = #FFFFFF
         input: Color = #FFFFFF
-        hover: Color = #EEEEEE
-        pressed: Color = #EAEAEA
+        hover: Color = #F5F5F5
+        pressed: Color = #E5E5E5
         clip: SurfaceClip = .PaddingBox
     }
     slider {
-        track: Color = #8E8E8E
+        thumb: Color = #FFFFFF
+        track: Color = #E5E5E5
+        fill: Color = $app.accent.primary
     }
     text {
-        primary: Color = #1F1F1F
-        secondary: Color = #4A4A4A
-        muted: Color = #5E5E5E
-        disabled: Color = #6B6B6B
-        on_accent: Color = #FFFFFF
+        primary: Color = #0A0A0A
+        secondary: Color = #525252
+        muted: Color = #666666
+        disabled: Color = #666666
+        on_track: Color = #000000
+        on_accent: Color = #FAFAFA
         placeholder: Color = $app.text.muted
-        selection: Color = #24242432
+        selection: Color = #8A8A8A
         caret: Color = $app.text.primary
-        on_selection: Color = #FFFFFF
+        on_selection: Color = $app.text.on_accent
     }
     accent {
-        primary: Color = #242424
-        hover: Color = #343434
-        active: Color = #181818
-        subtle: Color = #F0F0F0
+        primary: Color = #171717
+        hover: Color = #262626
+        active: Color = #404040
+        subtle: Color = #F5F5F5
         brand: Color = $app.accent.primary
-        selection: Color = #2563EB
-        selection_hover: Color = #1D4ED8
-        selection_active: Color = #1E40AF
-        selection_subtle: Color = #EFF6FF
+        selection: Color = $app.accent.primary
+        selection_hover: Color = $app.accent.hover
+        selection_active: Color = $app.accent.active
+        selection_subtle: Color = $app.accent.subtle
+        selection_mark: Color = $app.accent.primary
+        selection_on_solid: Color = #8A8A8A
+        solid_selected: Color = #2B2B2B
     }
     border {
-        subtle: Color = #00000026
-        default: Color = #00000038
-        strong: Color = #767676
-        focus: Color = #555555
+        subtle: Color = #E5E5E5
+        default: Color = #E5E5E5
+        ring: Color = #E5E5E5
+        tab_active: Color = $app.border.default
+        outline: Color = $app.border.default
+        input: Color = #E5E5E5
+        strong: Color = #737373
+        focus: Color = #525252
+        choice: Color = $app.border.strong
+    }
+    contrast {
+        high: Bool = false
     }
     focus {
-        halo_width: Length = 3px
-        halo_alpha: Ratio = 0.24
+        ring_color: Color = #A1A1A1
+        edge_color: Color = $app.border.focus
+        invalid_alpha: Ratio = 0.20
+        halo_width: Length = 3dp
+        halo_alpha: Ratio = 0.50
         button_offset: Length = 0px
     }
     status {
@@ -63,6 +127,7 @@ export tokens AppTokens as app {
         success_border: Color = #16653440
         warning: Color = #85410E
         warning_ink: Color = $app.status.warning
+        warning_fill: Color = #D97706
         warning_tint: Color = #FFF3DD
         warning_solid: Color = #884311
         warning_on_solid: Color = #FFFFFF
@@ -70,7 +135,10 @@ export tokens AppTokens as app {
         danger: Color = #B91C1C
         danger_ink: Color = $app.status.danger
         danger_tint: Color = #FFF0EF
+        danger_tint_hover: Color = #FDE2E1
+        danger_tint_active: Color = #FAD2D0
         danger_solid: Color = #B91C1C
+        danger_solid_selected: Color = #BE343B
         danger_on_solid: Color = #FFFFFF
         danger_border: Color = #B91C1C45
     }
@@ -78,38 +146,60 @@ export tokens AppTokens as app {
         highlight: Color = #00000000
     }
     shadow {
+        md: Length = 6dp
+        lg: Length = 15dp
         overlay: Color = #00000024
-        control: String = "inset 0 -1 #0000000E, 0 1 3 #00000012"
-        overlay_recipe: String = "inset 0 -1 #0000000E, 0 12 28 #00000024, 0 2 6 #00000012"
-        solid: String = "inset 0 1 #79797928, inset 0 -1 #00000038, 0 1 3 #00000020"
+        control: String = "0 1 2 #0000000D"
+        overlay_recipe: String = "0 4 6 -1 #0000001A, 0 2 4 -2 #0000001A"
+        solid: String = "inset 0 1 #FFFFFF24, 0 1 2 #0A0A0A24"
         pressed: String = "inset 0 1 #00000040"
+        control_key: Color = #0000001A
+        control_ambient: Color = #0000000D
+        popup_key: Color = #0000001A
+        popup_ambient: Color = #0000001A
+        modal_key: Color = #0000001A
+        modal_ambient: Color = #0000001A
+        rim_top: Color = #00000000
+        rim_solid: Color = #FFFFFF2E
     }
     scrim {
-        modal: Color = #0000007A
+        modal: Color = #0000001A
     }
     overlay {
-        blur: Length = 8px
+        blur: Length = 4dp
+        surface_blur: Length = 16dp
+        frosted_alpha: Ratio = 0.84
     }
     control {
         disabled_fill_mix: Ratio = 0.22
+        countdown_track: Color = #656565
         scroll_track_hover: Color = $app.border.subtle
     }
     space {
         hairline: Length = 1px
-        xs: Length = 4px
-        sm: Length = 8px
-        md: Length = 12px
-        lg: Length = 16px
-        xl: Length = 24px
+        xs: Length = 4dp
+        sm: Length = 8dp
+        md: Length = 12dp
+        lg: Length = 16dp
+        xl: Length = 24dp
     }
     radius {
-        xs: Length = 4px
-        sm: Length = 6px
-        md: Length = 8px
-        lg: Length = 10px
-        xl: Length = 14px
-        "2xl": Length = 16px
-        pill: Length = 999px
+        smoothing: Ratio = $app.radius.md == 0dp ? 0.0 : 0.6
+        badge_marker: Length = 3dp
+        grip: Length = 1dp
+        reveal: Length = $app.radius.md == 0dp ? 0dp : 5dp
+        slider_thumb: Length = 8dp
+        xs: Length = 4dp
+        sm: Length = 6dp
+        md: Length = 8dp
+        lg: Length = 10dp
+        xl: Length = 14dp
+        "2xl": Length = 18dp
+        full: Length = $app.radius.md == 0dp ? 0dp : 50vmax
+        pill: Length = $app.radius.full
+    }
+    avatar {
+        size: Length = 2rem
     }
     font {
         ui: String = "Inter Variable"
@@ -123,6 +213,12 @@ export tokens AppTokens as app {
         size_2xl: Length = 1.25rem
         size_3xl: Length = 1.5rem
         line_height: RatioScale = 1.4x
+        leading_none: RatioScale = 1.0x
+        leading_snug: RatioScale = 1.25x
+        leading_relaxed: RatioScale = 1.55x
+        tracking_tight: NonPercentLength = -0.015rem
+        tracking_normal: NonPercentLength = 0dp
+        tracking_widest: NonPercentLength = 0.08rem
         body: TextStyle = {
             font_family: $app.font.ui,
             font_size: $app.font.size_md,

@@ -218,7 +218,7 @@ impl FusedRun {
                     } else {
                         nara_core::MAX_HALF_FLOAT
                     };
-                    if *encode_srgb && !format.is_srgb() {
+                    if *encode_srgb && !format.has_srgb_suffix() {
                         u.stages[0] |= 64;
                     }
                     (9, 32)

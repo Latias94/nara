@@ -524,7 +524,7 @@ fn gpu_particles_share_bounce_state_in_both_camera_orders() {
             // Retire the frame's staging maps before measuring reuse on the next frame.
             gpu.device()
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(report.submission),
+                    submission_index: report.submission,
                     timeout: Some(Duration::from_secs(20)),
                 })
                 .unwrap();
@@ -4325,11 +4325,17 @@ fn restricted_particle_initialization_fails_before_shader_layout_or_field_alloca
         let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {
                 max_storage_buffers_per_shader_stage: buffers,
+                max_storage_buffers_in_vertex_stage: buffers,
+                max_storage_buffers_in_fragment_stage: buffers,
                 max_bindings_per_bind_group: bindings,
                 ..Default::default()
             },
             ..Default::default()
         });
+        assert_eq!(
+            device.limits().max_storage_buffers_per_shader_stage,
+            buffers
+        );
         assert!(matches!(
             DeviceParticles::admit_visible(None, (&device).into(), &[]),
             Err(WgpuRenderError::PipelineRequirements { .. })

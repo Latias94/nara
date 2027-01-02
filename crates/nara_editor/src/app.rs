@@ -604,6 +604,7 @@ impl EditorApp {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = output.create_view(&Default::default());
         let mut pass_state = gpu.renderer.create_pass_state();
@@ -749,12 +750,12 @@ impl HostApp for EditorApp {
             && let Some(ws) = &self.workspace
         {
             self.inspector_panel
-                .sync(runtime.frame.store, ws, self.inspector_floating, true);
+                .sync(runtime.frame.store_mut(), ws, self.inspector_floating, true);
         }
         runtime.flush_with_mount_deltas(self.frame_mounts(id), |_, _, _, _| {})?;
         if id == ASSETS {
             self.assets_panel.bind_thumbnails(
-                runtime.frame.tree,
+                runtime.frame.tree_mut(),
                 self.panels
                     .surface(ASSETS)
                     .unwrap()
@@ -765,7 +766,7 @@ impl HostApp for EditorApp {
             );
         }
         if id == INSPECTOR && self.rename_requested {
-            let tree = &mut *runtime.frame.tree;
+            let tree = runtime.frame.tree_mut();
             let mut pending = vec![
                 self.panels
                     .surface(INSPECTOR)

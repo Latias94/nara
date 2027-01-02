@@ -12,7 +12,7 @@ export component WorkbenchOverlay() {
             }
         }
         if active_menu != null {
-            button(key: "dismiss-menu", anchor: .top_start, offset_y: header_height * 1dp,
+            button(key: "dismiss-menu", anchor: .top_start, offset_block: header_height * 1dp,
                 w: .fill, h: max(0dp, 100vh - header_height * 1dp), hit: .opaque, a11y_label: "Dismiss menu") {
                 on click => emit editor_menu_toggle(0u64)
             }
@@ -21,8 +21,8 @@ export component WorkbenchOverlay() {
         if active_menu == 100u64 {
             stack(w: .fill, h: .fill, hit: .passthrough) {
                 col(key: "history-panel", skin: MenuPopupSkin, anchor: .top_start,
-                    offset_x: popup_offset(menu_x * 1dp, history_width * 1dp, 100vw),
-                    offset_y: header_height * 1dp, w: min(history_width * 1dp, 100vw),
+                    offset_inline: popup_offset(menu_x * 1dp, history_width * 1dp, 100vw),
+                    offset_block: header_height * 1dp, w: min(history_width * 1dp, 100vw),
                     h: min(max(0dp, 100vh - header_height * 1dp), $Density.size.toolbar_height + min(340dp, len(history_rows) * $Density.size.row_height + 2 * $Density.size.popup_padding))) {
                     text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
                     scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
@@ -34,7 +34,7 @@ export component WorkbenchOverlay() {
 
         // Project Manager overlay when no project is open
         if !project_open {
-            stack(key: "project-manager", anchor: .top_start, offset_y: header_height * 1dp, w: .fill, h: max(0dp, 100vh - header_height * 1dp), bg: $Studio.scrim.modal, hit: .opaque) {
+            stack(key: "project-manager", anchor: .top_start, offset_block: header_height * 1dp, w: .fill, h: max(0dp, 100vh - header_height * 1dp), bg: $Studio.scrim.modal, hit: .opaque) {
                 col(anchor: .center, skin: ModalCardSkin) {
                     text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(
@@ -261,8 +261,8 @@ component MenuOverlay() {
             if active_menu == menu.id {
                 stack(w: .fill, h: .fill, hit: .passthrough) {
                     col(key: "menu-panel", skin: MenuPopupSkin, anchor: .top_start,
-                        offset_x: popup_offset(menu_x * 1dp, menu_width * 1dp, 100vw),
-                        offset_y: header_height * 1dp, w: min(menu_width * 1dp, 100vw),
+                        offset_inline: popup_offset(menu_x * 1dp, menu_width * 1dp, 100vw),
+                        offset_block: header_height * 1dp, w: min(menu_width * 1dp, 100vw),
                         h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp))) {
                         scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
                             col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {

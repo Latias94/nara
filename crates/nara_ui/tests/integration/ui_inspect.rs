@@ -288,7 +288,7 @@ fn synthetic_receipts_exclude_prior_actions_and_leave_both_for_host() {
             .unwrap()
             .publish_actions()
             .unwrap()
-            .actions
+            .actions()
             .len(),
         2
     );
@@ -385,12 +385,8 @@ fn host_edit_and_payload_survive_synthetic_input_in_order() {
             && summary.contains("42")
             && summary.contains("Programmatic")
     );
-    let actions = ui
-        .document_mut(id)
-        .unwrap()
-        .publish_actions()
-        .unwrap()
-        .actions;
+    let published = ui.document_mut(id).unwrap().publish_actions().unwrap();
+    let actions = published.actions();
     assert_eq!(actions[0].action, host);
     assert!(matches!(actions[1].action, UiAction::Trigger { .. }));
     assert!(matches!(actions[2].action, UiAction::SetPath { .. }));

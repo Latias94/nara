@@ -46,6 +46,7 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let rgba16 = |pixels: &[[u16; 4]; 9]| {

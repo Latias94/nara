@@ -99,12 +99,12 @@ impl UiDocument {
             &mut self.inner.tree,
             &mut self.inner.data,
             root,
-            ControlInput {
-                target: source,
-                source: ChangeSource::Programmatic,
+            ControlInput::new(
+                source,
+                ChangeSource::Programmatic,
                 seat,
-                event: ControlEvent::Cancel,
-            },
+                ControlEvent::Cancel,
+            ),
         );
     }
 
@@ -192,7 +192,7 @@ impl UiDocument {
         self.inner
             .tree
             .active_transfer_drags()
-            .any(|drag| drag.key.pointer == id)
+            .any(|drag| drag.key().pointer == id)
     }
 
     /// Returns the button that owns the current mouse capture or drag, if any.
@@ -200,13 +200,13 @@ impl UiDocument {
         self.inner
             .tree
             .active_transfer_drags()
-            .find(|drag| drag.key.pointer == PointerId::Mouse)
-            .map(|drag| drag.key.button)
+            .find(|drag| drag.key().pointer == PointerId::Mouse)
+            .map(|drag| drag.key().button)
             .or_else(|| {
                 self.inner
                     .tree
                     .pointer_capture(PointerId::Mouse)
-                    .map(|capture| capture.button)
+                    .map(|capture| capture.button())
             })
     }
 
@@ -220,13 +220,13 @@ impl UiDocument {
     pub fn publish_actions(&mut self) -> Result<PublishedBatch, BlueprintError> {
         self.capture_row_actions();
         let mut runtime = UiSurfaceRuntime::new(
-            SurfaceFrame {
-                tree: &mut self.inner.tree,
-                store: &mut self.inner.data,
-                text: &mut self.inner.text,
-                paint_cache: &mut self.inner.paint,
-                draw_list: &mut self.inner.scratch_draw_list,
-            },
+            SurfaceFrame::new(
+                &mut self.inner.tree,
+                &mut self.inner.data,
+                &mut self.inner.text,
+                &mut self.inner.paint,
+                &mut self.inner.scratch_draw_list,
+            ),
             &mut self.inner.controls,
         )
         .with_clock(self.inner.clock);
@@ -262,7 +262,7 @@ impl UiDocument {
                 self.inner.tree.resolve_action_queue_with_provenance(
                     |_, mut pending, mut stamps| {
                         for stamp in &mut stamps {
-                            stamp.offset += batch.actions.len();
+                            stamp.offset += batch.actions().len();
                         }
                         pending.splice(..0, batch.into_actions());
                         (pending, stamps)
@@ -333,21 +333,21 @@ impl UiDocument {
                             SeatId::PRIMARY,
                             request,
                         );
-                        match request.action {
+                        match request.action() {
                             SemanticsActions::ACTIVATE => {
                                 let triggered = !dispatch.consumed_activate
-                                    && tree.activate_semantic(root, request.target);
+                                    && tree.activate_semantic(root, request.target());
                                 dispatch.handled || triggered
                             }
                             SemanticsActions::EXPAND | SemanticsActions::COLLAPSE
                                 if !dispatch.handled =>
                             {
-                                let event = if request.action == SemanticsActions::EXPAND {
+                                let event = if request.action() == SemanticsActions::EXPAND {
                                     EventKind::Expand
                                 } else {
                                     EventKind::Collapse
                                 };
-                                tree.trigger(request.target, &event, ChangeSource::Programmatic)
+                                tree.trigger(request.target(), &event, ChangeSource::Programmatic)
                             }
                             _ => dispatch.handled,
                         }

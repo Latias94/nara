@@ -54,7 +54,8 @@ pub fn runtime() -> AiRuntime {
                 min_commit_ticks: TickDelta(0),
                 cooldown_ticks: TickDelta(0),
                 max_duration_ticks: Some(TickDelta(8)),
-                quota_pool: None,
+                quota_bindings: QuotaBindings::NONE,
+                cooldown_group: None,
                 quota_lease_ticks: TickDelta(0),
                 delivery: ActionDeliveryPolicy::DeferredUntilSettlement,
             }]),
@@ -64,6 +65,8 @@ pub fn runtime() -> AiRuntime {
             slot_writes: Box::new([]),
             transient_slots: Box::new([]),
             persistent_slots: Box::new([]),
+            group_slots: Box::new([]),
+            num_cooldown_groups: 0,
             quota_pools: Box::new([]),
         })
         .unwrap(),

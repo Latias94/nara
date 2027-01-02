@@ -117,10 +117,9 @@ pub(super) fn map_atlas_nodes(
                     .and_then(|texture| regions.get(&texture))
                     .copied()
                 {
-                    let mapped = TextureResource {
-                        resolution: Some(TextureResolution::Ready(page)),
-                        ..logical
-                    };
+                    let mapped = logical.with(|resource| {
+                        resource.resolution = Some(TextureResolution::Ready(page));
+                    });
                     if tree.set_texture_resource(id, mapped).is_ok()
                         && tree.set_atlas_region(id, Some(region)).is_ok()
                     {
@@ -178,10 +177,9 @@ pub(super) fn map_atlas_nodes(
                     let _ = node.set_kind(mapped);
                     let _ = tree.set_texture_resource(
                         id,
-                        TextureResource {
-                            resolution: Some(TextureResolution::Ready(page)),
-                            ..resource
-                        },
+                        resource.with(|resource| {
+                            resource.resolution = Some(TextureResolution::Ready(page));
+                        }),
                     );
                 }
             }

@@ -127,7 +127,7 @@ class TemporalBoundaryTests(unittest.TestCase):
             checks.check_registry_identities(lock, entries)
             others = [p for p in entries if p['name'] != 'wgpu']
             wgpu = next(p for p in entries if p['name'] == 'wgpu')
-            self.assertEqual((wgpu['version'], wgpu['source']), ('30.0.2', checks.REGISTRY_SOURCE))
+            self.assertEqual((wgpu['version'], wgpu['source']), ('31.0.1', checks.REGISTRY_SOURCE))
             for replacements in ([], [wgpu, wgpu], [dict(wgpu, version='30.0.1')], [dict(wgpu, source=None)]):
                 with self.subTest(lock=lock, replacements=replacements), self.assertRaisesRegex(SystemExit, 'wgpu'):
                     checks.check_registry_identities(lock, others + replacements)

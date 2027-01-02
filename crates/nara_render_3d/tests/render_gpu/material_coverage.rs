@@ -80,7 +80,7 @@ fn coverage_clamps_finite_values_and_replaces_non_finite_values() {
     let timeout = Duration::from_secs(10);
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(timeout),
         })
         .unwrap();

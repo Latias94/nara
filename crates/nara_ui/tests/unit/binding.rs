@@ -217,7 +217,7 @@ fn edit_event(app: &App, ui: UiId, name: &str, phase: EditPhase, value: UiValue)
 
 fn edit_action(surface: SurfaceOrigin, path: PathId, phase: EditPhase, mode: EditMode) -> UiAction {
     UiAction::SetPath {
-        source: surface.root,
+        source: surface.root(),
         path,
         mode,
         phase,
@@ -985,7 +985,7 @@ fn exact_step_applies_commits_in_message_order_and_exposes_all_actions() {
             ui: first,
             name: Some(volume.into()),
             action: UiAction::Trigger {
-                source: surface.root,
+                source: surface.root(),
                 action: ActionId(1),
                 payload: None,
                 source_kind: ChangeSource::Keyboard,
@@ -2094,7 +2094,7 @@ fn multi_edit_transaction_validates_every_target_before_publishing_one_undo() {
         ChangeSource::Keyboard,
     );
     let publication = store.publish_frame(&mut tree, []).unwrap();
-    assert_eq!(publication.actions.len(), 5);
+    assert_eq!(publication.actions().len(), 5);
     let batch = UiCommitBatch::from_publication(id, &store, &publication).unwrap();
     let latest = [UiValue::I64(2), UiValue::Vec3([30.0, 40.0, 50.0])];
     let mut selection = Selection {

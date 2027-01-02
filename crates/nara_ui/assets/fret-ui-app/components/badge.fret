@@ -1,9 +1,17 @@
 @fret(1)
+import "../themes/accent.fret" as brand
+
+import "../themes/radius.fret" as radii
+
 import { AppTokens } from "../themes/light.fret"
 
-import { Icon, Icons } from "@fret_ui/icons"
+import { Icons } from "@fret_ui/icons"
 
 export enum StatusTone { Neutral, Info, Success, Warning, Danger, Custom(Color) }
+
+export enum BadgeVariant { Default, Secondary, Destructive, Outline, Ghost }
+
+export enum BadgeSize { Sm, Default, Lg }
 
 export(package) fn status_ink(tone: StatusTone) -> Color {
     match tone {
@@ -36,9 +44,129 @@ export(package) fn status_border(tone: StatusTone) -> Color {
     }
 }
 
+fn badge_pad_x(size: BadgeSize) -> Length = match size {
+    .Sm => 0.375rem,
+    .Default => 0.5rem,
+    .Lg => 0.625rem,
+}
+
+fn badge_ornament_pad_x(size: BadgeSize) -> Length = match size {
+    .Sm => 0.25rem,
+    .Default => 0.375rem,
+    .Lg => 0.5rem,
+}
+
+fn badge_icon_size(size: BadgeSize) -> Length = match size {
+    .Sm => 0.6875rem,
+    .Default => 0.75rem,
+    .Lg => 0.875rem,
+}
+
+fn badge_dot_size(size: BadgeSize) -> Length = match size {
+    .Sm => 0.3125rem,
+    .Default => 0.375rem,
+    .Lg => 0.4375rem,
+}
+
+fn badge_variant_ink(variant: BadgeVariant) -> Color {
+    match variant {
+        .Default => brand::solid_ink(),
+        .Destructive => $AppTokens.status.danger_ink,
+        _ => $AppTokens.text.primary,
+    }
+}
+
+fn badge_tone_ink(tone: StatusTone) -> Color {
+    match tone { .Neutral => $AppTokens.text.primary, _ => status_ink(tone) }
+}
+
+fn badge_tone_edge(tone: StatusTone) -> Color {
+    match tone { .Neutral => .transparent, _ => status_border(tone) }
+}
+
+fn badge_tone_hc_edge(tone: StatusTone) -> Color {
+    match tone {
+        .Neutral => $AppTokens.border.default,
+        StatusTone::Custom(color) => color,
+        _ => status_border(tone),
+    }
+}
+
+fn badge_tone_outline_edge(tone: StatusTone) -> Color {
+    match tone { .Neutral => $AppTokens.border.default, _ => status_border(tone) }
+}
+
+fn badge_tone_outline_hc_edge(tone: StatusTone) -> Color {
+    match tone {
+        .Neutral => $AppTokens.border.strong,
+        StatusTone::Custom(color) => color,
+        _ => status_border(tone),
+    }
+}
+
+export skin BadgeSizeSkin(size: BadgeSize = .Default) {
+    align_x: .center
+    align_y: .center
+    overflow: .clip
+    font_weight: 500
+    line_height: $AppTokens.font.leading_snug
+    font_numeric: .tabular
+    match size {
+        .Sm => {
+            w: clamp(1.125rem, .fit, 100%)
+            h: clamp(1.125rem, .fit, .unbounded)
+            pad_x: 0.375rem
+            pad_y: 0.0625rem
+            gap: 0.1875rem
+            font_size: $AppTokens.font.size_2xs
+        },
+        .Default => {
+            w: clamp(1.25rem, .fit, 100%)
+            h: clamp(1.25rem, .fit, .unbounded)
+            pad_x: 0.5rem
+            pad_y: 0.09375rem
+            gap: 0.25rem
+            font_size: $AppTokens.font.size_xs
+        },
+        .Lg => {
+            w: clamp(1.5rem, .fit, 100%)
+            h: clamp(1.5rem, .fit, .unbounded)
+            pad_x: 0.625rem
+            pad_y: 0.125rem
+            gap: 0.375rem
+            font_size: $AppTokens.font.size_sm
+        },
+    }
+}
+
+export skin BadgeSurfaceSkin(variant: BadgeVariant = .Default) {
+    bg: .transparent
+    color: badge_variant_ink(variant)
+    border: { width: 1px, color: .transparent }
+    match variant {
+        .Default => {
+            bg: brand::solid_primary()
+        },
+        .Secondary => {
+            bg: $AppTokens.surface.elevated
+            when .high_contrast { border_color: $AppTokens.border.default }
+        },
+        .Destructive => {
+            bg: $AppTokens.status.danger_tint
+            when .high_contrast { border_color: $AppTokens.status.danger }
+        },
+        .Outline => {
+            border_color: $AppTokens.border.default
+            bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
+            when .high_contrast { border_color: $AppTokens.border.strong }
+        },
+        .Ghost => {},
+    }
+}
+
 export component StatusIcon(
     tone: StatusTone = .Info,
-    size: Length = 16px,
+    size: Length = 16dp,
     margin_top: Length = 0px,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
@@ -52,43 +180,230 @@ export component StatusIcon(
         w: size,
         h: size,
         color: status_ink(tone),
+        stroke_width: 1.5dp,
         margin_top: margin_top,
         ...root,
-        a11y: .decorative,
-        hit: .none,
     ) as export part icon: Skin<Paint>
 }
 
+fn badge_resolved_bg(variant: BadgeVariant, tone: StatusTone?) -> Color {
+    let resolved = tone ?? .Neutral
+    tone != null ? match variant {
+        .Default | .Secondary | .Destructive => status_tint(resolved),
+        _ => .transparent,
+    } : match variant {
+        .Default => brand::solid_primary(),
+        .Secondary => $AppTokens.surface.elevated,
+        .Destructive => $AppTokens.status.danger_tint,
+        _ => .transparent,
+    }
+}
+
+fn badge_resolved_edge(variant: BadgeVariant, tone: StatusTone?) -> Color {
+    let resolved = tone ?? .Neutral
+    tone != null ? match variant {
+        .Default | .Destructive => badge_tone_edge(resolved),
+        .Outline => badge_tone_outline_edge(resolved),
+        _ => .transparent,
+    } : match variant { .Outline => $AppTokens.border.default, _ => .transparent }
+}
+
+fn badge_resolved_hc_edge(variant: BadgeVariant, tone: StatusTone?) -> Color {
+    let resolved = tone ?? .Neutral
+    tone != null ? match variant {
+        .Default | .Secondary | .Destructive => badge_tone_hc_edge(resolved),
+        .Outline => badge_tone_outline_hc_edge(resolved),
+        .Ghost => .transparent,
+    } : match variant {
+        .Secondary => $AppTokens.border.default,
+        .Destructive => $AppTokens.status.danger,
+        .Outline => $AppTokens.border.strong,
+        _ => .transparent,
+    }
+}
+
 export component Badge(
-    label: String = "Ready",
-    tone: StatusTone = .Info,
+    label: String = t("fret-ui-app-ready"),
+    variant: BadgeVariant = .Default,
+    tone: StatusTone? = null,
+    size: BadgeSize = .Default,
     dot: Bool = false,
-    pill: Bool = false,
-    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+    pill: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y, Hit>,
 ) {
+    let has_tone = tone != null
+    let resolved_tone = tone ?? .Neutral
+    let has_status_icon = has_tone && !dot && match resolved_tone {
+        .Info | .Success | .Warning | .Danger => true,
+        _ => false,
+    }
+    let has_leading = dot || has_status_icon || has_slot(prefix)
+    let has_trailing = has_slot(suffix)
+    let has_body = label != "" || has_slot()
+    let ink = has_tone ? badge_tone_ink(resolved_tone) : badge_variant_ink(variant)
     row(
-        w: .fit,
-        pad_x: $AppTokens.space.sm,
-        pad_y: 2px,
-        gap: $AppTokens.space.xs,
-        align_y: .center,
-        bg: status_tint(tone),
-        border: { width: 1px, color: status_border(tone) },
-        radius: pill ? $AppTokens.radius.pill : $AppTokens.radius.xs,
-        color: status_ink(tone),
-        font_size: $AppTokens.font.size_xs,
-        font_weight: 500,
-        line_height: $AppTokens.font.line_height,
-        ...root,
+        skin: BadgeSizeSkin(size: size),
+        bg: badge_resolved_bg(variant, tone),
+        color: ink,
+        border: { width: 1px, color: badge_resolved_edge(variant, tone) },
+        bg_clip: variant == .Outline && $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box,
+        pad_start: has_leading ? badge_ornament_pad_x(size) : badge_pad_x(size),
+        pad_end: has_trailing || (!has_body && has_leading) ? badge_ornament_pad_x(size) : badge_pad_x(
+            size,
+        ),
+        radius: pill ? (radii::radius_md() == 0dp ? 0dp : radii::radius_pill()) : (
+            radii::radius_md() == 0dp ? 0dp : radii::radius_sm()
+        ),
+        corner_smoothing: pill ? 0.0 : radii::radius_smoothing(),
         hit: .none,
+        ...root,
     ) as export part root: Skin<Paint, Typography> {
+        when .high_contrast { border_color: badge_resolved_hc_edge(variant, tone) }
         slot prefix {
             if dot {
-                frame(w: 6px, h: 6px, radius: 3px, bg: status_ink(tone), a11y: .decorative)
-            } else if match tone { .Info | .Success | .Warning | .Danger => true, _ => false } {
-                StatusIcon(tone: tone, size: 12px) as export part icon = icon
+                let dot_size = badge_dot_size(size)
+                let dot_radius = radii::radius_md() == 0dp || radii::radius_badge_marker() == 0dp ? 0dp : radii::radius_pill()
+                frame(
+                    w: dot_size,
+                    h: dot_size,
+                    radius: dot_radius,
+                    corner_smoothing: 0.0,
+                    bg: ink,
+                    a11y: .decorative,
+                ) as export part dot: Skin<Paint>
+            } else if has_status_icon {
+                StatusIcon(tone: resolved_tone, size: badge_icon_size(size), a11y: .decorative)
+                    as export part icon = icon
             }
         }
-        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+        slot {
+            if label != "" {
+                text(label, max_lines: 1, truncate: true)
+                    as export part label: Skin<Paint, Typography>
+            }
+        }
+        slot suffix
+    }
+}
+
+export enum BadgeAnchorPosition { TopEnd, TopStart, BottomEnd, BottomStart }
+
+fn badge_anchor_solid_bg(tone: StatusTone) -> Color {
+    match tone {
+        .Neutral => brand::solid_primary(),
+        .Info => $AppTokens.status.info_solid,
+        .Success => $AppTokens.status.success_solid,
+        .Warning => $AppTokens.status.warning_solid,
+        .Danger => $AppTokens.status.danger_solid,
+        StatusTone::Custom(color) => color,
+    }
+}
+
+fn badge_anchor_solid_ink(tone: StatusTone) -> Color {
+    match tone {
+        .Neutral => brand::solid_ink(),
+        .Info => $AppTokens.status.info_on_solid,
+        .Success => $AppTokens.status.success_on_solid,
+        .Warning => $AppTokens.status.warning_on_solid,
+        .Danger => $AppTokens.status.danger_on_solid,
+        StatusTone::Custom(_) => $AppTokens.status.info_on_solid,
+    }
+}
+
+export skin BadgeAnchorSkin(bg_color: Color, ink: Color, is_dot: Bool = false) {
+    align_x: .center
+    align_y: .center
+    bg: bg_color
+    color: ink
+    radius: radii::radius_md() == 0dp ? 0dp : radii::radius_pill()
+    corner_smoothing: 0.0
+    outline: { width: 2px, color: $AppTokens.surface.base }
+    when is_dot {
+        w: 8dp
+        h: 8dp
+        pad_x: 0dp
+    }
+    else {
+        w: clamp(1rem, .fit, .unbounded)
+        h: clamp(1rem, .fit, .unbounded)
+        pad_x: 4dp
+        pad_y: 0.125rem
+        font_size: $AppTokens.font.size_2xs
+        font_weight: 600
+        line_height: $AppTokens.font.leading_none
+        font_numeric: .tabular
+    }
+    when .high_contrast {
+        outline: { width: 2px, color: $AppTokens.surface.base }
+    }
+}
+
+/// Anchors a compact status dot or `.tabular` numeric counter (`count > max_count` formats
+/// as `"99+"`) onto the corner of an avatar, icon button, or navigation item.
+export component BadgeAnchor(
+    count: Int? = null,
+    max_count: Int = 99,
+    label: String = "",
+    dot: Bool = false,
+    show_zero: Bool = false,
+    tone: StatusTone = .Danger,
+    position: BadgeAnchorPosition = .TopEnd,
+    offset_inline: Length? = null,
+    offset_block: Length? = null,
+    hidden: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let numeric_count = count ?? 0
+    let has_count = count != null && (show_zero || numeric_count > 0)
+    let badge_text = label != "" ? label : (
+        has_count ? (numeric_count > max_count ? f"{max_count}+" : f"{numeric_count}") : ""
+    )
+    let is_dot = dot && badge_text == ""
+    let visible = !hidden && (is_dot || badge_text != "")
+    let default_inline = is_dot ? 3dp : 8dp
+    let default_block = is_dot ? -3dp : -5dp
+    let base_inline = offset_inline ?? default_inline
+    let base_block = offset_block ?? default_block
+    let resolved_offset_inline = match position {
+        .TopStart | .BottomStart => -base_inline,
+        _ => base_inline,
+    }
+    let resolved_offset_block = match position {
+        .BottomEnd | .BottomStart => -base_block,
+        _ => base_block,
+    }
+    stack(w: .fit, h: .fit, ...root) as export part root: Skin<Layout, Paint> {
+        slot
+        if visible {
+            row(
+                key: "badge_anchor_overlay",
+                anchor: match position {
+                    .TopEnd => .top_end,
+                    .TopStart => .top_start,
+                    .BottomEnd => .bottom_end,
+                    .BottomStart => .bottom_start,
+                },
+                offset_inline: resolved_offset_inline,
+                offset_block: resolved_offset_block,
+                z_index: 2,
+                skin: BadgeAnchorSkin(
+                    bg_color: badge_anchor_solid_bg(tone),
+                    ink: badge_anchor_solid_ink(tone),
+                    is_dot: is_dot,
+                ),
+                hit: .none,
+                a11y: .decorative,
+            ) as export part badge: Skin<Paint, Typography> {
+                if !is_dot {
+                    text(
+                        badge_text,
+                        direction: .ltr,
+                        max_lines: 1,
+                        font_numeric: .tabular,
+                        a11y: .decorative,
+                    ) as export part label: Skin<Paint, Typography>
+                }
+            }
+        }
     }
 }

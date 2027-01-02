@@ -106,6 +106,7 @@ fn projected_rows_share_one_fret_surface() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut renderer = Renderer::new(gpu.clone());
     ui.install_overlays(renderer.passes_mut()).unwrap();

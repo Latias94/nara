@@ -137,7 +137,7 @@ export component Hud() {
             panic!("expected one shaped glyph")
         };
         assert_ne!(glyph.key.glyph_id, 0);
-        assert!(doc.font(glyph.key.font_id).unwrap().data == expected);
+        assert!(doc.font(glyph.key.font_id).unwrap().data() == expected);
         let tree = &doc.inner.tree;
         let node = tree.find_by_key(doc.root(), "probe").unwrap();
         let style = TextStyle::default().with(|style| style.font_size = Length::Px(36.0));
@@ -296,11 +296,11 @@ fn language_reorders_in_place_and_restores_all_regional_defaults() {
     doc.prepare_for_inspection(320., 160., 1.).unwrap();
     assert_ne!(original, doc.draw_list().cache_key());
     assert_eq!(
-        doc.draw_list().font_scope().namespace,
-        original.font_scope.namespace
+        doc.draw_list().font_scope().namespace(),
+        original.font_scope().namespace()
     );
     let glyph = doc.draw_list().glyphs()[0];
-    assert!(doc.font(glyph.key.font_id).unwrap().data == MONO_FACE);
+    assert!(doc.font(glyph.key.font_id).unwrap().data() == MONO_FACE);
     doc.replace_resources(Arc::new(UiResources {
         static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
             fonts: [("inter.ttf".into(), inter.clone())].into(),
@@ -413,7 +413,7 @@ export component Hud() { text("ABC", key: "probe", font_size: 20px) }"#,
             INTER_FACE
         };
         let id = doc.draw_list().glyphs()[0].key.font_id;
-        assert!(doc.font(id).unwrap().data == expected, "{stack}");
+        assert!(doc.font(id).unwrap().data() == expected, "{stack}");
         #[cfg(feature = "ui-inspect")]
         {
             let mut cache = doc.inspection_text_cache();

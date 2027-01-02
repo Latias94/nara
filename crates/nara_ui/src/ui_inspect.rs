@@ -180,8 +180,8 @@ impl Sweep {
     fn inspect_layout(&mut self, ui_id: u64, tree: &UiTree, node: NodeId, rect: [f32; 4]) -> bool {
         let mut clipped_by_ancestor = false;
         if let Some(blame) = LayoutBlame::inspect(tree, node) {
-            self.summary.layout_blame_count += blame.issues.len();
-            for issue in blame.issues {
+            self.summary.layout_blame_count += blame.issues().len();
+            for &issue in blame.issues() {
                 clipped_by_ancestor |= matches!(issue, LayoutIssue::Clipped { .. })
                     || matches!(issue, LayoutIssue::ClipPath { by } if by != node);
                 if let Some(report) = &mut self.details
@@ -218,11 +218,11 @@ impl Sweep {
             .unwrap_or_default();
         let box_size = [content.width, content.height];
         let metrics = cache.full_text_metrics(tree, node);
-        let content_size = metrics.as_ref().map_or([0.; 2], |m| m.size);
+        let content_size = metrics.as_ref().map_or([0.; 2], |m| m.size());
         let overflow_px = std::array::from_fn(|i| (content_size[i] - box_size[i]).max(0.));
         let clipped_text = clipped_by_ancestor
             || overflow_px.iter().any(|&v| v > 0.001)
-            || metrics.is_some_and(|m| m.max_lines.is_some_and(|limit| m.lines > limit));
+            || metrics.is_some_and(|m| m.max_lines().is_some_and(|limit| m.lines() > limit));
         if clipped_text {
             self.summary.clipped_text_count += 1;
             if let Some(report) = &mut self.details
@@ -293,7 +293,7 @@ fn descendant_clip(
     let mut clip = tree
         .scroll_viewport_rect(node)
         .and_then(|local| tree.visual_rect(node, local))
-        .or_else(|| tree.box_model(node).map(|model| model.padding))?;
+        .or_else(|| tree.box_model(node).map(|model| model.padding()))?;
     if !x {
         clip.x = parent.x;
         clip.width = parent.width;

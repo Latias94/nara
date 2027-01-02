@@ -50,7 +50,7 @@ impl OffscreenFrame {
                 self.validate(&output)?;
                 poll_gpu(
                     renderer.context(),
-                    Some(output.report.submission.clone()),
+                    output.report.submission.clone(),
                     DEFAULT_GPU_TIMEOUT,
                 )?;
                 renderer.poll_gpu()?;

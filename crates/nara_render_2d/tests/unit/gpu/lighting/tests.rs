@@ -548,6 +548,7 @@ fn check_standalone_lighting(downlevel: bool) {
             format,
             usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let source = texture(SOURCE_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
@@ -776,6 +777,7 @@ fn standalone_lighting_1080p_jfa_shadow_renders_cleanly() {
             format,
             usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let source = make_tex(SOURCE_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);

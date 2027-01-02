@@ -48,6 +48,7 @@ pub(super) fn texture(gpu: &GpuContext, fmt: F, w: u32, h: u32, bytes: &[u8]) ->
         format: fmt,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if !bytes.is_empty() {
         gpu.queue().write_texture(

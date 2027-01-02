@@ -13,6 +13,8 @@ fn raster_preflight_rejects_a_limited_device_before_creating_layouts() {
             contract: nara_render_settings::GpuShaderContract::Restricted,
             required_limits: wgpu::Limits {
                 max_storage_buffers_per_shader_stage: 4,
+                max_storage_buffers_in_vertex_stage: 4,
+                max_storage_buffers_in_fragment_stage: 4,
                 ..Default::default()
             },
             ..Default::default()

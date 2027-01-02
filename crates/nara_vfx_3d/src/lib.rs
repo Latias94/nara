@@ -57,7 +57,8 @@ mod shader {
                 .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::default(),
+                naga::valid::Capabilities::default()
+                    | naga::valid::Capabilities::LINEAR_INTERPOLATION,
             )
             .validate(&module)
             .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));

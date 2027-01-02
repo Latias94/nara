@@ -57,8 +57,8 @@ impl EditorViewport {
             None
         } else {
             tree.active_transfer_drags().find_map(|drag| {
-                if drag.over?.0 != node
-                    || i64::from(drag.session.payload().kind.0)
+                if drag.over()?.0 != node
+                    || i64::from(drag.session().payload().kind().0)
                         != crate::panels::assets::ASSET_DRAG_KIND
                 {
                     return None;
@@ -70,9 +70,9 @@ impl EditorViewport {
                         && Some(s.stamp) == self.last_revision
                 })?;
                 let point = tree.pointer_position_in_for_device(
-                    drag.surface,
-                    drag.key.device,
-                    drag.key.pointer,
+                    drag.surface(),
+                    drag.key().device,
+                    drag.key().pointer,
                 )?;
                 frame.placement(
                     layout.local(point),

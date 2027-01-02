@@ -420,10 +420,10 @@ fn host_bindings(
         .map_err(ImportError::adapter)?;
     let manifest = module.manifest_all().map_err(ImportError::adapter)?;
     let mut actions = manifest
-        .actions
-        .into_iter()
-        .filter(|entry| bundle.action_descriptor(&entry.name).is_some())
-        .map(|entry| entry.name.to_string())
+        .actions()
+        .iter()
+        .filter(|entry| bundle.action_descriptor(entry.name()).is_some())
+        .map(|entry| entry.name().to_string())
         .collect::<Vec<_>>();
     actions.sort_unstable();
     actions.dedup();
@@ -442,7 +442,7 @@ fn host_bindings(
             .externs()
             .map_err(ImportError::adapter)?
             .into_iter()
-            .map(|external| external.name.to_owned())
+            .map(|external| external.name().to_owned())
             .collect(),
         actions,
         record_fields,
@@ -602,7 +602,7 @@ fn atlas_sprite_extent(descriptor: &str, sprite: &str, json: &[u8]) -> io::Resul
             format!("missing atlas sprite '{descriptor}/{sprite}'"),
         ));
     };
-    let [width, height] = region.source_size;
+    let [width, height] = region.source_size();
     Ok((width, height))
 }
 
@@ -794,9 +794,9 @@ fn build_atlas(
         .pages()
         .iter()
         .map(|page| {
-            let [width, height] = page.size;
+            let [width, height] = page.size();
             Ok(FretAtlasPage {
-                image: load_page(page.image.as_str())?,
+                image: load_page(page.image().as_str())?,
                 size: ImageExtent::new(width, height),
             })
         })
@@ -804,25 +804,25 @@ fn build_atlas(
     let sprites = map
         .sprites()
         .map(|(name, sprite)| {
-            if sprite.rotated || sprite.is_trimmed() {
+            if sprite.rotated() || sprite.is_trimmed() {
                 return Err(ImportError::adapter(format!(
                     "Fret atlas sprite '{name}' requires an unrotated, untrimmed frame"
                 )));
             }
-            let [width, height] = sprite.source_size;
+            let [width, height] = sprite.source_size();
             let placement = map
                 .placement(name, Rect::new(0.0, 0.0, width as f32, height as f32))
                 .ok_or_else(|| {
                     ImportError::adapter(format!("missing Fret atlas sprite '{name}'"))
                 })?;
-            let uv = placement.uv;
+            let uv = placement.uv();
             Ok((
                 name.to_owned(),
                 FretAtlasSprite {
-                    page: placement.page,
+                    page: placement.page(),
                     uv: [uv.u0, uv.v0, uv.u1, uv.v1],
                     nine_slice: placement
-                        .nine_slice
+                        .nine_slice()
                         .map(|insets| [insets.left, insets.right, insets.top, insets.bottom]),
                 },
             ))

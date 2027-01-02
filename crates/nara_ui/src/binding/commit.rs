@@ -212,7 +212,7 @@ impl UiCommitBatch {
         Self::resolve(
             transaction,
             store,
-            publication.actions.iter().filter_map(|output| {
+            publication.actions().iter().filter_map(|output| {
                 matches!(
                     &output.action,
                     UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if *tx == transaction

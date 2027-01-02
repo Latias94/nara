@@ -276,7 +276,7 @@ fn render_frames(
         let output = frame.submit(renderer, world)?;
         readback::poll_gpu(
             renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             readback::GPU_TIMEOUT,
         )?;
         let render_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);

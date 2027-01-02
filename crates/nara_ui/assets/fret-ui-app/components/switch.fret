@@ -1,70 +1,201 @@
 @fret(1)
-import { AppTokens } from "../themes/light.fret"
+import "../themes/radius.fret" as radii
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
+import "../themes/accent.fret" as brand
 
-import { AppTextSkin, FocusSkin } from "./button.fret"
+import { AppTokens, motion_instant } from "../themes/light.fret"
+
+import { AppDensityTokens, app_target } from "../themes/comfortable.fret"
+
+import { AppTextSkin, FocusSkin } from "./chrome.fret"
+
+export enum SwitchSize { Sm, Default }
+
+const switch_inset: Length = 2dp
+
+fn switch_track_width(size: SwitchSize) -> Length = size == .Sm ? 24dp : 32dp
+
+fn switch_end_radius(diameter: Length) -> Length = radii::radius_md() == 0dp ? 0dp : diameter / 2
+
+skin SwitchTriggerSkin(invalid: Bool = false) {
+    ...AppTextSkin
+    ...FocusSkin(invalid: invalid)
+    when .high_contrast {
+        when .hover { bg: $AppTokens.surface.hover }
+        when .pressed { bg: $AppTokens.surface.pressed }
+    }
+    when invalid || .invalid { border_color: $AppTokens.status.danger }
+    when .focus_visible && !invalid && !.invalid { border_color: $AppTokens.border.focus }
+    when .disabled {
+        color: $AppTokens.text.disabled
+        when .high_contrast {
+            border_style: .dashed
+            when !invalid && !.invalid { border_color: $AppTokens.border.default }
+        }
+    }
+}
+
+export skin SwitchTrackSkin(size: SwitchSize = .Default) {
+    let track_height = size == .Sm ? 14dp : 18dp
+    let unchecked_track = $AppTokens.surface.dark ? $AppTokens.surface.track : mix_color(
+        $AppTokens.surface.track,
+        $AppTokens.border.strong,
+        0.22,
+    )
+    w: switch_track_width(size)
+    h: track_height
+    pad_x: switch_inset
+    align_y: .center
+    radius: switch_end_radius(track_height)
+    corner_smoothing: 0.0
+    pixel_snap: .none
+    bg: unchecked_track
+    @transition(prop: .bg, duration: $AppTokens.motion.normal, curve: .ease_out)
+    when .checked { bg: brand::solid_selection() }
+    when .pressed && !.high_contrast {
+        bg: mix_color(unchecked_track, $AppTokens.border.strong, 0.32)
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+        when .checked { bg: brand::solid_active() }
+    }
+    else when .hover && !.high_contrast {
+        bg: mix_color(unchecked_track, $AppTokens.border.strong, 0.18)
+        when .checked { bg: brand::solid_hover() }
+    }
+    when .disabled {
+        bg: mix_color($AppTokens.surface.base, unchecked_track, 0.6)
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+        when .checked { bg: mix_color($AppTokens.surface.base, brand::solid_selection(), 0.35) }
+    }
+    when .reduced_motion || .high_contrast {
+        @transition(prop: .bg, duration: motion_instant, curve: .linear)
+    }
+    when .high_contrast {
+        border: { width: 1dp, color: $AppTokens.border.input }
+        pad_x: 1dp
+        when .disabled {
+            bg: $AppTokens.surface.elevated
+            when .checked {
+                bg: mix_color($AppTokens.surface.elevated, brand::solid_selection(), 0.65)
+            }
+        }
+    }
+}
+
+export skin SwitchThumbSkin(size: SwitchSize = .Default) {
+    let thumb_size = size == .Sm ? 10dp : 14dp
+    let travel = switch_track_width(size) - thumb_size - 2 * switch_inset
+    w: thumb_size
+    h: thumb_size
+    radius: switch_end_radius(thumb_size)
+    corner_smoothing: 0.0
+    pixel_snap: .none
+    bg: $AppTokens.surface.dark ? $AppTokens.text.primary : $AppTokens.surface.base
+    box_shadow: { offset_y: 1dp, blur: 2dp, color: $AppTokens.shadow.control_key }
+    transform: { x: 0dp }
+    when .checked {
+        bg: $AppTokens.surface.dark ? brand::solid_selection_ink() : $AppTokens.surface.base
+        transform: { x: travel }
+        when .rtl { transform: { x: 0dp - travel } }
+    }
+    when !.high_contrast && !.reduced_motion {
+        @transition(
+            prop: .x,
+            duration: $AppTokens.motion.slide,
+            curve: .spring(
+                $AppTokens.motion.spring_switch_response,
+                $AppTokens.motion.spring_switch_damping,
+            ),
+        )
+        @transition(
+            prop: .scale_x,
+            duration: $AppTokens.motion.fast,
+            curve: .spring(
+                $AppTokens.motion.spring_snappy_response,
+                $AppTokens.motion.spring_snappy_damping,
+            ),
+        )
+    }
+    when .pressed && !.high_contrast && !.reduced_motion {
+        @transition(prop: .scale_x, duration: 0ms, curve: .linear)
+        transform: { scale_x: 1.12, pivot: (0.25, 0.5) }
+        when (.rtl && !.checked) || (!.rtl && .checked) { transform: { pivot: (0.75, 0.5) } }
+    }
+    when .disabled {
+        box_shadow: null
+        bg: $AppTokens.surface.clip == .BorderBox ? mix_color(
+            $AppTokens.surface.base,
+            $AppTokens.text.primary,
+            0.45,
+        ) : brand::solid_selection_ink()
+        when .checked { bg: mix_color($AppTokens.surface.base, brand::solid_selection_ink(), 0.85) }
+        when .high_contrast {
+            bg: $AppTokens.text.disabled
+            when .checked { bg: brand::solid_selection_ink() }
+        }
+    }
+    when .high_contrast {
+        box_shadow: null
+        when !.checked && !.disabled { bg: $AppTokens.text.muted }
+    }
+}
 
 export component Switch(
     inout checked: Bool = state(false),
-    label: String = "Auto-save",
+    label: String = t("fret-ui-app-auto-save"),
+    block: Bool = false,
     aria_invalid: Bool = false,
+    enter_activates: Bool = true,
+    size: SwitchSize = .Default,
+    invalid: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Switch {
+    event change(Bool)
+    let is_invalid = invalid || aria_invalid
     row &trigger(
         key: "switch",
-        w: .fit,
-        h: clamp($AppDensityTokens.control.height, .fit, 80dp),
+        w: block ? 100% : clamp(app_target($env.pointer_coarse, 0dp), .fit, 100%),
+        h: clamp(
+            app_target($env.pointer_coarse, $AppDensityTokens.control.height),
+            .fit,
+            .unbounded,
+        ),
         gap: $AppTokens.space.md,
+        pad_x: label != "" ? $AppTokens.space.xs : 0dp,
+        align_x: .end,
         align_y: .center,
-        radius: $AppTokens.radius.sm,
-        cursor: .pointer,
-        border: { width: 1px, color: #00000000 },
-        skin: [AppTextSkin, FocusSkin(invalid: aria_invalid)],
+        radius: radii::radius_sm(),
+        cursor: .default,
+        border: { width: 1px, color: .transparent },
+        skin: SwitchTriggerSkin(invalid: is_invalid),
+        a11y_label: label != "" ? label : null,
         ...root,
         value <=>? checked,
-        a11y_label: label,
-        aria_invalid: aria_invalid,
+        enter_activates: enter_activates,
+        aria_invalid: is_invalid,
     ) @wire(headless::Switch::Trigger) as export part trigger: Skin<Paint, Typography> {
-        when .hover && !.disabled { bg: $AppTokens.surface.hover }
-        when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
-        when aria_invalid || .invalid { border_color: $AppTokens.status.danger }
-        when .focus_visible && !.disabled && !aria_invalid && !.invalid {
-            border_color: $AppTokens.border.focus
+        on change(value: next) => emit self::change(next)
+        if label != "" {
+            text(label, w: flex_fit(1), overflow_wrap: .anywhere, text_align: .start)
+                as export part label: Skin<Paint, Typography>
         }
-        when .disabled { opacity: 0.55; cursor: .auto }
-        text(label, selectable: false) as export part label: Skin<Paint, Typography>
         row &track(
             key: "switch_track",
-            w: 34px,
-            h: 20px,
-            pad: 2px,
-            radius: $AppTokens.radius.pill,
-            bg: $AppTokens.surface.input,
-            border: { width: 1px, color: $AppTokens.border.strong },
+            skin: SwitchTrackSkin(size: size),
             a11y: .decorative,
             hit: .none,
-        ) @wire(headless::Switch::Track) as export part track: Skin<Paint> @visual_from(&trigger, .checked) {
-            when .checked {
-                bg: $AppTokens.accent.selection;
-                border_color: $AppTokens.accent.selection
-            }
+        )
+            @wire(headless::Switch::Track)
+            as export part track: Skin<Paint>
+            @visual_from(&trigger, .checked, .hover, .pressed, .disabled) {
             frame(
                 key: "switch_thumb",
-                w: 14px,
-                h: 14px,
-                radius: $AppTokens.radius.pill,
-                bg: $AppTokens.text.muted,
-                transform: { x: 0px },
+                skin: SwitchThumbSkin(size: size),
                 a11y: .decorative,
                 hit: .none,
             )
-                @wire(headless::Switch::Thumb) as export part thumb: Skin<Paint>
-                @visual_from(&trigger, .checked)
-                @transition(prop: .x, duration: 120ms, curve: .ease_out) {
-                when .checked { bg: $AppTokens.text.on_selection; transform: { x: 14px } }
-                when .rtl && .checked { transform: { x: -14px } }
-            }
+                @wire(headless::Switch::Thumb)
+                as export part thumb: Skin<Paint>
+                @visual_from(&trigger, .checked, .pressed, .disabled)
         }
     }
 }

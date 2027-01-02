@@ -879,10 +879,9 @@ impl EditorViewport {
                 }
                 let _ = tree.set_texture_resource(
                     viewport_node,
-                    fret_core::TextureResource {
-                        resolution: Some(TextureResolution::Ready(SCENE_TEXTURE_ID)),
-                        ..Default::default()
-                    },
+                    fret_core::TextureResource::default().with(|resource| {
+                        resource.resolution = Some(TextureResolution::Ready(SCENE_TEXTURE_ID));
+                    }),
                 );
                 if let Ok(mut node) = tree.node_mut(viewport_node) {
                     let _ = node.set_viewport_content_size(Some([

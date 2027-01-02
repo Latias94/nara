@@ -661,6 +661,7 @@ impl WakeDomainGpu {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let state_a_tex = make_state(gpu, "nara_water_wake_state_a");

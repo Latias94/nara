@@ -15,11 +15,7 @@ pub fn readback_compute_buffer(
 ) -> Result<Vec<u8>, WgpuRenderError> {
     let start = std::time::Instant::now();
     pollster::block_on(readback(gpu, buffer, |submission| {
-        crate::gpu::poll_gpu(
-            gpu,
-            Some(submission),
-            timeout.saturating_sub(start.elapsed()),
-        )
+        crate::gpu::poll_gpu(gpu, submission, timeout.saturating_sub(start.elapsed()))
     }))
 }
 
@@ -35,7 +31,7 @@ pub async fn readback_compute_buffer_async(
 async fn readback(
     gpu: &GpuContext,
     buffer: &ComputeBuffer,
-    drive: impl FnOnce(wgpu::SubmissionIndex) -> Result<(), WgpuRenderError>,
+    drive: impl FnOnce(Option<wgpu::SubmissionIndex>) -> Result<(), WgpuRenderError>,
 ) -> Result<Vec<u8>, WgpuRenderError> {
     check_epoch(gpu, buffer.epoch())?;
     buffer.require_usage(wgpu::BufferUsages::COPY_SRC)?;

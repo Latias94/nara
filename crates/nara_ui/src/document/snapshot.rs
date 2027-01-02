@@ -3,7 +3,7 @@ use std::sync::Arc;
 use fret_base::{ControlEvent, ControlInput, ValuePort};
 use fret_core::{
     ChangeSource, NodeId, SeatId, UiTree,
-    layout::{Length, ViewportMetrics},
+    layout::{Edges, Length, ViewportMetrics},
 };
 use fret_data::{BlueprintError, ColorScheme, PathPrivacy, SurfaceEnvironment, UiValue};
 
@@ -119,19 +119,19 @@ impl UiDocument {
                 let target = detached
                     .parts()
                     .iter()
-                    .find(|part| part.owner.part.0 == "input")
-                    .map_or(copy, |part| part.node);
+                    .find(|part| part.owner().part().0 == "input")
+                    .map_or(copy, |part| part.node());
                 if controls
                     .handle(
                         tree,
                         data,
                         root,
-                        ControlInput {
+                        ControlInput::new(
                             target,
-                            source: ChangeSource::Programmatic,
-                            seat: SeatId::PRIMARY,
-                            event: ControlEvent::Commit(live.accepted_value().clone()),
-                        },
+                            ChangeSource::Programmatic,
+                            SeatId::PRIMARY,
+                            ControlEvent::Commit(live.accepted_value().clone()),
+                        ),
                     )
                     .is_none()
                 {
@@ -192,17 +192,20 @@ impl UiDocument {
                 token("$env.vw")?.as_f64()?;
                 Some(ViewportMetrics::new([0.0; 2]))
             })?;
-        let mut environment =
-            SurfaceEnvironment::new(metrics, number("$env.dpi", 1.0), number("$env.scale", 1.0));
-        environment.viewport.size = [
-            number("$env.vw", metrics.size[0]),
-            number("$env.vh", metrics.size[1]),
-        ];
-        environment.viewport.safe_area.top = number("$env.safe-top", metrics.safe_area.top);
-        environment.viewport.safe_area.right = number("$env.safe-right", metrics.safe_area.right);
-        environment.viewport.safe_area.bottom =
-            number("$env.safe-bottom", metrics.safe_area.bottom);
-        environment.viewport.safe_area.left = number("$env.safe-left", metrics.safe_area.left);
+        let [metrics_w, metrics_h] = metrics.size();
+        let safe_area = metrics.safe_area();
+        let mut environment = SurfaceEnvironment::new(
+            metrics
+                .with_size([number("$env.vw", metrics_w), number("$env.vh", metrics_h)])
+                .with_safe_area(Edges {
+                    top: number("$env.safe-top", safe_area.top),
+                    right: number("$env.safe-right", safe_area.right),
+                    bottom: number("$env.safe-bottom", safe_area.bottom),
+                    left: number("$env.safe-left", safe_area.left),
+                }),
+            number("$env.dpi", 1.0),
+            number("$env.scale", 1.0),
+        );
         if let Some(UiValue::Length(Length::Px(inset))) = token("$env.keyboard-inset-bottom") {
             environment.keyboard_inset_bottom = *inset;
         }
@@ -227,7 +230,7 @@ impl UiDocument {
                 .iter()
                 .position(|&name| name == bucket)
         {
-            let width = environment.viewport.size[0];
+            let width = environment.viewport.size()[0];
             let bp = &mut environment.breakpoints;
             for (level, threshold) in [&mut bp.md, &mut bp.lg, &mut bp.xl].into_iter().enumerate() {
                 *threshold = if level < index {

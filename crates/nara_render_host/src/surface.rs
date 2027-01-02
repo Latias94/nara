@@ -670,7 +670,7 @@ fn configuration(
         .formats
         .iter()
         .copied()
-        .find(wgpu::TextureFormat::is_srgb)
+        .find(wgpu::TextureFormat::has_srgb_suffix)
         .or_else(|| caps.formats.first().copied())?;
     let first_mode = *caps.present_modes.first()?;
     let requested = match requested {

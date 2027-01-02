@@ -149,10 +149,7 @@ fn project(
         let mut focus = ROOT;
         for &(id, scale) in &projection.children {
             let entry = projection.documents.entry(id).or_default();
-            let target = GraftTarget {
-                tree_id: tree_id(id),
-                scale,
-            };
+            let target = GraftTarget::new(tree_id(id), scale);
             let surface = surfaces.get_mut(&id).expect("mounted overlay");
             output.projected_documents += 1;
             for update in surface

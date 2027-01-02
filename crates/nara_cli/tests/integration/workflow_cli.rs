@@ -147,7 +147,7 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
 
 #[test]
 fn web_export_rejects_missing_startup_before_publishing() {
-    const VERSION: &str = "wasm-bindgen 0.2.131";
+    const VERSION: &str = "wasm-bindgen 0.2.132";
     const TARGET: &str = "wasm32-unknown-unknown";
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target_ready = Command::new(rustc)
@@ -181,7 +181,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
     let target = FixtureTarget::new("workflow-web-export");
     fs::create_dir(root.join("assets")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.131'\n").unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.132'\n").unwrap();
     fs::write(
         root.join("nara.toml"),
         "[project]\nname = 'Web Fixture'\nversion = '0.1.0'\n[delivery]\n",

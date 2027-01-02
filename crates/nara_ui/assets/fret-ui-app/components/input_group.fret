@@ -1,0 +1,344 @@
+@fret(1)
+import "../themes/radius.fret" as radii
+
+import { AppDensityTokens, app_target } from "../themes/comfortable.fret"
+
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import {
+    ButtonSize,
+    ButtonVariant,
+    PressButton,
+    button_extent,
+    button_height_limit,
+} from "./button.fret"
+
+import { EditorInk, FieldSkin, SingleLineEditorInk } from "./field.fret"
+
+import { EnterKeyHint, ImePurpose, InputMode } from "./input.fret"
+
+import { LayoutOrientation } from "./separator.fret"
+
+export enum InputGroupAddonAlign { InlineStart, InlineEnd, BlockStart, BlockEnd }
+
+context group_orientation: LayoutOrientation = .Horizontal
+
+export skin InputGroupSkin(vertical: Bool = false, invalid: Bool = false) {
+    ...FieldSkin(invalid: invalid)
+    h: vertical ? .fit : clamp($AppDensityTokens.control.height, .fit, .unbounded)
+    pad_x: vertical ? 0dp : $AppTokens.space.xs
+    pad_y: vertical ? 0dp : $AppDensityTokens.control.tray_pad
+    gap: vertical ? 0dp : $AppDensityTokens.control.pad_x
+    when .disabled {
+        bg: mix_color($AppTokens.surface.input, $AppTokens.border.input, 0.5)
+        when .high_contrast { bg: $AppTokens.surface.input }
+    }
+}
+
+skin InputGroupAffixSkin {
+    color: $AppTokens.text.secondary
+    font_weight: 500
+    overflow: .clip
+    pad_y: 0.125rem
+    when .readonly { color: $AppTokens.text.muted }
+    when .invalid { color: $AppTokens.status.danger_ink }
+    when .disabled { color: $AppTokens.text.disabled }
+}
+
+/// Put interactive addons in the prefix and suffix slots so only the editor
+/// drives the frame's focus ring. Use .Vertical for block addons.
+export component InputGroup(
+    invalid: Bool = false,
+    prefix_text: String = "",
+    suffix_text: String = "",
+    orientation: LayoutOrientation = .Horizontal,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let vertical = orientation == .Vertical
+    flow(
+        key: "input_group",
+        dir: vertical ? .col : .row,
+        wrap: false,
+        w: 100%,
+        skin: InputGroupSkin(vertical: vertical, invalid: invalid),
+        align_y: vertical ? .stretch : .center,
+        ...root,
+        role: .group,
+        aria_invalid: invalid,
+    )
+        as export part frame: Skin<Paint, Typography>
+        @visual_from(&group_content, .focused, .invalid, .readonly, .disabled) {
+        provide group_orientation: orientation
+        slot prefix {
+            if prefix_text != "" {
+                row(align_y: .center, gap: $AppTokens.space.sm, pad_start: 6dp, pad_end: 2dp) {
+                    text(prefix_text, truncate: true, skin: InputGroupAffixSkin)
+                        @visual_from(&group_content, .invalid, .readonly, .disabled)
+                    if !vertical {
+                        frame(
+                            w: 1px,
+                            h: 16dp,
+                            bg: $AppTokens.border.subtle,
+                            a11y: .decorative,
+                            hit: .none,
+                        ) {
+                            when .high_contrast { bg: $AppTokens.border.strong }
+                        }
+                    }
+                }
+            }
+        }
+        flow &group_content(
+            dir: vertical ? .col : .row,
+            wrap: false,
+            w: vertical ? 100% : 1fr,
+            aria_invalid: invalid,
+            self_align_y: .stretch,
+            align_y: vertical ? .stretch : .center,
+            gap: vertical ? 0dp : $AppDensityTokens.control.pad_x,
+        ) {
+            slot
+        }
+        slot suffix {
+            if suffix_text != "" {
+                row(align_y: .center, gap: $AppTokens.space.sm, pad_start: 2dp, pad_end: 6dp) {
+                    if !vertical {
+                        frame(
+                            w: 1px,
+                            h: 16dp,
+                            bg: $AppTokens.border.subtle,
+                            a11y: .decorative,
+                            hit: .none,
+                        ) {
+                            when .high_contrast { bg: $AppTokens.border.strong }
+                        }
+                    }
+                    text(suffix_text, truncate: true, skin: InputGroupAffixSkin)
+                        @visual_from(&group_content, .invalid, .readonly, .disabled)
+                }
+            }
+        }
+    }
+}
+
+export skin InputGroupTextSkin {
+    w: .fit
+    align_y: .center
+    gap: $AppTokens.space.sm
+    color: $AppTokens.text.muted
+    font_size: $AppTokens.font.size_md
+    font_weight: 500
+}
+
+export skin InputGroupAddonSkin(align: InputGroupAddonAlign = .InlineStart) {
+    ...InputGroupTextSkin
+    match align {
+        .InlineStart => {
+            pad_start: $AppTokens.space.xs
+        },
+        .InlineEnd => {
+            pad_end: $AppTokens.space.xs
+        },
+        .BlockStart => {
+            w: 100%
+            pad_x: 10dp
+            pad_top: $AppTokens.space.sm
+            pad_bottom: 6dp
+        },
+        .BlockEnd => {
+            w: 100%
+            pad_x: 10dp
+            pad_top: 6dp
+            pad_bottom: $AppTokens.space.sm
+        },
+    }
+}
+
+export component InputGroupAddon(
+    align: InputGroupAddonAlign = .InlineStart,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(key: "input_group_addon", skin: InputGroupAddonSkin(align: align), role: .group, ...root)
+        as export part addon: Skin<Layout, Paint, Typography> {
+        slot
+    }
+}
+
+export component InputGroupText(
+    label: String = "",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(key: "input_group_text", skin: InputGroupTextSkin, ...root)
+        as export part addon_text: Skin<Paint, Typography> {
+        slot {
+            if label != "" {
+                text(label)
+            }
+        }
+    }
+}
+
+export component InputGroupButton(
+    label: String = t("fret-ui-app-apply"),
+    variant: ButtonVariant = .Ghost,
+    size: ButtonSize = .Xs,
+    icon: AssetRef<Icon>? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let coarse = $env.pointer_coarse
+    let icon_side = max(button_extent(.Xs, coarse), 1.5rem)
+    let icon_size = size == .Xs || size == .Icon ? 0.875rem : 1rem
+
+    PressButton(
+        key: "input_group_button",
+        label: label,
+        variant: variant,
+        size: size,
+        detent: false,
+        icon_tier: .Xs,
+        w: size == .Icon ? icon_side : clamp(app_target(coarse, 0dp), .fit, .unbounded),
+        h: size == .Icon ? icon_side : clamp(
+            button_extent(size, coarse),
+            .fit,
+            button_height_limit(size),
+        ),
+        radius: radii::radius_sm(),
+        pad_x: size == .Icon ? 0dp : size == .Xs ? 6dp : 10dp,
+        pad_y: size == .Icon ? 0dp : 0.25rem,
+        font_size: $AppTokens.font.size_md,
+        disabled: disabled,
+        ...root,
+    ) as export part trigger = trigger {
+        export on { activate }
+        export part caption = caption
+        fill prefix {
+            slot prefix {
+                if let glyph = icon {
+                    Icon(glyph: glyph, size: icon_size, a11y: .decorative)
+                } else if size == .Icon {
+                    Icon(glyph: $Icons.check, size: icon_size, a11y: .decorative)
+                }
+            }
+        }
+        export slot suffix
+    }
+}
+
+export component InputGroupInput(
+    inout? value: String,
+    default_value: String? = null,
+    label: String? = null,
+    placeholder: String = "",
+    disabled: Bool = false,
+    read_only: Bool = false,
+    invalid: Bool = false,
+    autofocus: Bool = false,
+    numeric: Bool = false,
+    max_length: Int? = null,
+    select_all_on_focus: Bool = false,
+    input_mode: InputMode? = null,
+    ime_purpose: ImePurpose = .Normal,
+    enter_key_hint: EnterKeyHint? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event submit()
+    event change(String)
+    state local_value: String = default_value ?? ""
+    consume group_orientation as orientation
+    text_input(
+        key: "input_group_input",
+        w: orientation == .Vertical ? 100% : 1fr,
+        pad_x: orientation == .Vertical ? 10dp : 0dp,
+        skin: SingleLineEditorInk(coarse: $env.pointer_coarse),
+        value <=>? value ?? local_value using .change,
+        placeholder: placeholder,
+        disabled: disabled,
+        read_only: read_only,
+        autofocus: autofocus,
+        select_all_on_focus: select_all_on_focus,
+        ime_purpose: match ime_purpose {
+            .Normal => .normal,
+            .Password => .password,
+            .Number => .number,
+            .Decimal => .decimal,
+            .Email => .email,
+            .Url => .url,
+            .Phone => .phone,
+            .Search => .search,
+        },
+        a11y_label: label,
+        aria_invalid: invalid,
+        font_numeric: numeric ? .tabular : .proportional,
+        ...root,
+    ) as export part input: Skin<Paint, Typography> {
+        on submit => emit self::submit()
+        on change(next) => emit self::change(next)
+        when numeric { direction: .ltr }
+        when max_length != null { max_length: max_length ?? 0 }
+        when input_mode != null {
+            input_mode: match input_mode {
+                .Numeric => .numeric,
+                .Decimal => .decimal,
+                .Search => .search,
+                .Email => .email,
+                .Url => .url,
+                .None => .none,
+                _ => .text,
+            }
+        }
+        when enter_key_hint != null {
+            enter_key_hint: match enter_key_hint {
+                .Done => .done,
+                .Go => .go,
+                .Next => .next,
+                .Search => .search,
+                .Send => .send,
+                _ => .enter,
+            }
+        }
+    }
+}
+
+/// A borderless multiline editor for a vertical InputGroup. Primary+Enter submits.
+export component InputGroupTextarea(
+    inout? value: String,
+    default_value: String? = null,
+    label: String? = null,
+    placeholder: String = "",
+    disabled: Bool = false,
+    read_only: Bool = false,
+    invalid: Bool = false,
+    autofocus: Bool = false,
+    max_length: Int? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event submit()
+    event change(String)
+    state local_value: String = default_value ?? ""
+    consume group_orientation as orientation
+    text_area(
+        key: "input_group_textarea",
+        w: orientation == .Vertical ? 100% : 1fr,
+        h: 4rem,
+        pad_x: 10dp,
+        pad_y: 0.5rem,
+        skin: EditorInk,
+        value <=>? value ?? local_value using .change,
+        placeholder: placeholder,
+        a11y_label: label,
+        disabled: disabled,
+        read_only: read_only,
+        autofocus: autofocus,
+        aria_invalid: invalid,
+        primary_enter_submit: true,
+        overscroll: .propagate,
+        ...root,
+    ) as export part input: Skin<Paint, Typography> {
+        on submit => emit self::submit()
+        on change(next) => emit self::change(next)
+        when max_length != null { max_length: max_length ?? 0 }
+    }
+}

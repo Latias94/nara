@@ -22,7 +22,7 @@ LOCKFILES = (
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
 )
-FRET_REVISION = "7eb91f49bbf98addbf021f1fbd59576350a8bd33"
+FRET_REVISION = "f9eb5aa54e171c4e3e78bf4888b13d2296f381a0"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
@@ -981,8 +981,8 @@ def check_graph_edges(graph, profile, cook=None):
 
 def check_graph_authoring_boundaries(root=Path(".")):
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    if manifest["workspace"]["dependencies"].get("wgpu") != "=30.0.2":
-        raise SystemExit('workspace must pin wgpu = "=30.0.2"')
+    if manifest["workspace"]["dependencies"].get("wgpu") != "=31.0.1":
+        raise SystemExit('workspace must pin wgpu = "=31.0.1"')
     source = (root / "crates/nara_pbr_shader/src/lib.rs").read_text(encoding="utf-8")
     tokens = [token for token, _ in rust_tokens(source)]
     guard = ['#', '[', 'cfg', '(', 'feature', '=', '"graph-authoring"', ')', ']', 'pub']
@@ -1607,8 +1607,8 @@ def check_tool_targets(root, packages):
 
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 COMMON_PINS = {
-    "wgpu": "30.0.2", "verim": "0.4.3", "wasm-bindgen": "0.2.131",
-    "wasm-bindgen-futures": "0.4.81", "web-sys": "0.3.108", "js-sys": "0.3.108", "rtrb": "0.4.1",
+    "wgpu": "31.0.1", "verim": "0.4.4", "wasm-bindgen": "0.2.132",
+    "wasm-bindgen-futures": "0.4.82", "web-sys": "0.3.109", "js-sys": "0.3.109", "rtrb": "0.4.1",
 }
 REELBACK_VERSION = "0.2.0"
 BARYX_VERSION = "0.7.0"
@@ -1686,8 +1686,8 @@ def check_locked_versions():
         check_registry_identities(path, entries)
         if path == "Cargo.lock":
             dopesheet = [entry["version"] for entry in entries if entry["name"] == "dopesheet"]
-            if dopesheet != ["0.4.0"]:
-                raise SystemExit(f"{path} must resolve one dopesheet 0.4.0 package, found {dopesheet}")
+            if dopesheet != ["0.6.0"]:
+                raise SystemExit(f"{path} must resolve one dopesheet 0.6.0 package, found {dopesheet}")
 
 
 _RUST_TOKEN = re.compile(
@@ -2924,12 +2924,12 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# Audited external identities include Hodox 0.4, Fret 7eb91f49bb, offline nara_cook skera/write-fonts, and allocation-counter for host tests.
+# Audited external identities include Hodox 0.4, Krisix 0.3, Dopesheet 0.6, wgpu/naga 31.0.1, Fret f9eb5aa54e, offline nara_cook skera/write-fonts, and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (818, "903d6dcbb2cbba43cf15e5f12490835c0aee35af4f1422fb45352aa2468f4c70"),
+    "Cargo.lock": (829, "ef32c46433f427f30aeeb2cec437cdfefed3326445af2a3bdbc74d73b7fb0c09"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
-    "reference-game/Cargo.lock": (535, "9b9bbe3c6f5864866fd8a53726d2996f6cfe14596deb3ab33304c2aeae9ea1ab"),
-    "reference-game-3d/Cargo.lock": (554, "d0b9d7eeca691842e1b2fd8c86294916959a98dfc501788dec95b272b3f43bfb"),
+    "reference-game/Cargo.lock": (541, "4e87e3909ecac0cfa8c9966113ebe6c9e723f8e0f15a0f33ac8899c06b204ddc"),
+    "reference-game-3d/Cargo.lock": (560, "22101d57b1bb05f7ad6823fcf6ffb993082d3bcf3da03649f221de8dcd6be08f"),
 }
 
 
@@ -3086,8 +3086,8 @@ def check_gameplay_sources(root=Path(".")):
 
 def check_gameplay_lock(path, entries):
     wgpu = [(p["version"], p.get("source")) for p in entries if p["name"] == "wgpu"]
-    if wgpu != [("30.0.2", REGISTRY_SOURCE)]:
-        raise SystemExit(f"G7 {path} must resolve one crates.io wgpu 30.0.2")
+    if wgpu != [("31.0.1", REGISTRY_SOURCE)]:
+        raise SystemExit(f"G7 {path} must resolve one crates.io wgpu 31.0.1")
     keys = ("name", "version", "source", "checksum")
     ids = {tuple(p.get(k) for k in keys) for p in entries if "source" in p}
     encoded = json.dumps(sorted(ids, key=lambda row: (*row[:3], row[3] or "")), separators=(",", ":"))

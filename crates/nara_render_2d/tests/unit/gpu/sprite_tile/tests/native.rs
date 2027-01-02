@@ -467,6 +467,7 @@ impl NativeSceneTest {
             format: Self::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let packet_target = RenderImagePacket::new(
@@ -571,7 +572,7 @@ impl NativeSceneTest {
             });
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(Duration::from_secs(10)),
             })
             .unwrap();

@@ -137,9 +137,9 @@ impl Verification {
             .read(world.resource::<Messages<UiCueEvent>>())
             .any(|cue| {
                 cue.ui == id
-                    && cue.cue.cue.0.as_str() == CUE
+                    && cue.cue.cue().0.as_str() == CUE
                     && cue.audio_started
-                    && cue.cue.source_kind == ChangeSource::Gamepad
+                    && cue.cue.source_kind() == ChangeSource::Gamepad
             });
         // FrameCleanup flushes requests to the backend after Last.
         self.gamepad_rumbled |=

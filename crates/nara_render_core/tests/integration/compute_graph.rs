@@ -688,7 +688,7 @@ fn recreated_compute_particle_buffers_are_reported_once_on_the_owning_device() {
         let output = renderer.render_frame(&world, &frame, &[]).unwrap();
         poll_gpu(
             renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             GPU_TIMEOUT,
         )
         .unwrap();
@@ -748,6 +748,7 @@ fn vulkan_compute_checks_texture_aliases_per_subresource() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let source = r"
         @group(0) @binding(0) var src: texture_2d<f32>;

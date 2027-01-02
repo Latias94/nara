@@ -214,6 +214,7 @@ impl WorldVolumeNoise {
                     usage: wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             let group = nara_render_core::gpu::GpuContext::create_bind_group(

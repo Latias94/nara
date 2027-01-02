@@ -120,7 +120,7 @@ mod gpu_native {
         let timeout = Duration::from_secs(10);
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(timeout),
             })
             .unwrap();
@@ -340,7 +340,7 @@ mod gpu_native {
         let timeout = Duration::from_secs(10);
         gpu.device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(retry.submission),
+                submission_index: retry.submission,
                 timeout: Some(timeout),
             })
             .unwrap();

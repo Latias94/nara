@@ -991,11 +991,17 @@ fn restricted_decal_prewarm_and_runtime_reject_before_shader_creation() {
         let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {
                 max_storage_buffers_per_shader_stage: storage,
+                max_storage_buffers_in_vertex_stage: storage,
+                max_storage_buffers_in_fragment_stage: storage,
                 max_bindings_per_bind_group: bindings,
                 ..Default::default()
             },
             ..Default::default()
         });
+        assert_eq!(
+            device.limits().max_storage_buffers_per_shader_stage,
+            storage
+        );
         let ctx = EffectPsoContext3d {
             device: &device,
             per_sample_shading: false,

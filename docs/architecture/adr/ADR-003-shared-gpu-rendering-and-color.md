@@ -105,7 +105,7 @@ passes with validated hazards, color and coverage.
 ### Shader Modules
 
 - Shader owners lower their own `shaders/` roots via `nara_shader_build` (WESL `=0.6.0` and
-  Naga `=30.0.2`). Cargo `links` metadata publishes shared `core::*`/`post::*` from zero-dep
+  Naga `=31.0.1`). Cargo `links` metadata publishes shared `core::*`/`post::*` from zero-dep
   `nara_render_shaders` (direct normal dep) and `pbr::*` from `nara_pbr_shader`. The latter owns the
   GPU-free PBR material contract and pipeline manifests and is excluded from pure 2D builds. `nara_cook` emits validated plain WGSL.
   `shader-wesl` opts into virtual runtime compilation for development or code-first shaders.

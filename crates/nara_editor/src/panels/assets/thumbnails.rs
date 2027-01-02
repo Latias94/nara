@@ -434,6 +434,7 @@ impl AssetsPanel {
                     format: wgpu::TextureFormat::Rgba8UnormSrgb,
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 gpu.queue.write_texture(
                     texture.as_image_copy(),
@@ -476,10 +477,9 @@ impl AssetsPanel {
                 .copied();
             let _ = tree.set_texture_resource(
                 node,
-                TextureResource {
-                    resolution: preview.map(|(id, _)| TextureResolution::Ready(id)),
-                    ..Default::default()
-                },
+                TextureResource::default().with(|resource| {
+                    resource.resolution = preview.map(|(id, _)| TextureResolution::Ready(id));
+                }),
             );
             if let Ok(mut viewport) = tree.node_mut(node) {
                 let _ = viewport.set_viewport_content_size(preview.map(|(_, size)| size));

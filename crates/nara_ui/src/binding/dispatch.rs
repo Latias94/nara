@@ -411,13 +411,13 @@ pub(super) fn publish_edit(
             if !receipt.is_some_and(|receipt| document.acknowledge_control_write(action, receipt)) {
                 let rejected = document.acknowledge_control_write(
                     action,
-                    WriteOutcome::Rejected(WriteRejection {
-                        code: "ecs_binding".into(),
-                        message: outcome.as_ref().err().map_or_else(
+                    WriteOutcome::Rejected(WriteRejection::new(
+                        "ecs_binding".into(),
+                        outcome.as_ref().err().map_or_else(
                             || "The ECS field has no compatible control value".into(),
                             |error| error.to_string().into(),
                         ),
-                    }),
+                    )),
                 );
                 if rejected {
                     document.cancel_rejected_control_edit(action);

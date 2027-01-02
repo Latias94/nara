@@ -162,11 +162,11 @@ impl Offscreen {
         Ok((output, report))
     }
 
-    fn wait(&self, submission: wgpu::SubmissionIndex) {
+    fn wait(&self, submission: Option<wgpu::SubmissionIndex>) {
         self.gpu
             .device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(TIMEOUT),
             })
             .unwrap();

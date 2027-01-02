@@ -242,6 +242,7 @@ pub(super) fn make_volume(
         format: descriptor.format,
         usage: descriptor.usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
     .create_view(&Default::default())
 }

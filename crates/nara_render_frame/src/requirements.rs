@@ -341,15 +341,14 @@ impl PipelineRequirements {
     #[cfg(feature = "shader-reflect")]
     #[must_use]
     pub fn with_module(mut self, module: &naga::Module) -> Self {
-        use naga::{Expression, Literal, Scalar, ScalarKind, TypeInner};
+        use naga::{Expression, Literal, Scalar, TypeInner};
         let uses_half = |expressions: &naga::Arena<Expression>| {
             expressions.iter().any(|(_, expr)| {
                 matches!(
                     expr,
                     Expression::Literal(Literal::F16(_))
                         | Expression::As {
-                            kind: ScalarKind::Float,
-                            convert: Some(2),
+                            target: Scalar::F16,
                             ..
                         }
                 )

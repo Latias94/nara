@@ -330,6 +330,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         format: descriptor.format,
         usage: descriptor.usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let output = gpu.device().create_texture(&wgpu::TextureDescriptor {
@@ -345,6 +346,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = gpu.device().create_command_encoder(&Default::default());
     let mut resources = GpuFrameResources::new(&gpu);

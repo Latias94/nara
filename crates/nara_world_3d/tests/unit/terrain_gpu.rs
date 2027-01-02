@@ -221,6 +221,7 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let empty = -1.0e30_f32;
     gpu.queue().write_texture(

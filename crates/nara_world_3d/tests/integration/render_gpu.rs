@@ -112,7 +112,7 @@ fn render_readback(
     let timeout = Duration::from_secs(10);
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(timeout),
         })
         .unwrap();

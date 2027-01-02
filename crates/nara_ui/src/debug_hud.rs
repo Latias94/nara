@@ -745,7 +745,9 @@ impl InspectionObservation {
         if let Some(route) = self.trace.drain().last() {
             self.latest_route = Some(format!(
                 "Input {:?} / {:?} ({:?})",
-                route.event, route.outcome, route.reason
+                route.event(),
+                route.outcome(),
+                route.reason()
             ));
         }
         let counters = *crate::world_hud::hud_cache(&self.observer.counters);
@@ -771,7 +773,7 @@ fn inspect(ui: &mut Ui, id: UiId, node: NodeId, entities: usize) -> Option<Inspe
     let tree = document.tree();
     let bounds = tree.visual_bounds(node)?;
     let layout = LayoutBlame::inspect(tree, node)
-        .and_then(|blame| blame.issues.first().map(|issue| issue.explanation()))
+        .and_then(|blame| blame.issues().first().map(|issue| issue.explanation()))
         .unwrap_or("No layout issues");
     let kind = match tree.kind(node)? {
         NodeKind::Box => "Box",

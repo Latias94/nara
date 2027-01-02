@@ -87,12 +87,12 @@ component TimelineCanvas() {
                 text("Tracks", w: 172dp, pad_x: 8dp, color: $Studio.text.secondary, selectable: false)
                 stack(w: 1fr, h: .fill) {
                     for mark in timeline_ticks key mark.id {
-                        frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
-                        text(mark.label, anchor: .top_start, offset_x: mark.x * 1dp + 10dp, max_lines: 1, font_numeric: .tabular,
+                        frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_inline: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
+                        text(mark.label, anchor: .top_start, offset_inline: mark.x * 1dp + 10dp, max_lines: 1, font_numeric: .tabular,
                             font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
                     }
                     if timeline_head_visible {
-                        frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 0dp, bg: $Studio.accent.primary)
+                        frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_inline: timeline_head * 1dp + 5dp, radius: 0dp, bg: $Studio.accent.primary)
                     }
                 }
             }
@@ -105,13 +105,13 @@ component TimelineCanvas() {
                     let drop_types: List<Int> = lane.active && anim_editable ? [timeline_drag_kind] : []
                     stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: drop_types) {
                         for mark in timeline_ticks key mark.id {
-                            frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
+                            frame(w: 1px, h: .fill, anchor: .top_start, offset_inline: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
                         }
                         if timeline_head_visible {
-                            frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
+                            frame(w: 1px, h: .fill, anchor: .top_start, offset_inline: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
                         }
                         for diamond in lane.diamonds key diamond.id {
-                            button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
+                            button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_inline: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
                                 align_x: .center, align_y: .center, a11y_label: diamond.label) {
                                 on click => emit timeline_command(diamond.id)
                                 text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)

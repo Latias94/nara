@@ -131,7 +131,7 @@ impl Scene {
             .context()
             .device()
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission.clone()),
+                submission_index: report.submission.clone(),
                 timeout: Some(std::time::Duration::from_secs(30)),
             })
             .unwrap();
@@ -163,7 +163,7 @@ impl Scene {
             .unwrap();
         poll_gpu(
             self.renderer.context(),
-            Some(output.report.submission.clone()),
+            output.report.submission.clone(),
             std::time::Duration::from_secs(30),
         )
         .unwrap();

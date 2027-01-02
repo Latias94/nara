@@ -55,6 +55,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let maps: [[wgpu::Texture; 2]; 2] = std::array::from_fn(|_| {
@@ -202,7 +203,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
         let timeout = Duration::from_secs(10);
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(timeout),
             })
             .unwrap();
@@ -323,6 +324,7 @@ fn check_occluded_cascade_and_backface_threshold(gpu: &GpuContext) {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         gpu.queue().write_texture(
             tex.as_image_copy(),

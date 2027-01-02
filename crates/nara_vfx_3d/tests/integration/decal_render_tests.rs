@@ -28,7 +28,7 @@ use nara_render_3d::{
 use crate::common::{capture_pixels, pass_with_vfx, read_image};
 use nara_vfx_3d::{Billboard3d, Decal3d, DecalCoverage3d, DecalMaterial3d, NotDecalReceiver};
 
-fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
+fn wait_for_submission(gpu: &GpuContext, submission: Option<wgpu::SubmissionIndex>) {
     let timeout = if gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu {
         Duration::from_secs(90)
     } else {
@@ -36,7 +36,7 @@ fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
     };
     gpu.device()
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(timeout),
         })
         .unwrap();

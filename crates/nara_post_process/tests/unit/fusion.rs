@@ -187,6 +187,7 @@ fn image_with_mips(
                 U::RENDER_ATTACHMENT | U::COPY_SRC
             },
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if !data.is_empty() {
         gpu.queue().write_texture(

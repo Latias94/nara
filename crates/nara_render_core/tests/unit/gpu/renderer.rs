@@ -464,7 +464,7 @@ fn copy_to_readback(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     extent: Extent2d,
-) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
+) -> (wgpu::Buffer, Option<wgpu::SubmissionIndex>) {
     let row_bytes = extent.width * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded_row = row_bytes.div_ceil(align) * align;
@@ -493,14 +493,14 @@ fn copy_to_readback(
 fn read_pixels(
     device: &wgpu::Device,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     extent: Extent2d,
 ) -> Vec<[u8; 4]> {
     let (tx, rx) = mpsc::channel();
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    wait(device, Some(submission));
+    wait(device, submission);
     rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
     let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
     buffer
@@ -669,7 +669,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         }
     );
     assert_eq!(retry.report.work.created_texture_calls, 2);
-    wait(device, Some(retry.report.submission));
+    wait(device, retry.report.submission);
     renderer.check_errors().unwrap();
 }
 
@@ -707,7 +707,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     "{width}x{height} frame {frame}"
                 );
                 if frame + 1 < frames {
-                    wait(context.device(), Some(report.submission));
+                    wait(context.device(), report.submission);
                     renderer.poll_gpu().unwrap();
                     // Keep the first working set leased even if its producer finishes before
                     // the next render polls WGPU.

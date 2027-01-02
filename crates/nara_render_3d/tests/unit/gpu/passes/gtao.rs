@@ -232,6 +232,7 @@ pub(in crate::gpu) fn poison_blur(gpu: &nara_render_core::gpu::GpuContext) {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let raw = texture(FORMAT, U::TEXTURE_BINDING | U::COPY_DST);

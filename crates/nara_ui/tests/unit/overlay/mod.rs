@@ -323,6 +323,7 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let color_view = color.create_view(&Default::default());
     let image = |rgba: [u8; 4]| {
@@ -513,6 +514,7 @@ fn render_surface_pair(compact: bool) {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let color_view = color.create_view(&Default::default());
     let mut ui = Ui::default();
@@ -732,7 +734,7 @@ pub(super) fn readback(
     let timeout = std::time::Duration::from_secs(5);
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submitted),
+            submission_index: submitted,
             timeout: Some(timeout),
         })
         .unwrap();
@@ -1485,6 +1487,7 @@ fn windowed_collection_readback() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let color_view = color.create_view(&Default::default());
     let mut ui = Ui::default();

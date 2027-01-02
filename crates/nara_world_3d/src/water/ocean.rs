@@ -41,6 +41,7 @@ fn ocean_texture(
         format: OCEAN_FORMAT,
         usage: usage | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

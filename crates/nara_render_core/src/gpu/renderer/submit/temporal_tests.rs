@@ -182,6 +182,7 @@ impl ReconstructionPass for Kernel {
                         format: src.format(),
                         view_formats: &[],
                         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                        texture_binding_view_dimension: None,
                     })
                 });
                 ctx.encoder.copy_texture_to_texture(
@@ -1038,7 +1039,7 @@ fn quantization_precedes_screen_and_surface_transfer_barriers() {
                     graph.graph.passes().last().unwrap().node,
                     FrameNode::PresentSrgb
                 ),
-                !format.is_srgb()
+                !format.has_srgb_suffix()
             );
         }
     }

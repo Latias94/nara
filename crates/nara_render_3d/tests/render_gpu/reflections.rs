@@ -90,6 +90,8 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
                 max_texture_array_layers: 12,
                 max_sampled_textures_per_shader_stage: 15,
                 max_storage_buffers_per_shader_stage: 7,
+                max_storage_buffers_in_vertex_stage: 7,
+                max_storage_buffers_in_fragment_stage: 7,
                 ..Default::default()
             },
             ..Default::default()

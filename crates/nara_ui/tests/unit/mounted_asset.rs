@@ -136,6 +136,7 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = output.create_view(&Default::default());
     let attachments = [(
