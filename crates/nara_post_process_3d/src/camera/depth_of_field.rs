@@ -269,7 +269,6 @@ impl CameraEffect<DepthOfFieldSettings> for CameraPostAdapter<DepthOfFieldSettin
         );
         kernel.draw(
             context,
-            false,
             (
                 graph.write(0)?.target.view,
                 uniform.scissor(),

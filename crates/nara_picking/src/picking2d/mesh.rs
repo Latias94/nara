@@ -28,12 +28,15 @@ pub fn pick_mesh_2d(world: &World, position: Vec2, layers: RenderLayers) -> Opti
         .get_resource::<super::Pick2dPolicy>()
         .copied()
         .unwrap_or_default();
+    let mut index = nara_render_2d::sprite::PainterHierarchyIndex::default();
     pick_mesh(
         world,
+        &mut index,
         position,
         layers,
         |_| None,
-        |entity| super::world::entity_passes_policy(world, entity, position, |_| None, policy),
+        |entity| super::world::entity_is_locked(world, entity, policy),
+        |entity| super::world::entity_masks_allow(world, entity, position, |_| None, policy),
     )
     .map(|(entity, _)| entity)
 }
@@ -55,14 +58,15 @@ pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2)
         .get_resource::<super::Pick2dPolicy>()
         .copied()
         .unwrap_or_default();
+    let mut index = nara_render_2d::sprite::PainterHierarchyIndex::default();
     pick_mesh(
         world,
+        &mut index,
         world_position,
         layers,
         |entity| placement(entity).map(|placement| placement.presented),
-        |entity| {
-            super::world::entity_passes_policy(world, entity, world_position, placement, policy)
-        },
+        |entity| super::world::entity_is_locked(world, entity, policy),
+        |entity| super::world::entity_masks_allow(world, entity, world_position, placement, policy),
     )
     .map(|(entity, _)| entity)
 }
@@ -77,10 +81,12 @@ pub(crate) type MeshPickItem<'a> = (
 
 pub(crate) fn pick_mesh(
     world: &World,
+    index: &mut nara_render_2d::sprite::PainterHierarchyIndex,
     position: Vec2,
     layers: RenderLayers,
     translation: impl Fn(Entity) -> Option<Vec2>,
-    accept: impl Fn(Entity) -> bool,
+    locked: impl Fn(Entity) -> bool,
+    masks_allow: impl Fn(Entity) -> bool,
 ) -> Option<(Entity, PainterOrder)> {
     if !position.is_finite() || layers.is_empty() {
         return None;
@@ -89,16 +95,15 @@ pub(crate) fn pick_mesh(
     // Read optional components directly so unregistered layer overrides still use the default.
     let mut query =
         world.try_query_filtered::<(Entity, &Mesh2d, &GlobalTransform), With<Pickable2d>>()?;
-    let mut index = nara_render_2d::sprite::PainterHierarchyIndex::default();
     let pose = world_palette(world);
     query
         .iter(world)
         .filter_map(|(entity, mesh, global)| {
-            if !accept(entity) {
+            if locked(entity) {
                 return None;
             }
             let item = (entity, mesh, global, world.get(entity), world.get(entity));
-            hit_order(
+            let hit = hit_order(
                 meshes,
                 item,
                 position,
@@ -106,9 +111,10 @@ pub(crate) fn pick_mesh(
                 (world.scene_order(entity), 0.0),
                 &translation,
                 &pose,
-            )
+            )?;
+            masks_allow(entity).then_some(hit)
         })
-        .max_by(|a, b| compare_hits(world, &mut index, a, b))
+        .max_by(|a, b| compare_hits(world, index, a, b))
 }
 
 pub(crate) fn hit_order(
@@ -133,6 +139,9 @@ pub(crate) fn hit_order(
     if let Some(translation) = translation(entity) {
         affine.translation = translation;
     }
+    if !mesh_contains_point(mesh, affine, position, palette.as_deref()) {
+        return None;
+    }
     let order = resolve_order(
         PainterOrder {
             layer: instance.layer,
@@ -144,5 +153,5 @@ pub(crate) fn hit_order(
         None,
         shift_y,
     )?;
-    mesh_contains_point(mesh, affine, position, palette.as_deref()).then_some((entity, order))
+    Some((entity, order))
 }

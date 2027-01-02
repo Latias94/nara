@@ -9,14 +9,14 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 
 use nara_render_core::gpu::{
-    GpuAllocationId, GpuContext, GpuEpoch, MeteredAllocation, PipelineTarget, RasterPipeline,
-    RenderPassContext, ViewFrameContext3d, WgpuRenderError, begin_color_pass, begin_raster_pass,
-    bind_group, binding, color_attachment, post_process::HDR_SCENE_FORMAT, sampler_layout_entry,
-    texture_layout_entry,
+    GpuAllocationId, GpuContext, GpuEpoch, PipelineTarget, RasterPipeline, RenderPassContext,
+    ViewFrameContext3d, WgpuRenderError, begin_color_pass, begin_raster_pass, bind_group, binding,
+    color_attachment, post_process::HDR_SCENE_FORMAT, sampler_layout_entry, texture_layout_entry,
 };
 
 pub(super) use crate::multi_pass::TextureBinding as CameraTexture;
 use crate::multi_pass::{TextureBindings, texture_group};
+use crate::uniform_pages::{UniformPages, UniformSlice};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -107,6 +107,28 @@ impl CameraUniform {
     pub(super) fn scissor(&self) -> [u32; 4] {
         self.viewport.map(|pixel| pixel as u32)
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test_viewport(
+        viewport: nara_render_core::ViewportRect,
+        parameters: [f32; 4],
+        extra: [f32; 4],
+        geometry: nara_render_core::gpu::RegionUniform,
+    ) -> Self {
+        Self {
+            viewport: [
+                viewport.physical_x,
+                viewport.physical_y,
+                viewport.physical_width,
+                viewport.physical_height,
+            ]
+            .map(|pixel| pixel as f32),
+            parameters,
+            extra,
+            geometry,
+            ..Zeroable::zeroed()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,15 +140,12 @@ pub(super) enum Kernel {
 }
 
 impl Kernel {
-    const fn entries(self) -> (&'static str, Option<(&'static str, wgpu::TextureFormat)>) {
+    const fn primary_entry(self) -> &'static str {
         match self {
-            Self::Rcas => ("fs_sharpen", None),
-            Self::MotionBlur => (
-                "fs_motion_blur",
-                Some(("fs_motion_tiles", wgpu::TextureFormat::Rg16Float)),
-            ),
-            Self::DepthOfField => ("fs_depth_of_field", None),
-            Self::Ssr => ("fs_ssr", None),
+            Self::Rcas => "fs_sharpen",
+            Self::MotionBlur => "fs_motion_blur",
+            Self::DepthOfField => "fs_depth_of_field",
+            Self::Ssr => "fs_ssr",
         }
     }
 }
@@ -135,82 +154,6 @@ pub(super) struct NativeKernel {
     kind: Kernel,
     device: Option<DeviceKernel>,
     uniforms: UniformPages,
-}
-
-// Queue writes precede every encoded pass. Each invocation gets a distinct aligned
-// range, and growth keeps all earlier allocation owners alive until frame settlement.
-struct UniformPages<T = MeteredAllocation<wgpu::Buffer>> {
-    current: Option<T>,
-    earlier: Vec<T>,
-    offset: u64,
-}
-
-impl<T> UniformPages<T> {
-    const EMPTY: Self = Self {
-        current: None,
-        earlier: Vec::new(),
-        offset: 0,
-    };
-
-    fn grow(&mut self, page: T) {
-        if let Some(old) = self.current.replace(page) {
-            self.earlier.push(old);
-        }
-    }
-
-    fn reset(&mut self) {
-        self.earlier.clear();
-        self.offset = 0;
-    }
-}
-
-impl UniformPages {
-    fn upload(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        stride: u64,
-        uniform: &CameraUniform,
-    ) -> Result<UniformSlice<'_>, WgpuRenderError> {
-        let dynamic_offset = u32::try_from(self.offset)
-            .map_err(|_| WgpuRenderError::Capacity("camera post uniform offsets"))?;
-        let end = self.offset + stride;
-        let limit = context.device.limits().max_buffer_size;
-        if end > limit {
-            return Err(WgpuRenderError::Capacity("camera post uniform buffer"));
-        }
-        if self.current.as_ref().is_none_or(|page| page.bytes() < end) {
-            let page = context.uploads().create_buffer(
-                &wgpu::BufferDescriptor {
-                    label: Some("nara_camera_post_uniforms"),
-                    size: end.next_power_of_two().min(limit),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-                None,
-            )?;
-            self.grow(page);
-        }
-        let page = self
-            .current
-            .as_ref()
-            .ok_or(WgpuRenderError::Capacity("camera uniforms"))?;
-        let buffer = page.get(context.epoch)?;
-        context
-            .uploads()
-            .write_buffer(buffer, self.offset, bytemuck::bytes_of(uniform));
-        self.offset = end;
-        Ok(UniformSlice {
-            buffer,
-            id: page.id(),
-            dynamic_offset,
-        })
-    }
-}
-
-struct UniformSlice<'a> {
-    buffer: &'a wgpu::Buffer,
-    id: GpuAllocationId,
-    dynamic_offset: u32,
 }
 
 impl NativeKernel {
@@ -271,7 +214,12 @@ impl NativeKernel {
             Some(device) => device,
             slot @ None => slot.insert(DeviceKernel::new(context, self.kind)?),
         };
-        let uniform = self.uniforms.upload(context, device.stride, uniform)?;
+        let uniform = self.uniforms.upload(
+            context,
+            "nara_camera_post_uniforms",
+            device.stride,
+            bytemuck::bytes_of(uniform),
+        )?;
         Ok(CameraDraw { device, uniform })
     }
 }
@@ -282,7 +230,7 @@ struct DeviceKernel {
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    secondary: Option<wgpu::RenderPipeline>,
+    motion_tiles: Option<[wgpu::RenderPipeline; 2]>,
     dof: Option<[wgpu::RenderPipeline; 2]>,
     bindings: TextureBindings,
     ssr: Option<ssr::SsrKernel>,
@@ -341,7 +289,6 @@ impl Kernel {
     }
 
     fn admit(self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
-        let (entry, secondary) = self.entries();
         let admit = |label, colors: &[wgpu::TextureFormat]| {
             PipelineTarget::Raster {
                 colors,
@@ -351,9 +298,10 @@ impl Kernel {
             }
             .admit(gpu, label, &[raster_entries(self)])
         };
-        admit(entry, &[HDR_SCENE_FORMAT])?;
-        if let Some((label, format)) = secondary {
-            admit(label, &[format])?;
+        admit(self.primary_entry(), &[HDR_SCENE_FORMAT])?;
+        if matches!(self, Kernel::MotionBlur) {
+            admit("fs_motion_tiles_h", &[wgpu::TextureFormat::Rg16Float])?;
+            admit("fs_motion_tiles_v", &[wgpu::TextureFormat::Rg16Float])?;
         }
         if matches!(self, Kernel::DepthOfField) {
             admit("fs_dof_prefilter", &DOF_FORMATS)?;
@@ -376,10 +324,8 @@ impl DeviceKernel {
     fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Result<Self, WgpuRenderError> {
         kind.admit(context.gpu_context())?;
         let device = context.device;
-        let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
-            device.limits().min_uniform_buffer_offset_alignment,
-        ));
-        let (entry, secondary) = kind.entries();
+        let stride = UniformPages::aligned_stride(device, size_of::<CameraUniform>() as u64);
+        let entry = kind.primary_entry();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_camera_post"),
             entries: raster_entries(kind),
@@ -414,7 +360,12 @@ impl DeviceKernel {
             }),
             layout,
             pipeline: pipeline(entry, HDR_SCENE_FORMAT),
-            secondary: secondary.map(|(entry, format)| pipeline(entry, format)),
+            motion_tiles: matches!(kind, Kernel::MotionBlur).then(|| {
+                [
+                    pipeline("fs_motion_tiles_h", wgpu::TextureFormat::Rg16Float),
+                    pipeline("fs_motion_tiles_v", wgpu::TextureFormat::Rg16Float),
+                ]
+            }),
             dof: matches!(kind, Kernel::DepthOfField).then(|| {
                 let targets = DOF_FORMATS.map(|format| Some(format.into()));
                 [("fs_dof_prefilter", 3), ("fs_dof_gather", 2)].map(|(entry, count)| {
@@ -512,23 +463,38 @@ impl CameraDraw<'_> {
         context.record_draw_calls(1);
     }
 
+    pub(super) fn draw_motion_tiles(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        vertical: bool,
+        (target, [x, y, width, height], coverage): (&wgpu::TextureView, [u32; 4], crate::Coverage),
+        textures: [CameraTexture<'_>; 5],
+    ) {
+        let group = self.bindings(context, textures);
+        let pipeline = &self
+            .device
+            .motion_tiles
+            .as_ref()
+            .expect("motion blur tile reduction pipelines")[usize::from(vertical)];
+        let mut pass = begin_color_pass(context, target, "nara_camera_post", coverage.load());
+        pass.set_scissor_rect(x, y, width, height);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+    }
+
     pub(super) fn draw<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        secondary: bool,
         (target, [x, y, width, height], coverage): (&wgpu::TextureView, [u32; 4], crate::Coverage),
         textures: [CameraTexture<'_>; N],
     ) {
         let group = self.bindings(context, textures);
-        let device = &self.device;
-        let pipeline = if secondary {
-            device.secondary.as_ref().expect("secondary camera kernel")
-        } else {
-            &device.pipeline
-        };
         let mut pass = begin_color_pass(context, target, "nara_camera_post", coverage.load());
         pass.set_scissor_rect(x, y, width, height);
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&self.device.pipeline);
         pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
         pass.draw(0..3, 0..1);
         drop(pass);

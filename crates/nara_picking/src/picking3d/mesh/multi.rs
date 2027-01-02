@@ -107,10 +107,18 @@ static EXTENTS: LazyLock<Mutex<ExtentsCache>> =
 static GROUPS: LazyLock<Mutex<ByteLru<Key, Arc<Group>>>> =
     LazyLock::new(|| Mutex::new(ByteLru::new(16 * 1024 * 1024)));
 pub(super) fn clear_caches() {
-    let mut extents = EXTENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    *extents = ByteLru::new(extents.budget);
-    let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
-    *groups = ByteLru::new(groups.budget);
+    let old_extents = {
+        let mut extents = EXTENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = extents.budget;
+        std::mem::replace(&mut *extents, ByteLru::new(budget))
+    };
+    let old_groups = {
+        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = groups.budget;
+        std::mem::replace(&mut *groups, ByteLru::new(budget))
+    };
+    drop(old_extents);
+    drop(old_groups);
 }
 fn morph_extents(
     mesh: &MeshAsset,
@@ -142,16 +150,22 @@ fn morph_extents(
         })
         .collect();
     let bytes = 2 * size_of::<[usize; 2]>() + size_of_val(extents.as_ref());
-    cache().insert(
-        key,
-        MorphExtents {
-            _geometry: geometry,
-            revision,
-            _inline: multi.mesh.inline_asset().map(Arc::downgrade),
-            extents: Arc::clone(&extents),
-        },
-        bytes,
-    );
+    let mut evicted = Vec::new();
+    {
+        let mut guard = cache();
+        guard.insert(
+            key,
+            MorphExtents {
+                _geometry: geometry,
+                revision,
+                _inline: multi.mesh.inline_asset().map(Arc::downgrade),
+                extents: Arc::clone(&extents),
+            },
+            bytes,
+            &mut evicted,
+        );
+    }
+    drop(evicted);
     extents
 }
 
@@ -244,7 +258,12 @@ fn group(multi: &MultiMesh3d, bounds: Aabb3d) -> Arc<Group> {
         + 2 * size_of::<usize>()
         + chunks.capacity() * size_of::<Option<LocalBounds>>();
     let group = Arc::new(Group { host, chunks });
-    cache().insert(key, Arc::clone(&group), bytes);
+    let mut evicted = Vec::new();
+    {
+        let mut guard = cache();
+        guard.insert(key, Arc::clone(&group), bytes, &mut evicted);
+    }
+    drop(evicted);
     group
 }
 

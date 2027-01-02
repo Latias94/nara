@@ -462,7 +462,9 @@ impl RayPickQuery3d<'_, '_> {
                 .ok()
                 .flatten()
         };
-        let hit = if let Some(view) = presented {
+        let hit = if let Some(view) = presented
+            && (view.shift.movable() != [0.0; 3] || view.shift.has_exceptions())
+        {
             let mut shifts = vec![[0.0; 3], view.shift.movable()];
             shifts.extend(view.shift.exceptions().map(entity_shift));
             shifts.sort_unstable_by_key(|shift| shift.map(|axis| (axis + 0.0).to_bits()));

@@ -188,7 +188,7 @@ impl FlyCamera3d {
         {
             let (yaw, pitch) = extract_yaw_pitch(rotation);
             let pitch = clamp_pitch(pitch + command.look_delta.y, self.pitch_limit);
-            let yaw = (yaw + command.look_delta.x % TAU) % TAU;
+            let yaw = (yaw + command.look_delta.x.rem_euclid(TAU)).rem_euclid(TAU);
             let next = view_rotation(yaw, pitch);
             if next.is_finite() {
                 rotation = next;
@@ -247,26 +247,29 @@ impl FlyCamera3d {
                 .last_rotation
                 .is_none_or(|prev| prev.dot(rotation).abs() < 1.0 - 1e-5);
             if externally_changed || self.target_angles.is_none() || self.current_angles.is_none() {
-                let angles = extract_yaw_pitch(rotation);
+                let (yaw, pitch) = extract_yaw_pitch(rotation);
+                let angles = (yaw.rem_euclid(TAU), pitch);
                 self.target_angles = Some(angles);
                 self.current_angles = Some(angles);
             }
             let (mut target_yaw, mut target_pitch) = self.target_angles.unwrap();
             let (mut current_yaw, mut current_pitch) = self.current_angles.unwrap();
             if has_look_delta {
-                target_yaw = (target_yaw + command.look_delta.x % TAU) % TAU;
+                target_yaw = (target_yaw + command.look_delta.x.rem_euclid(TAU)).rem_euclid(TAU);
                 target_pitch = clamp_pitch(target_pitch + command.look_delta.y, self.pitch_limit);
                 self.target_angles = Some((target_yaw, target_pitch));
             }
             if look_damping > 0.0 {
                 let alpha = crate::exp_decay_weight(look_damping, delta_seconds);
                 let yaw_diff = (target_yaw - current_yaw + PI).rem_euclid(TAU) - PI;
-                current_yaw = (current_yaw + yaw_diff * alpha) % TAU;
+                current_yaw = (current_yaw + yaw_diff * alpha).rem_euclid(TAU);
                 current_pitch = clamp_pitch(
                     current_pitch + (target_pitch - current_pitch) * alpha,
                     self.pitch_limit,
                 );
-                if yaw_diff.abs() < 1e-5 && (target_pitch - current_pitch).abs() < 1e-5 {
+                if (yaw_diff * (1.0 - alpha)).abs() < 1e-5
+                    && (target_pitch - current_pitch).abs() < 1e-5
+                {
                     current_yaw = target_yaw;
                     current_pitch = target_pitch;
                 }
@@ -427,4 +430,53 @@ fn wide_fly_displacement_commits_position_and_velocity_together() {
         );
         assert_eq!((pose.translation, fly.velocity), before);
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn look_damping_checks_post_step_residual_symmetrically_and_normalizes_yaw() {
+    let mut fly = FlyCamera3d::default().with_look_damping(10.0);
+    let mut pose = Transform::default();
+
+    // Negative yaw delta normalizes cleanly into [0, TAU) and damps smoothly.
+    fly.advance(
+        &mut pose,
+        FlyCameraCommand3d {
+            look_delta: Vec2::new(-0.02, 0.02),
+            ..Default::default()
+        },
+        0.0,
+        1e-4,
+    );
+    let (cur_yaw, cur_pitch) = fly.current_angles.unwrap();
+    let (tgt_yaw, tgt_pitch) = fly.target_angles.unwrap();
+    assert!((0.0..=TAU).contains(&cur_yaw) && (0.0..=TAU).contains(&tgt_yaw));
+    assert!(cur_yaw != tgt_yaw && cur_pitch != tgt_pitch);
+
+    // At large step where post-step residual drops below 1e-5, yaw and pitch snap cleanly even
+    // when pre-step yaw_diff is large (0.02 >> 1e-5).
+    fly.advance(&mut pose, FlyCameraCommand3d::default(), 0.0, 2.0);
+    assert_eq!(fly.current_angles, fly.target_angles);
+
+    // Verify tiny dt with a 2e-5 rad delta (just above 1e-5) advances gradually rather than snapping.
+    let mut small = FlyCamera3d::default().with_look_damping(10.0);
+    let mut small_pose = Transform::default();
+    small.advance(
+        &mut small_pose,
+        FlyCameraCommand3d {
+            look_delta: Vec2::new(2e-5, 2e-5),
+            ..Default::default()
+        },
+        0.0,
+        1e-6,
+    );
+    let (cy, cp) = small.current_angles.unwrap();
+    let (ty, tp) = small.target_angles.unwrap();
+    assert!(
+        cy < ty && cp < tp,
+        "tiny dt must not snap: ({cy}, {cp}) vs ({ty}, {tp})"
+    );
+    // Step with alpha ~ 0.63 so post-step residual 2e-5 * 0.37 = 7.4e-6 < 1e-5 snaps symmetrically!
+    small.advance(&mut small_pose, FlyCameraCommand3d::default(), 0.0, 0.1);
+    assert_eq!(small.current_angles, small.target_angles);
 }

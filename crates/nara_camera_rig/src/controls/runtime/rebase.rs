@@ -96,6 +96,7 @@ fn refresh_rig_eyes(
     #[cfg(feature = "physics-3d")] mut physics: crate::controls::spring_arm::SpringArmPhysics,
 ) {
     writes.0.clear();
+    constraints.prune(|e| cameras.contains(e));
     for rig in &mut cameras {
         if !rig_is_active(&rig) || rig.fly.is_some() {
             continue;

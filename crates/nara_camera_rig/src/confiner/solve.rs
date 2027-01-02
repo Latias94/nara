@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::{RigDiagnostics, RigIssue};
 use nara_core::Affine2;
@@ -6,50 +8,84 @@ use nara_scene::{SpatialRoots, WorldOriginOffset3d};
 
 #[derive(SystemParam)]
 pub(crate) struct Constraints<'w, 's> {
-    flat_cache: nara_ecs::Local<'s, nara_ecs::bevy_ecs::entity::EntityHashMap<FlatCache>>,
+    cache: nara_ecs::Local<'s, nara_ecs::bevy_ecs::entity::EntityHashMap<ConfinerCache>>,
     pub(crate) roots: SpatialRoots<'w, 's>,
     origin: Res<'w, WorldOriginOffset3d>,
     pub diagnostics: ResMut<'w, RigDiagnostics>,
 }
 impl Constraints<'_, '_> {
     pub fn prune(&mut self, live: impl Fn(Entity) -> bool) {
-        self.flat_cache.retain(|&e, _| live(e));
+        self.cache.retain(|&e, _| live(e));
     }
-    pub fn flat(
+    fn resolve(
         &mut self,
         e: Entity,
-        c: Option<nara_ecs::Ref<'_, CameraConfiner>>,
-    ) -> Option<&mut PreparedBounds> {
-        let c = c?;
+        c: Option<&CameraConfiner>,
+        is_3d: bool,
+    ) -> Option<&mut Arc<PreparedBounds>> {
+        let Some(c) = c else {
+            self.cache.remove(&e);
+            return None;
+        };
         let offset = if self.roots.is_exempt(e) {
             WorldOriginOffset3d::default()
         } else {
             *self.origin
         };
-        let cache = self.flat_cache.entry(e).or_default();
+        let cache = self.cache.entry(e).or_default();
         // Content equality also catches in-place edits and same-tick replacements.
-        if cache.bounds.as_ref() != Some(&c.bounds) || cache.origin != offset.accumulated_offset {
+        if cache.bounds.as_ref() != Some(&c.bounds)
+            || cache.origin != offset.accumulated_offset
+            || cache.is_3d != is_3d
+        {
             cache.bounds = Some(c.bounds.clone());
             cache.origin = offset.accumulated_offset;
-            let point = |p: Vec2| {
-                offset
-                    .world_f64_to_local(p.extend(0.).to_array().map(f64::from))
-                    .truncate()
-            };
+            cache.is_3d = is_3d;
             cache.prepared = if c.is_valid() {
-                match &c.bounds {
-                    CameraBounds::Rect { min, max } => {
-                        Some(PreparedBounds::new(CameraBounds::Rect {
-                            min: point(*min),
-                            max: point(*max),
-                        }))
+                if is_3d {
+                    let local = |v: Vec3| offset.world_f64_to_local(v.to_array().map(f64::from));
+                    let local2 = |p: Vec2| {
+                        let v = local(Vec3::new(p.x, 0., p.y));
+                        Vec2::new(v.x, v.z)
+                    };
+                    Some(Arc::new(PreparedBounds::new(match &c.bounds {
+                        CameraBounds::Rect { min, max } => CameraBounds::Rect {
+                            min: local2(*min),
+                            max: local2(*max),
+                        },
+                        CameraBounds::Convex { vertices } => CameraBounds::Convex {
+                            vertices: vertices.iter().copied().map(local2).collect(),
+                        },
+                        CameraBounds::Obb {
+                            center,
+                            half_extents,
+                            rotation,
+                        } => CameraBounds::Obb {
+                            center: local(*center),
+                            half_extents: *half_extents,
+                            rotation: rotation.as_dquat().normalize().as_quat(),
+                        },
+                    })))
+                } else {
+                    let point = |p: Vec2| {
+                        offset
+                            .world_f64_to_local(p.extend(0.).to_array().map(f64::from))
+                            .truncate()
+                    };
+                    match &c.bounds {
+                        CameraBounds::Rect { min, max } => {
+                            Some(Arc::new(PreparedBounds::new(CameraBounds::Rect {
+                                min: point(*min),
+                                max: point(*max),
+                            })))
+                        }
+                        CameraBounds::Convex { vertices } => {
+                            Some(Arc::new(PreparedBounds::new(CameraBounds::Convex {
+                                vertices: vertices.iter().copied().map(point).collect(),
+                            })))
+                        }
+                        CameraBounds::Obb { .. } => None,
                     }
-                    CameraBounds::Convex { vertices } => {
-                        Some(PreparedBounds::new(CameraBounds::Convex {
-                            vertices: vertices.iter().copied().map(point).collect(),
-                        }))
-                    }
-                    CameraBounds::Obb { .. } => None,
                 }
             } else {
                 None
@@ -60,40 +96,15 @@ impl Constraints<'_, '_> {
         }
         cache.prepared.as_mut()
     }
-    pub fn local(&mut self, e: Entity, c: Option<&CameraConfiner>) -> Option<CameraBounds> {
-        let c = c?;
-        if !c.is_valid() {
-            self.diagnostics.report(e, RigIssue::InvalidBounds);
-            return None;
-        }
-        let offset = if self.roots.is_exempt(e) {
-            WorldOriginOffset3d::default()
-        } else {
-            *self.origin
-        };
-        let local = |v: Vec3| offset.world_f64_to_local(v.to_array().map(f64::from));
-        let local2 = |p: Vec2| {
-            let v = local(Vec3::new(p.x, 0., p.y));
-            Vec2::new(v.x, v.z)
-        };
-        Some(match &c.bounds {
-            CameraBounds::Rect { min, max } => CameraBounds::Rect {
-                min: local2(*min),
-                max: local2(*max),
-            },
-            CameraBounds::Convex { vertices } => CameraBounds::Convex {
-                vertices: vertices.iter().copied().map(local2).collect(),
-            },
-            CameraBounds::Obb {
-                center,
-                half_extents,
-                rotation,
-            } => CameraBounds::Obb {
-                center: local(*center),
-                half_extents: *half_extents,
-                rotation: rotation.as_dquat().normalize().as_quat(),
-            },
-        })
+    pub fn flat(
+        &mut self,
+        e: Entity,
+        c: Option<nara_ecs::Ref<'_, CameraConfiner>>,
+    ) -> Option<&mut PreparedBounds> {
+        self.resolve(e, c.as_deref(), false).map(Arc::make_mut)
+    }
+    pub fn local(&mut self, e: Entity, c: Option<&CameraConfiner>) -> Option<Arc<PreparedBounds>> {
+        self.resolve(e, c, true).map(|bounds| Arc::clone(bounds))
     }
 }
 
@@ -110,10 +121,11 @@ impl Rect {
 }
 
 #[derive(Default)]
-struct FlatCache {
+struct ConfinerCache {
     bounds: Option<CameraBounds>,
     origin: [f64; 3],
-    prepared: Option<PreparedBounds>,
+    is_3d: bool,
+    prepared: Option<Arc<PreparedBounds>>,
 }
 #[derive(Clone, Copy, Default)]
 struct Plane {
@@ -127,6 +139,11 @@ impl Plane {
         })
     }
 }
+#[cfg(test)]
+thread_local! {
+    static HULL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[derive(Clone)]
 struct Hull {
     planes: [Plane; 64],
     len: usize,
@@ -139,6 +156,8 @@ struct Hull {
 }
 impl Hull {
     fn new(v: &[Vec2]) -> Self {
+        #[cfg(test)]
+        HULL_BUILDS.with(|count| count.set(count.get() + 1));
         let mut hull = Self {
             planes: [Plane::default(); 64],
             len: v.len(),
@@ -262,6 +281,7 @@ impl Hull {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedBounds {
     pub bounds: CameraBounds,
     hull: Option<Box<Hull>>,
@@ -273,6 +293,25 @@ impl PreparedBounds {
             _ => None,
         };
         Self { bounds, hull }
+    }
+    pub fn project_eye(&self, eye: Vec3) -> Vec3 {
+        match &self.bounds {
+            CameraBounds::Convex { vertices } => {
+                let xz = Vec2::new(eye.x, eye.z);
+                let point = self
+                    .hull
+                    .as_deref()
+                    .and_then(|hull| hull.solve(xz, Vec2::ZERO, None, false))
+                    .unwrap_or_else(|| centroid(vertices));
+                Vec3::new(point.x, eye.y, point.y)
+            }
+            other => other.project_eye(eye),
+        }
+    }
+    pub fn arm(&self, pivot: Vec3, offset: Vec3, safe: f32, desired: f32) -> (f32, bool) {
+        arm_with(&self.bounds, pivot, offset, safe, desired, |p| {
+            self.project_eye(p)
+        })
     }
     pub fn minimum_zoom(&mut self, basis: Affine2, half: Vec2, min: f32, max: f32) -> f32 {
         let Some(hull) = self.hull.as_mut() else {
@@ -444,62 +483,70 @@ impl CameraBounds {
         Vec3::new(point.x, eye.y, point.y)
     }
     /// Intersect the sweep-safe prefix of the ray with the permitted eye interval.
+    #[cfg(test)]
     pub(crate) fn arm(&self, pivot: Vec3, offset: Vec3, safe: f32, desired: f32) -> (f32, bool) {
-        let (len, dir) = crate::controls::arm_length_and_direction(offset);
-        let safe = safe.clamp(0., len);
-        let mut range = (0., f64::from(safe));
-        let mut plane = |n: Vec3, point: Vec3, extent: f64| {
-            clip(
-                &mut range,
-                n.as_dvec3().dot(dir.as_dvec3()),
-                n.as_dvec3().dot(point.as_dvec3() - pivot.as_dvec3()) + extent,
-            )
-        };
-        let xz = |v: Vec2| Vec3::new(v.x, 0., v.y);
-        let valid = match self {
-            Self::Rect { min, max } => [Vec3::X, Vec3::Z]
-                .into_iter()
-                .all(|n| plane(n, xz(*max), 0.) && plane(-n, xz(*min), 0.)),
-            Self::Convex { vertices: v } => {
-                let pivot = pivot.as_dvec3();
-                let dir = dir.as_dvec3();
-                v.iter().zip(v.iter().cycle().skip(1)).all(|(&a, &b)| {
-                    // Widen before subtraction, just as in hull preparation.
-                    let a = xz(a).as_dvec3();
-                    let edge = xz(b).as_dvec3() - a;
-                    let normal = Vec3::Y.as_dvec3().cross(edge);
-                    clip(&mut range, normal.dot(dir), normal.dot(a - pivot))
-                })
-            }
-            Self::Obb {
-                center,
-                half_extents,
-                rotation,
-            } => [Vec3::X, Vec3::Y, Vec3::Z]
-                .into_iter()
-                .zip(half_extents.to_array())
-                .all(|(axis, h)| {
-                    let n = *rotation * axis;
-                    plane(n, *center, f64::from(h)) && plane(-n, *center, f64::from(h))
-                }),
-        };
-        if valid {
-            return (f64::from(desired).clamp(range.0, range.1) as f32, false);
-        }
-        let distance = |p: Vec3| {
-            self.project_eye(p)
-                .as_dvec3()
-                .distance_squared(p.as_dvec3())
-        };
-        (
-            if distance(pivot + dir * safe) < distance(pivot) {
-                safe
-            } else {
-                0.
-            },
-            true,
-        )
+        arm_with(self, pivot, offset, safe, desired, |p| self.project_eye(p))
     }
+}
+
+fn arm_with(
+    bounds: &CameraBounds,
+    pivot: Vec3,
+    offset: Vec3,
+    safe: f32,
+    desired: f32,
+    project_eye: impl Fn(Vec3) -> Vec3,
+) -> (f32, bool) {
+    let (len, dir) = crate::controls::arm_length_and_direction(offset);
+    let safe = safe.clamp(0., len);
+    let mut range = (0., f64::from(safe));
+    let mut plane = |n: Vec3, point: Vec3, extent: f64| {
+        clip(
+            &mut range,
+            n.as_dvec3().dot(dir.as_dvec3()),
+            n.as_dvec3().dot(point.as_dvec3() - pivot.as_dvec3()) + extent,
+        )
+    };
+    let xz = |v: Vec2| Vec3::new(v.x, 0., v.y);
+    let valid = match bounds {
+        CameraBounds::Rect { min, max } => [Vec3::X, Vec3::Z]
+            .into_iter()
+            .all(|n| plane(n, xz(*max), 0.) && plane(-n, xz(*min), 0.)),
+        CameraBounds::Convex { vertices: v } => {
+            let pivot = pivot.as_dvec3();
+            let dir = dir.as_dvec3();
+            v.iter().zip(v.iter().cycle().skip(1)).all(|(&a, &b)| {
+                // Widen before subtraction, just as in hull preparation.
+                let a = xz(a).as_dvec3();
+                let edge = xz(b).as_dvec3() - a;
+                let normal = Vec3::Y.as_dvec3().cross(edge);
+                clip(&mut range, normal.dot(dir), normal.dot(a - pivot))
+            })
+        }
+        CameraBounds::Obb {
+            center,
+            half_extents,
+            rotation,
+        } => [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .zip(half_extents.to_array())
+            .all(|(axis, h)| {
+                let n = *rotation * axis;
+                plane(n, *center, f64::from(h)) && plane(-n, *center, f64::from(h))
+            }),
+    };
+    if valid {
+        return (f64::from(desired).clamp(range.0, range.1) as f32, false);
+    }
+    let distance = |p: Vec3| project_eye(p).as_dvec3().distance_squared(p.as_dvec3());
+    (
+        if distance(pivot + dir * safe) < distance(pivot) {
+            safe
+        } else {
+            0.
+        },
+        true,
+    )
 }
 
 pub(crate) fn constrain(
@@ -572,4 +619,125 @@ fn wide_finite_bounds_do_not_overflow_before_clipping() {
         max: Vec2::ZERO,
     };
     assert_eq!(point.arm(Vec3::ZERO, Vec3::ZERO, 0., 0.), (0., false));
+}
+
+#[test]
+fn cached_3d_convex_confiner_builds_hull_once_invalidates_and_prunes() {
+    use nara_ecs::{Query, World, bevy_ecs::system::SystemState};
+
+    let make_ring = |radius: f32| -> Vec<Vec2> {
+        (0..64)
+            .map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 64.0) * radius)
+            .collect()
+    };
+
+    let mut world = World::new();
+    world.init_resource::<WorldOriginOffset3d>();
+    world.init_resource::<RigDiagnostics>();
+    let entity = world
+        .spawn(CameraConfiner {
+            bounds: CameraBounds::Convex {
+                vertices: make_ring(10.0),
+            },
+        })
+        .id();
+
+    let mut state = SystemState::<(Constraints, Query<&CameraConfiner>)>::new(&mut world);
+    HULL_BUILDS.with(|c| c.set(0));
+
+    let test_eyes = [
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(25.0, 3.5, -17.0),
+        Vec3::new(-12.0, -1.0, 14.0),
+    ];
+    let mut cached_results = Vec::new();
+    {
+        let (mut constraints, confiners) = state.get_mut(&mut world).unwrap();
+        let confiner = confiners.get(entity).ok();
+        for _ in 0..100 {
+            let bounds = constraints.local(entity, confiner).unwrap();
+            for &eye in &test_eyes {
+                let projected = bounds.project_eye(eye);
+                let arm_ok = bounds.arm(Vec3::ZERO, Vec3::new(20.0, 0.0, 5.0), 20.0, 18.0);
+                let arm_conflict = bounds.arm(
+                    Vec3::new(30.0, 0.0, 0.0),
+                    Vec3::new(10.0, 0.0, 0.0),
+                    10.0,
+                    8.0,
+                );
+                if cached_results.len() < test_eyes.len() {
+                    cached_results.push((projected, arm_ok, arm_conflict));
+                }
+            }
+        }
+        assert_eq!(HULL_BUILDS.with(|c| c.get()), 1);
+    }
+
+    // Compare bit-exact parity against uncached CameraBounds.
+    let uncached = world.get::<CameraConfiner>(entity).unwrap().bounds.clone();
+    for (&eye, &(projected, arm_ok, arm_conflict)) in test_eyes.iter().zip(&cached_results) {
+        let want_eye = uncached.project_eye(eye);
+        assert_eq!(
+            projected.to_array().map(f32::to_bits),
+            want_eye.to_array().map(f32::to_bits)
+        );
+        let want_ok = uncached.arm(Vec3::ZERO, Vec3::new(20.0, 0.0, 5.0), 20.0, 18.0);
+        assert_eq!(
+            (arm_ok.0.to_bits(), arm_ok.1),
+            (want_ok.0.to_bits(), want_ok.1)
+        );
+        let want_conflict = uncached.arm(
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            10.0,
+            8.0,
+        );
+        assert_eq!(
+            (arm_conflict.0.to_bits(), arm_conflict.1),
+            (want_conflict.0.to_bits(), want_conflict.1)
+        );
+    }
+
+    // Reset counter after uncached reference calls, then mutate a vertex -> rebuilds once.
+    HULL_BUILDS.with(|c| c.set(0));
+    world.get_mut::<CameraConfiner>(entity).unwrap().bounds = CameraBounds::Convex {
+        vertices: make_ring(6.0),
+    };
+    {
+        let (mut constraints, confiners) = state.get_mut(&mut world).unwrap();
+        let confiner = confiners.get(entity).ok();
+        let bounds = constraints.local(entity, confiner).unwrap();
+        let projected = bounds.project_eye(Vec3::new(20.0, 1.0, 0.0));
+        assert!((projected.x - 6.0).abs() < 1e-4, "{projected:?}");
+        assert_eq!(HULL_BUILDS.with(|c| c.get()), 1);
+        // Repeat stays cached.
+        let _ = constraints.local(entity, confiner).unwrap();
+        assert_eq!(HULL_BUILDS.with(|c| c.get()), 1);
+    }
+
+    // Change WorldOriginOffset3d -> rebuilds once and shifts local coordinates.
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset = [100.0, 0.0, -50.0];
+    {
+        let (mut constraints, confiners) = state.get_mut(&mut world).unwrap();
+        let confiner = confiners.get(entity).ok();
+        let bounds = constraints.local(entity, confiner).unwrap();
+        assert_eq!(HULL_BUILDS.with(|c| c.get()), 2);
+        let projected = bounds.project_eye(Vec3::new(0.0, 0.0, 0.0));
+        let expected_center = Vec3::new(-100.0, 0.0, 50.0);
+        assert!(
+            (projected - expected_center).length() <= 6.001,
+            "shifted confiner must pull eye toward shifted ring: {projected:?}"
+        );
+    }
+
+    // Despawn entity and prune -> cache clears cleanly.
+    world.despawn(entity);
+    {
+        let (mut constraints, confiners) = state.get_mut(&mut world).unwrap();
+        assert_eq!(constraints.cache.len(), 1);
+        constraints.prune(|e| confiners.contains(e));
+        assert!(constraints.cache.is_empty());
+    }
 }

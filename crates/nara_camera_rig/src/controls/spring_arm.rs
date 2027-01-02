@@ -61,7 +61,10 @@ impl ArmGoal {
 }
 
 impl SpringArmState3d {
-    pub(super) fn confine(&mut self, bounds: &crate::CameraBounds) -> Option<(Vec3, bool)> {
+    pub(super) fn confine(
+        &mut self,
+        bounds: &crate::confiner::PreparedBounds,
+    ) -> Option<(Vec3, bool)> {
         let s = self.solved.as_mut()?;
         let (distance, conflict) = bounds.arm(s.pivot, s.offset, s.safe, s.distance);
         s.distance = distance;
@@ -139,22 +142,31 @@ impl SpringArmState3d {
             return;
         }
         let state = self.solved.filter(|state| state.target == target);
-        let mut pivot = state.map_or(target_pivot, |state| {
-            state.pivot.lerp(
-                target_pivot,
-                damping_weight(settings.follow_damping, seconds),
-            )
+        let target_d = target_pivot.as_dvec3();
+        let mut pivot_d = state.map_or(target_d, |state| {
+            let weight = f64::from(damping_weight(settings.follow_damping, seconds));
+            if weight >= 1.0 {
+                target_d
+            } else {
+                state.pivot.as_dvec3().lerp(target_d, weight)
+            }
         });
         if let Some(max_lag) = settings
             .max_lag_distance
             .filter(|lag| lag.is_finite() && *lag >= 0.0)
         {
-            let lag = pivot - target_pivot;
-            let (length, direction) = arm_length_and_direction(lag);
+            let lag = pivot_d - target_d;
+            let max_lag = f64::from(max_lag);
+            let length = lag.length();
             if length > max_lag {
-                pivot = target_pivot + direction * max_lag;
+                pivot_d = if length > 0.0 {
+                    target_d + (lag / length) * max_lag
+                } else {
+                    target_d
+                };
             }
         }
+        let pivot = pivot_d.as_vec3();
         #[cfg(feature = "physics-3d")]
         let safe_distance = if let Some(sweep) = settings.collision {
             let previous = state.map_or(rest_distance, |state| state.distance.min(rest_distance));
@@ -319,7 +331,14 @@ impl EyeSolution {
 }
 
 impl EyeSolver<'_, '_> {
-    pub fn local_bounds(&mut self, entity: Entity) -> Option<crate::CameraBounds> {
+    pub fn prune_confiners(&mut self) {
+        self.constraints.prune(|e| self.bounds.contains(e));
+    }
+
+    pub fn local_bounds(
+        &mut self,
+        entity: Entity,
+    ) -> Option<std::sync::Arc<crate::confiner::PreparedBounds>> {
         self.constraints.local(entity, self.bounds.get(entity).ok())
     }
 
@@ -413,4 +432,58 @@ fn vertical_arm_has_a_unique_yaw_even_with_signed_zero() {
         assert_eq!(rotation, aim(-0., -0.));
         assert!((rotation * Vec3::Z).abs_diff_eq(Vec3::Y * y, 1e-6));
     }
+}
+
+#[test]
+fn spring_arm_max_lag_clamp_survives_huge_opposite_coordinates() {
+    let settings = SpringArm3d::new(Vec3::Z * 5.0)
+        .with_follow_damping(1.0)
+        .with_max_lag_distance(Some(10.0));
+    let mut state = SpringArmState3d::default();
+    let mut pose = Transform::default();
+    let target = Entity::PLACEHOLDER;
+
+    // Seed solved pivot at -2e38.
+    state.solved = Some(ArmState {
+        target,
+        target_position: Vec3::new(-2e38, 0.0, 0.0),
+        pivot: Vec3::new(-2e38, 0.0, 0.0),
+        offset: settings.offset,
+        distance: 5.0,
+        safe: 5.0,
+    });
+
+    // Target jumps to +2e38 (difference 4e38 overflows f32::MAX): f64 lerp + lag clamp stays finite.
+    let target_pos = Vec3::new(2e38, 0.0, 0.0);
+    #[cfg(feature = "physics-3d")]
+    {
+        let mut world = nara_ecs::World::new();
+        let mut system =
+            nara_ecs::bevy_ecs::system::SystemState::<SpringArmPhysics>::new(&mut world);
+        let mut physics = system.get_mut(&mut world).unwrap();
+        state.advance(
+            &settings,
+            &mut pose,
+            ArmGoal::aim(target, target_pos, settings.offset),
+            0.016,
+            &mut physics,
+            SpringArmCollision3d::default(),
+        );
+    }
+    #[cfg(not(feature = "physics-3d"))]
+    state.advance(
+        &settings,
+        &mut pose,
+        ArmGoal::aim(target, target_pos, settings.offset),
+        0.016,
+    );
+
+    assert!(pose.translation.is_finite(), "pose={:?}", pose.translation);
+    let solved = state.solved.unwrap();
+    assert!(solved.pivot.is_finite(), "pivot={:?}", solved.pivot);
+    assert!(
+        (solved.pivot.as_dvec3() - target_pos.as_dvec3()).length() <= 10.0 + 1e31,
+        "clamped pivot must stay near +2e38 without NaN/Inf: {:?}",
+        solved.pivot
+    );
 }
