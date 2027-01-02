@@ -70,8 +70,9 @@ impl WinitApp {
                 repeat,
                 alt_graph,
             } => {
-                self.apply_keyboard_event_with_origin(
+                self.apply_window_keyboard_event(
                     id,
+                    None,
                     RawKeyEvent {
                         physical_key: key,
                         state,

@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const NAVIGATION_CONTEXT: &str = "ui.navigation";
 impl ActionContext {
+    #[must_use]
     pub fn navigation() -> Self {
-        Self::new(NAVIGATION_CONTEXT).unwrap()
+        static NAVIGATION: std::sync::LazyLock<ActionContext> =
+            std::sync::LazyLock::new(|| ActionContext::new(NAVIGATION_CONTEXT).unwrap());
+        NAVIGATION.clone()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,7 +140,7 @@ impl ActionMaps {
     fn effective_convention(&self, seat: InputSeatId) -> Option<ConfirmConvention> {
         let d = self.navigation_map(seat).definition();
         let primary = |name: &str| {
-            let i = d.binding_slot(&BindingId::new(name).ok()?)?;
+            let i = d.binding_slot(name)?;
             d.is_binding_active(i).then(|| d.bindings()[i].input)
         };
         match (
@@ -192,11 +195,10 @@ impl ActionMaps {
         let next = definition.compile_overrides(&edits, definition.limits())?;
         let mut nav = ActionMap::default();
         nav.replace_bindings(next.into_bindings());
-        if let Some(m) = self.get_mut(seat).filter(|m| {
-            m.definition()
-                .context_index(&ActionContext::navigation())
-                .is_some()
-        }) {
+        if let Some(m) = self
+            .get_mut(seat)
+            .filter(|m| m.definition().context_index(NAVIGATION_CONTEXT).is_some())
+        {
             m.replace_bindings(nav.bindings_handle());
         } else {
             self.navigation.seats.insert(seat, nav);
@@ -279,7 +281,7 @@ pub(crate) fn reachable_navigation_slot(d: &ActionMapDefinition, slot: usize) ->
 }
 
 pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionMapError> {
-    if d.context_index(&ActionContext::navigation()).is_none() {
+    if d.context_index(NAVIGATION_CONTEXT).is_none() {
         return Ok(());
     }
     for name in ["ui.confirm", "ui.cancel"] {

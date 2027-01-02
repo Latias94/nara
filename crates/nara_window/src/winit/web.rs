@@ -200,6 +200,10 @@ impl WebCanvas {
         Ok(focused)
     }
 
+    pub(super) fn is_focused(&self) -> Option<bool> {
+        self.input.as_ref().map(WebInputBridge::is_focused)
+    }
+
     pub(super) fn sync_ime(
         &self,
         focus: Option<ImeFocusToken>,
@@ -297,15 +301,10 @@ impl WinitApp {
     }
 
     fn sync_web_focus(&mut self, id: WindowId) -> Result<(), AppRunError> {
-        if let Some(input) = self
-            .web_canvas
-            .as_ref()
-            .and_then(|canvas| canvas.input.as_ref())
+        if let Some(focused) = self.platform_window_has_focus(id)
+            && self.is_window_focused(id) != focused
         {
-            let focused = input.is_focused();
-            if self.is_window_focused(id) != focused {
-                self.apply_focus_driver_event(id, focused)?;
-            }
+            self.apply_focus_driver_event(id, focused)?;
         }
         Ok(())
     }
@@ -568,7 +567,6 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
                 let result = if active {
                     self.web_visibility(crate::PlatformLifecycleEvent::EnteringForeground)
                         .and_then(|()| self.set_activity(true))
-                        .and_then(|()| self.sync_web_focus(id))
                         .and_then(|()| self.refresh_web_viewport(id))
                         .and_then(|()| self.sync_window_ime())
                 } else {

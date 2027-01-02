@@ -1119,3 +1119,139 @@ fn pressure_keeps_ended_terminal_and_explicit_pause_idle() {
     p.play().unwrap();
     assert_eq!(p.state(), VideoState::Buffering);
 }
+
+#[test]
+fn device_lost_preserves_state_across_all_playback_states() {
+    use VideoState::*;
+
+    // Closed rejects device_lost.
+    let mock = MockVideoDecoder::default();
+    let live = mock.live.clone();
+    let mut player = VideoPlayer::new(mock, Default::default());
+    assert_eq!(player.device_lost(), Err(VideoError::InvalidState));
+
+    // 1. Playing: flushes queues, advances generation, enters Seeking at current position
+    //    with sequential recovery enabled.
+    let g0 = player.open(config()).unwrap();
+    player.play().unwrap();
+    for pts in [0, 10_000, 20_000] {
+        player.enqueue(packet(g0, pts)).unwrap();
+    }
+    player.pump().unwrap();
+    assert_eq!(player.state(), Playing);
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g0, 0, MediaTime(0));
+    assert_eq!(
+        player
+            .present(&mut clock, Duration::ZERO)
+            .unwrap()
+            .unwrap()
+            .pts,
+        MediaTime(0)
+    );
+    clock.position = MediaTime(10_000);
+    let presented = player.present(&mut clock, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(presented.pts, MediaTime(10_000));
+    drop(presented);
+    assert!(player.buffered() > 0);
+    let g_play = player.device_lost().unwrap();
+    assert!(g_play > g0);
+    assert_eq!(player.buffered(), 0);
+    assert_eq!(live.get(), 0);
+    assert_eq!(player.state(), Seeking);
+    assert_eq!(player.preroll_target(), Some(MediaTime(10_000)));
+    assert!(player.recovering_from_pressure());
+    assert_eq!(
+        player.enqueue(packet(g0, 10_000)).unwrap_err(),
+        VideoError::StaleGeneration
+    );
+    for pts in [10_000, 20_000] {
+        assert!(matches!(
+            player.enqueue(packet(g_play, pts)),
+            Ok(EnqueueResult::Accepted)
+        ));
+    }
+    player.pump().unwrap();
+    assert_eq!(player.state(), Playing);
+
+    // 2. Paused: flushes queues, advances generation, preserves explicit pause.
+    player.pause().unwrap();
+    assert_eq!(player.state(), Paused);
+    let g_paused = player.device_lost().unwrap();
+    assert!(g_paused > g_play);
+    assert_eq!(player.buffered(), 0);
+    assert_eq!(live.get(), 0);
+    assert_eq!(player.state(), Paused);
+    assert!(player.recovering_from_pressure());
+    player.pump().unwrap();
+    assert_eq!(player.state(), Paused);
+    assert!(matches!(
+        player.enqueue(packet(g_paused, 10_000)),
+        Ok(EnqueueResult::Backpressure(_))
+    ));
+    player.play().unwrap();
+    assert_eq!(player.state(), Buffering);
+    assert!(matches!(
+        player.enqueue(packet(g_paused, 10_000)),
+        Ok(EnqueueResult::Accepted)
+    ));
+    assert!(matches!(
+        player.enqueue(packet(g_paused, 20_000)),
+        Ok(EnqueueResult::Accepted)
+    ));
+    player.pump().unwrap();
+    assert_eq!(player.state(), Playing);
+
+    // 3. Suspended: flushes queues, advances generation, stays Paused & suspended.
+    player.background(true).unwrap();
+    let g_bg = player.generation();
+    assert_eq!(player.state(), Paused);
+    let g_suspended = player.device_lost().unwrap();
+    assert!(g_suspended > g_bg);
+    assert_eq!(player.buffered(), 0);
+    assert_eq!(live.get(), 0);
+    assert_eq!(player.state(), Paused);
+    assert_eq!(player.play(), Err(VideoError::InvalidState));
+    player.background(false).unwrap();
+    assert_eq!(player.state(), Seeking);
+    let g_resumed = player.generation();
+    assert!(g_resumed > g_suspended);
+
+    // 4. Poster (severe memory pressure): flushes queues, advances generation, preserves poster.
+    player.memory_pressure(true).unwrap();
+    assert!(player.poster());
+    assert_eq!(player.state(), Paused);
+    let g_pressure = player.generation();
+    let g_poster = player.device_lost().unwrap();
+    assert!(g_poster > g_pressure);
+    assert_eq!(player.buffered(), 0);
+    assert_eq!(live.get(), 0);
+    assert!(player.poster());
+    assert_eq!(player.state(), Paused);
+    assert_eq!(player.play(), Err(VideoError::InvalidState));
+    player.relieve_memory_pressure().unwrap();
+    assert!(!player.poster());
+    assert_eq!(player.state(), Seeking);
+    let g_relieved = player.generation();
+    assert!(g_relieved > g_poster);
+
+    // 5. Ended: flushes queues, advances generation, stays Ended with eos preserved.
+    player.end_of_stream(g_relieved).unwrap();
+    player.pump().unwrap();
+    assert_eq!(player.state(), Ended);
+    let g_ended = player.device_lost().unwrap();
+    assert!(g_ended > g_relieved);
+    assert_eq!(player.buffered(), 0);
+    assert_eq!(live.get(), 0);
+    assert_eq!(player.state(), Ended);
+    assert_eq!(player.play(), Err(VideoError::InvalidState));
+    assert_eq!(player.pause(), Err(VideoError::InvalidState));
+    assert_eq!(
+        player.enqueue(packet(g_ended, 0)).unwrap_err(),
+        VideoError::InvalidPacket
+    );
+    assert_eq!(
+        player.enqueue(packet(g_relieved, 0)).unwrap_err(),
+        VideoError::StaleGeneration
+    );
+    assert!(player.seek(MediaTime(0)).unwrap() > g_ended);
+}

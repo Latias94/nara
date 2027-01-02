@@ -354,6 +354,8 @@ struct WinitApp {
     accessibility_windows: BTreeSet<WindowId>,
     native_resumed: bool,
     input_windows: HashMap<WindowId, input_events::WindowInput>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    test_platform_focus: HashMap<WindowId, bool>,
     event_proxy: Option<EventLoopProxy<WinitUserEvent>>,
     session_wake_id: Option<SessionWakeId>,
     maintenance_wake: Option<Arc<MaintenanceWakeState>>,
@@ -427,6 +429,8 @@ impl WinitApp {
             accessibility_windows: BTreeSet::new(),
             native_resumed: false,
             input_windows: HashMap::new(),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            test_platform_focus: HashMap::new(),
             event_proxy: None,
             session_wake_id: None,
             maintenance_wake: None,

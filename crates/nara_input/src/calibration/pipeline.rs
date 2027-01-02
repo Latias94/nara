@@ -414,11 +414,35 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
     if frame.resolved {
         return;
     }
-    let context = crate::ActionContext::navigation();
+    let output = &mut *output;
+    output.clear_frame();
+    if frame.edges().is_empty() && output.gamepads.is_empty() {
+        return;
+    }
+    // A prior contribution's raw companion cannot survive a mapping or modal fence.
+    let last_commit = output.last_commit;
+    if !output.gamepads.is_empty() {
+        output.gamepads.retain(|&(_, seat, _), _| {
+            maps.barriers
+                .get(&seat)
+                .is_none_or(|b| b.sequence <= last_commit)
+                && maps.get(seat).is_none_or(|m| m.generation.0 <= last_commit)
+        });
+    }
+    output.last_commit = crate::state::next_revision().0;
+    if !output.gamepads.is_empty() {
+        output.refresh_profiles(&profiles);
+        output.sources.resize(output.edges.len(), None);
+    }
+    if frame.edges().is_empty() {
+        return;
+    }
     for index in 0..frame.edges().len() {
         let edge = &frame.edges()[index];
         let seat = edge.seat;
-        if frame.navigation_sample(index).is_some() && maps.consumes(seat, &context) {
+        if frame.navigation_sample(index).is_some()
+            && maps.consumes(seat, crate::NAVIGATION_CONTEXT)
+        {
             frame.consume_by(index, crate::InputConsumptionOwner::Ui);
         } else if maps
             .barriers
@@ -431,19 +455,6 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
             frame.consume_by(index, crate::InputConsumptionOwner::System);
         }
     }
-    let output = &mut *output;
-    output.clear_frame();
-    // A prior contribution's raw companion cannot survive a mapping or modal fence.
-    let last_commit = output.last_commit;
-    output.gamepads.retain(|&(_, seat, _), _| {
-        maps.barriers
-            .get(&seat)
-            .is_none_or(|b| b.sequence <= last_commit)
-            && maps.get(seat).is_none_or(|m| m.generation.0 <= last_commit)
-    });
-    output.last_commit = crate::state::next_revision().0;
-    output.refresh_profiles(&profiles);
-    output.sources.resize(output.edges.len(), None);
     let mut motion = RelativeInput::default();
     for (index, edge) in frame.edges().iter().enumerate() {
         if let Some(loss) = ControlLoss::from_edge(edge) {
@@ -624,5 +635,125 @@ mod tests {
             InputBinding::GamepadAxis(LeftStickY.code())
         );
         assert_eq!(companion.value, value);
+    }
+
+    #[test]
+    fn borrowed_str_lookup_parity_and_empty_frame_calibration_short_circuit() {
+        use crate::{
+            ActionBinding, ActionContext, ActionId, ActionMapBuilder, ActionMaps, ActionState,
+            BindingId, ConfirmConvention, InputContextLayer, ModalPolicy, NAVIGATION_CONTEXT,
+        };
+        use nara_ecs::World;
+
+        let seat = InputSeatId::PRIMARY;
+        let gameplay = ActionContext::gameplay();
+        let navigation = ActionContext::navigation();
+        let menu = ActionContext::new("menu").unwrap();
+        let mut builder = ActionMapBuilder::default();
+        builder
+            .declare_context(gameplay.clone(), true)
+            .unwrap()
+            .declare_context(menu.clone(), false)
+            .unwrap()
+            .default_navigation()
+            .unwrap()
+            .bind_with_id(
+                BindingId::new("gameplay.jump").unwrap(),
+                ActionBinding::key(ActionId::new("jump").unwrap(), crate::KeyCode::Space),
+            )
+            .unwrap();
+        let map = builder.build().unwrap();
+        let def = map.definition();
+
+        // binding_slot parity across &BindingId and &str.
+        for name in [
+            "gameplay.jump",
+            "ui.confirm.gamepad.primary",
+            "ui.cancel.gamepad.primary",
+            "nonexistent.slot",
+        ] {
+            let owned = BindingId::new(name).unwrap();
+            assert_eq!(def.binding_slot(&owned), def.binding_slot(name));
+        }
+
+        // is_context_enabled parity across &ActionContext and &str.
+        for ctx in [&gameplay, &navigation, &menu] {
+            assert_eq!(
+                map.is_context_enabled(ctx),
+                map.is_context_enabled(ctx.as_str())
+            );
+        }
+        assert!(!map.is_context_enabled("unknown.context"));
+
+        // confirm_convention, blocked, and consumes parity across &ActionContext and &str.
+        let mut maps = ActionMaps::new(map);
+        assert_eq!(
+            maps.confirm_convention(seat),
+            ConfirmConvention::SouthConfirm
+        );
+        maps.set_confirm_convention(seat, ConfirmConvention::EastConfirm)
+            .unwrap();
+        assert_eq!(
+            maps.confirm_convention(seat),
+            ConfirmConvention::EastConfirm
+        );
+        maps.set_confirm_convention(seat, ConfirmConvention::SouthConfirm)
+            .unwrap();
+        assert_eq!(
+            maps.confirm_convention(seat),
+            ConfirmConvention::SouthConfirm
+        );
+
+        let token = maps
+            .push_context(InputContextLayer::new(
+                navigation.clone(),
+                100,
+                ModalPolicy::ConsumeMatched,
+            ))
+            .unwrap();
+        assert!(maps.consumes(seat, &navigation));
+        assert!(maps.consumes(seat, NAVIGATION_CONTEXT));
+        assert!(!maps.consumes(seat, &gameplay));
+        assert!(!maps.consumes(seat, ActionContext::GAMEPLAY_NAME));
+        assert!(!maps.blocked(seat, &gameplay));
+        assert!(!maps.blocked(seat, ActionContext::GAMEPLAY_NAME));
+        maps.pop_context(token);
+
+        let modal = maps
+            .push_context(InputContextLayer::new(
+                navigation.clone(),
+                200,
+                ModalPolicy::BlockLower,
+            ))
+            .unwrap();
+        assert!(maps.blocked(seat, &gameplay));
+        assert!(maps.blocked(seat, ActionContext::GAMEPLAY_NAME));
+        assert!(!maps.blocked(seat, &navigation));
+        assert!(!maps.blocked(seat, NAVIGATION_CONTEXT));
+        maps.pop_context(modal);
+
+        // Steady-state empty-frame calibration clears prior edges and short-circuits
+        // without advancing last_commit when no gamepads are tracked.
+        let mut world = World::new();
+        world.insert_resource(InputFrame::default());
+        world.insert_resource(maps);
+        world.insert_resource(ActionState::default());
+        world.insert_resource(DeviceCalibrations::default());
+        world.insert_resource(PointerState::default());
+        world.insert_resource(RealTime::default());
+        let mut calibrated = CalibratedInput::default();
+        calibrated.edges.push(CalibratedEdge::Virtual(0));
+        calibrated.sources.push(Some(0));
+        calibrated.last_commit = 42;
+        world.insert_resource(calibrated);
+        world.insert_resource(crate::VirtualControls::default());
+
+        let mut schedule = nara_ecs::Schedule::default();
+        schedule.add_systems(calibrate_input);
+        schedule.run(&mut world);
+        let calibrated = world.resource::<CalibratedInput>();
+        assert!(calibrated.edges.is_empty());
+        assert!(calibrated.sources.is_empty());
+        assert_eq!(calibrated.last_commit, 42);
     }
 }

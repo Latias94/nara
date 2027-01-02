@@ -106,13 +106,14 @@ impl IntraVideoDecoder {
             _ => return Err(err()),
         };
         b = &b[56..];
-        let mut planes = vec![];
+        let mut planes = Vec::with_capacity(layout.len());
         for (w, h) in layout {
-            let mut data = Vec::new();
+            let capacity = plane_capacity(w, h)?;
+            let mut data = Vec::with_capacity(capacity);
             for _ in 0..h {
                 if let Some(tail) = b.strip_prefix(&[0, 0]) {
                     let (row, rest) = tail.split_at_checked(w).ok_or_else(err)?;
-                    data.extend(row);
+                    data.extend_from_slice(row);
                     b = rest;
                     continue;
                 }
@@ -218,7 +219,7 @@ pub fn test_pattern(c: &VideoStreamConfig, index: u32) -> Result<DecodedVideoFra
         return Err(VideoError::Budget);
     }
     let [width, height] = c.coded_size.map(|x| x as usize);
-    let mut planes = vec![];
+    let mut planes = Vec::with_capacity(layout.len());
     for (i, (w, h)) in layout.into_iter().enumerate() {
         let mut data = Vec::with_capacity(w * h);
         let components = match (c.format, i) {
@@ -292,4 +293,84 @@ pub fn test_pattern(c: &VideoStreamConfig, index: u32) -> Result<DecodedVideoFra
         color: c.color,
         storage: FrameStorage::Cpu(CpuPlanes(planes)),
     })
+}
+
+fn plane_capacity(w: usize, h: usize) -> Result<usize, VideoError> {
+    w.checked_mul(h).ok_or(VideoError::InvalidPacket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_config(format: PixelFormat, coded_size: [u32; 2]) -> VideoStreamConfig {
+        VideoStreamConfig {
+            codec: VideoCodec::Intra,
+            coded_size,
+            format,
+            color: ColorInfo::default(),
+            profile: 0,
+            bit_depth: 8,
+            codec_private: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decode_nv12_i420_rgba8_exact_plane_parity() {
+        for format in [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Rgba8] {
+            for coded_size in [[31, 15], [64, 36]] {
+                let config = stream_config(format, coded_size);
+                let layout = format.layout(coded_size).unwrap();
+                let original = test_pattern(&config, 3).unwrap();
+                let encoded = IntraVideoDecoder::encode(&original).unwrap();
+                let decoded =
+                    IntraVideoDecoder::decode(&config, StreamGeneration(7), &encoded).unwrap();
+                let (FrameStorage::Cpu(expected), FrameStorage::Cpu(actual)) =
+                    (original.storage, decoded.storage)
+                else {
+                    panic!("expected CPU planes");
+                };
+                assert_eq!(actual.0.len(), layout.len());
+                for ((exp, got), (w, h)) in expected.0.iter().zip(&actual.0).zip(layout) {
+                    assert_eq!(got.bytes.len(), w * h);
+                    assert_eq!(got.stride, w);
+                    assert_eq!(got.row_bytes, w);
+                    assert_eq!(got.rows, h);
+                    assert_eq!(got.bytes, exp.bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_rejects_overflow_and_oversized_dimensions() {
+        assert_eq!(
+            plane_capacity(usize::MAX, 2),
+            Err(VideoError::InvalidPacket)
+        );
+
+        // 16384x16384 RGBA8 passes PixelFormat::layout but exceeds MAX expanded bytes.
+        let oversized = stream_config(PixelFormat::Rgba8, [16384, 16384]);
+        let mut header = Vec::from(*HEADER);
+        header.extend([PixelFormat::Rgba8 as u8, 1]);
+        header.extend(16384u32.to_le_bytes());
+        header.extend(16384u32.to_le_bytes());
+        header.resize(56, 0);
+        assert_eq!(
+            IntraVideoDecoder::decode(&oversized, StreamGeneration(1), &header).unwrap_err(),
+            VideoError::InvalidPacket
+        );
+
+        // Header claiming u32::MAX dimensions against a valid stream config fails cleanly.
+        let valid = stream_config(PixelFormat::Nv12, [32, 32]);
+        let mut bad_dims = Vec::from(*HEADER);
+        bad_dims.extend([PixelFormat::Nv12 as u8, 2]);
+        bad_dims.extend(u32::MAX.to_le_bytes());
+        bad_dims.extend(u32::MAX.to_le_bytes());
+        bad_dims.resize(56, 0);
+        assert_eq!(
+            IntraVideoDecoder::decode(&valid, StreamGeneration(1), &bad_dims).unwrap_err(),
+            VideoError::InvalidPacket
+        );
+    }
 }

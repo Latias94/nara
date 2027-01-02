@@ -2,8 +2,10 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::{ActiveEventLoop, Instant, WinitWindowId, apply_event_loop_directive};
-use super::{should_process_window_event_during_shutdown, window_event_requests_frame};
-use crate::winit::{WinitApp, convert_mouse_button, convert_physical_key, input_events};
+use super::{
+    KeyEventDisposition, should_process_window_event_during_shutdown, window_event_requests_frame,
+};
+use crate::winit::{WinitApp, convert_mouse_button, input_events};
 use crate::{
     FileDropEvent, Window, WindowEvent, WindowId, WindowResizeSync, WindowResolution,
     push_window_driver_event, sanitize_scale_factor,
@@ -13,7 +15,7 @@ use nara_ecs::Messages;
 use nara_input::{InputEdgeKind, InputPointerId, InputWindowEvent};
 use winit::{
     dpi::PhysicalSize,
-    event::{ElementState, RawKeyEvent, WindowEvent as WinitWindowEvent},
+    event::{RawKeyEvent, WindowEvent as WinitWindowEvent},
     keyboard::{Key, NamedKey},
 };
 
@@ -71,6 +73,7 @@ impl WinitApp {
                     controls.close_pending = true;
                     self.sync_window_ime()?;
                 }
+                self.window_input_state(window_id).clear_held_keys();
                 self.submit_input(
                     window_id,
                     InputEdgeKind::Window(InputWindowEvent::CloseRequested),
@@ -148,35 +151,21 @@ impl WinitApp {
                 is_synthetic,
                 ..
             } => {
-                if event.physical_key
-                    == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
-                    && event.state == ElementState::Pressed
-                    && !is_synthetic
-                {
-                    self.cancel_pointer_capture(window_id)?;
-                }
-                if !is_synthetic
-                    && !event.repeat
-                    && self.accepts_focused_input(window_id)
-                    && let Some(key) = convert_physical_key(event.physical_key)
-                    && !self.window_input_state(window_id).key_transition(
-                        device_id,
-                        key,
-                        event.state,
-                    )
-                {
+                let KeyEventDisposition::Deliver { paired_key } = self
+                    .apply_window_keyboard_event(
+                        window_id,
+                        Some(device_id),
+                        RawKeyEvent {
+                            physical_key: event.physical_key,
+                            state: event.state,
+                        },
+                        event.repeat,
+                        is_synthetic,
+                        event.logical_key == Key::Named(NamedKey::AltGraph),
+                    )?
+                else {
                     return Ok(());
-                }
-                let paired_key = self.apply_keyboard_event_with_origin(
-                    window_id,
-                    RawKeyEvent {
-                        physical_key: event.physical_key,
-                        state: event.state,
-                    },
-                    event.repeat,
-                    is_synthetic,
-                    event.logical_key == Key::Named(NamedKey::AltGraph),
-                )?;
+                };
                 self.apply_text_input(
                     window_id,
                     event.state,
