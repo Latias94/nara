@@ -127,3 +127,79 @@ fn instance_equality_preserves_float_bits_while_schema_omits_motion_history() {
     assert_eq!(batch.instances, decoded.instances);
     assert_eq!(authored, decoded.encode_component().unwrap());
 }
+
+mod skin_palettes {
+    use super::*;
+    use nara_core::Mat4;
+    use nara_render_data_3d::{
+        SkinnedPaletteBuffer3d,
+        skinning::{animation_palette_bounds, skinned_bounds},
+    };
+    #[test]
+    fn alternating_slots_keep_exact_latest_spans_across_history_budget_and_clones() {
+        let mut buf = SkinnedPaletteBuffer3d::default();
+        let mut matrices = vec![Mat4::IDENTITY; 1000];
+        buf.set_unique_palettes(1, matrices.clone(), Vec::new())
+            .unwrap();
+        let original = buf.clone();
+        for m in matrices.iter_mut().step_by(2) {
+            *m = Mat4::from_translation(nara_core::Vec3::Y);
+        }
+        buf.set_unique_palettes(1, matrices, Vec::new()).unwrap();
+        let spans = buf.palette_spans_since(original.palette_revision());
+        assert_eq!(spans.len(), 500);
+        assert!(
+            spans
+                .iter()
+                .enumerate()
+                .all(|(i, span)| *span == (2 * i..2 * i + 1))
+        );
+        assert_eq!(buf.mapping_revision(), original.mapping_revision());
+        assert_eq!(original.matrices()[0], Mat4::IDENTITY);
+        assert_eq!(
+            original.palette_spans_since(buf.palette_revision()),
+            vec![0..1000]
+        );
+    }
+
+    #[test]
+    fn animation_envelope_contains_exact_sheared_bounds_or_falls_back() {
+        let bind = Aabb3d::new(Vec3::splat(-1.), Vec3::splat(2.)).unwrap();
+        let envelope = Aabb3d::new(Vec3::splat(-6.), Vec3::splat(6.)).unwrap();
+        for translation in [0., 0.5, 1., 2., 50., -100.] {
+            let mut pose = Mat4::from_scale(Vec3::new(-0.5, 2., 1.));
+            pose.z_axis.y = 0.75;
+            pose.w_axis.y = translation;
+            let exact = skinned_bounds(bind, Affine3A::IDENTITY, &[pose]).unwrap();
+            let tested = animation_palette_bounds(bind, &[pose], Some(envelope)).unwrap();
+            assert!(tested.contains(exact.min()) && tested.contains(exact.max()));
+            if translation == 0. {
+                assert_eq!(tested, envelope);
+            }
+            if translation.abs() > 2. {
+                assert_eq!(tested, exact);
+            }
+        }
+        let overflow = Mat4::from_scale(Vec3::splat(f32::MAX));
+        assert_eq!(
+            animation_palette_bounds(bind, &[overflow], Some(envelope)),
+            None
+        );
+    }
+
+    #[test]
+    fn palette_resize_preserves_the_unchanged_prefix_only_for_direct_readers() {
+        let mut buf = SkinnedPaletteBuffer3d::default();
+        let publish = |buf: &mut SkinnedPaletteBuffer3d, n| {
+            buf.set_shared_palettes(1, vec![Mat4::IDENTITY; n], [0], [])
+                .unwrap();
+            buf.palette_revision()
+        };
+        let first = publish(&mut buf, 2);
+        let grown = publish(&mut buf, 5);
+        assert_eq!(buf.palette_spans_since(first), vec![2..5]);
+        publish(&mut buf, 3);
+        assert!(buf.palette_spans_since(grown).is_empty());
+        assert_eq!(buf.palette_spans_since(first), vec![0..3]);
+    }
+}

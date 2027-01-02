@@ -216,6 +216,7 @@ pub fn build(world: &mut World, costume: StandardMaterial) -> DemoResult {
     world.insert_resource(Crowd {
         evaluator,
         agents: Vec::new(),
+        phases: Vec::new(),
         tiers: [0; 3],
         shared: 0,
     });
@@ -276,6 +277,7 @@ pub fn choreograph(
 pub struct Crowd {
     evaluator: SkinnedCrowdEvaluator,
     agents: Vec<CrowdAgentAnimState>,
+    phases: Vec<f64>,
     pub tiers: [usize; 3],
     pub shared: usize,
 }
@@ -298,6 +300,26 @@ fn formation(i: usize) -> (Vec3, Vec4) {
 }
 
 impl Crowd {
+    /// Shuffle a sub-frame grid without replacement. Both parade clips loop in one second.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unique_phases(&mut self) -> DemoResult {
+        let mut seed = 0x7926_39a5_u32;
+        self.phases = (0..self.agents.len())
+            .map(|i| i as f64 / self.agents.len() as f64)
+            .collect();
+        for i in (1..self.phases.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            self.phases.swap(i, seed as usize % (i + 1));
+        }
+        self.evaluator.set_policy(CrowdLodPolicy {
+            lod2_quantized_fps: 1_048_576.,
+            ..self.evaluator.policy()
+        })?;
+        Ok(())
+    }
+
     pub fn populate(&mut self, count: usize) -> DemoResult<MultiMesh3dInstances> {
         self.agents.clear();
         let mut instances = Vec::with_capacity(count);
@@ -335,7 +357,12 @@ pub fn parade(
     }
     let crowd = &mut *crowd;
     for (i, a) in crowd.agents.iter_mut().enumerate() {
-        a.time_seconds = f64::from(state.time) + (i / 100 % 16) as f64 / 16.;
+        a.time_seconds = f64::from(state.time)
+            + crowd
+                .phases
+                .get(i)
+                .copied()
+                .unwrap_or((i / 100 % 16) as f64 / 16.);
     }
     let eye = state.view().translation;
     // Keep the front ranks at full rate even from the elevated grandstand.
@@ -353,6 +380,9 @@ pub fn parade(
         })?;
     }
     let output = crowd.evaluator.evaluate(&crowd.agents, &[eye])?;
+    if !crowd.phases.is_empty() {
+        assert_eq!(output.total_palette_count(), crowd.agents.len());
+    }
     crowd.tiers = output.tier_counts;
     crowd.shared = output.shared_palette_count;
     skin.palettes.set_shared_palettes(
