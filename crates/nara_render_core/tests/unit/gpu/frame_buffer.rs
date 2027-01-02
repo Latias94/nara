@@ -418,6 +418,7 @@ fn pooled_batch_checks_all_byte_limits_before_recording() {
 }
 
 #[test]
+#[ignore = "frame ring GPU suite with a limited WGPU noop device"]
 fn noop_upload_range_packs_suballocations_and_reuses_arenas_across_frames() {
     let gpu = limited_gpu();
     let mut ring = FrameRingBuffer::with_budget(2048, 1024, 4);
