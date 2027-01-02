@@ -13,15 +13,11 @@ use nara_shader_build::build::{
 const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false, false);
 
 #[cfg(feature = "render")]
-const fn pbr_features(water_hook: bool, water_reactive: bool) -> [(&'static str, bool); 11] {
-    features(water_hook, water_reactive, false)
-}
-#[cfg(feature = "render")]
 const fn features(
     water_hook: bool,
     water_reactive: bool,
     per_sample: bool,
-) -> [(&'static str, bool); 11] {
+) -> [(&'static str, bool); 13] {
     [
         ("PER_SAMPLE", per_sample),
         ("WATER_HOOK", water_hook),
@@ -34,6 +30,36 @@ const fn features(
         ("VIEW_CLOUD_SHADOW", false),
         ("VIEW_WIND_FIELD", false),
         ("COOK_MATERIAL_ABI", false),
+        // Water-2B
+        ("SHALLOW_REACTIVE", false),
+        ("WATERFALL_REACTIVE", false),
+    ]
+}
+
+#[cfg(feature = "render")]
+const fn pbr_features(water_hook: bool, water_reactive: bool) -> [(&'static str, bool); 13] {
+    features(water_hook, water_reactive, false)
+}
+
+#[cfg(feature = "render")]
+const fn water2b_features(
+    shallow_reactive: bool,
+    waterfall_reactive: bool,
+) -> [(&'static str, bool); 13] {
+    [
+        ("PER_SAMPLE", false),
+        ("WATER_HOOK", false),
+        ("WATER_REACTIVE", false),
+        ("PBR_LIT", true),
+        ("PBR_FULL", false),
+        ("BINDLESS_MATERIALS", false),
+        ("CUSTOM_MATERIAL", false),
+        ("MATERIAL_HOOKS", false),
+        ("VIEW_CLOUD_SHADOW", false),
+        ("VIEW_WIND_FIELD", false),
+        ("COOK_MATERIAL_ABI", false),
+        ("SHALLOW_REACTIVE", shallow_reactive),
+        ("WATERFALL_REACTIVE", waterfall_reactive),
     ]
 }
 
@@ -111,6 +137,35 @@ const SHADERS: &[BuiltinShader] = &[
         )
     },
     BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply"),
+    // Water-2B
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("WATER_WAKE_SWE", "world3d::water_wake_swe")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("SHALLOW_WATER_SWE", "world3d::shallow_water_swe")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &water2b_features(false, false),
+        ..BuiltinShader::stock("SHALLOW_WATER_3D", "world3d::shallow_water")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &water2b_features(true, false),
+        ..BuiltinShader::stock("SHALLOW_WATER_REACTIVE", "world3d::shallow_water")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &water2b_features(false, false),
+        ..BuiltinShader::stock("WATERFALL_3D", "world3d::waterfall")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &water2b_features(false, true),
+        ..BuiltinShader::stock("WATERFALL_REACTIVE", "world3d::waterfall")
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

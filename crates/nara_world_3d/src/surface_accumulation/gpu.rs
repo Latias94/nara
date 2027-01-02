@@ -44,6 +44,8 @@ struct AccumulationParams {
     climate: [f32; 4],
     terrain: [f32; 4],
     wind: [f32; 4],
+    hydrology_uv: [f32; 4],
+    hydrology_meta: [f32; 4],
     counts: [u32; 4],
 }
 
@@ -96,7 +98,7 @@ pub(super) fn height_layout() -> [wgpu::BindGroupLayoutEntry; 3] {
     ]
 }
 
-pub(super) fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
+pub(super) fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 6] {
     let sampled = |binding, dimension| {
         texture_layout(
             binding,
@@ -119,6 +121,7 @@ pub(super) fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
         sampled(2, wgpu::TextureViewDimension::D2Array),
         sampled(3, wgpu::TextureViewDimension::D2),
         output_layout(4, wgpu::TextureViewDimension::D2Array),
+        sampled(5, wgpu::TextureViewDimension::D2),
     ]
 }
 
@@ -227,6 +230,7 @@ fn upload(
 struct CoverageBinding {
     previous: Option<GpuAllocationId>,
     height: Option<GpuAllocationId>,
+    hydrology: Option<GpuAllocationId>,
     output: GpuAllocationId,
 }
 
@@ -341,6 +345,7 @@ impl AccumulationGpu {
             key.output.is_live()
                 && key.previous.is_none_or(GpuAllocationId::is_live)
                 && key.height.is_none_or(GpuAllocationId::is_live)
+                && key.hydrology.is_none_or(GpuAllocationId::is_live)
         });
         let height_view = height
             .map(|height| self.height_view(gpu, height))
@@ -532,6 +537,16 @@ impl AccumulationGpu {
             &self.pipelines.accumulation.params,
             bytemuck::bytes_of(&params),
         )?;
+        let hydrology_tex = frame
+            .hydrology
+            .map(|hydro| gpu.read(hydro.key))
+            .transpose()?;
+        let hydrology_view = hydrology_tex
+            .as_ref()
+            .map(|tex| tex.texture.target.view.clone());
+        let hydrology_id = hydrology_tex
+            .as_ref()
+            .and_then(|tex| tex.texture.allocation_id);
         let output = gpu.write(self.scope.key(WorldFieldShared::ACCUMULATION))?;
         let id = output
             .allocation_id
@@ -539,6 +554,7 @@ impl AccumulationGpu {
         let key = CoverageBinding {
             previous: previous_id.filter(|_| history.is_some()),
             height: height.as_ref().map(|(_, (id, _))| *id),
+            hydrology: hydrology_id,
             output: id,
         };
         let group = self.coverage_groups.entry(key).or_insert_with(|| {
@@ -557,6 +573,12 @@ impl AccumulationGpu {
                             .map_or(&self.pipelines.empty_height, |(_, (_, view))| view),
                     ),
                     texture_binding(4, output.target.view),
+                    texture_binding(
+                        5,
+                        hydrology_view
+                            .as_ref()
+                            .unwrap_or(&self.pipelines.empty_height),
+                    ),
                 ],
             )
         });
@@ -635,7 +657,27 @@ impl AccumulationParams {
             || frame.clock.delta_seconds(),
             |old| (frame.clock.elapsed_seconds() - old.clock.elapsed_seconds()) as f32,
         );
-        let targets = env.surface_targets;
+        let targets = if frame.shoreline_only {
+            [0.0; 4]
+        } else {
+            let t = env.surface_targets;
+            [t.snow, t.wetness, t.litter, t.frost].map(unit)
+        };
+        let (hydrology_uv, hydrology_meta) =
+            frame.hydrology.map_or(([0.0; 4], [0.0; 4]), |hydro| {
+                (
+                    hydro.metadata.bounds.camera_relative_uv_params(frame.basis),
+                    [
+                        hydro
+                            .metadata
+                            .bounds
+                            .camera_relative_height_offset(frame.basis),
+                        0.85,
+                        WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT,
+                        1.0,
+                    ],
+                )
+            });
         Self {
             cascades: frame.metadata.cascades.map(|bounds| {
                 let pitch = bounds.extent_xz[0] / settings.resolution as f32;
@@ -664,7 +706,7 @@ impl AccumulationParams {
                 .melt_dry_seconds
                 .to_array()
                 .map(|seconds| finite(seconds, 1.0).clamp(0.001, 1.0e9).recip()),
-            targets: [targets.snow, targets.wetness, targets.litter, targets.frost].map(unit),
+            targets,
             climate: [
                 finite(env.temperature_c, 0.0).clamp(-273.15, 1.0e4),
                 unit(env.precipitation),
@@ -689,6 +731,8 @@ impl AccumulationParams {
                 finite(env.wind.speed, 0.).clamp(0., 1.0e4),
                 unit(env.wind.speed / 12.0),
             ],
+            hydrology_uv,
+            hydrology_meta,
             counts: [
                 previous.map_or(0, |old| old.metadata.cascade_count),
                 count,
@@ -755,6 +799,8 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
         clock: Default::default(),
         snow_revision: 1,
         full_snow: false,
+        shoreline_only: false,
+        hydrology: None,
     };
     let params = AccumulationParams::new(frame, None, None, 0, 0);
     assert_eq!(params.rise, [0.0, 0.2, 0.0, 0.1]);
@@ -905,6 +951,8 @@ mod scope_tests {
             clock: Default::default(),
             snow_revision: 2,
             full_snow: false,
+            shoreline_only: false,
+            hydrology: None,
         };
         let mut params = AccumulationParams::new(frame, None, None, 0, 0);
         params.climate = [-5.0, 0.0, 0.0, 1.0];

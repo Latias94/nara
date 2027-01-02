@@ -1,7 +1,13 @@
 //! Authored `.dialogue.ron` and `.quest.ron` parsers sharing exact validation with `NDLG`/`NQST`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+mod dsl;
+pub use dsl::{
+    CompiledDialogueScript, DialogueDslError, DialogueDslErrorKind, DialoguePresentation,
+    compile_dialogue_markdown, compile_dialogue_markdown_to_ron, glossary_terms,
+};
 
 use crate::{
     dialogue::{DialogueGraphAsset, DialogueNode, DialogueValidationError},
@@ -10,7 +16,11 @@ use crate::{
 };
 
 const SOURCE_VERSION: u16 = 1;
-const RON_RECURSION_LIMIT: usize = 32;
+// A choice guard sits inside the document, node and option containers. RON also
+// charges four visits per nested All/Any (enum, payload, sequence, element).
+const DIALOGUE_RON_DEPTH: usize = 20 + 4 * crate::MAX_CONDITION_DEPTH;
+// Stage guards also pass through the stages sequence and its QuestStageDef.
+const QUEST_RON_DEPTH: usize = 24 + 4 * crate::MAX_CONDITION_DEPTH;
 
 /// Errors returned while parsing authored `.dialogue.ron` or `.quest.ron` documents.
 #[derive(Debug, Error)]
@@ -30,13 +40,13 @@ pub enum NarrativeSourceError {
     Quest(#[from] QuestValidationError),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct DialogueDocument {
+struct DialogueDocument<S = String, N = Vec<DialogueNode>> {
     version: u16,
-    graph_id: String,
-    entry_node: String,
-    nodes: Vec<DialogueNode>,
+    graph_id: S,
+    entry_node: S,
+    nodes: N,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +76,7 @@ impl DialogueGraphSource {
             return Err(NarrativeSourceError::SourceTooLarge);
         }
         let doc: DialogueDocument = ron::Options::default()
-            .with_recursion_limit(RON_RECURSION_LIMIT)
+            .with_recursion_limit(DIALOGUE_RON_DEPTH)
             .from_str(std::str::from_utf8(bytes)?)?;
         if doc.version != SOURCE_VERSION {
             return Err(NarrativeSourceError::UnsupportedVersion(doc.version));
@@ -108,7 +118,7 @@ impl QuestCatalogSource {
             return Err(NarrativeSourceError::SourceTooLarge);
         }
         let doc: QuestCatalogDocument = ron::Options::default()
-            .with_recursion_limit(RON_RECURSION_LIMIT)
+            .with_recursion_limit(QUEST_RON_DEPTH)
             .from_str(std::str::from_utf8(bytes)?)?;
         if doc.version != SOURCE_VERSION {
             return Err(NarrativeSourceError::UnsupportedVersion(doc.version));

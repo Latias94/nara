@@ -1,5 +1,7 @@
 //! Authored rivers and CPU water fields shared by simulation and rendering.
 
+use std::sync::Arc;
+
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::{Component, Resource};
 use nara_reflect::{Schema, SchemaValue};
@@ -579,6 +581,192 @@ impl WorldBudgetCount3d {
     }
 }
 
+/// Published CPU snapshot of a localized [`crate::ShallowWaterDomain3d`] for canonical
+/// [`WaterSample3d`] queries inside [`HydrologyField3d`].
+#[derive(Clone, Debug)]
+pub struct HydrologyShallowWater3d {
+    pub world_from_local: Affine3A,
+    pub local_from_world: Affine3A,
+    pub origin_offset: [f64; 3],
+    pub size: Vec2,
+    pub resolution: u32,
+    pub dry_epsilon: f32,
+    pub render_layers: nara_render_data::RenderLayers,
+    /// Bed elevations `B[z * resolution + x]` in domain-local Y (meters).
+    pub bed: Arc<[f32]>,
+    /// Conservative state `[h, hu, hv, foam]` per cell `[z * resolution + x]`.
+    pub state: Arc<[[f32; 4]]>,
+}
+
+/// Canonical Kurganov–Petrova velocity desingularization shared by CPU shallow-water solvers
+/// and [`HydrologyShallowWater3d`]:
+/// `u = sqrt(2) * h * hu / sqrt(h^4 + max(h^4, eps^4))` (clamped cleanly for stability).
+#[must_use]
+pub fn kp_velocity_from_momentum(h: f32, hu: f32, hv: f32, dry_epsilon: f32) -> Vec2 {
+    let eps = if dry_epsilon.is_finite() {
+        dry_epsilon.max(1.0e-5)
+    } else {
+        0.002
+    };
+    if !h.is_finite() || h <= eps || !hu.is_finite() || !hv.is_finite() {
+        return Vec2::ZERO;
+    }
+    let h4 = h * h * h * h;
+    let eps4 = eps * eps * eps * eps;
+    let denom = (h4 + h4.max(eps4)).sqrt().max(1.0e-12);
+    let inv_h = std::f32::consts::SQRT_2 * h / denom;
+    let vx = hu * inv_h;
+    let vz = hv * inv_h;
+    let speed = vx.hypot(vz);
+    const MAX_SPEED: f32 = 64.0;
+    if speed > MAX_SPEED {
+        let scale = MAX_SPEED / speed;
+        Vec2::new(vx * scale, vz * scale)
+    } else {
+        Vec2::new(vx, vz)
+    }
+}
+
+impl HydrologyShallowWater3d {
+    /// Bilinearly samples wet cells in this shallow-water domain at absolute `world` coordinates.
+    #[must_use]
+    pub fn sample_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
+        let n = self.resolution as usize;
+        if n < 2
+            || self.bed.len() != n * n
+            || self.state.len() != n * n
+            || !self.size.is_finite()
+            || self.size.min_element() <= 0.0
+            || !world.into_iter().all(f64::is_finite)
+        {
+            return None;
+        }
+        let rel = Vec3::new(
+            (world[0] - self.origin_offset[0]) as f32,
+            (world[1] - self.origin_offset[1]) as f32,
+            (world[2] - self.origin_offset[2]) as f32,
+        );
+        let local = self.local_from_world.transform_point3(rel);
+        let u = local.x / self.size.x + 0.5;
+        let v = local.z / self.size.y + 0.5;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let eps = self.dry_epsilon.max(1.0e-5);
+        let fx = (u * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let fz = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let x0 = (fx.floor() as usize).min(n - 1);
+        let z0 = (fz.floor() as usize).min(n - 1);
+        let x1 = (x0 + 1).min(n - 1);
+        let z1 = (z0 + 1).min(n - 1);
+        let tx = fx - x0 as f32;
+        let tz = fz - z0 as f32;
+
+        let mut sum_w = 0.0_f32;
+        let mut sum_eta = 0.0_f32;
+        let mut sum_h = 0.0_f32;
+        let mut sum_vx = 0.0_f32;
+        let mut sum_vz = 0.0_f32;
+        let mut sum_foam = 0.0_f32;
+        let corners = [
+            (x0, z0, (1.0 - tx) * (1.0 - tz)),
+            (x1, z0, tx * (1.0 - tz)),
+            (x0, z1, (1.0 - tx) * tz),
+            (x1, z1, tx * tz),
+        ];
+        for (cx, cz, w) in corners {
+            let idx = cz * n + cx;
+            let s = self.state[idx];
+            if s[0] > eps && s[0].is_finite() && self.bed[idx].is_finite() {
+                let h = s[0];
+                let eta = self.bed[idx] + h;
+                let vel = kp_velocity_from_momentum(h, s[1], s[2], eps);
+                sum_w += w;
+                sum_eta += w * eta;
+                sum_h += w * h;
+                sum_vx += w * vel.x;
+                sum_vz += w * vel.y;
+                sum_foam += w * s[3];
+            }
+        }
+        if sum_w <= 1.0e-4 {
+            return None;
+        }
+        let inv_w = sum_w.recip();
+        let eta_local = sum_eta * inv_w;
+        let depth_local = (sum_h * inv_w).max(0.0);
+        let local_vel = Vec3::new(sum_vx * inv_w, 0.0, sum_vz * inv_w);
+        let dx = self.size.x / n as f32;
+        let dz = self.size.y / n as f32;
+        let wet_stage = |ix: usize, iz: usize| -> Option<f32> {
+            let idx = iz * n + ix;
+            let h = self.state[idx][0];
+            let b = self.bed[idx];
+            (h > eps && h.is_finite() && b.is_finite()).then_some(b + h)
+        };
+        let xm = x0.saturating_sub(1);
+        let xp = (x0 + 1).min(n - 1);
+        let zm = z0.saturating_sub(1);
+        let zp = (z0 + 1).min(n - 1);
+        let wx_m = wet_stage(xm, z0);
+        let wx_p = wet_stage(xp, z0);
+        let span_x = if wx_p.is_some() {
+            (xp - x0) as f32
+        } else {
+            0.0
+        } + if wx_m.is_some() {
+            (x0 - xm) as f32
+        } else {
+            0.0
+        };
+        let deta_dx = if span_x > 0.0 {
+            (wx_p.unwrap_or(eta_local) - wx_m.unwrap_or(eta_local)) / (span_x * dx)
+        } else {
+            0.0
+        };
+        let wz_m = wet_stage(x0, zm);
+        let wz_p = wet_stage(x0, zp);
+        let span_z = if wz_p.is_some() {
+            (zp - z0) as f32
+        } else {
+            0.0
+        } + if wz_m.is_some() {
+            (z0 - zm) as f32
+        } else {
+            0.0
+        };
+        let deta_dz = if span_z > 0.0 {
+            (wz_p.unwrap_or(eta_local) - wz_m.unwrap_or(eta_local)) / (span_z * dz)
+        } else {
+            0.0
+        };
+        let local_normal = Vec3::new(-deta_dx, 1.0, -deta_dz).normalize_or(Vec3::Y);
+        let world_surface = self
+            .world_from_local
+            .transform_point3(Vec3::new(local.x, eta_local, local.z));
+        let world_vel = self.world_from_local.transform_vector3(local_vel);
+        let normal_matrix = nara_core::Mat3::from(self.local_from_world.matrix3).transpose();
+        let mut world_normal = normal_matrix.mul_vec3(local_normal).normalize_or(Vec3::Y);
+        if world_normal.y < 0.0 {
+            world_normal = -world_normal;
+        }
+        let scale_x = self.world_from_local.matrix3.x_axis.length().max(1.0e-5);
+        let scale_y = self.world_from_local.matrix3.y_axis.length().max(1.0e-5);
+        let scale_z = self.world_from_local.matrix3.z_axis.length().max(1.0e-5);
+        let bank_x = (0.5 * self.size.x - local.x.abs()).max(0.0) * scale_x;
+        let bank_z = (0.5 * self.size.y - local.z.abs()).max(0.0) * scale_z;
+        Some(WaterSample3d {
+            surface_y: self.origin_offset[1] + f64::from(world_surface.y),
+            normal: world_normal,
+            velocity: world_vel,
+            depth: depth_local * scale_y,
+            bank_distance: bank_x.min(bank_z),
+            ice_thickness: 0.0,
+            foam: clamp_finite(sum_foam * inv_w, 0.0, 1.0),
+        })
+    }
+}
+
 /// XZ grid of channel candidates. Queries evaluate the channel at the requested coordinates.
 #[derive(Clone, Debug, Default, Resource)]
 pub struct HydrologyField3d {
@@ -587,6 +775,7 @@ pub struct HydrologyField3d {
     river_layers: nara_render_data::RenderLayers,
     bodies: Vec<PreparedHydrologyWaterBody3d>,
     static_bodies: Vec<HydrologyWaterBody3d>,
+    shallow_domains: Vec<HydrologyShallowWater3d>,
     exclusions: Vec<(crate::WaterExclusion3d, Affine3A)>,
     exclusion_stats: WorldBudgetCount3d,
     exclusion_origin: [f64; 3],
@@ -848,6 +1037,27 @@ impl HydrologyField3d {
         nearest.map(|(_, _, sample)| sample)
     }
 
+    /// Replaces active CPU shallow-water domains composed into [`Self::sample_water`].
+    pub fn set_shallow_domains(
+        &mut self,
+        domains: impl IntoIterator<Item = HydrologyShallowWater3d>,
+    ) {
+        self.shallow_domains.clear();
+        self.shallow_domains.extend(domains);
+    }
+
+    fn sample_shallow_domains(
+        &self,
+        world: [f64; 3],
+        excluded: nara_render_data::RenderLayers,
+    ) -> Option<WaterSample3d> {
+        self.shallow_domains
+            .iter()
+            .filter(|domain| !domain.render_layers.intersects(excluded))
+            .filter_map(|domain| domain.sample_water(world))
+            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
+    }
+
     /// Evaluates the calm column used to construct the renderer's hydrology field.
     pub fn sample_mean_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         if !world.into_iter().all(f64::is_finite) {
@@ -868,6 +1078,7 @@ impl HydrologyField3d {
                 Some(sample)
             })
             .chain(self.sample_channel(world, excluded))
+            .chain(self.sample_shallow_domains(world, excluded))
             .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
     }
 }
@@ -878,12 +1089,20 @@ impl WaterSurfaceQuery for HydrologyField3d {
             return None;
         }
         let excluded = self.excluded_layers(world);
-        self.bodies
+        let base = self
+            .bodies
             .iter()
             .filter(|body| !body.body.water.render_layers.intersects(excluded))
             .filter_map(|body| body.sample_frozen(world, self.potential))
             .chain(self.frozen_channel(world, excluded))
-            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
+            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y));
+        let shallow = self.sample_shallow_domains(world, excluded);
+        match (base, shallow) {
+            (Some(b), Some(s)) if s.surface_y > b.surface_y => Some(s),
+            (Some(b), Some(_)) | (Some(b), None) => Some(b),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
     }
 }
 
@@ -1100,5 +1319,93 @@ mod tests {
         assert!(identity.normal.distance(base.normal) < 1.0e-6);
         assert_eq!(identity.velocity, base.velocity);
         assert_eq!(identity.bank_distance, base.bank_distance);
+    }
+
+    #[test]
+    fn shallow_water_hydrology_recovers_exact_kp_velocity_wet_only_normals_and_standalone_column() {
+        // P1-5: verify exact Kurganov-Petrova velocity recovery for h=2, hu=2 and h=0.1, hu=0.1.
+        let v_deep = kp_velocity_from_momentum(2.0, 2.0, 0.0, 0.002);
+        assert!(
+            (v_deep.x - 1.0).abs() < 1.0e-5 && v_deep.y.abs() < 1.0e-6,
+            "expected u=1.0 for h=2, hu=2, got {v_deep:?}"
+        );
+        let v_shallow = kp_velocity_from_momentum(0.1, 0.1, -0.05, 0.002);
+        assert!(
+            (v_shallow.x - 1.0).abs() < 1.0e-4 && (v_shallow.y + 0.5).abs() < 1.0e-4,
+            "expected u=(1.0,-0.5) for h=0.1, hu=0.1, hv=-0.05, got {v_shallow:?}"
+        );
+
+        // P2-12: flat water adjacent to a 1e5 obstacle cell must keep vertical Vec3::Y normal.
+        let n = 4usize;
+        let mut bed = vec![0.0_f32; n * n];
+        let mut state = vec![[2.0_f32, 2.0, 0.0, 0.0]; n * n];
+        // Rightmost column is a towering dry obstacle wall.
+        for iz in 0..n {
+            bed[iz * n + 3] = 1.0e5;
+            state[iz * n + 3] = [0.0; 4];
+        }
+        let domain = HydrologyShallowWater3d {
+            world_from_local: Affine3A::from_scale(Vec3::new(1.0, 1.0, 1.0)),
+            local_from_world: Affine3A::IDENTITY,
+            origin_offset: [0.0; 3],
+            size: Vec2::splat(8.0),
+            resolution: n as u32,
+            dry_epsilon: 0.002,
+            render_layers: nara_render_data::RenderLayers::DEFAULT,
+            bed: bed.into(),
+            state: state.into(),
+        };
+        let s = domain
+            .sample_water([1.0, 0.0, 0.0])
+            .expect("wet cell sample");
+        assert!(
+            (s.velocity.x - 1.0).abs() < 1.0e-4,
+            "expected world velocity 1.0 m/s, got {:?}",
+            s.velocity
+        );
+        assert!(
+            (s.normal - Vec3::Y).length() < 1.0e-5,
+            "obstacle neighbor must not tilt flat water normal, got {:?}",
+            s.normal
+        );
+
+        // P2-13: elevated standalone shallow pool above deep ocean must return its own depth,
+        // not the ocean's depth.
+        let ocean = crate::Water3d {
+            infinite_ocean: true,
+            ..Default::default()
+        };
+        let mut field = HydrologyField3d::default();
+        field.rebuild(
+            [],
+            [HydrologyWaterBody3d {
+                water: ocean,
+                world_from_local: Affine3A::from_translation(Vec3::new(0.0, -5.0, 0.0)),
+                origin_offset: [0.0; 3],
+                seconds: 0.0,
+                wind: None,
+            }],
+            nara_scene::EnvironmentFrame3d::default(),
+        );
+        let pool = HydrologyShallowWater3d {
+            world_from_local: Affine3A::from_translation(Vec3::new(0.0, 10.0, 0.0)),
+            local_from_world: Affine3A::from_translation(Vec3::new(0.0, -10.0, 0.0)),
+            origin_offset: [0.0; 3],
+            size: Vec2::splat(8.0),
+            resolution: 4,
+            dry_epsilon: 0.002,
+            render_layers: nara_render_data::RenderLayers::DEFAULT,
+            bed: vec![0.0; 16].into(),
+            state: vec![[0.5, 0.25, 0.0, 0.0]; 16].into(),
+        };
+        field.set_shallow_domains([pool]);
+        let hit = field.sample_water([0.0, 10.0, 0.0]).expect("pool sample");
+        assert!((hit.surface_y - 10.5).abs() < 1.0e-4);
+        assert!(
+            (hit.depth - 0.5).abs() < 1.0e-4,
+            "standalone pool must report its own 0.5m depth, got {}",
+            hit.depth
+        );
+        assert!((hit.velocity.x - 0.5).abs() < 1.0e-4);
     }
 }

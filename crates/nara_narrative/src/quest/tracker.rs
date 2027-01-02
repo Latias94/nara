@@ -1,5 +1,8 @@
 use crate::{
-    blackboard::{BlackboardError, NarrativeBlackboard, NarrativeCommand, NarrativeCondition},
+    blackboard::{
+        BlackboardError, EmptyContext, NarrativeBlackboard, NarrativeCommand, NarrativeCondition,
+        NarrativeContextView, OverlayContextView,
+    },
     limits::{
         DEFAULT_MAX_QUEST_CASCADE_OPS, MAX_QUEST_SCAN_OPS, MAX_QUEST_TRACKER_ENTRIES,
         MAX_STAGE_OBJECTIVES, SnapshotElements,
@@ -145,11 +148,11 @@ impl ScanBudget {
     fn condition(
         &mut self,
         condition: Option<&NarrativeCondition>,
-        blackboard: &NarrativeBlackboard,
+        context: &dyn NarrativeContextView,
         default: bool,
     ) -> Result<bool, QuestError> {
         match condition {
-            Some(condition) => condition.try_evaluate(blackboard, || self.charge()),
+            Some(condition) => condition.try_evaluate(context, || self.charge()),
             None => Ok(default),
         }
     }
@@ -201,6 +204,7 @@ impl QuestTracker {
         id: &str,
         stage: &QuestStageDef,
         blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
         undo: &mut Vec<(String, Option<crate::NarrativeValue>)>,
         other: usize,
     ) -> Result<(), QuestError> {
@@ -209,7 +213,7 @@ impl QuestTracker {
             progress: initial_stage_progress(stage),
         };
         let elements = self.projected_elements(id, &next)?;
-        blackboard.apply_batch_recording_undo(&stage.on_enter, undo)?;
+        blackboard.apply_batch_recording_undo(&stage.on_enter, undo, external)?;
         self.elements = elements
             .admit(other + blackboard.len())
             .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })?;
@@ -256,7 +260,18 @@ impl QuestTracker {
         quest_id: &str,
         blackboard: &mut NarrativeBlackboard,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        self.start_quest_within(catalog, quest_id, blackboard, 0)
+        self.start_quest_with_context(catalog, quest_id, blackboard, &EmptyContext)
+    }
+
+    /// Consult the host for the start guard and stage mutations.
+    pub fn start_quest_with_context(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.start_quest_within(catalog, quest_id, blackboard, external, 0)
     }
 
     pub(crate) fn start_quest_within(
@@ -264,6 +279,7 @@ impl QuestTracker {
         catalog: &QuestCatalogAsset,
         quest_id: &str,
         blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
         other: usize,
     ) -> Result<Vec<QuestEvent>, QuestError> {
         let Some(quest) = catalog.quest(quest_id) else {
@@ -286,7 +302,7 @@ impl QuestTracker {
             }
         }
         if let Some(cond) = &quest.start_condition
-            && !cond.evaluate(blackboard)
+            && !cond.evaluate(&OverlayContextView::new(blackboard, external))
         {
             return Err(QuestError::StartConditionNotMet {
                 quest_id: quest_id.to_owned(),
@@ -294,7 +310,9 @@ impl QuestTracker {
         }
         let first = quest.first_stage();
         let mut undo = Vec::new();
-        if let Err(error) = self.enter_stage(quest_id, first, blackboard, &mut undo, other) {
+        if let Err(error) =
+            self.enter_stage(quest_id, first, blackboard, external, &mut undo, other)
+        {
             blackboard.rollback_undo(undo);
             return Err(error);
         }
@@ -388,7 +406,22 @@ impl QuestTracker {
         catalog: &QuestCatalogAsset,
         blackboard: &mut NarrativeBlackboard,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        self.evaluate_with_budget(catalog, blackboard, DEFAULT_MAX_QUEST_CASCADE_OPS)
+        self.evaluate_with_context(catalog, blackboard, &EmptyContext)
+    }
+
+    /// Evaluate guards and objective counters against local state over the host view.
+    pub fn evaluate_with_context(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.evaluate_with_context_and_budget(
+            catalog,
+            blackboard,
+            external,
+            DEFAULT_MAX_QUEST_CASCADE_OPS,
+        )
     }
 
     /// Same as [`Self::evaluate`] with an explicit transition budget. Scans are independently
@@ -402,13 +435,25 @@ impl QuestTracker {
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        self.evaluate_with_limits(catalog, blackboard, max_ops, 0)
+        self.evaluate_with_context_and_budget(catalog, blackboard, &EmptyContext, max_ops)
+    }
+
+    /// Evaluate with a fallback view and an explicit cascade budget.
+    pub fn evaluate_with_context_and_budget(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+        max_ops: u32,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.evaluate_with_limits(catalog, blackboard, external, max_ops, 0)
     }
 
     pub(crate) fn evaluate_with_limits(
         &mut self,
         catalog: &QuestCatalogAsset,
         blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
         max_ops: u32,
         other: usize,
     ) -> Result<Vec<QuestEvent>, QuestError> {
@@ -431,6 +476,7 @@ impl QuestTracker {
                 let mut changed = false;
                 for quest in catalog.quests() {
                     scans.charge()?;
+                    let context = &OverlayContextView::new(blackboard, external);
                     let current_state = self.state(&quest.quest_id).clone();
                     match current_state {
                         QuestState::Completed | QuestState::Failed => continue,
@@ -441,7 +487,7 @@ impl QuestTracker {
                             if !scans.all(&quest.prerequisites, |id| self.is_completed(id))?
                                 || !scans.condition(
                                     quest.start_condition.as_ref(),
-                                    blackboard,
+                                    context,
                                     true,
                                 )?
                             {
@@ -454,7 +500,14 @@ impl QuestTracker {
                                 return Err(QuestError::TrackerCapacityExceeded);
                             }
                             let first = quest.first_stage();
-                            self.enter_stage(&quest.quest_id, first, blackboard, &mut undo, other)?;
+                            self.enter_stage(
+                                &quest.quest_id,
+                                first,
+                                blackboard,
+                                external,
+                                &mut undo,
+                                other,
+                            )?;
                             events.push(QuestEvent::Started {
                                 quest_id: quest.quest_id.clone(),
                                 stage_id: first.stage_id.clone(),
@@ -478,7 +531,7 @@ impl QuestTracker {
                             for obj in &stage.objectives {
                                 scans.charge()?;
                                 if let Some(key) = &obj.progress_key
-                                    && let Some(val) = blackboard.get_int(key)
+                                    && let Some(val) = context.get(key).and_then(|v| v.as_int())
                                 {
                                     let clamped = val.clamp(0, obj.target_count);
                                     let current = *progress.get(&obj.objective_id).unwrap_or(&0);
@@ -511,17 +564,19 @@ impl QuestTracker {
                             }
 
                             // 2. Explicit Conflict Precedence: Failure BEFORE Completion.
-                            if scans.condition(
-                                quest.failure_condition.as_ref(),
-                                blackboard,
-                                false,
-                            )? || scans.condition(
-                                stage.failure_condition.as_ref(),
-                                blackboard,
-                                false,
-                            )? {
+                            if scans.condition(quest.failure_condition.as_ref(), context, false)?
+                                || scans.condition(
+                                    stage.failure_condition.as_ref(),
+                                    context,
+                                    false,
+                                )?
+                            {
                                 consume_op(&mut ops)?;
-                                blackboard.apply_batch_recording_undo(&quest.on_fail, &mut undo)?;
+                                blackboard.apply_batch_recording_undo(
+                                    &quest.on_fail,
+                                    &mut undo,
+                                    external,
+                                )?;
                                 self.transition(&quest.quest_id, QuestState::Failed)?;
                                 events.push(QuestEvent::Failed {
                                     quest_id: quest.quest_id.clone(),
@@ -537,7 +592,7 @@ impl QuestTracker {
                             if !all_objectives_done
                                 || !scans.condition(
                                     stage.completion_condition.as_ref(),
-                                    blackboard,
+                                    context,
                                     true,
                                 )?
                             {
@@ -548,16 +603,22 @@ impl QuestTracker {
                             if is_final_stage {
                                 if !scans.condition(
                                     quest.completion_condition.as_ref(),
-                                    blackboard,
+                                    context,
                                     true,
                                 )? {
                                     continue;
                                 }
                                 consume_op(&mut ops)?;
-                                blackboard
-                                    .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
-                                blackboard
-                                    .apply_batch_recording_undo(&quest.on_complete, &mut undo)?;
+                                blackboard.apply_batch_recording_undo(
+                                    &stage.on_complete,
+                                    &mut undo,
+                                    external,
+                                )?;
+                                blackboard.apply_batch_recording_undo(
+                                    &quest.on_complete,
+                                    &mut undo,
+                                    external,
+                                )?;
                                 self.transition(&quest.quest_id, QuestState::Completed)?;
                                 events.push(QuestEvent::Completed {
                                     quest_id: quest.quest_id.clone(),
@@ -566,13 +627,17 @@ impl QuestTracker {
                                 changed = true;
                             } else {
                                 consume_op(&mut ops)?;
-                                blackboard
-                                    .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
+                                blackboard.apply_batch_recording_undo(
+                                    &stage.on_complete,
+                                    &mut undo,
+                                    external,
+                                )?;
                                 let next_stage = &quest.stages[stage_idx + 1];
                                 self.enter_stage(
                                     &quest.quest_id,
                                     next_stage,
                                     blackboard,
+                                    external,
                                     &mut undo,
                                     other,
                                 )?;

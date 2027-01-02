@@ -1,6 +1,6 @@
 use crate::{
     blackboard::{
-        NarrativeBlackboard, NarrativeCommand, NarrativeCondition, NarrativeMutation,
+        NarrativeCommand, NarrativeCondition, NarrativeContextView, NarrativeMutation,
         NarrativeValue,
     },
     digest::ContentDigest,
@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use nara_core::wire::WireError;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -39,13 +40,13 @@ impl NarrativeArgSource {
         Ok(())
     }
 
-    pub(crate) fn resolve(
-        &self,
-        blackboard: &NarrativeBlackboard,
-    ) -> Result<NarrativeValue, String> {
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        context: &'a dyn NarrativeContextView,
+    ) -> Result<Cow<'a, NarrativeValue>, String> {
         match self {
-            Self::Literal(value) => Ok(value.clone()),
-            Self::BlackboardKey(key) => blackboard.get(key).cloned().ok_or_else(|| key.clone()),
+            Self::Literal(value) => Ok(Cow::Borrowed(value)),
+            Self::BlackboardKey(key) => context.get(key).ok_or_else(|| key.clone()),
         }
     }
 }

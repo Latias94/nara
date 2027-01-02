@@ -30,7 +30,7 @@ pub trait TacticalTraversalFilter {
 }
 
 /// Default policy-free filter using `TacticalGridGraph`'s built-in integer costs,
-/// clearance checks, and exact admissible Cube/Hex horizontal lower bounds.
+/// clearance checks and a lattice lower bound. Temporary shortcuts disable that bound.
 #[derive(Clone, Copy, Debug)]
 pub struct DefaultTacticalFilter<'a> {
     graph: &'a TacticalGridGraph,
@@ -60,6 +60,10 @@ impl TacticalTraversalFilter for DefaultTacticalFilter<'_> {
     }
 
     fn heuristic(&self, from: TacticalSpanId, goal: TacticalSpanId) -> u64 {
+        // A rope or bridge can cross arbitrarily many cells for a fixed cost.
+        if !self.graph.dynamic_edges().is_empty() {
+            return 0;
+        }
         let da = i64::from(goal.column.a) - i64::from(from.column.a);
         let db = i64::from(goal.column.b) - i64::from(from.column.b);
         let ua = da.unsigned_abs();
@@ -221,7 +225,7 @@ fn reconstruct_from_nodes(
 }
 
 impl TacticalGridGraph {
-    /// Returns the default clearance-aware filter with exact admissible Cube/Hex heuristic.
+    /// Returns the default clearance-aware filter with an admissible heuristic.
     pub const fn default_filter(&self, clearance_substeps: u32) -> DefaultTacticalFilter<'_> {
         DefaultTacticalFilter::new(self, clearance_substeps)
     }
@@ -260,7 +264,7 @@ impl TacticalGridGraph {
             if scratch.nodes.get(&entry.span).and_then(|n| n.expand_cost) != Some(entry.cost) {
                 continue;
             }
-            for edge in self.neighbors(entry.span) {
+            for edge in self.edges_from(entry.span) {
                 let policy = filter.evaluate(entry.span, edge);
                 let (step_cost, allow_stop, allow_expand) = match policy {
                     TacticalStepPolicy::Blocked => continue,
@@ -340,7 +344,7 @@ impl TacticalGridGraph {
             if scratch.nodes.get(&entry.span).and_then(|n| n.expand_cost) != Some(entry.cost) {
                 continue;
             }
-            for edge in self.neighbors(entry.span) {
+            for edge in self.edges_from(entry.span) {
                 let policy = filter.evaluate(entry.span, edge);
                 let (step_cost, allow_stop, allow_expand) = match policy {
                     TacticalStepPolicy::Blocked => continue,

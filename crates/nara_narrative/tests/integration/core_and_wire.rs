@@ -1521,3 +1521,188 @@ fn prerequisite_cycle_excludes_blocked_quests() {
         }
     );
 }
+
+#[test]
+fn external_view_resolves_line_choice_plural_and_reconciled_guards() {
+    use nara_narrative::{ContentMismatchPolicy, NarrativeContextView, OverlayContextView};
+    use std::borrow::Cow;
+
+    let mut host = NarrativeBlackboard::new();
+    host.set("player_name", "荀彧").unwrap();
+    host.set("armed", true).unwrap();
+    host.set("has_vip", true).unwrap();
+    host.set("count", 8).unwrap();
+    let mut board = NarrativeBlackboard::new();
+    board.set("armed", false).unwrap();
+    let view = OverlayContextView::new(&board, &host);
+    assert!(
+        matches!(view.get("player_name"), Some(Cow::Borrowed(v)) if std::ptr::eq(v, host.get("player_name").unwrap()))
+    );
+    assert_eq!(
+        view.get("armed").as_deref(),
+        Some(&NarrativeValue::Bool(false))
+    );
+    let mut nodes = sample_dialogue().nodes().to_vec();
+    for node in &mut nodes {
+        if let DialogueNodeKind::Line {
+            args, plural_count, ..
+        } = &mut node.kind
+        {
+            args[1].1 = NarrativeArgSource::BlackboardKey("armed".into());
+            *plural_count = Some(NarrativeArgSource::BlackboardKey("count".into()));
+        }
+        if let DialogueNodeKind::Choice {
+            options,
+            prompt_plural_count,
+            prompt_args,
+            ..
+        } = &mut node.kind
+        {
+            *prompt_plural_count = Some(NarrativeArgSource::BlackboardKey("count".into()));
+            prompt_args.push((
+                "name".into(),
+                NarrativeArgSource::BlackboardKey("player_name".into()),
+            ));
+            options[1].args = prompt_args.clone();
+            options[1].plural_count = prompt_plural_count.clone();
+        }
+    }
+    let graph = DialogueGraphAsset::new("test", "start", nodes.clone()).unwrap();
+    let mut session = DialogueSession::start(sample_asset_ref(1), &graph);
+    let DialogueStepOutcome::Line {
+        resolved_args,
+        plural_count,
+        ..
+    } = session
+        .step_with_context(&graph, &mut board, &host)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(plural_count, Some(8));
+    assert_eq!(resolved_args["player"].as_text(), Some("荀彧"));
+    assert_eq!(resolved_args["armed"].as_bool(), Some(false));
+    let DialogueStepOutcome::Choices {
+        options,
+        prompt_args,
+        prompt_plural_count,
+        ..
+    } = session
+        .step_with_context(&graph, &mut board, &host)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(options.len(), 2);
+    assert_eq!(prompt_args["name"].as_text(), Some("荀彧"));
+    assert_eq!(options[1].resolved_args, prompt_args);
+    assert_eq!(options[1].plural_count, Some(8));
+    assert_eq!(prompt_plural_count, Some(8));
+    let changed = DialogueGraphAsset::new("test.v2", "start", nodes).unwrap();
+    let (restored, _) = DialogueSession::from_snapshot(
+        &session.to_snapshot(),
+        &changed,
+        &OverlayContextView::new(&board, &host),
+        ContentMismatchPolicy::ResumeIfNodeExists,
+    )
+    .unwrap();
+    assert_eq!(restored.wait_state(), session.wait_state());
+    assert_eq!(board.len(), 1);
+}
+
+#[test]
+fn host_quest_counters_and_guards_obey_local_precedence_and_transaction_budgets() {
+    let mut quests = sample_quest_catalog().quests().to_vec();
+    let quest = quests
+        .iter_mut()
+        .find(|q| q.quest_id == "power_door")
+        .unwrap();
+    quest.stages[0].completion_condition =
+        Some(NarrativeCondition::FlagSet("cells_stage_entered".into()));
+    quest.stages[1].objectives[0].progress_key = Some("lever".into());
+    quest.completion_condition = Some(NarrativeCondition::FlagSet("online".into()));
+    let catalog = QuestCatalogAsset::new("campaign", quests).unwrap();
+    let mut host = NarrativeBlackboard::new();
+    host.set("power_quest_ready", true).unwrap();
+    host.set("cells_stage_entered", false).unwrap();
+    host.set("batteries_collected", 3).unwrap();
+    host.set("lever", 1).unwrap();
+    host.set("online", true).unwrap();
+    host.set("reactor_melted", true).unwrap();
+    let mut board = NarrativeBlackboard::new();
+    let mut tracker = QuestTracker::new();
+    assert!(matches!(
+        tracker.evaluate_with_context_and_budget(&catalog, &mut board, &host, 1),
+        Err(QuestError::CascadeBudgetExceeded { .. })
+    ));
+    assert!(board.is_empty());
+    assert!(tracker.states().is_empty());
+    tracker
+        .start_quest_with_context(&catalog, "power_door", &mut board, &host)
+        .unwrap();
+    tracker
+        .evaluate_with_context(&catalog, &mut board, &host)
+        .unwrap();
+    assert!(tracker.is_completed("power_door"));
+    assert!(tracker.is_failed("escape_facility"));
+    assert_eq!(board.get_bool("escape_failed"), Some(true));
+    assert!(!board.contains_key("batteries_collected"));
+    assert_eq!(host.get_bool("cells_stage_entered"), Some(false));
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn quest_stage_maximum_depth_guard_round_trips_through_ron() {
+    use nara_narrative::QuestCatalogSource;
+
+    let mut quests = sample_quest_catalog().quests().to_vec();
+    let leaf = NarrativeCondition::Equals {
+        key: "rank".into(),
+        value: 3.into(),
+    };
+    let guard =
+        (1..MAX_CONDITION_DEPTH).fold(leaf, |inner, _| NarrativeCondition::All(vec![inner]));
+    quests[0].stages[0].completion_condition = Some(guard);
+    let expected = QuestCatalogAsset::new("campaign", quests).unwrap();
+    let source = format!(
+        r#"(version:1,catalog_id:"campaign",quests:{})"#,
+        ron::to_string(expected.quests()).unwrap()
+    );
+    let actual = QuestCatalogSource::from_ron(&source).unwrap().into_asset();
+    assert_eq!(actual.content_digest(), expected.content_digest());
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn choice_commit_rechecks_local_overrides_and_host_values_together() {
+    let mut nodes = sample_dialogue().nodes().to_vec();
+    for node in &mut nodes {
+        if let DialogueNodeKind::Choice { options, .. } = &mut node.kind {
+            options[1].condition = Some(NarrativeCondition::All(vec![
+                NarrativeCondition::FlagSet("invited".into()),
+                NarrativeCondition::FlagSet("has_vip".into()),
+            ]));
+        }
+    }
+    let graph = DialogueGraphAsset::new("entry", "choice_gate", nodes).unwrap();
+    let mut session = DialogueSession::start(sample_asset_ref(1), &graph);
+    let mut host = NarrativeBlackboard::new();
+    host.set("has_vip", true).unwrap();
+    let mut board = NarrativeBlackboard::new();
+    board.set("invited", true).unwrap();
+    session
+        .step_with_context(&graph, &mut board, &host)
+        .unwrap();
+    let waiting = session.clone();
+    board.set("has_vip", false).unwrap();
+    assert!(matches!(
+        session.select_choice_with_context(&graph, "vip", &board, &host),
+        Err(NarrativeStepError::InvalidChoice { .. })
+    ));
+    assert_eq!(session, waiting);
+    board.clear("has_vip");
+    session
+        .select_choice_with_context(&graph, "vip", &board, &host)
+        .unwrap();
+    assert_eq!(session.current_node_id(), "end_node");
+}

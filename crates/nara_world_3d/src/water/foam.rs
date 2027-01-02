@@ -130,7 +130,7 @@ impl FoamCompute {
     pub(super) fn update(
         &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        jobs: &[(wgpu::BindGroup, [u32; 2])],
+        jobs: &[(wgpu::BindGroup, [u32; 2], u32)],
     ) {
         if jobs.is_empty() {
             return;
@@ -143,11 +143,11 @@ impl FoamCompute {
             pass.set_pipeline(&self.pipeline);
 
             use crate::shader::builtin::{FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE, dispatch};
-            let [x, y, z] = dispatch::dispatch_workgroups_2d(
-                [FOAM_SIZE; 2],
-                FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
-            );
-            for (bindings, offsets) in jobs {
+            for &(ref bindings, ref offsets, resolution) in jobs {
+                let [x, y, z] = dispatch::dispatch_workgroups_2d(
+                    [resolution; 2],
+                    FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
+                );
                 pass.set_bind_group(0, bindings, offsets);
                 pass.dispatch_workgroups(x, y, z);
             }
@@ -159,6 +159,7 @@ impl FoamCompute {
 pub(super) struct FoamPose {
     // Carry the extraction snapshot through the first draw, before a WaterGpu exists.
     pub(super) ocean_budget_bytes: u64,
+    pub(super) preset: nara_render_core::gpu::RenderBudgetPreset,
     axes: Mat3,
     root: Vec3,
     from_root: [f64; 3],
@@ -203,9 +204,10 @@ impl FoamPosePath {
         surface: &Surface<Water3d>,
         origin: WorldOriginOffset3d,
     ) -> FoamPose {
+        let budget = nara_render_core::gpu::RenderMemoryPressure::budget(world);
         let mut pose = FoamPose {
-            ocean_budget_bytes: nara_render_core::gpu::RenderMemoryPressure::budget(world)
-                .resolved_ocean_budget_bytes(),
+            ocean_budget_bytes: budget.resolved_ocean_budget_bytes(),
+            preset: budget.preset,
             axes: Mat3::from(surface.world_from_local.matrix3),
             root: surface.world_from_local.translation.into(),
             from_root: [0.0; 3],

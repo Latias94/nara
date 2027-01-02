@@ -1,5 +1,8 @@
 use crate::{
-    blackboard::{NarrativeBlackboard, NarrativeCommand, NarrativeValue},
+    blackboard::{
+        EmptyContext, NarrativeBlackboard, NarrativeCommand, NarrativeContextView, NarrativeValue,
+        OverlayContextView,
+    },
     digest::ContentDigest,
     limits::{DEFAULT_MAX_STEP_OPS, MAX_NODE_CHOICES, MAX_PENDING_COMMANDS},
     snapshot::{
@@ -92,7 +95,7 @@ impl DialogueSession {
     pub fn from_snapshot(
         snapshot: &DialogueSessionSnapshot,
         graph: &DialogueGraphAsset,
-        blackboard: &NarrativeBlackboard,
+        context: &dyn NarrativeContextView,
         policy: ContentMismatchPolicy,
     ) -> Result<(Self, ReconcileOutcome), NarrativeRestoreError> {
         snapshot.validate()?;
@@ -104,7 +107,7 @@ impl DialogueSession {
             sequence: snapshot.committed_sequence,
             pending_commands: snapshot.pending_commands.clone(),
         };
-        let outcome = session.reconcile_graph(graph, blackboard, policy)?;
+        let outcome = session.reconcile_graph(graph, context, policy)?;
         Ok((session, outcome))
     }
 
@@ -112,7 +115,7 @@ impl DialogueSession {
     pub fn reconcile_graph(
         &mut self,
         graph: &DialogueGraphAsset,
-        blackboard: &NarrativeBlackboard,
+        context: &dyn NarrativeContextView,
         policy: ContentMismatchPolicy,
     ) -> Result<ReconcileOutcome, NarrativeRestoreError> {
         if self.content_digest == graph.content_digest() {
@@ -153,7 +156,7 @@ impl DialogueSession {
                                 .filter(|opt| {
                                     opt.condition
                                         .as_ref()
-                                        .is_none_or(|cond| cond.evaluate(blackboard))
+                                        .is_none_or(|cond| cond.evaluate(context))
                                 })
                                 .map(|opt| opt.choice_id.clone())
                                 .collect();
@@ -280,7 +283,18 @@ impl DialogueSession {
         graph: &DialogueGraphAsset,
         blackboard: &mut NarrativeBlackboard,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
-        self.step_with_budget(graph, blackboard, DEFAULT_MAX_STEP_OPS)
+        self.step_with_context(graph, blackboard, &EmptyContext)
+    }
+
+    /// Read local values first and consult the host for missing keys. Increments start
+    /// from the visible value. All writes stay local, so clearing reveals the host value.
+    pub fn step_with_context(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        self.step_with_context_and_budget(graph, blackboard, external, DEFAULT_MAX_STEP_OPS)
     }
 
     #[cfg(feature = "runtime")]
@@ -288,6 +302,7 @@ impl DialogueSession {
         &mut self,
         graph: &DialogueGraphAsset,
         blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
         sequence_floor: u64,
         other: usize,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
@@ -295,6 +310,7 @@ impl DialogueSession {
             graph,
             blackboard,
             DEFAULT_MAX_STEP_OPS,
+            external,
             sequence_floor,
             other,
         )
@@ -311,7 +327,18 @@ impl DialogueSession {
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
-        self.step_with_budget_and_floor(graph, blackboard, max_ops, 0, 0)
+        self.step_with_context_and_budget(graph, blackboard, &EmptyContext, max_ops)
+    }
+
+    /// Step with a fallback view and an explicit transactional work budget.
+    pub fn step_with_context_and_budget(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        blackboard: &mut NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+        max_ops: u32,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        self.step_with_budget_and_floor(graph, blackboard, max_ops, external, 0, 0)
     }
 
     fn step_with_budget_and_floor(
@@ -319,6 +346,7 @@ impl DialogueSession {
         graph: &DialogueGraphAsset,
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
+        external: &dyn NarrativeContextView,
         sequence_floor: u64,
         other: usize,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
@@ -366,6 +394,7 @@ impl DialogueSession {
                 return Err(NarrativeStepError::UnknownNode { node_id: cursor });
             };
 
+            let context = &OverlayContextView::new(blackboard, external);
             match &node.kind {
                 DialogueNodeKind::Line {
                     speaker_key,
@@ -374,7 +403,7 @@ impl DialogueSession {
                     plural_count,
                     next,
                 } => {
-                    let resolved_args = match resolve_args(&node.id, args, blackboard) {
+                    let resolved_args = match resolve_args(&node.id, args, context) {
                         Ok(resolved) => resolved,
                         Err(err) => {
                             blackboard.rollback_undo(undo);
@@ -382,7 +411,7 @@ impl DialogueSession {
                         }
                     };
                     let resolved_plural =
-                        match resolve_plural(&node.id, plural_count.as_ref(), blackboard) {
+                        match resolve_plural(&node.id, plural_count.as_ref(), context) {
                             Ok(resolved) => resolved,
                             Err(err) => {
                                 blackboard.rollback_undo(undo);
@@ -406,8 +435,7 @@ impl DialogueSession {
                     prompt_plural_count,
                     options,
                 } => {
-                    let resolved_prompt_args = match resolve_args(&node.id, prompt_args, blackboard)
-                    {
+                    let resolved_prompt_args = match resolve_args(&node.id, prompt_args, context) {
                         Ok(resolved) => resolved,
                         Err(err) => {
                             blackboard.rollback_undo(undo);
@@ -415,7 +443,7 @@ impl DialogueSession {
                         }
                     };
                     let resolved_prompt_plural =
-                        match resolve_plural(&node.id, prompt_plural_count.as_ref(), blackboard) {
+                        match resolve_plural(&node.id, prompt_plural_count.as_ref(), context) {
                             Ok(resolved) => resolved,
                             Err(err) => {
                                 blackboard.rollback_undo(undo);
@@ -428,28 +456,25 @@ impl DialogueSession {
                         let visible = option
                             .condition
                             .as_ref()
-                            .is_none_or(|cond| cond.evaluate(blackboard));
+                            .is_none_or(|cond| cond.evaluate(context));
                         if !visible {
                             continue;
                         }
-                        let resolved_args = match resolve_args(&node.id, &option.args, blackboard) {
+                        let resolved_args = match resolve_args(&node.id, &option.args, context) {
                             Ok(resolved) => resolved,
                             Err(err) => {
                                 blackboard.rollback_undo(undo);
                                 return Err(err);
                             }
                         };
-                        let resolved_plural = match resolve_plural(
-                            &node.id,
-                            option.plural_count.as_ref(),
-                            blackboard,
-                        ) {
-                            Ok(resolved) => resolved,
-                            Err(err) => {
-                                blackboard.rollback_undo(undo);
-                                return Err(err);
-                            }
-                        };
+                        let resolved_plural =
+                            match resolve_plural(&node.id, option.plural_count.as_ref(), context) {
+                                Ok(resolved) => resolved,
+                                Err(err) => {
+                                    blackboard.rollback_undo(undo);
+                                    return Err(err);
+                                }
+                            };
                         available_ids.push(option.choice_id.clone());
                         available_options.push(ResolvedChoiceOption {
                             choice_id: option.choice_id.clone(),
@@ -482,14 +507,16 @@ impl DialogueSession {
                     then_node,
                     else_node,
                 } => {
-                    cursor = if condition.evaluate(blackboard) {
+                    cursor = if condition.evaluate(context) {
                         then_node.clone()
                     } else {
                         else_node.clone()
                     };
                 }
                 DialogueNodeKind::Mutate { mutations, next } => {
-                    if let Err(err) = blackboard.apply_batch_recording_undo(mutations, &mut undo) {
+                    if let Err(err) =
+                        blackboard.apply_batch_recording_undo(mutations, &mut undo, external)
+                    {
                         blackboard.rollback_undo(undo);
                         return Err(NarrativeStepError::Blackboard(err));
                     }
@@ -540,6 +567,27 @@ impl DialogueSession {
         graph: &DialogueGraphAsset,
         choice_id: &str,
     ) -> Result<(), NarrativeStepError> {
+        self.commit_choice(graph, choice_id, None)
+    }
+
+    /// Recheck a displayed option with the same local-first lookup as [`Self::step_with_context`].
+    pub fn select_choice_with_context(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        choice_id: &str,
+        blackboard: &NarrativeBlackboard,
+        external: &dyn NarrativeContextView,
+    ) -> Result<(), NarrativeStepError> {
+        let context = OverlayContextView::new(blackboard, external);
+        self.commit_choice(graph, choice_id, Some(&context))
+    }
+
+    fn commit_choice(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        choice_id: &str,
+        context: Option<&dyn NarrativeContextView>,
+    ) -> Result<(), NarrativeStepError> {
         if graph.content_digest() != self.content_digest {
             return Err(NarrativeStepError::ContentDigestMismatch {
                 expected: self.content_digest,
@@ -569,7 +617,14 @@ impl DialogueSession {
                 choice_id: choice_id.to_owned(),
             });
         };
-        let Some(selected) = options.iter().find(|opt| opt.choice_id == choice_id) else {
+        let Some(selected) = options.iter().find(|opt| {
+            opt.choice_id == choice_id
+                && context.is_none_or(|view| {
+                    opt.condition
+                        .as_ref()
+                        .is_none_or(|cond| cond.evaluate(view))
+                })
+        }) else {
             return Err(NarrativeStepError::InvalidChoice {
                 node_id: self.current_node_id.clone(),
                 choice_id: choice_id.to_owned(),
@@ -609,19 +664,21 @@ impl DialogueSession {
 fn resolve_args(
     node_id: &str,
     args: &[(String, NarrativeArgSource)],
-    blackboard: &NarrativeBlackboard,
+    context: &dyn NarrativeContextView,
 ) -> Result<BTreeMap<String, NarrativeValue>, NarrativeStepError> {
     let mut out = BTreeMap::new();
     for (name, source) in args {
         let value =
             source
-                .resolve(blackboard)
+                .resolve(context)
                 .map_err(|key| NarrativeStepError::MissingBlackboardArg {
                     node_id: node_id.to_owned(),
                     arg_name: name.clone(),
                     key,
                 })?;
-        out.insert(name.clone(), value);
+        // A host can compute text outside the blackboard's normal admission path.
+        value.validate().map_err(crate::BlackboardError::from)?;
+        out.insert(name.clone(), value.into_owned());
     }
     Ok(out)
 }
@@ -629,21 +686,21 @@ fn resolve_args(
 fn resolve_plural(
     node_id: &str,
     source: Option<&NarrativeArgSource>,
-    blackboard: &NarrativeBlackboard,
+    context: &dyn NarrativeContextView,
 ) -> Result<Option<i64>, NarrativeStepError> {
     let Some(source) = source else {
         return Ok(None);
     };
     let value =
         source
-            .resolve(blackboard)
+            .resolve(context)
             .map_err(|key| NarrativeStepError::MissingBlackboardArg {
                 node_id: node_id.to_owned(),
                 arg_name: "plural_count".to_owned(),
                 key,
             })?;
-    match value {
-        NarrativeValue::Int(count) => Ok(Some(count)),
+    match value.as_ref() {
+        NarrativeValue::Int(count) => Ok(Some(*count)),
         other => Err(NarrativeStepError::InvalidPluralCountType {
             node_id: node_id.to_owned(),
             found: other.kind_name(),

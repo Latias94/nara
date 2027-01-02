@@ -24,18 +24,15 @@ impl WaterFeature3d {
         self.device.reactive_views.remove(&view.view.id);
         self.device.lighting = None;
         self.device.pending.clear();
-        let Some(mask) = self
-            .extraction
-            .view_layers
-            .get(&view.view.id)
-            .map(|v| v.layers())
-        else {
+        let Some(view_vis) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
+        let mask = view_vis.layers();
         let origin = view.raster_origin();
         let wind_field = crate::gpu::required_wind(board.get::<nara_render_3d::WindField3d>())?;
         let globals = wind_field.globals(view.wind_origin(origin));
         let field = board.submission_field(WorldFieldShared::HYDROLOGY)?;
+        let terrain_field = board.submission_field(WorldFieldShared::TERRAIN_HEIGHT)?;
         let absolute_origin = crate::gpu::effective_temporal(view)
             .world_position_f64(origin)
             .to_array();
@@ -48,6 +45,18 @@ impl WaterFeature3d {
                     metadata
                         .bounds
                         .camera_relative_height_offset(absolute_origin),
+                )
+            });
+        let (terrain_height_uv, terrain_height_offset, has_terrain_height) = terrain_field
+            .as_ref()
+            .and_then(|_| board.get::<nara_render_3d::WorldTerrainHeightFieldMetadata>())
+            .map_or(([0.0; 4], 0.0, 0.0), |metadata| {
+                (
+                    metadata.bounds.camera_relative_uv_params(absolute_origin),
+                    metadata
+                        .bounds
+                        .camera_relative_height_offset(absolute_origin),
+                    1.0,
                 )
             });
         let frost = nara_render_data_3d::freeze_potential(self.environment.current(self.elapsed));
@@ -69,9 +78,17 @@ impl WaterFeature3d {
         let Some(visible) = self.visible.get(&view.view.id) else {
             return Ok(());
         };
+        let visible_foam_layers = visible.foam_layers;
+        let visible_wake_layers = visible.wake_layers;
+        let visible_foam_resolution = visible.foam_resolution;
         for &index in &visible.surfaces {
-            let ExtractedWater { surface, is_river } = &self.surfaces[index];
+            let ExtractedWater {
+                surface,
+                is_river,
+                wake_field,
+            } = &self.surfaces[index];
             let is_river = *is_river;
+            let wake_field = *wake_field;
             let foam_pose = self.foam_poses[index];
             let water = surface.component;
             let mut retain_reflection = None;
@@ -227,6 +244,10 @@ impl WaterFeature3d {
                 water.size
             };
             let hook = self.hooks.get(&surface.entity);
+            let dominant_k = spectrum.map_or(waves.frequency.max(0.08), |config| {
+                let (peak, _) = config.peak_and_alpha();
+                (peak * peak / 9.81).clamp(0.04, 4.0)
+            });
             let mut uniform = WaterUniform {
                 wind_tile: if water.use_world_wind && wind_field.authored {
                     let mut tile = globals.wind_tile;
@@ -235,6 +256,14 @@ impl WaterFeature3d {
                 } else {
                     [0.; 4]
                 },
+                wake_region: [0.0; 4],
+                terrain_height_uv,
+                terrain_height_meta: [
+                    terrain_height_offset,
+                    if is_river { 0.0 } else { has_terrain_height },
+                    dominant_k,
+                    0.0,
+                ],
                 relative_from_local,
                 normal_from_local: padded_mat3(normal_from_local),
                 world_normal_to_view,
@@ -376,17 +405,28 @@ impl WaterFeature3d {
                 drift_time: [drift.x, drift.y, delta, seconds],
                 layers: [layer, 0, fft, interactor_count],
             };
+            let water_y_abs =
+                absolute_origin[1] + f64::from(surface.world_from_local.translation.y - origin.y);
+            let entity_abs_xz = [
+                absolute_origin[0] + f64::from(surface.world_from_local.translation.x - origin.x),
+                absolute_origin[2] + f64::from(surface.world_from_local.translation.z - origin.z),
+            ];
             self.device.pending.push(PendingWater {
                 entity: surface.entity,
+                render_layers: water.render_layers,
                 is_river,
                 grid,
                 uniform,
                 foam,
                 wake_lifetime: foam::wake_lifetime(&foam, 0.0),
                 anchor,
+                water_y_abs,
+                entity_abs_xz,
                 absolute_foam_region,
                 foam_pose,
                 wakes,
+                wake_field,
+                assigned_wake_layer: None,
                 reflection: reflection.map(|(view, _, residency, _)| (view, residency)),
                 spectrum,
                 time,
@@ -409,6 +449,7 @@ impl WaterFeature3d {
         let target = crate::gpu::PipelineKey::from(view);
         if self.device.gpu.is_none() {
             foam::admit(gpu.gpu_context().into())?;
+            wake::WakeCompute::admit(gpu.gpu_context().into())?;
             gpu::admit_surface(
                 gpu.gpu_context().into(),
                 Some(target),
@@ -434,16 +475,105 @@ impl WaterFeature3d {
             {
                 // Preserve geometry and shading with the configured Gerstner waves.
                 draw.spectrum = None;
-                draw.uniform.control[0] = 0;
+                draw.uniform.control[0] &= !3;
                 draw.foam.layers[2] = 0;
             }
         }
         let targets = state.foam_targets(
             gpu,
-            (view.view.id, mask, visible.foam_layers),
+            (
+                view.view.id,
+                mask,
+                visible_foam_layers,
+                visible_wake_layers,
+                visible_foam_resolution,
+            ),
             &mut self.device.pending,
             view.temporal.reset_geometry,
         )?;
+        // Water-2B Pillar A: Step 2D SWE dynamic vessel wakes & pack into dedicated wake_layers
+        // BEFORE packing WaterUniform bytes and BEFORE FoamCompute::update (zero aliasing).
+        if targets.writable && visible_wake_layers > 0 {
+            let mut wake_ordinal = 0u32;
+            for draw in &mut self.device.pending {
+                if wake_ordinal >= visible_wake_layers {
+                    break;
+                }
+                let Some(cfg) = draw.wake_field else {
+                    continue;
+                };
+                if draw.is_river {
+                    continue;
+                }
+                let caps = wake::wake_preset_caps(draw.foam_pose.preset);
+                let sim_res = cfg.resolved_resolution(caps.max_wake_resolution);
+                let wake_layer = visible_foam_layers + wake_ordinal;
+                let anchor_abs_xz = match cfg.anchor {
+                    crate::WaterWakeAnchor3d::Camera => [absolute_origin[0], absolute_origin[2]],
+                    crate::WaterWakeAnchor3d::Entity => draw.entity_abs_xz,
+                };
+                let sanitized = cfg.sanitized();
+                let dx = f64::from(sanitized.domain_size_m) / f64::from(sim_res);
+                let target_origin = wake::toroidal_origin_texel(anchor_abs_xz, dx, sim_res);
+                let domain_min_abs = [target_origin[0] as f64 * dx, target_origin[1] as f64 * dx];
+                self.wake_vessel_scratch.clear();
+                for src in &self.wake_sources {
+                    if self.wake_vessel_scratch.len() >= caps.max_vessels {
+                        break;
+                    }
+                    // P2-4: check both full camera ViewVisibility (including entity exclusions)
+                    // and intersection with the receiving water surface's render_layers.
+                    if !view_vis.sees(src.entity, src.render_layers)
+                        || !src.render_layers.intersects(draw.render_layers)
+                    {
+                        continue;
+                    }
+                    if let Some(packed) = wake::pack_vessel_for_domain(
+                        src,
+                        src.prev_abs_pos,
+                        domain_min_abs,
+                        draw.water_y_abs,
+                        f64::from(sanitized.domain_size_m),
+                    ) {
+                        self.wake_vessel_scratch.push(packed);
+                    }
+                }
+                if let Some(dom) = state.wake_pool.get_or_create(
+                    gpu,
+                    &state.wake,
+                    (view.view.id, draw.entity),
+                    sim_res,
+                    state.frame,
+                ) {
+                    let abs_region = dom.step_and_pack(
+                        gpu,
+                        &state.wake,
+                        wake::WakeStepInput {
+                            cfg: &sanitized,
+                            anchor_abs_xz,
+                            dt_frame: delta,
+                            reset_geometry: view.temporal.reset_geometry,
+                            vessels: &self.wake_vessel_scratch,
+                            readout_view: &targets.current,
+                            readout_id: targets.current_residency,
+                            readout_res: visible_foam_resolution,
+                            readout_layer: wake_layer,
+                        },
+                    )?;
+                    draw.uniform.wake_region = [
+                        (abs_region[0] - absolute_origin[0]) as f32,
+                        (abs_region[1] - absolute_origin[2]) as f32,
+                        abs_region[2] as f32,
+                        abs_region[3] as f32,
+                    ];
+                    // Pack wake_layer + 1 into bits [8..16], preserving bit 0 strictly for FFT (P0-4).
+                    draw.uniform.control[0] =
+                        (draw.uniform.control[0] & !(0xff << 8)) | ((wake_layer + 1) << 8);
+                    draw.assigned_wake_layer = Some(wake_layer);
+                    wake_ordinal += 1;
+                }
+            }
+        }
         for draw in &mut self.device.pending {
             let prev = if draw.foam.layers[1] != 0 {
                 self.device
@@ -548,8 +678,9 @@ impl WaterFeature3d {
             };
             let use_foam = targets.writable
                 && (draw.spectrum.is_some() || draw.wake_lifetime > 0.0)
-                && draw.foam.layers[0] < visible.foam_layers;
-            let foam = if use_foam {
+                && draw.foam.layers[0] < visible_foam_layers;
+            let use_foam_tex = use_foam || draw.assigned_wake_layer.is_some();
+            let foam = if use_foam_tex {
                 &targets.current
             } else {
                 &state.flat_ocean
@@ -560,6 +691,13 @@ impl WaterFeature3d {
                 |field| field.texture.target.view.clone(),
             );
             let hydrology_residency = field.as_ref().and_then(|field| field.texture.allocation_id);
+            let terrain_height_view = terrain_field.as_ref().map_or_else(
+                || state.flat_hydrology.clone(),
+                |field| field.texture.target.view.clone(),
+            );
+            let terrain_height_residency = terrain_field
+                .as_ref()
+                .and_then(|field| field.texture.allocation_id);
             let reactive_binding_key = gpu::WaterReactiveBindingKey {
                 textures: [
                     displacement.clone(),
@@ -567,12 +705,14 @@ impl WaterFeature3d {
                     foam.clone(),
                     hydrology_view.clone(),
                     wind_field.noise.clone(),
+                    terrain_height_view.clone(),
                 ],
                 residency: [
                     ocean_id,
-                    use_foam.then_some(targets.current_residency),
+                    use_foam_tex.then_some(targets.current_residency),
                     hydrology_residency,
                     Some(wind_field.noise_residency),
+                    terrain_height_residency,
                 ],
             };
             let (reflection, reflection_residency) = draw
@@ -588,16 +728,18 @@ impl WaterFeature3d {
                 targets.previous.clone(),
                 hydrology_view,
                 wind_field.noise.clone(),
+                terrain_height_view,
             ];
             let residency = [
                 view.opaque_scene_color_residency,
                 view.opaque_depth_residency,
                 reflection_residency,
                 ocean_id,
-                use_foam.then_some(targets.current_residency),
+                use_foam_tex.then_some(targets.current_residency),
                 targets.previous_residency,
                 hydrology_residency,
                 Some(wind_field.noise_residency),
+                terrain_height_residency,
             ];
             let binding = state.bind(
                 gpu.device(),
@@ -609,9 +751,11 @@ impl WaterFeature3d {
             );
             let wake_offset = (offset + layout.wakes) as u32;
             if use_foam {
-                state
-                    .foam_jobs
-                    .push((binding.foam, [(offset + layout.foam) as u32, wake_offset]));
+                state.foam_jobs.push((
+                    binding.foam,
+                    [(offset + layout.foam) as u32, wake_offset],
+                    visible_foam_resolution,
+                ));
             }
             let bindings = binding.group;
             let offsets = [offset as u32, wake_offset];
@@ -631,7 +775,9 @@ impl WaterFeature3d {
                 pipeline,
                 entity: draw.entity,
                 foam,
-                foam_layer: use_foam.then_some(draw.uniform.control[1]),
+                foam_layer: (use_foam && draw.uniform.control[1] > 0)
+                    .then(|| draw.uniform.control[1] - 1),
+                wake_layer: draw.assigned_wake_layer,
                 bindings,
                 index,
                 vertices,

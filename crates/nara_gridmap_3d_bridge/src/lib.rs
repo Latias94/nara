@@ -8,6 +8,7 @@ pub mod physics;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod streaming;
+pub mod tactical_overlay;
 #[cfg(any(feature = "nav", feature = "physics", feature = "render"))]
 mod transform;
 
@@ -22,6 +23,7 @@ pub mod prelude {
         GridKitPickMap, GridMapRenderConfig, GridMapRenderHydrator, GridMapRenderProxy,
         GridMaterialPalette,
     };
+    pub use crate::tactical_overlay::*;
     pub use crate::{GridMap3dPlugins, streaming::GridMapPartitionResidencyBridge};
 }
 

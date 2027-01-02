@@ -105,10 +105,10 @@ pub use heightfield_sources::{
     TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d, WorldRectXz3d,
 };
 pub use hydrology3d::{
-    HydrologyField3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d, River3d,
-    RiverControlPoint3d, WaterPhase3d, WaterProximitySample, WaterSample3d, WaterSurfaceQuery,
-    WorldBudgetCount3d, compose_water_sample, finite_water_bank_distance, freeze_potential,
-    river_channel_profile,
+    HydrologyField3d, HydrologyShallowWater3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d,
+    River3d, RiverControlPoint3d, WaterPhase3d, WaterProximitySample, WaterSample3d,
+    WaterSurfaceQuery, WorldBudgetCount3d, compose_water_sample, finite_water_bank_distance,
+    freeze_potential, kp_velocity_from_momentum, river_channel_profile,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,
@@ -187,6 +187,12 @@ pub use world3d::{
     WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceEvalOptions,
     WaterSurfaceEvaluator, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
     WorldInteractorState3d, resolve_water_subdivisions,
+};
+// Water-2B
+pub use world3d::{
+    HullProfile3d, ShallowWaterBoundary3d, ShallowWaterDomain3d, ShallowWaterInitialFill3d,
+    ShallowWaterSource3d, WaterWakeAnchor3d, WaterWakeField3d, Waterfall3d, WaterfallCrestPoint3d,
+    WaterfallPlungeImpact3d, WaterfallSheetSample3d,
 };
 
 pub mod prelude {
@@ -267,6 +273,12 @@ macro_rules! render_components_3d {
             Lightmap3dSource,
             LightmapAtlas3d,
             IrradianceProbe3d,
+            // Water-2B
+            HullProfile3d,
+            ShallowWaterDomain3d,
+            ShallowWaterSource3d,
+            WaterWakeField3d,
+            Waterfall3d,
         )
     };
 }
@@ -466,6 +478,7 @@ mod catalog_tests {
             "nara.GpuParticleTrail3d",
             "nara.GtaoSettings",
             "nara.HeroCloudVolume3d",
+            "nara.HullProfile3d",
             "nara.InkCreaseSettings3d",
             "nara.IrradianceProbe3d",
             "nara.LightCookie3d",
@@ -489,6 +502,8 @@ mod catalog_tests {
             "nara.RenderDebugView3d",
             "nara.River3d",
             "nara.ShadowMobility3d",
+            "nara.ShallowWaterDomain3d",
+            "nara.ShallowWaterSource3d",
             "nara.SkinnedMultiMesh3d",
             "nara.SscsSettings",
             "nara.SsilSettings",
@@ -507,6 +522,8 @@ mod catalog_tests {
             "nara.Water3d",
             "nara.WaterExclusion3d",
             "nara.WaterFloater3d",
+            "nara.WaterWakeField3d",
+            "nara.Waterfall3d",
             "nara.WorldInteractor3d",
             "nara.WorldUi3d",
         ];

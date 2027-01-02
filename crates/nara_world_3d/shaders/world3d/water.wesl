@@ -32,7 +32,9 @@ struct WaterExclusion {
     row_x: vec4f,
     row_y: vec4f,
     row_z: vec4f,
-    half_size: vec4f, // Local half extents and cylinder flag.
+    half_size: vec4f, // Local half extents and shape kind (0=Box, 1=Cylinder, 2=Hull).
+    hull_a: vec4f,    // (half_length, half_beam, keel_y, deck_y)
+    hull_b: vec4f,    // (bow_power, stern_power, transom_ratio, wall_inset)
 }
 
 @if(WATER_HOOK)
@@ -92,6 +94,9 @@ struct Water {
     specular_steps: u32,
     grid_phase: vec2f,
     wind_tile: vec4f,
+    wake_region: vec4f,         // Camera-relative SWE wake domain (min_x, min_z, inv_w, inv_h).
+    terrain_height_uv: vec4f,   // Camera-relative TERRAIN_HEIGHT (min_x, min_z, inv_w, inv_h).
+    terrain_height_meta: vec4f, // (height_origin_offset, enabled_flag, dominant_k, unused).
     exclusions: array<WaterExclusion, 32>,
     jitter_pixels: vec4f,
     planar_region: ImageRegionUniform,
@@ -110,6 +115,7 @@ struct Water {
 @group(0) @binding(9) var<storage, read> interactors: array<WakeInteractor>;
 @group(0) @binding(10) var hydrology_field: texture_2d<f32>;
 @group(0) @binding(11) var world_wind_noise: texture_2d<f32>;
+@group(0) @binding(12) var terrain_height: texture_2d<f32>;
 
 // Match the advected, rebased noise coordinates of vegetation. Rolling gusts
 // and finer capillary patches broaden the GGX lobe without changing FFT phase.
@@ -552,6 +558,60 @@ fn vertex_wave_self_shadow(
     return vec2f(1.0 - occluded, optical_path);
 }
 
+// Samples the dynamic 2D SWE wake readout packed in an appended layer of `foam_history`.
+// Returns (eta, d_eta_dx, d_eta_dz, swe_foam) and coverage in [0, 1] via a 2-tuple struct.
+struct SweWakeSample {
+    data: vec4f,
+    coverage: f32,
+}
+
+fn sample_swe_wake(relative_xz: vec2f) -> SweWakeSample {
+    let wake_layer_plus_one = (surface.control.x >> 8u) & 0xffu;
+    if wake_layer_plus_one == 0u || any(surface.wake_region.zw <= vec2f(0.0)) {
+        return SweWakeSample(vec4f(0.0), 0.0);
+    }
+    let uv = (relative_xz - surface.wake_region.xy) * surface.wake_region.zw;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return SweWakeSample(vec4f(0.0), 0.0);
+    }
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let coverage = smoothstep(0.0, 0.06, edge);
+    let data = textureSampleLevel(foam_history, reflection_sampler, uv, wake_layer_plus_one - 1u, 0.0);
+    return SweWakeSample(data * coverage, coverage);
+}
+
+// Vertex-only bathymetry shoaling using WorldFieldShared::TERRAIN_HEIGHT (+0 fragment textures).
+// Returns (bed_depth, breaking_intensity, bed_slope, valid_weight).
+fn vertex_bathymetry_shoaling(base_rel: vec3f, disp_y: f32) -> vec4f {
+    if surface.terrain_height_meta.y <= 0.5 || any(surface.terrain_height_uv.zw <= vec2f(0.0)) {
+        return vec4f(0.0);
+    }
+    let uv = (base_rel.xz - surface.terrain_height_uv.xy) * surface.terrain_height_uv.zw;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return vec4f(0.0);
+    }
+    // Smooth border feathering so single-tile terrain boundaries have zero shoaling cliff (P1-4).
+    let border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let border_fade = smoothstep(0.0, 0.04, border);
+    let ts = textureSampleLevel(terrain_height, reflection_sampler, uv, 0.0);
+    let valid = saturate(ts.w) * border_fade;
+    if valid <= 1e-3 {
+        return vec4f(0.0);
+    }
+    let bed_y = ts.x + surface.terrain_height_meta.x;
+    let bed_depth = max(base_rel.y - bed_y, 0.0);
+    let bed_slope = length(ts.yz);
+    let k_dom = max(surface.terrain_height_meta.z, 0.08);
+    let kh = clamp(k_dom * max(bed_depth, 0.05), 0.02, 8.0);
+    let th = tanh(kh);
+    let sh = sinh(min(2.0 * kh, 12.0));
+    let n_group = 0.5 * (1.0 + (2.0 * kh) / max(sh, 1e-4));
+    let k_s = clamp(1.0 / sqrt(max(2.0 * n_group * th, 0.15)), 0.85, 1.65);
+    let wave_h = abs(disp_y) * 2.0 * k_s;
+    let breaking = saturate((wave_h / max(bed_depth, 0.10) - 0.55) / 0.35) * valid;
+    return vec4f(bed_depth, breaking, bed_slope, valid * k_s);
+}
+
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32,
         @location(0) river_position: vec3f, @location(1) river_uv: vec2f,
         @location(2) river_channel: vec4f, @location(3) river_tint: vec4f) -> WaterVertex {
@@ -588,7 +648,19 @@ fn vertex_wave_self_shadow(
     }
     let base = (surface.relative_from_local * vec4f(xz.x, 0.0, xz.y, 1.0)).xyz;
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
-    let wake_height = water_wake(base, up).height;
+    let shoal = vertex_bathymetry_shoaling(base, displacement.y);
+    if shoal.w > 0.0 {
+        let valid_w = saturate(shoal.w);
+        let k_s = max(shoal.w / max(valid_w, 1e-4), 1.0);
+        let beach_taper = smoothstep(0.0, 0.35, shoal.x);
+        let shoal_scale = mix(1.0, k_s * beach_taper, valid_w);
+        displacement.y *= shoal_scale;
+        displacement.x *= mix(1.0, (1.0 + 0.25 * shoal.y) * beach_taper, valid_w);
+        displacement.z *= mix(1.0, (1.0 + 0.25 * shoal.y) * beach_taper, valid_w);
+    }
+    let swe = sample_swe_wake(base.xz);
+    let analytic_wake_height = water_wake(base, up).height * (1.0 - swe.coverage);
+    let wake_height = analytic_wake_height + swe.data.x;
     let delta = (surface.relative_from_local * vec4f(displacement, 0.0)).xyz + up * wake_height;
     let ice = field_ice(base, 0.0);
     let freeze_coverage = clamp(ice / 0.18, 0.0, 1.0);
@@ -605,7 +677,7 @@ fn vertex_wave_self_shadow(
         base + offset,
         vec3f(dot(animated, up), shadow_path.x, shadow_path.y),
         vec2f(0.0),
-        vec4f(0.0),
+        shoal,
         vec4f(0.0),
     );
     @if(WATER_REACTIVE) out.ice = vec2f(ice, saturate(ice / 0.22));
@@ -955,7 +1027,26 @@ fn water_excluded(relative: vec3f) -> bool {
     for (var i = 0u; i < u32(surface.origin_count.w); i += 1u) {
         let volume = surface.exclusions[i];
         let local = vec3f(dot(volume.row_x, point), dot(volume.row_y, point), dot(volume.row_z, point));
-        if all(abs(local) <= volume.half_size.xyz) {
+        if volume.half_size.w > 1.5 {
+            // Closed-form analytic open-top hull SDF (matches WaterExclusionShape3d::Hull).
+            let half_len = volume.hull_a.x;
+            let half_beam = volume.hull_a.y;
+            let keel_y = volume.hull_a.z;
+            let deck_y = volume.hull_a.w;
+            let inset = max(volume.hull_b.w, 0.0);
+            if local.y >= keel_y + inset && local.y <= deck_y && abs(local.z) <= max(half_len - inset, 0.0) {
+                let u = clamp(local.z / max(half_len, 1e-5), -1.0, 1.0);
+                let transom = clamp(volume.hull_b.z, 0.0, 1.0);
+                let power = select(volume.hull_b.y, volume.hull_b.x, u >= 0.0);
+                let base_plan = max(1.0 - pow(abs(u), clamp(power, 0.25, 12.0)), 0.0);
+                let plan = select(transom + (1.0 - transom) * base_plan, base_plan, u >= 0.0);
+                let v_t = clamp((local.y - keel_y) / max(deck_y - keel_y, 1e-5), 0.0, 1.0);
+                let half_w = max(half_beam * plan * sqrt(v_t) - inset, 0.0);
+                if abs(local.x) <= half_w {
+                    return true;
+                }
+            }
+        } else if all(abs(local) <= volume.half_size.xyz) {
             let radial = local.xz / volume.half_size.x;
             if volume.half_size.w == 0.0 || dot(radial, radial) <= 1.0 {
                 return true;
@@ -1155,23 +1246,34 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
     roughness = clamp(sqrt(sqrt(min(1.0, a2_base + slope_var))), 0.045, 1.0);
     let base = (surface.relative_from_local * vec4f(ripple_xz.x, 0.0, ripple_xz.y, 1.0)).xyz;
     let wake = water_wake(base, up);
+    let swe = sample_swe_wake(base.xz);
+    let analytic_grad = wake.gradient * (1.0 - swe.coverage);
+    let swe_grad = vec3f(swe.data.y, 0.0, swe.data.z);
     let grain = sin(input.xz.x * 63.0 + sin(input.xz.y * 38.0)) * sin(input.xz.y * 71.0);
     let glaze = unit(up + vec3f(grain * 0.10, 0.0, grain * 0.06), up);
-    n = unit(mix(mix(n - wake.gradient, up, horizon), glaze, ice.y), up) * facing;
+    n = unit(mix(mix(n - analytic_grad - swe_grad, up, horizon), glaze, ice.y), up) * facing;
     if facing > 0.0 { n = visible_water_normal(n, up, v); }
     if !river && facing > 0.0 {
         let history_uv = (ripple_xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
         let tile_fade = smoothstep(0.0, 0.025, min(margin.x, margin.y));
-        let raw_history = textureSampleLevel(foam_history, reflection_sampler, history_uv,
-            surface.control.y, 0.0);
+        // P2-1: `control.y` encodes regular foam layer as `layer + 1` (0 = none), preventing
+        // wake-only Gerstner water from sampling SWE wake layer 0 as foam history.
+        var raw_history = vec4f(0.0);
+        if surface.control.y != 0u {
+            raw_history = textureSampleLevel(foam_history, reflection_sampler, history_uv,
+                surface.control.y - 1u, 0.0);
+        }
         let hist_cap = raw_history.r * tile_fade;
         let hist_offset = raw_history.gb * tile_fade;
         let hist_air = raw_history.a * tile_fade;
         let foam_anchor = vec2f(surface.shallow.w, surface.deep.w);
         let rings = foam_air_rings(ripple_xz + foam_anchor - hist_offset, footprint);
-        let cap_signal = max(max(0.78 * crest_foam * surface.ocean.w, 0.72 * wake.foam), hist_cap);
-        let air_signal = max(hist_air, cap_signal * 0.65);
+        let wake_foam = max(0.72 * wake.foam * (1.0 - swe.coverage), 0.85 * swe.data.w);
+        // Bathymetry breaking / swash foam forwarded from vertex stage (P1-4, +0 frag textures).
+        let shoal_foam = saturate(input.channel.y * 0.82);
+        let cap_signal = max(max(max(0.78 * crest_foam * surface.ocean.w, wake_foam), shoal_foam), hist_cap);
+        let air_signal = max(max(hist_air, swe.data.w * 0.72), cap_signal * 0.65);
         var dense_cap = saturate(cap_signal * mix(0.68, 1.15, rings.x)) * (1.0 - horizon);
         var thin_film = saturate((air_signal * 0.75 + cap_signal * 0.35) * rings.x) * (1.0 - horizon);
         var subsurface_bubbles = saturate(air_signal * 0.85 * rings.y) * (1.0 - horizon);

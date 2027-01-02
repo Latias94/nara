@@ -797,3 +797,89 @@ fn nav_tiles_succeed_when_render_only_load_exceeds_full_bake_budget() {
         assert!(grid.tile_count() >= 1, "{topology:?}");
     }
 }
+
+#[test]
+fn transient_links_survive_rejected_terrain_and_nav_configuration_changes() {
+    let mut map = river();
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    publish(&mut state, &mut map, &mut grid, config());
+    let link = DynamicTacticalEdge {
+        id: DynamicTacticalEdgeId(1),
+        from: span(3, 1, 8),
+        to: span(8, 1, 8),
+        move_kind: TacticalMoveKind::Walk,
+        bidirectional: true,
+    };
+    state.graph.add_dynamic_edge(link).unwrap();
+    let mut revised = config();
+    revised.tactical_rules.diagonals = true;
+    publish(&mut state, &mut map, &mut grid, revised);
+    assert_eq!(state.graph.dynamic_edges()[&link.id], link);
+    cell(&mut map, P::new(3, 0, 1), 0);
+    state
+        .prepare(&map, revised, Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap()
+        .decide(&mut map, false)
+        .unwrap();
+    assert!(
+        state
+            .graph
+            .edges_from(link.to)
+            .any(|e| e.target == link.from)
+    );
+    publish(&mut state, &mut map, &mut grid, revised);
+    assert!(state.graph.dynamic_edges().is_empty());
+}
+
+#[test]
+fn committed_pruning_is_ordered_survives_rejection_and_clears_on_next_commit() {
+    let mut map = river();
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    publish(&mut state, &mut map, &mut grid, config());
+    for (id, x) in [(7, 3), (4, 2), (1, 3)] {
+        state
+            .graph
+            .add_dynamic_edge(DynamicTacticalEdge {
+                id: DynamicTacticalEdgeId(id),
+                from: span(x, 1, 8),
+                to: span(8, 1, 8),
+                move_kind: TacticalMoveKind::Walk,
+                bidirectional: id != 1,
+            })
+            .unwrap();
+    }
+    cell(&mut map, P::new(3, 0, 1), 0);
+    publish(&mut state, &mut map, &mut grid, config());
+    let pruned = [DynamicTacticalEdgeId(1), DynamicTacticalEdgeId(7)];
+    assert_eq!(state.last_pruned_dynamic_edges, pruned);
+    assert_eq!(state.graph.dynamic_edges().len(), 1);
+    cell(&mut map, P::new(2, 0, 1), 0);
+    state
+        .prepare(&map, config(), Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap()
+        .decide(&mut map, false)
+        .unwrap();
+    assert_eq!(state.last_pruned_dynamic_edges, pruned);
+    let stale = state
+        .prepare(&map, config(), Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap();
+    cell(&mut map, P::new(2, 0, 1), 1);
+    assert!(matches!(
+        stale.decide(&mut map, true),
+        Err(GridMapNavError::Stale)
+    ));
+    assert_eq!(state.last_pruned_dynamic_edges, pruned);
+    publish(&mut state, &mut map, &mut grid, config());
+    assert!(state.last_pruned_dynamic_edges.is_empty());
+    assert!(
+        state
+            .graph
+            .dynamic_edges()
+            .contains_key(&DynamicTacticalEdgeId(4))
+    );
+}

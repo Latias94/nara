@@ -1,6 +1,18 @@
 use crate::{GridCellCoord as P, GridChunkCoord as C, GridMap3dError as E, *};
 use nara_core::Vec3;
 use std::collections::BTreeMap;
+
+/// Runtime links checkpointed separately from immutable terrain. Derived arcs and
+/// cover are rebuilt against the restored terrain before publication.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DynamicTacticalEdgeSnapshot(pub Vec<DynamicTacticalEdge>);
+
+impl TacticalGridGraph {
+    pub fn dynamic_edge_snapshot(&self) -> DynamicTacticalEdgeSnapshot {
+        DynamicTacticalEdgeSnapshot(self.dynamic_edges().values().copied().collect())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicationToken {
     pub map_incarnation: u64,

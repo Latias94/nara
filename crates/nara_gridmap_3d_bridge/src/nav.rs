@@ -114,6 +114,8 @@ type Owners = BTreeMap<NavTileCoord, TileOwner>;
 #[derive(Component, Debug, Default)]
 pub struct GridMapTacticalState {
     pub graph: TacticalGridGraph,
+    /// Links pruned by the most recently accepted generation, in stable ID order.
+    pub last_pruned_dynamic_edges: Vec<DynamicTacticalEdgeId>,
     pub generation: u64,
     pub last_error: Option<GridMapNavError>,
     config: GridMapNavBridgeConfig,
@@ -232,19 +234,14 @@ impl GridMapTacticalState {
             .max(config.cell_clearance_substeps)
             .max(height as u32);
         let graph = if reset {
-            TacticalGridGraph::try_build_from_map(map, &rules, &mut budget.tactical)
+            self.graph.try_rebuild(map, &rules, &mut budget.tactical)
         } else {
-            // Stream the keys into the budgeted set. Stacked chunks share XZ columns.
-            let columns = dirty.iter().filter_map(|c| c.origin()).flat_map(|base| {
-                (0..CHUNK_SIZE as i32).flat_map(move |x| {
-                    (0..CHUNK_SIZE as i32).map(move |z| ColumnCoord {
-                        a: base.x + x,
-                        b: base.z + z,
-                    })
-                })
-            });
-            self.graph
-                .try_with_dirty_columns(map, columns, &rules, &mut budget.tactical)
+            TacticalGridGraph::dirty_chunk_columns(map, dirty, &mut budget.tactical).and_then(
+                |columns| {
+                    self.graph
+                        .try_with_dirty_columns(map, columns, &rules, &mut budget.tactical)
+                },
+            )
         }
         .map_err(|error| match error {
             GridMap3dError::EditBudgetExceeded => GridMapNavError::Tile(NavTileError::TooLarge),
@@ -256,6 +253,7 @@ impl GridMapTacticalState {
             .ok_or(GridMap3dError::RevisionOverflow)?;
         let mut next = Self {
             graph,
+            last_pruned_dynamic_edges: Vec::new(),
             generation,
             config,
             frame: Some(frame),
@@ -284,7 +282,9 @@ impl GridMapTacticalState {
         }
         let replacement =
             grid.prepare_tile_replacement_at_origin(incoming, owner, outgoing, &origin)?;
+        let pruned_dynamic_edges = self.graph.pruned_dynamic_edges(&next.graph);
         Ok(Some(GridMapNavBatch {
+            pruned_dynamic_edges,
             state: self,
             replacement,
             next,
@@ -295,6 +295,7 @@ impl GridMapTacticalState {
 }
 
 pub struct GridMapNavBatch<'a> {
+    pruned_dynamic_edges: Vec<DynamicTacticalEdgeId>,
     state: &'a mut GridMapTacticalState,
     replacement: nara_nav::NavTileReplacement3d<'a>,
     next: GridMapTacticalState,
@@ -309,7 +310,7 @@ impl GridMapNavBatch<'_> {
         self.replacement.sync_world_origin(origin);
     }
     pub fn decide(self, map: &mut GridMap3d, accept: bool) -> Result<(), GridMapNavError> {
-        let next = self.next;
+        let mut next = self.next;
         if accept
             && (map.publication_epoch() != self.epoch
                 || !map.occupied_chunks().eq(next.tokens.keys().copied())
@@ -326,6 +327,7 @@ impl GridMapNavBatch<'_> {
             for token in next.tokens.values() {
                 map.acknowledge(token, DOMAINS[0] | DOMAINS[1]);
             }
+            next.last_pruned_dynamic_edges = self.pruned_dynamic_edges;
             *self.state = next;
         }
         Ok(())
