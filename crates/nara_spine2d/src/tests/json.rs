@@ -532,3 +532,246 @@ fn cook_json_to_skel_round_trips_poses_events_and_meshes() {
     };
     assert_eq!(names(&json_events), names(&bin_events));
 }
+
+#[test]
+fn paused_virtual_player_avoids_mesh_churn_and_republishes_on_mutation_or_swap() {
+    use nara_ecs::Messages;
+
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let mut p = player();
+    p.clock = SimClock::Virtual;
+    p.set_animation(0, "strike", false);
+    let id = app.world_mut().unwrap().spawn(p).id();
+
+    // Advance one active frame so the player publishes an initial animated pose.
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    // Pause virtual time via global time_scale = 0.0 so CoreStage::Update still runs every frame
+    // while VirtualTime::delta_seconds() == 0.0.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.0)
+        .unwrap();
+
+    let baseline_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    let baseline_player = app.world().get::<SpinePlayer>(id).unwrap();
+    let baseline_pose_rev = baseline_player.pose_revision();
+    let baseline_pub_rev = baseline_player.published_mesh_revision();
+    assert_eq!(baseline_pose_rev, 1);
+    assert_eq!(baseline_pub_rev, 1);
+    assert_eq!(baseline_mesh.revision, 1);
+
+    // 5 paused frames (both wall-clock frames with virtual time_scale = 0 and Duration::ZERO)
+    // must not step, re-render, re-allocate, or bump any revision.
+    for delta in [
+        Duration::from_millis(16),
+        Duration::from_millis(16),
+        Duration::from_millis(16),
+        Duration::from_millis(16),
+        Duration::ZERO,
+    ] {
+        app.update_with_delta(delta).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<nara_app::VirtualTime>()
+                .delta_seconds(),
+            0.0
+        );
+        let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        assert_eq!(player.pose_revision(), baseline_pose_rev);
+        assert_eq!(player.published_mesh_revision(), baseline_pub_rev);
+        assert_eq!(mesh.revision, baseline_mesh.revision);
+        assert!(Arc::ptr_eq(&mesh.snapshot(), &baseline_mesh));
+    }
+
+    // Mutating the skeleton while paused triggers exactly one update, then zero churn.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpinePlayer>(id)
+        .unwrap()
+        .skeleton_mut()
+        .set_scale_x(-1.0);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let mutated_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    assert_eq!(mutated_mesh.revision, baseline_mesh.revision + 1);
+    assert!(!Arc::ptr_eq(&mutated_mesh, &baseline_mesh));
+    near(
+        mutated_mesh.bounds.unwrap().min.x,
+        -baseline_mesh.bounds.unwrap().max.x,
+    );
+    let mutated_pose_rev = app.world().get::<SpinePlayer>(id).unwrap().pose_revision();
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        assert_eq!(player.pose_revision(), mutated_pose_rev);
+        assert_eq!(mesh.revision, mutated_mesh.revision);
+        assert!(Arc::ptr_eq(&mesh.snapshot(), &mutated_mesh));
+    }
+
+    // Queuing a command while paused applies it once, emits Start, then stops churning.
+    let mut events = app.world().resource::<Messages<SpineEvent>>().get_cursor();
+    let _ = events
+        .read(app.world().resource::<Messages<SpineEvent>>())
+        .count();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpinePlayer>(id)
+        .unwrap()
+        .set_animation(0, "strike", true);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let queued_events: Vec<_> = events
+        .read(app.world().resource::<Messages<SpineEvent>>())
+        .map(|e| e.record.event.clone())
+        .collect();
+    assert!(queued_events.iter().any(|e| matches!(e, Start)));
+    let queued_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    assert_eq!(queued_mesh.revision, mutated_mesh.revision + 1);
+    let queued_pose_rev = app.world().get::<SpinePlayer>(id).unwrap().pose_revision();
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        assert_eq!(player.pose_revision(), queued_pose_rev);
+        assert_eq!(mesh.revision, queued_mesh.revision);
+        assert!(Arc::ptr_eq(&mesh.snapshot(), &queued_mesh));
+    }
+
+    // Swapping DynamicMesh2d while paused immediately republishes into the new component,
+    // then resumes zero churn.
+    let fresh_mesh = DynamicMesh2d::default();
+    let fresh_snapshot = fresh_mesh.snapshot();
+    app.world_mut().unwrap().entity_mut(id).insert(fresh_mesh);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let swapped_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    assert!(!Arc::ptr_eq(&swapped_mesh, &fresh_snapshot));
+    assert!(!swapped_mesh.draws.is_empty());
+    assert_eq!(swapped_mesh.revision, 1);
+    let swapped_pose_rev = app.world().get::<SpinePlayer>(id).unwrap().pose_revision();
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        assert_eq!(player.pose_revision(), swapped_pose_rev);
+        assert_eq!(mesh.revision, swapped_mesh.revision);
+        assert!(Arc::ptr_eq(&mesh.snapshot(), &swapped_mesh));
+    }
+
+    // Removing DynamicMesh2d while paused reports MissingMesh; reinserting recovers once.
+    let mut failures = app
+        .world()
+        .resource::<Messages<SpineFailure>>()
+        .get_cursor();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .remove::<DynamicMesh2d>();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let missing: Vec<_> = failures
+        .read(app.world().resource::<Messages<SpineFailure>>())
+        .collect();
+    assert_eq!(missing.len(), 1);
+    assert!(matches!(missing[0].error, SpineError::MissingMesh));
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .insert(DynamicMesh2d::default());
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        failures
+            .read(app.world().resource::<Messages<SpineFailure>>())
+            .count(),
+        0
+    );
+    let recovered = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    assert!(!recovered.draws.is_empty());
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(Arc::ptr_eq(
+            &app.world().get::<DynamicMesh2d>(id).unwrap().snapshot(),
+            &recovered
+        ));
+    }
+}
+
+#[test]
+fn zero_time_scale_applies_queued_commands_once_then_avoids_churn() {
+    use nara_ecs::Messages;
+
+    for (clock, mode) in [
+        (SimClock::Virtual, SpinePublishMode::EveryStep),
+        (SimClock::Fixed, SpinePublishMode::EveryStep),
+        (SimClock::Fixed, SpinePublishMode::Coalesced),
+    ] {
+        let mut app = App::new();
+        app.add_plugins(Spine2dPlugin).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<FixedTime>()
+            .set_timestep(Duration::from_millis(10))
+            .unwrap();
+
+        let mut p = player().with_publish_mode(mode);
+        p.clock = clock;
+        p.set_time_scale(0.0).unwrap();
+        p.set_animation(0, "strike", false);
+        let id = app.world_mut().unwrap().spawn(p).id();
+
+        let mut events = app.world().resource::<Messages<SpineEvent>>().get_cursor();
+
+        // First frame (with 2 fixed steps on Fixed clock) applies queued commands and publishes.
+        app.update_with_delta(Duration::from_millis(20)).unwrap();
+        let initial_events: Vec<_> = events
+            .read(app.world().resource::<Messages<SpineEvent>>())
+            .map(|e| e.record.event.clone())
+            .collect();
+        assert!(matches!(initial_events.as_slice(), [Start]));
+        let settled_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+        assert!(!settled_mesh.draws.is_empty());
+        assert_eq!(settled_mesh.revision, 1);
+        let settled_player = app.world().get::<SpinePlayer>(id).unwrap();
+        let settled_pose_rev = settled_player.pose_revision();
+        assert_eq!(settled_player.published_mesh_revision(), settled_pose_rev);
+        near(settled_player.skeleton().time(), 0.0);
+
+        // Next 5 frames with time_scale == 0.0 must produce zero mesh/revision churn.
+        for _ in 0..5 {
+            app.update_with_delta(Duration::from_millis(20)).unwrap();
+            let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+            let player = app.world().get::<SpinePlayer>(id).unwrap();
+            assert_eq!(player.pose_revision(), settled_pose_rev);
+            assert_eq!(player.published_mesh_revision(), settled_pose_rev);
+            assert_eq!(mesh.revision, settled_mesh.revision);
+            assert!(Arc::ptr_eq(&mesh.snapshot(), &settled_mesh));
+            assert_eq!(
+                events
+                    .read(app.world().resource::<Messages<SpineEvent>>())
+                    .count(),
+                0
+            );
+        }
+
+        // Restoring a positive time scale immediately resumes stepping and mesh publication.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<SpinePlayer>(id)
+            .unwrap()
+            .set_time_scale(1.0)
+            .unwrap();
+        app.update_with_delta(Duration::from_millis(20)).unwrap();
+        let resumed_mesh = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+        assert!(!Arc::ptr_eq(&resumed_mesh, &settled_mesh));
+        assert!(resumed_mesh.revision > settled_mesh.revision);
+        near(
+            app.world()
+                .get::<SpinePlayer>(id)
+                .unwrap()
+                .skeleton()
+                .time(),
+            0.02,
+        );
+    }
+}

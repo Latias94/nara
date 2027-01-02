@@ -37,10 +37,15 @@ impl Default for NavFlowGridMapping {
         }
     }
 }
-type TileBounds<'a> = dyn Fn(hodox::identity::TileCoord) -> Option<[[f64; 2]; 2]> + 'a;
-struct Source<'a> {
+type TileBounds<'a, V> = dyn Fn(
+        hodox::identity::IslandId,
+        hodox::identity::TileCoord,
+        hodox::IslandPose<V>,
+    ) -> Option<[[f64; 2]; 2]>
+    + 'a;
+struct Source<'a, V> {
     id: u8,
-    bounds: Option<&'a TileBounds<'a>>,
+    bounds: Option<&'a TileBounds<'a, V>>,
 }
 impl NavFlowGridMapping {
     fn cell(&self, s: &SpatialEdit<'_>, p: DVec3) -> Option<CellKey> {
@@ -70,25 +75,9 @@ impl NavFlowGridMapping {
     fn tile_ranges(
         &self,
         bounds: Option<[[f64; 2]; 2]>,
-        vertices: impl Iterator<Item = DVec3>,
         dimensions: [usize; 2],
     ) -> Option<[std::ops::Range<usize>; 2]> {
-        let [min, max] = if let Some(bounds) = bounds {
-            bounds
-        } else {
-            let mut min = [f64::INFINITY; 2];
-            let mut max = [f64::NEG_INFINITY; 2];
-            for p in vertices {
-                if !p.is_finite() {
-                    return None;
-                }
-                for (i, v) in [p.x, p.z].into_iter().enumerate() {
-                    min[i] = min[i].min(v);
-                    max[i] = max[i].max(v);
-                }
-            }
-            [min, max]
-        };
+        let [min, max] = bounds?;
         let mut ranges = [0..0, 0..0];
         for (i, origin) in [self.origin[0], self.origin[2]].into_iter().enumerate() {
             let lo = min[i] - origin;
@@ -125,7 +114,7 @@ impl NavFlowGridMapping {
         &self,
         rt: &mut AiRuntime,
         tick: Tick,
-        source: Source<'_>,
+        source: Source<'_, V>,
         view: NavView<V>,
         filter: hodox::filter::NavQueryFilter,
         log: &VecDeque<NavPublication>,
@@ -165,25 +154,20 @@ impl NavFlowGridMapping {
         let mut cells = BTreeSet::new();
         if !full {
             for (island, coord) in tiles {
-                let Some(tile) = view.tile_on_island(island, coord) else {
+                let Some(info) = view.island(island) else {
                     full = true;
                     break;
                 };
-                let pose = view
-                    .island(island)
-                    .ok_or(AiError::InvalidConfiguration)?
-                    .pose;
                 let Some([columns, rows]) = self.tile_ranges(
-                    source.bounds.and_then(|bounds| bounds(coord)),
-                    tile.vertices()
-                        .iter()
-                        .map(|&v| pose.local_to_world(v).xyz()),
+                    source
+                        .bounds
+                        .and_then(|bounds| bounds(island, coord, info.pose)),
                     [cfg.width(), cfg.height()],
                 ) else {
                     full = true;
                     break;
                 };
-                if columns.is_empty() {
+                if columns.is_empty() || rows.is_empty() {
                     continue;
                 }
                 for y in rows {
@@ -322,6 +306,19 @@ fn project2(
     Ok(())
 }
 #[cfg(feature = "nav-3d")]
+fn static_grid_tile_bounds(
+    grid: &nara_nav::TiledNavMesh3d,
+    island: hodox::identity::IslandId,
+    coord: hodox::identity::TileCoord,
+    pose: hodox::IslandPose<DVec3>,
+) -> Option<[[f64; 2]; 2]> {
+    if island != hodox::identity::IslandId(0) || pose != hodox::IslandPose::default() {
+        return None;
+    }
+    let b = grid.source_tile_bounds(nara_nav::NavTileCoord::new(coord.0, coord.1))?;
+    Some([b.min.as_dvec2().to_array(), b.max.as_dvec2().to_array()])
+}
+#[cfg(feature = "nav-3d")]
 bridge!(NavSpatialBridge3dPlugin, "nara.ai.nav3d", project3);
 #[cfg(feature = "nav-3d")]
 fn project3(
@@ -341,9 +338,8 @@ fn project3(
             tick,
             Source {
                 id: 3,
-                bounds: Some(&|coord| {
-                    let b = g.source_tile_bounds(nara_nav::NavTileCoord::new(coord.0, coord.1))?;
-                    Some([b.min.as_dvec2().to_array(), b.max.as_dvec2().to_array()])
+                bounds: Some(&|island, coord, pose| {
+                    static_grid_tile_bounds(&g, island, coord, pose)
                 }),
             },
             g.view(),
@@ -399,13 +395,11 @@ mod tests {
             ..Default::default()
         };
         for max in [[1.9, 4.], [3., 2.9]] {
-            let ranges = grid
-                .tile_ranges(Some([[0.; 2], max]), std::iter::empty(), [4; 2])
-                .unwrap();
+            let ranges = grid.tile_ranges(Some([[0.; 2], max]), [4; 2]).unwrap();
             assert!(ranges.iter().any(|r| r.is_empty()));
         }
         assert_eq!(
-            grid.tile_ranges(Some([[0.; 2], [2., 3.]]), std::iter::empty(), [4; 2]),
+            grid.tile_ranges(Some([[0.; 2], [2., 3.]]), [4; 2]),
             Some([0..1, 0..1])
         );
     }
@@ -413,7 +407,7 @@ mod tests {
     #[test]
     fn empty_dirty_tile_needs_explicit_coverage_or_full_raster() {
         let grid = NavFlowGridMapping::default();
-        let ranges = |bounds| grid.tile_ranges(bounds, std::iter::empty(), [4; 2]);
+        let ranges = |bounds| grid.tile_ranges(bounds, [4; 2]);
         assert_eq!(ranges(None), None);
         assert_eq!(ranges(Some([[1.; 2], [2.; 2]])), Some([1..3, 1..3]));
         assert_eq!(ranges(Some([[-2.; 2], [-1., f64::NAN]])), None);
@@ -430,5 +424,426 @@ mod tests {
         }
         assert_eq!(grid.traversal_cost(0.5), 4);
         assert_eq!(grid.traversal_cost(f64::MAX), 255);
+    }
+
+    fn grid_costs(world: &crate::SpatialAiWorld) -> Vec<(bool, u8)> {
+        let cfg = world.flow.config();
+        let mut out = Vec::with_capacity(usize::from(cfg.floors) * cfg.height() * cfg.width());
+        for floor in 0..usize::from(cfg.floors) {
+            for y in 0..cfg.height() {
+                for x in 0..cfg.width() {
+                    let cell = world.flow.local_to_cell(floor, y, x).unwrap();
+                    out.push((
+                        world.grid.is_open(cell),
+                        world.flow.traversal_cost(cell).unwrap(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "nav-2d")]
+    #[test]
+    fn planar_carve_shrink_clears_ghost_cells_and_matches_fresh_projection_and_rollback() {
+        use nara_nav::{NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d};
+        use std::sync::Arc;
+
+        let mapping = NavFlowGridMapping::default();
+        let make_runtime = || {
+            let mut rt = crate::tests::simple();
+            rt.attach_spatial(crate::tests::spatial(1)).unwrap();
+            rt.capture().unwrap();
+            rt
+        };
+        let make_query = || {
+            let asset = NavMesh2dAsset::new(
+                vec![
+                    [0.0, 0.0].into(),
+                    [16.0, 0.0].into(),
+                    [16.0, 16.0].into(),
+                    [0.0, 16.0].into(),
+                ],
+                vec![[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap();
+            NavMesh2dQuery::new(Arc::new(asset)).unwrap()
+        };
+        let project = |rt: &mut AiRuntime, tick: u64, nav: &NavMesh2dQuery| {
+            mapping
+                .project(
+                    rt,
+                    Tick(tick),
+                    Source {
+                        id: 1,
+                        bounds: None,
+                    },
+                    nav.view(),
+                    nav.view_filter(),
+                    nav.publications(),
+                )
+                .unwrap();
+        };
+
+        let mut nav = make_query();
+        let mut rt = make_runtime();
+        project(&mut rt, 0, &nav);
+        rt.step(
+            Tick(0),
+            &crate::AiReadView::default(),
+            &mut crate::AiInputs::default(),
+        )
+        .unwrap();
+        let pre_carve_lease = rt.checkpoint().unwrap();
+        let pre_carve_costs = grid_costs(rt.spatial().unwrap());
+        assert!(
+            pre_carve_costs
+                .iter()
+                .all(|&(open, cost)| open && cost == 1)
+        );
+
+        // Carve the entire right half [8, 16] x [0, 16] so the post-carve polygon AABB shrinks
+        // horizontally to x < 8.
+        let obstacle = NavObstacle2d::rectangle(nara_core::Vec2::new(4.0, 8.0)).with_carve(true);
+        let pose = nara_core::Affine2::from_translation(nara_core::Vec2::new(12.0, 8.0));
+        assert!(nav.update_obstacles([(&obstacle, pose)]));
+        let last_pub = nav.publications().back().unwrap();
+        assert!(!last_pub.2.tile_keys.is_empty());
+        assert!(last_pub.2.moved.is_empty());
+
+        project(&mut rt, 1, &nav);
+        rt.step(
+            Tick(1),
+            &crate::AiReadView::default(),
+            &mut crate::AiInputs::default(),
+        )
+        .unwrap();
+        let post_carve_costs = grid_costs(rt.spatial().unwrap());
+        let post_carve_digest = rt.checkpoint().unwrap().simulation_digest();
+
+        // Compare incremental projection bit-for-bit against a brand-new full projection.
+        let mut fresh = make_runtime();
+        project(&mut fresh, 1, &nav);
+        let fresh_costs = grid_costs(fresh.spatial().unwrap());
+        assert_eq!(post_carve_costs, fresh_costs);
+
+        // Verify carved cells outside the shrunken polygon AABB flipped to solid (cost == 0)
+        // while uncarved cells remain open (cost == 1).
+        let s = rt.spatial().unwrap();
+        for y in 0..16 {
+            for x in 9..16 {
+                let cell = s.flow.local_to_cell(0, y, x).unwrap();
+                assert_eq!(
+                    s.flow.traversal_cost(cell),
+                    Some(0),
+                    "ghost cell ({x}, {y})"
+                );
+                assert!(!s.grid.is_open(cell), "ghost wall ({x}, {y})");
+            }
+            for x in 0..6 {
+                let cell = s.flow.local_to_cell(0, y, x).unwrap();
+                assert_eq!(s.flow.traversal_cost(cell), Some(1), "open cell ({x}, {y})");
+                assert!(s.grid.is_open(cell));
+            }
+        }
+
+        // Removing the obstacle restores all cells matching a fresh projection.
+        assert!(nav.update_obstacles(std::iter::empty()));
+        project(&mut rt, 2, &nav);
+        let mut fresh_restored = make_runtime();
+        project(&mut fresh_restored, 2, &nav);
+        assert_eq!(
+            grid_costs(rt.spatial().unwrap()),
+            grid_costs(fresh_restored.spatial().unwrap())
+        );
+        assert_eq!(grid_costs(rt.spatial().unwrap()), pre_carve_costs);
+
+        // Rollback equivalence across the dynamic carve tick: restore to pre-carve anchor,
+        // replay the exact carve publication, and confirm identical cells and simulation digest.
+        rt.restore(&pre_carve_lease).unwrap();
+        assert_eq!(grid_costs(rt.spatial().unwrap()), pre_carve_costs);
+        let mut replayed_nav = make_query();
+        assert!(replayed_nav.update_obstacles([(&obstacle, pose)]));
+        project(&mut rt, 1, &replayed_nav);
+        rt.step(
+            Tick(1),
+            &crate::AiReadView::default(),
+            &mut crate::AiInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(grid_costs(rt.spatial().unwrap()), post_carve_costs);
+        assert_eq!(
+            rt.checkpoint().unwrap().simulation_digest(),
+            post_carve_digest
+        );
+    }
+
+    #[cfg(feature = "nav-3d")]
+    #[test]
+    fn tiled_3d_static_bounds_ignore_dynamic_islands_and_match_full_projection() {
+        use hodox::{
+            IslandPose3d, NavWorld,
+            identity::{AgentProfile, IslandId, TileCoord, WallClearanceConvention},
+            surface::NavTile3d,
+        };
+        use nara_nav::{
+            NavMesh3dAsset, NavMeshTile3d, NavTileConfig, NavTileCoord, TiledNavMesh3d,
+        };
+
+        let tile_config = NavTileConfig {
+            tile_size: 8.0,
+            tile_border: 0.0,
+            origin: nara_core::Vec2::ZERO,
+            ..Default::default()
+        };
+        let mut tiled = TiledNavMesh3d::new(tile_config).unwrap();
+
+        // Direct unit check on static_grid_tile_bounds: only IslandId(0) at identity pose gets
+        // static grid tile bounds; any dynamic island or non-identity pose returns None.
+        let coord0 = TileCoord(0, 0);
+        assert_eq!(
+            static_grid_tile_bounds(&tiled, IslandId(0), coord0, IslandPose3d::default()),
+            Some([[0.0, 0.0], [8.0, 8.0]])
+        );
+        assert_eq!(
+            static_grid_tile_bounds(&tiled, IslandId(1), coord0, IslandPose3d::default()),
+            None
+        );
+        assert_eq!(
+            static_grid_tile_bounds(
+                &tiled,
+                IslandId(0),
+                coord0,
+                IslandPose3d::new(DVec3::new(8.0, 0.0, 0.0), 0.0).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            static_grid_tile_bounds(
+                &tiled,
+                IslandId(0),
+                coord0,
+                IslandPose3d::new(DVec3::ZERO, 0.5).unwrap()
+            ),
+            None
+        );
+
+        let make_runtime = || {
+            let mut rt = crate::tests::simple();
+            rt.attach_spatial(crate::tests::spatial(1)).unwrap();
+            rt.capture().unwrap();
+            rt
+        };
+        let mapping = NavFlowGridMapping::default();
+
+        // 1) Dynamic translated island on a Source backed by TiledNavMesh3d static_grid_tile_bounds:
+        //    mounting, shrinking, and unmounting tiles at world [8, 12] x [0, 4] must update the
+        //    transformed world cells (never clamping to static TileCoord(0,0) bounds [0, 8]^2).
+        let rect_tile = |x0: f64, z0: f64, x1: f64, z1: f64| {
+            let verts = vec![
+                DVec3::new(x0, 0.0, z0),
+                DVec3::new(x1, 0.0, z0),
+                DVec3::new(x1, 0.0, z1),
+                DVec3::new(x0, 0.0, z1),
+            ];
+            NavTile3d::from_triangles(
+                verts,
+                vec![[0, 1, 2], [0, 2, 3]],
+                AgentProfile::humanoid_default(),
+                WallClearanceConvention::SolidBoundary,
+            )
+            .unwrap()
+        };
+
+        let mut world = NavWorld::<DVec3>::new();
+        let mut log = VecDeque::<NavPublication>::new();
+        let mut seq = 0u64;
+        let commit =
+            |world: &mut NavWorld<DVec3>,
+             log: &mut VecDeque<NavPublication>,
+             seq: &mut u64,
+             tick: u64,
+             edit: &mut dyn FnMut(&mut hodox::NavTransaction<DVec3>)| {
+                let mut tx = world.begin_transaction_at(tick);
+                edit(&mut tx);
+                let pub_entry = world.commit(tx).unwrap();
+                log.push_back((tick, *seq, pub_entry.changes, pub_entry.delta));
+                *seq += 1;
+            };
+        let filter = hodox::filter::NavQueryFilter::all(AgentProfile::humanoid_default());
+        let project_world = |rt: &mut AiRuntime,
+                             tick: u64,
+                             world: &NavWorld<DVec3>,
+                             log: &VecDeque<NavPublication>| {
+            mapping
+                .project(
+                    rt,
+                    Tick(tick),
+                    Source {
+                        id: 3,
+                        bounds: Some(&|island, coord, pose| {
+                            static_grid_tile_bounds(&tiled, island, coord, pose)
+                        }),
+                    },
+                    world.view(),
+                    filter,
+                    log,
+                )
+                .unwrap();
+        };
+
+        commit(&mut world, &mut log, &mut seq, 0, &mut |tx| {
+            tx.mount_tile(coord0, rect_tile(0.0, 0.0, 8.0, 8.0));
+        });
+        let mut rt = make_runtime();
+        project_world(&mut rt, 0, &world, &log);
+
+        // Mount dynamic island IslandId(1) translated by +8 on X and mount a local [0, 4]^2 tile
+        // at TileCoord(0, 0) -> world footprint [8, 12] x [0, 4].
+        let ship = IslandId(1);
+        let ship_pose = IslandPose3d::new(DVec3::new(8.0, 0.0, 0.0), 0.0).unwrap();
+        commit(&mut world, &mut log, &mut seq, 1, &mut |tx| {
+            tx.mount_island(ship, ship_pose);
+            tx.mount_tile_on_island(ship, coord0, rect_tile(0.0, 0.0, 4.0, 4.0));
+        });
+        project_world(&mut rt, 1, &world, &log);
+
+        let mut fresh = make_runtime();
+        project_world(&mut fresh, 1, &world, &log);
+        assert_eq!(
+            grid_costs(rt.spatial().unwrap()),
+            grid_costs(fresh.spatial().unwrap())
+        );
+        let s = rt.spatial().unwrap();
+        for y in 0..4 {
+            for x in 8..12 {
+                assert_eq!(
+                    s.flow
+                        .traversal_cost(s.flow.local_to_cell(0, y, x).unwrap()),
+                    Some(1),
+                    "dynamic island cell ({x}, {y}) should be open"
+                );
+            }
+        }
+
+        // Shrink the dynamic island tile from [0, 4]^2 to [0, 2]^2 (world [8, 10] x [0, 2]):
+        // carved cells in [10..12, 0..4] and [8..12, 2..4] must return to 0.
+        commit(&mut world, &mut log, &mut seq, 2, &mut |tx| {
+            tx.mount_tile_on_island(ship, coord0, rect_tile(0.0, 0.0, 2.0, 2.0));
+        });
+        project_world(&mut rt, 2, &world, &log);
+        let mut fresh_shrunk = make_runtime();
+        project_world(&mut fresh_shrunk, 2, &world, &log);
+        assert_eq!(
+            grid_costs(rt.spatial().unwrap()),
+            grid_costs(fresh_shrunk.spatial().unwrap())
+        );
+        let s = rt.spatial().unwrap();
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 1, 9).unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 1, 11).unwrap()),
+            Some(0)
+        );
+
+        // Unmounting the dynamic island must clear all its cells without InvalidConfiguration.
+        commit(&mut world, &mut log, &mut seq, 3, &mut |tx| {
+            tx.unmount_island(ship);
+        });
+        project_world(&mut rt, 3, &world, &log);
+        let mut fresh_unmounted = make_runtime();
+        project_world(&mut fresh_unmounted, 3, &world, &log);
+        assert_eq!(
+            grid_costs(rt.spatial().unwrap()),
+            grid_costs(fresh_unmounted.spatial().unwrap())
+        );
+        let s = rt.spatial().unwrap();
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 1, 9).unwrap()),
+            Some(0)
+        );
+
+        // 2) End-to-end TiledNavMesh3d static tile shrink and removal: cells outside shrunken
+        //    tile geometry and across removed tiles must clear cleanly matching fresh projection.
+        let make_mesh_tile = |x0: f32, z0: f32, x1: f32, z1: f32| {
+            NavMeshTile3d::new(
+                NavMesh3dAsset::new(
+                    vec![
+                        nara_core::Vec3::new(x0, 0.0, z0),
+                        nara_core::Vec3::new(x1, 0.0, z0),
+                        nara_core::Vec3::new(x1, 0.0, z1),
+                        nara_core::Vec3::new(x0, 0.0, z1),
+                    ],
+                    vec![[0, 1, 2], [0, 2, 3]],
+                )
+                .unwrap(),
+            )
+        };
+        let project_tiled = |rt: &mut AiRuntime, tick: u64, g: &TiledNavMesh3d| {
+            mapping
+                .project(
+                    rt,
+                    Tick(tick),
+                    Source {
+                        id: 3,
+                        bounds: Some(&|island, coord, pose| {
+                            static_grid_tile_bounds(g, island, coord, pose)
+                        }),
+                    },
+                    g.view(),
+                    g.view_filter(),
+                    g.publications(),
+                )
+                .unwrap();
+        };
+
+        tiled
+            .insert_tile(NavTileCoord::new(0, 0), make_mesh_tile(0.0, 0.0, 8.0, 8.0))
+            .unwrap();
+        let mut tiled_rt = make_runtime();
+        project_tiled(&mut tiled_rt, 0, &tiled);
+
+        // Replace static tile (0, 0) with a smaller polygon [0, 4] x [0, 4].
+        tiled
+            .insert_tile(NavTileCoord::new(0, 0), make_mesh_tile(0.0, 0.0, 4.0, 4.0))
+            .unwrap();
+        project_tiled(&mut tiled_rt, 1, &tiled);
+        let mut fresh_tiled_shrunk = make_runtime();
+        project_tiled(&mut fresh_tiled_shrunk, 1, &tiled);
+        assert_eq!(
+            grid_costs(tiled_rt.spatial().unwrap()),
+            grid_costs(fresh_tiled_shrunk.spatial().unwrap())
+        );
+        let s = tiled_rt.spatial().unwrap();
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 1, 1).unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 6, 6).unwrap()),
+            Some(0)
+        );
+
+        // Remove static tile (0, 0) completely.
+        assert!(tiled.remove_tile(NavTileCoord::new(0, 0)).is_some());
+        project_tiled(&mut tiled_rt, 2, &tiled);
+        let mut fresh_tiled_empty = make_runtime();
+        project_tiled(&mut fresh_tiled_empty, 2, &tiled);
+        assert_eq!(
+            grid_costs(tiled_rt.spatial().unwrap()),
+            grid_costs(fresh_tiled_empty.spatial().unwrap())
+        );
+        assert!(
+            grid_costs(tiled_rt.spatial().unwrap())
+                .iter()
+                .all(|&(open, cost)| !open && cost == 0)
+        );
     }
 }
