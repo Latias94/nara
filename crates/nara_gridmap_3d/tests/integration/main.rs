@@ -14,6 +14,7 @@ mod hex_prism;
 mod regressions;
 mod schema;
 mod symmetry;
+mod tactical_runtime;
 mod tactical_search;
 mod transactions;
 fn pid(i: u16) -> PaletteId {

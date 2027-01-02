@@ -9,6 +9,12 @@ use std::{
 };
 #[derive(Debug, thiserror::Error)]
 pub enum GridMap3dError {
+    #[error("missing or obstructed tactical span {0:?}")]
+    InvalidTacticalSpan(TacticalSpanId),
+    #[error("invalid or duplicate tactical edge {0:?}")]
+    InvalidDynamicEdge(DynamicTacticalEdgeId),
+    #[error("invalid tactical overlay dimensions or coordinates")]
+    InvalidOverlayGeometry,
     #[error("cell dimensions must be positive and finite")]
     InvalidCellSize,
     #[error("invalid palette entry {0}")]

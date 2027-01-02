@@ -44,3 +44,5 @@ pub mod prelude {
     };
 }
 pub use prelude::*;
+// The same portable mesh contract used by GridChunkMesh3d and its adapters.
+pub use nara_asset::model::{MeshAsset, MeshAttributes};

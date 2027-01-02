@@ -12,6 +12,7 @@ impl GridMapTacticalState {
     fn snapshot(&self) -> Self {
         Self {
             graph: self.graph.clone(),
+            last_pruned_dynamic_edges: self.last_pruned_dynamic_edges.clone(),
             generation: self.generation,
             config: self.config,
             frame: self.frame,

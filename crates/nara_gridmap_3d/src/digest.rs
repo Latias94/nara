@@ -1,5 +1,35 @@
 use crate::*;
 use blake3::Hasher;
+
+impl TacticalGridGraph {
+    /// Combine with terrain digests in replay state. Never invalidates terrain caches.
+    pub fn dynamic_edge_digest(&self) -> [u8; 32] {
+        use TacticalMoveKind::*;
+        let mut hash = Hasher::new();
+        hash.update(b"nara.GridMap3d.dynamic-edges.v1");
+        for edge in self.dynamic_edges().values() {
+            hash.update(&edge.id.0.to_le_bytes());
+            for span in [edge.from, edge.to] {
+                hash.update(&span.column.a.to_le_bytes());
+                hash.update(&span.column.b.to_le_bytes());
+                hash.update(&span.floor_substeps.to_le_bytes());
+            }
+            let (tag, gap, height) = match edge.move_kind {
+                Walk => (0, 0, 0),
+                StepUp(n) => (1, 0, n),
+                DropDown(n) => (2, 0, n),
+                JumpGap {
+                    horizontal,
+                    dy_substeps,
+                } => (3, horizontal, dy_substeps as u32),
+                Ladder => (4, 0, 0),
+            };
+            hash.update(&[u8::from(edge.bidirectional), tag, gap]);
+            hash.update(&height.to_le_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Domain {
     Authored,
