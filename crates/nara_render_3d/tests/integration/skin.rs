@@ -241,6 +241,7 @@ mod gpu_native {
             SkeletonAsset::new(vec![joint("shoulder", None), joint("hand", Some(0))]).unwrap();
         let skin = MeshSkin3d::new(Arc::new(skeleton), [shoulder, hand]).unwrap();
         world.entity_mut(host).insert(skin.clone());
+        let separate_owner = world.spawn(Transform::IDENTITY).id();
 
         let mut renderer = Renderer::new(gpu.clone());
         renderer
@@ -261,13 +262,26 @@ mod gpu_native {
         let selective = full.clone().with_ecs_sync_palette_joints([0]);
         let mut reference = Vec::new();
         let mut frame_index = 0;
-        for mut buffer in [full, flat, selective] {
+        for (owner, mut buffer) in [
+            (host, full),
+            (host, flat.clone()),
+            (host, selective),
+            (separate_owner, flat),
+        ] {
             // Remove residual ECS motion between runs. Unmirrored bones stay at rest.
             for joint in [shoulder, hand] {
                 app.world_mut()
                     .unwrap()
                     .entity_mut(joint)
                     .insert(Transform::IDENTITY);
+            }
+            if owner != host {
+                app.world_mut()
+                    .unwrap()
+                    .entity_mut(host)
+                    .remove::<SkinPoseBuffer3d>()
+                    .insert(skin.clone().with_pose_owner(owner));
+                app.update().unwrap();
             }
             for (step, x) in [-1.0, 1.0].into_iter().enumerate() {
                 let world = app.world_mut().unwrap();
@@ -276,14 +290,20 @@ mod gpu_native {
                     locals[0].translation.x = if ik { 0.0 } else { 0.25 };
                     locals[1].translation.x = x - 0.25;
                 });
-                buffer.sync_selected_ecs_transforms(&skin, world);
-                if ik {
-                    world
-                        .entity_mut(shoulder)
-                        .insert(Transform::from_xyz(0.25, 0.0, 0.0));
+                if owner == host {
+                    buffer.sync_selected_ecs_transforms(&skin, world);
+                    if ik {
+                        world
+                            .entity_mut(shoulder)
+                            .insert(Transform::from_xyz(0.25, 0.0, 0.0));
+                    }
+                    world.entity_mut(host).insert(buffer.clone());
+                    app.update().unwrap();
+                } else {
+                    // Only the owner changes. Even spatial propagation must leave the mesh alone.
+                    world.increment_change_tick();
+                    world.entity_mut(owner).insert(buffer.clone());
                 }
-                world.entity_mut(host).insert(buffer.clone());
-                app.update().unwrap();
                 frame_index += 1;
                 let mut frame = RenderFrameBuilder::new(source, frame_index, &views);
                 frame.add_image(scene);

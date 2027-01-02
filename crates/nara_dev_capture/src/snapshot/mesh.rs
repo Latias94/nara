@@ -10,7 +10,7 @@ use nara_render_3d::{Mesh3d, StandardMaterial};
 use nara_render_data_3d::{
     MultiMesh3d, SkinnedMesh,
     model_scene::ModelMorphWeights,
-    skinning::{SkinWinding, skin_joint_range, write_presentation_palette},
+    skinning::{SkinWinding, skin_joint_range, write_presentation_palette_with_scratch},
 };
 use nara_scene::spatial::MorphWeights3d;
 
@@ -20,6 +20,8 @@ impl Source<'_> {
         let material = world.get::<StandardMaterial>(self.entity).map(|m| &m.0);
         let single = world.get::<Mesh3d>(self.entity).map(|m| &m.0);
         let multi = world.get::<MultiMesh3d>(self.entity);
+        let mut model_scratch = Vec::new();
+        let mut joints = Vec::new();
         for (slot, instances) in single
             .map(|m| (m, None))
             .into_iter()
@@ -37,11 +39,17 @@ impl Source<'_> {
                 self.skip(out, false, count, layers);
                 continue;
             };
-            let mut joints = Vec::new();
             let palette = if mesh.attributes().skin.is_none() {
                 &[][..]
             } else if let Some(skin) = world.get::<MeshSkin3d>(self.entity) {
-                write_presentation_palette(skin, world, self.model.inverse(), &mut joints);
+                write_presentation_palette_with_scratch(
+                    skin,
+                    world,
+                    Some(self.entity),
+                    self.model.inverse(),
+                    &mut model_scratch,
+                    &mut joints,
+                );
                 if joints.is_empty() {
                     self.skip(out, false, count, layers);
                     continue;
@@ -247,6 +255,60 @@ mod tests {
         assert_eq!(blend([7; 4], [0.25; 4]), Mat4::IDENTITY);
         assert_eq!(blend([0; 4], [0.; 4]), Mat4::IDENTITY);
     }
+    #[test]
+    fn capture_follows_a_mesh_local_buffer_without_joint_globals() {
+        use nara_animation::SkinPoseBuffer3d;
+        use nara_asset::model::{SkeletonAsset, SkeletonJoint};
+
+        let mut world = World::new();
+        let joint = world.spawn_empty().id();
+        let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+            name: "root".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        }])
+        .unwrap();
+        let skin = MeshSkin3d::new(Arc::new(skeleton), [joint]).unwrap();
+        let mut buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+        buffer.clear_ecs_sync_joints();
+        let mesh = MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes {
+                skin: Some(vec![
+                    VertexSkin {
+                        joints: [0; 4],
+                        weights: [1., 0., 0., 0.],
+                    };
+                    3
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let host = world
+            .spawn((
+                Mesh3d::from_mesh(mesh),
+                GlobalTransform::from_affine(Affine3A::from_translation(Vec3::X)),
+                skin,
+                buffer,
+            ))
+            .id();
+        for offset in [Vec3::Y, Vec3::Z] {
+            world
+                .get_mut::<SkinPoseBuffer3d>(host)
+                .unwrap()
+                .pose_mut()
+                .mutate_locals_all(|locals| locals[0].translation = offset);
+            let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+            let draw = &snapshot.draws[0];
+            assert_eq!(draw.kind, SomDrawKind::Mesh3dSkinned);
+            let [a, _, _] = draw.geometry.triangles().next().unwrap();
+            assert_eq!(a.point, Vec3::X + offset);
+        }
+    }
+
     #[test]
     fn presentation_and_morph_precede_reflected_direct_skin_and_host_normal_matrix() {
         let mesh = MeshAsset::new(

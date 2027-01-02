@@ -1403,6 +1403,20 @@ fn multi_skin_model_shares_one_compiled_scene_skeleton_across_skins_and_animatio
         palette,
         [translated(20.0).matrix(), translated(23.0).matrix()]
     );
+
+    // A detached player can outlive its model and host another pose in its own space.
+    world.entity_mut(owner).remove::<nara_ecs::ChildOf>();
+    world.entity_mut(root).remove::<ModelScene3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<SkinPoseBuffer3d>(owner).is_none());
+    let mut replacement = SkinPoseBuffer3d::from_skin(&skins[0]).unwrap();
+    replacement.clear_ecs_sync_joints();
+    world
+        .entity_mut(owner)
+        .insert((translated(30.0), replacement));
+    write_presentation_palette(&skins[0], world, Mat4::IDENTITY, &mut palette);
+    assert_eq!(palette, [translated(30.0).matrix(); 2]);
 }
 
 #[test]
@@ -1889,21 +1903,25 @@ fn presentation_follows_buffer_and_selective_overrides_in_world_space() {
         palette,
         [Mat4::from(translation(40.0)), Mat4::from(translation(39.0))]
     );
-    // A non-finite buffer withdraws the entire FK result and falls back to completed ECS.
+    // A failed authoritative pose cannot be reconstructed from partially synced ECS joints.
     world
         .get_mut::<SkinPoseBuffer3d>(owner)
         .unwrap()
         .pose_mut()
         .mutate_locals_all(|locals| locals[1].translation.x = f32::NAN);
     write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
-    assert_eq!(
-        palette,
-        [Mat4::from(translation(11.0)), Mat4::from(translation(39.0))]
-    );
+    assert!(palette.is_empty());
+    {
+        let joint = presentation_joint_worlds(&skin, &world, Some(mesh), &mut scratch);
+        assert_eq!((joint(0), joint(1)), (None, None));
+    }
     world
         .entity_mut(owner)
         .insert(buffer.clone().with_ecs_sync_palette_joints([1]));
     world.entity_mut(shoulder).remove::<GlobalTransform>();
+    let mut stale = CameraPresentationPoses::default();
+    stale.insert_pose(shoulder, ik);
+    world.insert_resource(stale);
     write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
     assert_eq!(
         palette,
