@@ -33,3 +33,6 @@ mod volumetric_fog;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod water_lighting;
 mod water_ocean_10c;
+// Water-2A
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod water_underwater_2a;

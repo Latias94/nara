@@ -111,6 +111,11 @@ const SHADERS: &[BuiltinShader] = &[
         )
     },
     BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply"),
+    // Water-2A
+    BuiltinShader {
+        features: PBR_FEATURES,
+        ..BuiltinShader::stock("WATER_CAUSTICS", "world3d::water_caustics")
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

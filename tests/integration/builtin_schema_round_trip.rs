@@ -46,7 +46,7 @@ use nara::{
         SsilSettings, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
         SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, TemporalJitter3d,
         Terrain3dSource, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d,
-        WaterExclusion3d, WaterFloater3d, WorldInteractor3d,
+        WaterExclusion3d, WaterFloater3d, WaterLensSettings3d, WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -288,6 +288,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         ParticleInteractions3d,
         Water3d,
         WaterExclusion3d,
+        WaterLensSettings3d,
         River3d,
         SurfaceAccumulation3d,
         SurfaceAccumulationOverrides3d,
@@ -353,7 +354,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 164);
+    assert_eq!(ids.len(), 165);
     check_postcard(
         &check_schema::<RenderDebugView3d>(&catalog, runtime),
         RenderDebugView3d::default(),

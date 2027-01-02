@@ -1,7 +1,8 @@
 import package::pbr::froxel_lut::nara_surface_extinction;
-import package::world3d::froxel_grid::{directional_source, water_source_texel,
-    FogParameters, HALF_FLOAT_MAX, atlas_from_froxel, depth_slice, fog_ray, froxel_position,
-    froxel_uv, slice_depth, uv_from_ndc,
+import package::world3d::froxel_grid::{
+    FogParameters, HALF_FLOAT_MAX, atlas_from_froxel, depth_slice, directional_source,
+    fog_ray, froxel_position, froxel_uv, is_wet_column, slice_depth, submersion_mode,
+    uv_from_ndc, water_source_texel,
 };
 
 @group(0) @binding(0) var<uniform> fog: FogParameters;
@@ -62,20 +63,37 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
     if any(thread.xy >= fog.grid.xy) {
         return;
     }
-    let ray = fog_ray(fog, froxel_uv(fog, thread.xy));
+    let uv = froxel_uv(fog, thread.xy);
+    let ray = fog_ray(fog, uv);
     let path_per_metre = length(ray.per_metre);
-    // Inject the homogeneous medium after temporal rejection. Its equilibrium
-    // radiance E and RGB extinction are constant along this ray. Subtracting
-    // E from the transport equation leaves a signed local source j - sigma*E.
+    let mode = submersion_mode(fog);
+    // Water-2A (P1-1 & P1-8): Unified wet-column classification matching inject, light, and apply.
+    let is_wet = is_wet_column(fog, uv);
+
     var water_source = vec3f(0.0);
-    if fog.medium.water.w > 0.0 {
+    if mode != 0u {
         water_source = textureLoad(current_scatter, water_source_texel(fog), 0).rgb;
     }
-    let source = directional_source(fog, ray.per_metre, water_source);
+    let source = directional_source(fog, ray.per_metre, water_source, is_wet);
     if fog.medium.horizon.w > 0.0 {
         textureStore(integrated, vec3u(thread.xy, fog.grid.z), source);
     }
-    let axial_extinction = nara_surface_extinction(fog.medium) * source.a;
+    var col_extinction = vec3f(0.0);
+    if is_wet {
+        col_extinction = fog.origin_exposure.xyz;
+    } else if fog.waterline_flags.w > 0.5 {
+        col_extinction = nara_surface_extinction(fog.medium);
+    }
+    // Water-2A (P1-9): Publish per-column RGB extinction + wet flag in plane `grid.z + 1` during
+    // Straddling so transparent PBR, VFX, and GPU particles reconstruct exact underwater/air paths.
+    if fog.medium.horizon.w > 1.5 {
+        textureStore(
+            integrated,
+            vec3u(thread.xy, fog.grid.z + 1u),
+            vec4f(col_extinction, select(0.0, 1.0, is_wet)),
+        );
+    }
+    let axial_extinction = col_extinction * source.a;
     var accumulated = vec3f(0.0);
     var accumulated_depth = 0.0;
     var start = fog.medium.range.x;

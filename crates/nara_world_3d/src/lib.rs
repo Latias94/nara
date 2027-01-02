@@ -37,9 +37,17 @@ mod trees;
 
 #[cfg(feature = "render")]
 mod water;
+// Water-2A
+#[cfg(feature = "render")]
+pub mod caustics;
 #[path = "water/presets.rs"]
 mod water_presets;
 
+#[cfg(feature = "render")]
+pub use caustics::{
+    CAUSTIC_SLICE_DEPTHS, CAUSTIC_TILE_SIZE_M, CausticsBindingStats, WaterCausticsFeature3d,
+    exact_bilinear_weights,
+};
 #[cfg(feature = "render")]
 pub use clouds::VolumetricCloudsFeature3d;
 #[cfg(feature = "physics")]
@@ -295,6 +303,8 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     ));
     FoliageFeature3d::with_heightfield_buffers(heightfield_buffers).register(pass);
     pass.register_feature(WaterFeature3d::default());
+    // Water-2A
+    pass.register_feature(WaterCausticsFeature3d::default());
     pass.register_feature(HydrologyFeature3d::default());
     let noise = gpu::volume_noise::WorldVolumeNoise::default();
     pass.register_feature(VolumetricCloudsFeature3d::with_noise(noise.clone()));

@@ -7,21 +7,28 @@ mod camera;
 pub mod external_upscaler;
 pub mod multi_pass;
 mod stylized;
+// Water-2A
+mod water_lens;
 
 pub use camera::{
     BuiltinReconstruction, DepthOfFieldPass, MotionBlurPass, RcasPass, SsrPass, SsrRuntimeStatus,
     SsrTracingBackend,
 };
 pub use multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
-pub use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
+pub use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d, WaterLensSettings3d};
 pub use stylized::{InkCreasePass3d, PainterlyPass3d};
+// Water-2A
+pub use water_lens::{
+    WaterLensBindingStats, WaterLensPass3d, WetLensStepInput, WetLensTracker, WetLensViewState,
+};
 
 pub mod prelude {
     pub use crate::{
         DepthOfFieldPass, InkCreasePass3d, InkCreaseSettings3d, MotionBlurPass, MultiPassEffect,
         MultiPassInput, MultiPassScratchSpec, MultiPassStage, POST_PROCESS_3D_PLUGIN_ID,
         PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, RcasPass, SsrPass,
-        SsrRuntimeStatus, SsrTracingBackend, register_camera_post_process,
+        SsrRuntimeStatus, SsrTracingBackend, WaterLensBindingStats, WaterLensPass3d,
+        WaterLensSettings3d, register_camera_post_process,
     };
     pub use nara_render_data_3d::{
         AdmissionPolicy, DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d,
@@ -101,6 +108,7 @@ pub fn register_camera_post_process(
     }
     let mut effects = RenderPassRegistry::default();
     let commits = camera::SsrCommits::default();
+    let water_lens_commits = water_lens::WaterLensCommits::default();
     let stage = PostProcessStage::AfterView;
     let depth = Render3dShared::DEPTH_LABEL;
     let velocity = Render3dShared::VELOCITY_LABEL;
@@ -135,6 +143,15 @@ pub fn register_camera_post_process(
             MotionBlurPass::new([depth, velocity]),
         )
         .map_err(WgpuRenderError::from)?;
+    // Water-2A: Curved waterline meniscus & wet-lens emergence in Display space (0 scratch, 0 depth).
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.water_lens"),
+            stage,
+            WaterLensPass3d::new(water_lens_commits.clone()),
+        )
+        .map_err(WgpuRenderError::from)?;
     effects
         .register_pipeline_post_process(
             pipeline,
@@ -157,6 +174,7 @@ pub fn register_camera_post_process(
         .view_pass_mut::<Gpu3dPass>(pipeline)
         .expect("validated 3D pipeline");
     pass.register_feature(commits);
+    pass.register_feature(water_lens_commits);
     pass.register_feature(diagnostics);
     Ok(())
 }

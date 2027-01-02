@@ -19,7 +19,7 @@ pub(super) struct FogPipelines {
 
 struct FogLayoutEntries {
     inject: [wgpu::BindGroupLayoutEntry; 7],
-    light: [wgpu::BindGroupLayoutEntry; 4],
+    light: [wgpu::BindGroupLayoutEntry; 5],
     integrate: [wgpu::BindGroupLayoutEntry; 6],
 }
 
@@ -54,6 +54,8 @@ fn fog_layout_entries() -> FogLayoutEntries {
             sample(1, FRAGMENT, D3),
             sample(2, FRAGMENT, D2),
             linear(FRAGMENT),
+            // Water-2A (P1-2): Optional WorldFieldShared::WATER_CAUSTICS (8/16 sampled tex, Native-6 clean).
+            sample(4, FRAGMENT, D2),
         ],
         integrate: [
             uniform(COMPUTE),

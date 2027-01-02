@@ -188,6 +188,11 @@ pub use world3d::{
     WaterSurfaceEvaluator, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
     WorldInteractorState3d, resolve_water_subdivisions,
 };
+// Water-2A
+pub use world3d::{
+    CameraWaterlineEvaluator, PlanarReflectionGuard, SubmersionState3d, WaterLensSettings3d,
+    WaterOptics3d, WaterlineProbeView, WaterlineProfile3d,
+};
 
 pub mod prelude {
     #[cfg(feature = "model-scene")]
@@ -250,6 +255,8 @@ macro_rules! render_components_3d {
             GpuParticleTrail3d,
             Water3d,
             WaterExclusion3d,
+            // Water-2A
+            WaterLensSettings3d,
             River3d,
             VolumetricClouds3d,
             CloudWeatherMap3d,
@@ -507,6 +514,7 @@ mod catalog_tests {
             "nara.Water3d",
             "nara.WaterExclusion3d",
             "nara.WaterFloater3d",
+            "nara.WaterLensSettings3d",
             "nara.WorldInteractor3d",
             "nara.WorldUi3d",
         ];

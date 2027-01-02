@@ -28,7 +28,7 @@ struct FogParameters {
     grid: vec4u, // Dimensions and local volume count.
     view_depth_axis: vec4f,
     prev_depth_axis: vec4f,
-    origin_exposure: vec4f, // Reserved xyz, linear exposure in w.
+    origin_exposure: vec4f, // Water Beer-Lambert sigma_abs in xyz, linear exposure in w.
     density: vec4f, // Base density, height falloff, relative base height, extinction scale.
     albedo_phase: vec4f,
     ambient_sky: vec4f,
@@ -40,10 +40,89 @@ struct FogParameters {
     cloud_direction: vec4f,
     atmosphere: AtmosphereParams,
     medium: nara_surface_Atmosphere,
-    sky_flags: vec4f, // Atmospheric background, sky intensity, reserved zw.
+    sky_flags: vec4f, // Atmospheric background, sky intensity, refracted sun xz.
+    // Water-2A (offsets 608..944 B)
+    water_optics: vec4f, // water_y_rel, sigma_s_water, g_water (0.72), camera_depth
+    caustics_bounds: vec4f, // rel_min_x, rel_min_z, inv_size_x, inv_size_z
+    caustics_slices: vec4f, // [0.75, 2.25, 6.75, 20.25] m
+    waterline_flags: vec4f, // submersion_mode (0/1/2), caustic_shaft_strength, bleed_guard_uv, air_aerial_enabled
+    caustics_light_dir: vec4f, // source directional light travel direction (xyz), active flag (w)
+    waterline_phi: array<vec4f, 16>,
 }
 
 const HALF_FLOAT_MAX: f32 = 65504.0;
+
+fn submersion_mode(fog: FogParameters) -> u32 {
+    return u32(round(fog.waterline_flags.x));
+}
+
+// Fritsch-Carlson harmonic-mean monotone cubic Hermite matching CPU WaterlineProfile3d::evaluate_phi.
+fn waterline_monotone_hermite(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let d0 = p1 - p0;
+    let d1 = p2 - p1;
+    let d2 = p3 - p2;
+    let m1 = select(0.0, 2.0 * d0 * d1 / (d0 + d1), d0 * d1 > 0.0);
+    let m2 = select(0.0, 2.0 * d1 * d2 / (d1 + d2), d1 * d2 > 0.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * p1
+        + (t3 - 2.0 * t2 + t) * m1
+        + (-2.0 * t3 + 3.0 * t2) * p2
+        + (t3 - t2) * m2;
+}
+
+fn evaluate_waterline_phi(fog: FogParameters, uv: vec2f) -> f32 {
+    let u = clamp(uv.x, 0.0, 1.0) * 15.0;
+    let v = clamp(uv.y, 0.0, 1.0) * 3.0;
+    let iu = clamp(i32(floor(u)), 0, 14);
+    let fu = u - f32(iu);
+    let iv = clamp(i32(floor(v)), 0, 2);
+    let fv = v - f32(iv);
+
+    let u0 = u32(clamp(iu - 1, 0, 15));
+    let u1 = u32(iu);
+    let u2 = u32(clamp(iu + 1, 0, 15));
+    let u3 = u32(clamp(iu + 2, 0, 15));
+
+    let c0 = fog.waterline_phi[u0];
+    let c1 = fog.waterline_phi[u1];
+    let c2 = fog.waterline_phi[u2];
+    let c3 = fog.waterline_phi[u3];
+
+    let row = vec4f(
+        waterline_monotone_hermite(c0.x, c1.x, c2.x, c3.x, fu),
+        waterline_monotone_hermite(c0.y, c1.y, c2.y, c3.y, fu),
+        waterline_monotone_hermite(c0.z, c1.z, c2.z, c3.z, fu),
+        waterline_monotone_hermite(c0.w, c1.w, c2.w, c3.w, fu),
+    );
+    let r0 = u32(clamp(iv - 1, 0, 3));
+    let r1 = u32(iv);
+    let r2 = u32(clamp(iv + 1, 0, 3));
+    let r3 = u32(clamp(iv + 2, 0, 3));
+    return waterline_monotone_hermite(row[r0], row[r1], row[r2], row[r3], fv);
+}
+
+// Unified medium classification shared across inject, light, temporal_integrate, and apply:
+// dry Straddling columns (e.g. dry hull or outside finite pool) reject underwater medium,
+// and slices rising above the water plane never inject underwater scatter.
+fn is_wet_column(fog: FogParameters, uv: vec2f) -> bool {
+    let mode = submersion_mode(fog);
+    return (mode == 2u) || (mode == 1u && evaluate_waterline_phi(fog, uv) < 0.0);
+}
+
+fn is_underwater_cell(fog: FogParameters, uv: vec2f, relative_y: f32) -> bool {
+    return is_wet_column(fog, uv) && relative_y < fog.water_optics.x;
+}
+
+fn evaluate_waterline_grad(fog: FogParameters, uv: vec2f) -> vec2f {
+    let du = 1.0 / 32.0;
+    let dv = 1.0 / 12.0;
+    let gx = (evaluate_waterline_phi(fog, uv + vec2f(du, 0.0))
+        - evaluate_waterline_phi(fog, uv - vec2f(du, 0.0))) / (2.0 * du);
+    let gy = (evaluate_waterline_phi(fog, uv + vec2f(0.0, dv))
+        - evaluate_waterline_phi(fog, uv - vec2f(0.0, dv))) / (2.0 * dv);
+    return vec2f(gx, gy);
+}
 
 fn aerial_sky(fog: FogParameters, direction: vec3f) -> vec3f {
     let intensity = min(max(fog.sky_flags.y, 0.0), HALF_FLOAT_MAX);
@@ -64,10 +143,17 @@ fn water_source_texel(fog: FogParameters) -> vec2u {
     return vec2u(0u, rows * fog.grid.y);
 }
 
-fn directional_source(fog: FogParameters, per_metre: vec3f, water_source: vec3f) -> vec4f {
+fn directional_source(fog: FogParameters, per_metre: vec3f, water_source: vec3f, is_wet: bool) -> vec4f {
+    if is_wet {
+        return vec4f(water_source, length(per_metre));
+    }
+    if fog.waterline_flags.w <= 0.5 {
+        return vec4f(0.0);
+    }
     let h = fog.medium.horizon;
-    if h.w == 0.0 { return vec4f(0.0); }
-    if fog.medium.water.w > 0.0 { return vec4f(water_source, length(per_metre)); }
+    if h.w == 0.0 {
+        return vec4f(0.0);
+    }
     let direction = normalize(per_metre);
     return vec4f(aerial_sky(fog, direction), length(per_metre) * path_scale(h, direction));
 }

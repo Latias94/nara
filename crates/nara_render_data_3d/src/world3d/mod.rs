@@ -6,6 +6,8 @@ mod buoyancy;
 mod interactors;
 mod ocean;
 mod surface_eval;
+// Water-2A
+mod underwater;
 mod volumetrics;
 mod water;
 
@@ -13,6 +15,8 @@ pub use buoyancy::*;
 pub use interactors::*;
 pub use ocean::*;
 pub use surface_eval::*;
+// Water-2A
+pub use underwater::*;
 pub use volumetrics::*;
 pub use water::*;
 

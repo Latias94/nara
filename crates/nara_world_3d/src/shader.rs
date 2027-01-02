@@ -239,11 +239,23 @@ mod tests {
                     (Fragment, "fs_msaa"),
                 ][..],
             ),
+            // Water-2A
+            (
+                "WATER_CAUSTICS",
+                builtin::WATER_CAUSTICS(),
+                &[
+                    (Compute, "cs_splat"),
+                    (Compute, "cs_resolve"),
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_project"),
+                    (Fragment, "fs_project_msaa"),
+                ][..],
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
             let capabilities = match name {
                 "WATER_3D" => Capabilities::CUBE_ARRAY_TEXTURES,
-                "FROXEL_APPLY" => Capabilities::MULTISAMPLED_SHADING,
+                "FROXEL_APPLY" | "WATER_CAUSTICS" => Capabilities::MULTISAMPLED_SHADING,
                 _ => Capabilities::empty(),
             };
             Validator::new(ValidationFlags::all(), capabilities)

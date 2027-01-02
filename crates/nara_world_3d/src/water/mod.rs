@@ -69,7 +69,6 @@ mod extraction;
 mod prepare;
 mod pso;
 mod uniform;
-pub(crate) use extraction::displaced_half_extents;
 #[cfg(test)]
 use extraction::water_elapsed_from_time;
 use extraction::{wake_count, water_visible};
@@ -318,7 +317,8 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK
+            flags: nara_render_3d::FeatureFlags::EARLY_COMPUTE
+                | nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK
                 | nara_render_3d::FeatureFlags::WRITE_SURFACE_VELOCITY
                 | nara_render_3d::FeatureFlags::SCENE_COLOR
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
@@ -412,12 +412,198 @@ impl RenderFeature3d for WaterFeature3d {
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.capture_surfaces(world, frames)
     }
+    // Water-2A: Update (and admit/allocate on Frame 0 / resolution switch) FFT OceanMaps in
+    // FeatureHook::Compute and publish owned views on ViewBlackboard so WaterCausticsFeature3d
+    // shares the exact visible water selection and runs before 3d.scene_color_copy with 0 extra FFTs.
+    fn compute(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.compute_unavailable {
+            return Ok(());
+        }
+        let attachments = board.attachments();
+        let view_id = attachments.view.id;
+        let Some(visible) = self.visible.get(&view_id) else {
+            return Ok(());
+        };
+        let eye = attachments.raster_origin();
+        // Unified deterministic water selection matching WaterFeature3d's frustum-culled visible list.
+        let chosen_index = visible
+            .surfaces
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let entry = &self.surfaces[idx];
+                !entry.is_river
+                    && entry.surface.component.has_surface()
+                    && match entry.surface.component.wave_model {
+                        nara_render_data_3d::WaterWaveModel::FftSpectrum(cfg) => {
+                            crate::gpu::finite(cfg.caustic_strength, 0.0) > 0.0
+                        }
+                        nara_render_data_3d::WaterWaveModel::Gerstner => true,
+                    }
+            })
+            .min_by(|&a, &b| {
+                let sa = &self.surfaces[a].surface;
+                let sb = &self.surfaces[b].surface;
+                let dist = |s: &Surface<Water3d>| {
+                    let local = s.local_from_world.transform_point3(eye);
+                    if s.component.infinite_ocean {
+                        f64::from(local.y) * f64::from(local.y)
+                    } else {
+                        let half = s.component.size * 0.5;
+                        let dx = (local.x.abs() - half.x).max(0.0);
+                        let dz = (local.z.abs() - half.y).max(0.0);
+                        f64::from(dx * dx + local.y * local.y + dz * dz)
+                    }
+                };
+                dist(sa)
+                    .total_cmp(&dist(sb))
+                    .then_with(|| sa.entity.cmp(&sb.entity))
+            });
+        let Some(index) = chosen_index else {
+            return Ok(());
+        };
+        let surface = &self.surfaces[index].surface;
+        let entity = surface.entity;
+        let water = surface.component;
+        let world_from_local = surface.world_from_local;
+        let local_from_world = surface.local_from_world;
+        let origin_exempt = surface.origin_exempt;
+        let (elapsed, wind) = water.environment_inputs(self.environment, self.elapsed);
+        let time = ocean_time(wave_speed(&water), elapsed);
+        let spectrum = water.effective_spectrum(world_from_local, wind);
+        let mut displacement = None;
+        let mut normal = None;
+        let mut ocean_allocation_id = None;
+        if let Some(config) = spectrum
+            && !self.fft_unavailable
+            && let Some(scene_lighting) = gpu.scene_lighting_layout().cloned()
+        {
+            let epoch = gpu.gpu_context().epoch();
+            let ocean_limit = self
+                .foam_poses
+                .get(index)
+                .map_or(0, |pose| pose.ocean_budget_bytes);
+            let state = match &mut self.device.gpu {
+                Some(state) if state.epoch == epoch => {
+                    state.ocean_budget.set_limit(ocean_limit);
+                    state
+                }
+                slot => {
+                    if let Some(previous) = slot.take() {
+                        self.previous_budget
+                            .park(previous.epoch, previous.ocean_budget);
+                    }
+                    let budget = self.previous_budget.resume(epoch, ocean_limit);
+                    let cache = self
+                        .device
+                        .prepared
+                        .take()
+                        .filter(|cache| cache.device == *gpu.device())
+                        .unwrap_or_else(|| {
+                            gpu::WaterPipelineCache::new(
+                                gpu.device(),
+                                gpu.pipeline_cache(),
+                                &scene_lighting,
+                            )
+                        });
+                    slot.insert(WaterGpu::new(gpu, cache, budget))
+                }
+            };
+            if state.admit_ocean(gpu, entity, config) {
+                let ready = if state.oceans.contains_key(&entity) {
+                    true
+                } else if let Some(reservation) = state
+                    .ocean_budget
+                    .reserve(ocean::OceanMaps::bytes(config.resolution))
+                {
+                    let compute = state
+                        .cache
+                        .ocean_compute
+                        .get_or_insert_with(|| ocean::OceanCompute::new(gpu.device()));
+                    for i in 0..ocean::OceanCompute::ENTRIES.len() {
+                        compute.ensure(gpu.device(), gpu.pipeline_cache(), i);
+                    }
+                    state.oceans.insert(
+                        entity,
+                        ocean::OceanMaps::new(gpu, compute, config.resolution, reservation),
+                    );
+                    true
+                } else {
+                    false
+                };
+                if ready {
+                    let ocean_uniform = ocean::OceanUniform::new(config, time);
+                    let source = gpu.upload_buffer(
+                        "nara_ocean_caustics_uniform",
+                        wgpu::BufferUsages::COPY_SRC,
+                        bytemuck::bytes_of(&ocean_uniform),
+                    )?;
+                    let maps = state.ocean(gpu, entity, ocean_uniform, (&source, 0));
+                    displacement = Some(maps.displacement.clone());
+                    normal = Some(maps.normal.clone());
+                    ocean_allocation_id = Some(maps.allocation.id());
+                }
+            }
+        }
+        board.insert(nara_render_3d::ActiveWaterCausticSource3d {
+            entity,
+            water,
+            world_from_local,
+            local_from_world,
+            origin_exempt,
+            elapsed,
+            time,
+            spectrum,
+            displacement,
+            normal,
+            ocean_allocation_id,
+        });
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_water(gpu, board)
+        self.prepare_water(gpu, board)?;
+        // Water-2A (P0-1 & P1-1): Only zero WaterUniform::wave[2] for the specific water entity
+        // that WaterCausticsFeature3d actively projected onto the opaque seabed snapshot, leaving
+        // any other pools or rivers in the same view with their intact fallback caustics.
+        if let Some(meta) = board.get::<nara_render_3d::WaterCausticsMetadata3d>()
+            && let Some(reactive_view) =
+                self.device.reactive_views.get(&board.attachments().view.id)
+            && !reactive_view.draws.is_empty()
+        {
+            let target_entity = meta.water_entity;
+            let mut zero_buf = None;
+            let wave_z_offset = (std::mem::offset_of!(WaterUniform, wave) + 8) as u64;
+            for (draw, reactive) in self.device.draws.iter().zip(&reactive_view.draws) {
+                if draw.entity != target_entity {
+                    continue;
+                }
+                let zero = match &zero_buf {
+                    Some(buf) => buf,
+                    None => zero_buf.insert(gpu.upload_buffer(
+                        "nara_water3d_zero_legacy_caustics",
+                        wgpu::BufferUsages::COPY_SRC,
+                        &0.0f32.to_le_bytes(),
+                    )?),
+                };
+                gpu.encoder().copy_buffer_to_buffer(
+                    zero,
+                    0,
+                    &reactive.parameters,
+                    u64::from(reactive.offsets[0]) + wave_z_offset,
+                    4,
+                );
+            }
+        }
+        Ok(())
     }
     fn draw(
         &mut self,
