@@ -55,19 +55,30 @@ impl PoEntry {
 /// [`parse_po_localization`] can still validate `Plural-Forms`.
 pub fn parse_po_entries(po: &str) -> Result<Vec<PoEntry>, LocalizationSourceError> {
     let mut entries = Vec::new();
+    visit_po_entries(po, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+fn visit_po_entries(
+    po: &str,
+    mut visit: impl FnMut(PoEntry) -> Result<(), LocalizationSourceError>,
+) -> Result<(), LocalizationSourceError> {
     let mut pending = Message::default();
     let po = po.strip_prefix('\u{feff}').unwrap_or(po);
     for (index, line) in po.lines().enumerate() {
         let number = index + 1;
         let line = line.trim();
         if line.is_empty() || (line.starts_with('#') && pending.has_translation()) {
-            flush_po_entry(&mut pending, &mut entries)?;
+            flush_po_entry(&mut pending, &mut visit)?;
         }
         if line.is_empty() {
             continue;
         }
         if line.starts_with("#~") {
-            flush_po_entry(&mut pending, &mut entries)?;
+            flush_po_entry(&mut pending, &mut visit)?;
         } else if let Some(flags) = line.strip_prefix("#,") {
             pending.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
         } else if line.starts_with('"') {
@@ -79,13 +90,13 @@ pub fn parse_po_entries(po: &str) -> Result<Vec<PoEntry>, LocalizationSourceErro
             let field = Field::parse(directive)
                 .ok_or_else(|| po_error(number, "unknown PO directive or invalid plural index"))?;
             if matches!(field, Field::Context | Field::Id) && pending.has_translation() {
-                flush_po_entry(&mut pending, &mut entries)?;
+                flush_po_entry(&mut pending, &mut visit)?;
             }
             pending.start(field, text.trim_start(), number)?;
         }
     }
-    flush_po_entry(&mut pending, &mut entries)?;
-    Ok(entries)
+    flush_po_entry(&mut pending, &mut visit)?;
+    Ok(())
 }
 
 /// Parses a UTF-8 gettext catalog. Keys use `msgid`, or `msgctxt\x04msgid` when a context is present.
@@ -108,14 +119,14 @@ pub fn parse_po_localization(
         header_seen: false,
     };
     let mut entries = BTreeMap::new();
-    for entry in parse_po_entries(po)? {
+    visit_po_entries(po, |entry| {
         let line = entry.line;
         let error = |message| po_error(line, message);
         if entry.is_header() {
             if let PoTranslation::Singular(header) = &entry.translation {
                 plurals.validate_header(header, line)?;
             }
-            continue;
+            return Ok(());
         }
         if entry.id.contains(CONTEXT_SEPARATOR)
             || entry
@@ -130,7 +141,7 @@ pub fn parse_po_localization(
         let loc_entry = match entry.translation {
             PoTranslation::Singular(text) => {
                 if text.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 LocEntry::Text(text)
             }
@@ -152,7 +163,7 @@ pub fn parse_po_localization(
                     forms.insert(PluralCategory::Other, last);
                 }
                 if forms.values().any(String::is_empty) {
-                    continue;
+                    return Ok(());
                 }
                 LocEntry::Plural(forms)
             }
@@ -179,7 +190,8 @@ pub fn parse_po_localization(
                 ));
             }
         }
-    }
+        Ok(())
+    })?;
     LocalizationCatalogSource::from_entries(locale, Vec::new(), entries)
 }
 
@@ -318,10 +330,10 @@ impl Message {
 
 fn flush_po_entry(
     pending: &mut Message,
-    entries: &mut Vec<PoEntry>,
+    visit: &mut impl FnMut(PoEntry) -> Result<(), LocalizationSourceError>,
 ) -> Result<(), LocalizationSourceError> {
     if let Some(entry) = std::mem::take(pending).into_po_entry()? {
-        entries.push(entry);
+        visit(entry)?;
     }
     Ok(())
 }

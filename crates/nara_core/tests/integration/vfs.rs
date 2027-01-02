@@ -668,6 +668,84 @@ mod native {
         }
     }
 
+    #[cfg(feature = "native-fs")]
+    #[test]
+    fn safe_dir_open_root_rejects_trailing_separator_links_and_preserves_roots() {
+        use nara_core::fs::{LinkedEntry, SafeDir, is_link_at};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let real_dir = sandbox.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let linked_dir = sandbox.path().join("linked_dir");
+        create_dir_link(&real_dir, &linked_dir);
+
+        let with_suffix = |base: &Path, suffix: &str| {
+            let mut raw = base.as_os_str().to_owned();
+            raw.push(suffix);
+            std::path::PathBuf::from(raw)
+        };
+
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let single_sep = with_suffix(&linked_dir, sep);
+        let double_sep = with_suffix(&linked_dir, &format!("{sep}{sep}"));
+        for candidate in [&linked_dir, &single_sep, &double_sep] {
+            assert!(
+                is_link_at(candidate).unwrap(),
+                "expected is_link_at=true for {}",
+                candidate.display()
+            );
+            for result in [
+                SafeDir::open_root(candidate),
+                SafeDir::open_for_lookup(candidate),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected PermissionDenied for {}",
+                    candidate.display()
+                );
+                assert!(
+                    err.get_ref().is_some_and(|e| e.is::<LinkedEntry>()),
+                    "expected LinkedEntry for {}",
+                    candidate.display()
+                );
+            }
+        }
+
+        // Real directories with trailing separators still open cleanly.
+        let real_trailing = with_suffix(&real_dir, sep);
+        let opened = SafeDir::open_root(&real_trailing).unwrap();
+        assert!(
+            opened
+                .is_same_directory(&SafeDir::open_root(&real_dir).unwrap())
+                .unwrap()
+        );
+
+        #[cfg(unix)]
+        {
+            // Filesystem root `/` is preserved.
+            SafeDir::open_root(Path::new("/")).unwrap();
+
+            // Symlink to a regular file with a trailing slash is also rejected as a link.
+            let real_file = sandbox.path().join("real_file.txt");
+            fs::write(&real_file, b"ok").unwrap();
+            let linked_file = sandbox.path().join("linked_file.txt");
+            std::os::unix::fs::symlink(&real_file, &linked_file).unwrap();
+            let err = SafeDir::open_root(&with_suffix(&linked_file, "/")).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            assert!(err.get_ref().is_some_and(|e| e.is::<LinkedEntry>()));
+
+            // On platforms where `/tmp` is itself a symlink (e.g. macOS -> `/private/tmp`),
+            // `/tmp/` must NOT bypass `O_NOFOLLOW`.
+            if is_link_at(Path::new("/tmp")).unwrap_or(false) {
+                let err = SafeDir::open_root(Path::new("/tmp/")).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+                assert!(err.get_ref().is_some_and(|e| e.is::<LinkedEntry>()));
+            }
+        }
+    }
+
     #[test]
     fn dir_asset_source_list_dir_filters_escaping_and_dangling_links() {
         let sandbox = tempfile::tempdir().unwrap();
