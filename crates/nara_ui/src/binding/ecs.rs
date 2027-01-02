@@ -737,10 +737,10 @@ pub(super) fn publish_value(
 ) -> Option<&'static str> {
     if let Some(value) = value {
         let kind = ui_value_kind(&value);
-        if !store.set(path, value) {
+        if store.try_set(path, value).is_err() {
             return Some(kind);
         }
-    } else if !store.set(path, UiValue::Null)
+    } else if store.try_set(path, UiValue::Null).is_err()
         && let Some(current) = store.get(path)
     {
         let empty = match current {
@@ -759,7 +759,7 @@ pub(super) fn publish_value(
             UiValue::List(_) => UiValue::List(Arc::from([])),
             UiValue::Object(_) => UiValue::Object(Arc::default()),
         };
-        if !store.set(path, empty) {
+        if store.try_set(path, empty).is_err() {
             return Some("null");
         }
     }
