@@ -94,6 +94,7 @@ impl Plugin for PosePostProcessPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        topology::observe(app.world_mut()?);
         register_schemas(app)
     }
 }
@@ -119,10 +120,10 @@ fn install(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<PoseState>() {
         return Ok(());
     }
-    topology::observe(app.world_mut()?);
     // Model hydration runs in TaskUpdate, fixed animation in FixedUpdate, and virtual animation
     // in Update. PostUpdate therefore sees their completed poses before Extract and Render.
-    app.init_resource::<PoseState>()?
+    app.init_resource::<topology::StructureChanged>()?
+        .init_resource::<PoseState>()?
         .add_systems(
             CoreStage::PreUpdate,
             (
@@ -353,6 +354,12 @@ impl PoseState {
         self.bends.clear();
         self.node_constraint_rests.clear();
         self.hit_reactions.clear();
+        self.operations.clear();
+        self.evaluated_statuses.clear();
+        self.early_sockets.clear();
+        if let Some(mut dirty) = world.get_resource_mut::<topology::StructureChanged>() {
+            dirty.mark_dirty();
+        }
         self.socket_poses.reset(world);
         while let Some(&entity) = self.hidden_sockets.keys().next() {
             socket::update_visibility(world, &mut self.hidden_sockets, entity, false);
