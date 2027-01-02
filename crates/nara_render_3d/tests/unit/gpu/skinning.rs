@@ -208,6 +208,7 @@ fn pre_skin_runtime_caches_bind_groups_and_invalidates_on_epoch_change() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&Default::default());
         let mut encoder = gpu.device().create_command_encoder(&Default::default());

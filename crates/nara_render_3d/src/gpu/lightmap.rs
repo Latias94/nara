@@ -828,6 +828,7 @@ fn lightmap_cache_fast_path_steady_state_and_dirty_invalidation() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = tex.create_view(&Default::default());
     let empty_views = ExtractedViews::default();

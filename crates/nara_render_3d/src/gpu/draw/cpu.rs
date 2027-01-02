@@ -465,6 +465,7 @@ mod cpu_slot_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&Default::default());
         let image = RenderImage2d::allocate_handle().unwrap();
