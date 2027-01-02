@@ -242,7 +242,9 @@ pub(super) fn socket_released(world: &World, root: Entity) -> bool {
     };
     world.get::<Children>(node).is_none_or(|children| {
         children.iter().all(|child| {
-            live.nodes.contains(child) || live.propagated.iter().any(|owned| owned.entity == *child)
+            live.nodes.contains(child)
+                || live.auto_spring_entities.contains(child)
+                || live.propagated.iter().any(|owned| owned.entity == *child)
         })
     })
 }
@@ -269,6 +271,7 @@ impl OwnedModelHierarchy {
             .nodes
             .iter()
             .copied()
+            .chain(self.auto_spring_entities.iter().copied())
             .chain(self.propagated.iter().map(|e| e.entity))
             .collect();
         let ids: HashSet<_> = source.nodes().iter().map(|n| n.id).collect();

@@ -1,0 +1,265 @@
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
+
+use nara_animation::{
+    AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet, MeshSkin3d, ModelInstance3d,
+    PoseEntity3d, SpringBone3d, TimeScaleChannel, build_spring_rig_from_joints,
+};
+use nara_ecs::{
+    Changed, Commands, Component, Entity, Query, QueryState, RemovedComponents, World,
+    bevy_ecs::query::{Or, With, Without},
+};
+use nara_scene::spatial::{ChildOf, Transform};
+
+use super::OwnedModelHierarchy;
+
+/// Runtime opt-in on a [ModelScene3d](super::ModelScene3d) root. Defaults to tactical
+/// prefixes and body capsules. A character rig with authored chains takes precedence.
+/// Install [nara_animation::PosePostProcessPlugin] for simulation in a standalone app.
+#[derive(Component, Clone, Debug)]
+pub struct ModelAutoSpring3d(pub AutoSpringRuleSet);
+
+// Use the solver's signed-zero normalization and retain NaN payloads. Even invalid rules
+// must compare equal to their own snapshot so a patch cannot republish diagnostics.
+impl PartialEq for ModelAutoSpring3d {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |x: f32| (x + 0.0).to_bits();
+        let rates = |rule: &AutoSpringRule| {
+            [
+                rule.stiffness,
+                rule.drag,
+                rule.gravity_factor,
+                rule.wind_sensitivity,
+                rule.hit_radius,
+                rule.max_angle,
+            ]
+            .map(bits)
+        };
+        self.0.springs.len() == other.0.springs.len()
+            && self.0.colliders.len() == other.0.colliders.len()
+            && self
+                .0
+                .springs
+                .iter()
+                .zip(&other.0.springs)
+                .all(|(a, b)| a.prefix == b.prefix && rates(a) == rates(b))
+            && self
+                .0
+                .colliders
+                .iter()
+                .zip(&other.0.colliders)
+                .all(|(a, b)| {
+                    a.start == b.start && a.end == b.end && bits(a.radius) == bits(b.radius)
+                })
+    }
+}
+
+impl Default for ModelAutoSpring3d {
+    fn default() -> Self {
+        Self(AutoSpringRuleSet::standard_tactical_defaults())
+    }
+}
+
+/// Published on the model root while automatic binding is active, including failed matches.
+/// Counts describe spawned entities after resolving overlap between skin palettes.
+#[derive(Component, Debug)]
+pub struct ModelAutoSpringState3d {
+    pub bound_chains: usize,
+    pub bound_colliders: usize,
+    /// First mesh and diagnostics for each distinct skeleton and joint palette, in draw order.
+    pub reports: Vec<(Entity, AutoSpringBindReport)>,
+    applied: ModelAutoSpring3d,
+}
+
+type SpringChanges = QueryState<
+    Entity,
+    (
+        With<OwnedModelHierarchy>,
+        Or<(
+            Changed<ModelAutoSpring3d>,
+            (Without<ModelAutoSpring3d>, With<ModelAutoSpringState3d>),
+        )>,
+    ),
+>;
+
+pub(super) fn sync(world: &mut World, changes: &mut SpringChanges) {
+    let roots: Vec<_> = changes.iter(world).collect();
+    for root in roots {
+        bind(world, root);
+    }
+}
+
+/// Apply channel edits made during gameplay before the solver samples the owner's clock.
+pub(super) fn sync_channels(
+    mut commands: Commands,
+    changed: Query<(&OwnedModelHierarchy, &TimeScaleChannel), Changed<TimeScaleChannel>>,
+    mut removed: RemovedComponents<TimeScaleChannel>,
+    cleared: Query<&OwnedModelHierarchy, Without<TimeScaleChannel>>,
+    springs: Query<Option<&TimeScaleChannel>, With<SpringBone3d>>,
+) {
+    for (live, channel) in &changed {
+        for &child in &live.auto_spring_entities {
+            if let Ok(current) = springs.get(child)
+                && current != Some(channel)
+            {
+                commands.entity(child).insert(*channel);
+            }
+        }
+    }
+    for root in removed.read() {
+        if let Ok(live) = cleared.get(root) {
+            for &child in &live.auto_spring_entities {
+                if let Ok(Some(_)) = springs.get(child) {
+                    commands.entity(child).remove::<TimeScaleChannel>();
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn bind(world: &mut World, root: Entity) {
+    let Some(live) = world.get::<OwnedModelHierarchy>(root) else {
+        return;
+    };
+    let config = world
+        .get::<ModelAutoSpring3d>(root)
+        .filter(|_| !live.explicit_springs);
+    // Synchronous publication and a subsequent edit can share a change tick. Compare values
+    // so we also preserve particle history on unrelated patches and identical rule writes.
+    if config
+        == world
+            .get::<ModelAutoSpringState3d>(root)
+            .map(|state| &state.applied)
+        && (config.is_some() || live.auto_spring_entities.is_empty())
+    {
+        return;
+    }
+    let next = config.cloned();
+    let Some(mut live) = world.get_mut::<OwnedModelHierarchy>(root) else {
+        return;
+    };
+    let mut owned = std::mem::take(&mut live.auto_spring_entities);
+    for child in owned.drain(..) {
+        world.despawn(child);
+    }
+    let Some(applied) = next else {
+        world.entity_mut(root).remove::<ModelAutoSpringState3d>();
+        return;
+    };
+    let state = spawn(world, root, applied, &mut owned);
+    if let Some(mut live) = world.get_mut::<OwnedModelHierarchy>(root) {
+        live.auto_spring_entities = owned;
+        world.entity_mut(root).insert(state);
+    }
+}
+
+fn spawn(
+    world: &mut World,
+    root: Entity,
+    applied: ModelAutoSpring3d,
+    owned: &mut Vec<Entity>,
+) -> ModelAutoSpringState3d {
+    let instance = world.get::<ModelInstance3d>(root);
+    let mut seen = HashSet::new();
+    let skins: Vec<_> = instance
+        .into_iter()
+        .flat_map(ModelInstance3d::skin_entities)
+        .filter_map(|mesh| {
+            let skin = world.get::<MeshSkin3d>(mesh)?;
+            // Primitive copies share the skeleton Arc. Two products can name the same
+            // live joints differently, so the palette alone cannot identify a binding.
+            seen.insert((skin.joints(), std::ptr::from_ref(skin.skeleton())))
+                .then(|| (mesh, skin.clone()))
+        })
+        .collect();
+    let roots: HashSet<_> = instance
+        .into_iter()
+        .flat_map(ModelInstance3d::roots)
+        .copied()
+        .collect();
+    let mut path = Vec::new();
+    // Resolve each attachment independently so even a skin spanning multiple trees
+    // cannot join unrelated armatures. Mesh hosts need not be ancestors of the bones.
+    let mut group = |world: &World, joint| {
+        if !nara_scene::spatial::hierarchy_into(world, joint, &mut path) {
+            return None;
+        }
+        path.iter().copied().find(|node| roots.contains(node))
+    };
+    let mut reports = Vec::with_capacity(skins.len());
+    let mut colliders = HashSet::new();
+    let mut partners = HashMap::<Entity, Vec<PoseEntity3d>>::new();
+    let mut candidates = Vec::new();
+    for (slot, (mesh, skin)) in skins.iter().enumerate() {
+        let report = build_spring_rig_from_joints(skin.skeleton().joints(), &applied.0);
+        let palette = skin.joints();
+        for index in 0..report.rig().colliders.len() {
+            if let Some((joint, shape)) = report.collider(index, palette)
+                && let Some(rig) = group(world, joint)
+                && colliders.insert(joint)
+            {
+                let child = world
+                    .spawn((ChildOf(joint), Transform::IDENTITY, shape))
+                    .id();
+                owned.push(child);
+                partners.entry(rig).or_default().push(child.into());
+            }
+        }
+        for (index, chain) in report.rig().springs.iter().enumerate() {
+            candidates.push((Reverse(chain.joints.len()), slot, index));
+        }
+        reports.push((*mesh, report));
+    }
+
+    // Prefer complete chains over sub-palettes, then break ties by draw and chain order.
+    candidates.sort_unstable();
+    let channel = world.get::<TimeScaleChannel>(root).copied();
+    let mut pivots = HashSet::new();
+    let mut bound_chains = 0;
+    for (_, slot, index) in candidates {
+        let palette = skins[slot].1.joints();
+        let report = &reports[slot].1;
+        let chain = &report.rig().springs[index];
+        let Some(first) = chain.joints.first() else {
+            continue;
+        };
+        let Some(rig) = group(world, palette[usize::from(first.bone)]) else {
+            continue;
+        };
+        // Passive tips may be another chain's pivot. Only rotating joints are exclusive.
+        let rotating = chain
+            .joints
+            .iter()
+            .rev()
+            .skip(1)
+            .map(|j| palette[usize::from(j.bone)]);
+        if rotating.clone().any(|joint| pivots.contains(&joint)) {
+            continue;
+        }
+        if let Some(mut spring) = report.spring(index, palette) {
+            pivots.extend(rotating);
+            if let Some(group_partners) = partners.get(&rig) {
+                spring.colliders.clone_from(group_partners);
+            } else {
+                // An empty list opts into the world broadphase. One unbound reference
+                // explicitly selects no contacts for a rig without body colliders.
+                spring.colliders.clear();
+                spring.colliders.push(PoseEntity3d::default());
+            }
+            let mut owner = world.spawn((ChildOf(root), Transform::IDENTITY, spring));
+            if let Some(channel) = channel {
+                owner.insert(channel);
+            }
+            owned.push(owner.id());
+            bound_chains += 1;
+        }
+    }
+    ModelAutoSpringState3d {
+        bound_chains,
+        bound_colliders: colliders.len(),
+        reports,
+        applied,
+    }
+}
