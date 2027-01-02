@@ -36,6 +36,7 @@ fn quad(entity: Entity) -> Sprite3dPickQuad {
             .unwrap(),
         )),
         layer_images: Vec::new(),
+        depth_map: None,
     }
 }
 fn cast(

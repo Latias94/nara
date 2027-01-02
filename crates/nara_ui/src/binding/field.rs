@@ -2,7 +2,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use fret_data::UiValueCodec;
 
-use super::{UiBindable, UiValue};
+use super::{UiBindable, UiFromValue, UiValue};
 
 /// Builds a [`UiValue::Object`] from static field names and encoded values.
 #[doc(hidden)]
@@ -70,14 +70,6 @@ pub trait UiField {
         false
     }
 
-    /// Constructs a new instance from a whole [`UiValue`] when supported.
-    fn from_ui_value(_value: &UiValue) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        None
-    }
-
     /// Whether omitting this field from a [`UiValue::Object`] is valid (true for `Option<T>`).
     fn accepts_missing_ui_value() -> bool {
         false
@@ -86,14 +78,6 @@ pub trait UiField {
     /// Applies an omitted object field (resets `Option<T>` to `None`).
     fn apply_missing_ui_value(&mut self) -> bool {
         false
-    }
-
-    /// Constructs a value for an omitted object field (returns `Some(None)` for `Option<T>`).
-    fn from_missing_ui_value() -> Option<Self>
-    where
-        Self: Sized,
-    {
-        None
     }
 }
 
@@ -127,13 +111,6 @@ impl<T: UiBindable + ?Sized> UiField for T {
 
     fn apply_ui_value(&mut self, value: &UiValue) -> bool {
         UiBindable::apply_ui_value(self, value)
-    }
-
-    fn from_ui_value(value: &UiValue) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        UiBindable::from_ui_value(value)
     }
 }
 
@@ -169,7 +146,9 @@ macro_rules! leaf {
             fn apply_ui_value(&mut self, value: &UiValue) -> bool {
                 accept(self, Self::decode(value))
             }
+        }
 
+        impl UiFromValue for $ty {
             fn from_ui_value(value: &UiValue) -> Option<Self> {
                 Self::decode(value)
             }
@@ -208,13 +187,15 @@ macro_rules! small_integer {
             }
 
             fn can_apply_ui_value(&self, value: &UiValue) -> bool {
-                Self::from_ui_value(value).is_some()
+                <Self as UiFromValue>::from_ui_value(value).is_some()
             }
 
             fn apply_ui_value(&mut self, value: &UiValue) -> bool {
-                accept(self, Self::from_ui_value(value))
+                accept(self, <Self as UiFromValue>::from_ui_value(value))
             }
+        }
 
+        impl UiFromValue for $ty {
             fn from_ui_value(value: &UiValue) -> Option<Self> {
                 i64::decode(value).and_then(|value| value.try_into().ok())
             }
@@ -254,7 +235,9 @@ impl UiField for String {
         }
         true
     }
+}
 
+impl UiFromValue for String {
     fn from_ui_value(value: &UiValue) -> Option<Self> {
         String::decode(value)
     }
@@ -283,13 +266,15 @@ impl UiField for UiValue {
         }
         true
     }
+}
 
+impl UiFromValue for UiValue {
     fn from_ui_value(value: &UiValue) -> Option<Self> {
         Some(value.clone())
     }
 }
 
-impl<T: UiField> UiField for Option<T> {
+impl<T: UiField + UiFromValue> UiField for Option<T> {
     fn read(&self, child: &str) -> Option<UiValue> {
         if child.is_empty() {
             self.to_ui_value()
@@ -314,18 +299,32 @@ impl<T: UiField> UiField for Option<T> {
             return true;
         }
         match self {
-            Some(current) => current.can_apply_ui_value(value),
+            Some(current) => current.can_apply_ui_value(value) || T::from_ui_value(value).is_some(),
             None => T::from_ui_value(value).is_some(),
         }
     }
 
     fn apply_ui_value(&mut self, value: &UiValue) -> bool {
         if matches!(value, UiValue::Null) {
+            if let Some(current) = self
+                && current.to_ui_value() == Some(UiValue::Null)
+            {
+                return true;
+            }
             *self = None;
             return true;
         }
         match self {
-            Some(current) => current.apply_ui_value(value),
+            Some(current) => {
+                if current.can_apply_ui_value(value) {
+                    current.apply_ui_value(value)
+                } else if let Some(created) = T::from_ui_value(value) {
+                    *current = created;
+                    true
+                } else {
+                    false
+                }
+            }
             None => {
                 let Some(created) = T::from_ui_value(value) else {
                     return false;
@@ -336,21 +335,28 @@ impl<T: UiField> UiField for Option<T> {
         }
     }
 
+    fn accepts_missing_ui_value() -> bool {
+        true
+    }
+
+    fn apply_missing_ui_value(&mut self) -> bool {
+        if let Some(current) = self
+            && current.to_ui_value() == Some(UiValue::Null)
+        {
+            return true;
+        }
+        *self = None;
+        true
+    }
+}
+
+impl<T: UiFromValue> UiFromValue for Option<T> {
     fn from_ui_value(value: &UiValue) -> Option<Self> {
         if matches!(value, UiValue::Null) {
             Some(None)
         } else {
             T::from_ui_value(value).map(Some)
         }
-    }
-
-    fn accepts_missing_ui_value() -> bool {
-        true
-    }
-
-    fn apply_missing_ui_value(&mut self) -> bool {
-        *self = None;
-        true
     }
 
     fn from_missing_ui_value() -> Option<Self> {
@@ -381,14 +387,32 @@ fn slice_apply_in_place<T: UiField>(slice: &mut [T], items: &[UiValue]) -> bool 
     if !slice_can_apply_in_place(slice, items) {
         return false;
     }
-    let mut accepted = true;
-    for (slot, item) in slice.iter_mut().zip(items) {
-        accepted &= slot.apply_ui_value(item);
+    if slice.len() <= 1 {
+        return slice
+            .iter_mut()
+            .zip(items)
+            .all(|(slot, item)| slot.apply_ui_value(item));
     }
-    accepted
+    let mut applied: Vec<(usize, Option<UiValue>)> = Vec::with_capacity(slice.len());
+    for (index, item) in items.iter().enumerate() {
+        let previous = slice[index].to_ui_value();
+        if !slice[index].apply_ui_value(item) {
+            if let Some(previous) = previous {
+                let _ = slice[index].apply_ui_value(&previous);
+            }
+            for (prev_index, prev_value) in applied.into_iter().rev() {
+                if let Some(prev_value) = prev_value {
+                    let _ = slice[prev_index].apply_ui_value(&prev_value);
+                }
+            }
+            return false;
+        }
+        applied.push((index, previous));
+    }
+    true
 }
 
-fn decode_vec_from_list<T: UiField>(items: &[UiValue]) -> Option<Vec<T>> {
+fn decode_vec_from_list<T: UiFromValue>(items: &[UiValue]) -> Option<Vec<T>> {
     let mut decoded = Vec::with_capacity(items.len());
     for item in items {
         decoded.push(T::from_ui_value(item)?);
@@ -414,30 +438,19 @@ impl<T: UiField> UiField for Vec<T> {
     }
 
     fn can_apply_ui_value(&self, value: &UiValue) -> bool {
-        let Some(items) = value.as_list() else {
-            return false;
-        };
-        if items.len() == self.len() {
-            slice_can_apply_in_place(self, items)
-        } else {
-            items.iter().all(|item| T::from_ui_value(item).is_some())
-        }
+        value
+            .as_list()
+            .is_some_and(|items| slice_can_apply_in_place(self, items))
     }
 
     fn apply_ui_value(&mut self, value: &UiValue) -> bool {
-        let Some(items) = value.as_list() else {
-            return false;
-        };
-        if items.len() == self.len() {
-            slice_apply_in_place(self, items)
-        } else if let Some(replacement) = decode_vec_from_list(items) {
-            *self = replacement;
-            true
-        } else {
-            false
-        }
+        value
+            .as_list()
+            .is_some_and(|items| slice_apply_in_place(self, items))
     }
+}
 
+impl<T: UiFromValue> UiFromValue for Vec<T> {
     fn from_ui_value(value: &UiValue) -> Option<Self> {
         decode_vec_from_list(value.as_list()?)
     }
@@ -461,98 +474,103 @@ impl<T: UiField> UiField for Box<[T]> {
     }
 
     fn can_apply_ui_value(&self, value: &UiValue) -> bool {
-        let Some(items) = value.as_list() else {
-            return false;
-        };
-        if items.len() == self.len() {
-            slice_can_apply_in_place(self, items)
-        } else {
-            items.iter().all(|item| T::from_ui_value(item).is_some())
-        }
+        value
+            .as_list()
+            .is_some_and(|items| slice_can_apply_in_place(self, items))
     }
 
     fn apply_ui_value(&mut self, value: &UiValue) -> bool {
-        let Some(items) = value.as_list() else {
-            return false;
-        };
-        if items.len() == self.len() {
-            slice_apply_in_place(self, items)
-        } else if let Some(replacement) = decode_vec_from_list(items) {
-            *self = replacement.into_boxed_slice();
-            true
-        } else {
-            false
-        }
+        value
+            .as_list()
+            .is_some_and(|items| slice_apply_in_place(self, items))
     }
+}
 
+impl<T: UiFromValue> UiFromValue for Box<[T]> {
     fn from_ui_value(value: &UiValue) -> Option<Self> {
         decode_vec_from_list(value.as_list()?).map(Vec::into_boxed_slice)
     }
 }
 
-macro_rules! fixed_array_field {
-    ($ty:ty $(, $($generics:tt)+)?) => {
-        impl<$($($generics)+,)? const N: usize> UiField for [$ty; N] {
-            fn read(&self, child: &str) -> Option<UiValue> {
-                if child.is_empty() {
-                    self.to_ui_value()
-                } else {
-                    None
-                }
-            }
+/// Element types permitted inside fixed-size array bindings `[T; N]`.
+///
+/// Excludes bare `f32` so `[f32; 2]`, `[f32; 3]`, and `[f32; 4]` remain vector leaves,
+/// while supporting nested fixed arrays such as `[[f32; 3]; 8]` and `[[i32; 2]; 2]` recursively.
+#[doc(hidden)]
+pub trait UiArrayElement: UiField + Sized {}
 
-            fn write(&mut self, child: &str, value: &UiValue) -> bool {
-                child.is_empty() && self.apply_ui_value(value)
-            }
+impl<T: UiBindable> UiArrayElement for T {}
+impl<T: UiField + UiFromValue> UiArrayElement for Option<T> {}
+impl<T: UiField> UiArrayElement for Vec<T> {}
+impl<T: UiField> UiArrayElement for Box<[T]> {}
+impl<T: UiArrayElement, const M: usize> UiArrayElement for [T; M] {}
 
-            fn to_ui_value(&self) -> Option<UiValue> {
-                slice_to_ui_value(self)
-            }
-
-            fn can_apply_ui_value(&self, value: &UiValue) -> bool {
-                value
-                    .as_list()
-                    .is_some_and(|items| slice_can_apply_in_place(self, items))
-            }
-
-            fn apply_ui_value(&mut self, value: &UiValue) -> bool {
-                value
-                    .as_list()
-                    .is_some_and(|items| slice_apply_in_place(self, items))
-            }
-
-            fn from_ui_value(value: &UiValue) -> Option<Self> {
-                let items = value.as_list()?;
-                if items.len() != N {
-                    return None;
-                }
-                decode_vec_from_list(items)?.try_into().ok()
-            }
-        }
-    };
+macro_rules! array_element_leaf {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl UiArrayElement for $ty {}
+    )+};
 }
 
-// Keep `[f32; 2]`, `[f32; 3]`, and `[f32; 4]` as vector leaves while supporting fixed arrays
-// of bindable records, containers, and all other leaf types.
-fixed_array_field!(T, T: UiBindable);
-fixed_array_field!(Option<T>, T: UiField);
-fixed_array_field!(Vec<T>, T: UiField);
-fixed_array_field!(Box<[T]>, T: UiField);
-fixed_array_field!(bool);
-fixed_array_field!(i8);
-fixed_array_field!(i16);
-fixed_array_field!(i32);
-fixed_array_field!(i64);
-fixed_array_field!(isize);
-fixed_array_field!(u8);
-fixed_array_field!(u16);
-fixed_array_field!(u32);
-fixed_array_field!(u64);
-fixed_array_field!(usize);
-fixed_array_field!(f64);
-fixed_array_field!(String);
-fixed_array_field!(Arc<str>);
-fixed_array_field!(UiValue);
+array_element_leaf!(
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f64,
+    String,
+    Arc<str>,
+    UiValue,
+    [f32; 2],
+    [f32; 3],
+    [f32; 4],
+);
+
+impl<T: UiArrayElement, const N: usize> UiField for [T; N] {
+    fn read(&self, child: &str) -> Option<UiValue> {
+        if child.is_empty() {
+            self.to_ui_value()
+        } else {
+            None
+        }
+    }
+
+    fn write(&mut self, child: &str, value: &UiValue) -> bool {
+        child.is_empty() && self.apply_ui_value(value)
+    }
+
+    fn to_ui_value(&self) -> Option<UiValue> {
+        slice_to_ui_value(self)
+    }
+
+    fn can_apply_ui_value(&self, value: &UiValue) -> bool {
+        value
+            .as_list()
+            .is_some_and(|items| slice_can_apply_in_place(self, items))
+    }
+
+    fn apply_ui_value(&mut self, value: &UiValue) -> bool {
+        value
+            .as_list()
+            .is_some_and(|items| slice_apply_in_place(self, items))
+    }
+}
+
+impl<T: UiArrayElement + UiFromValue, const N: usize> UiFromValue for [T; N] {
+    fn from_ui_value(value: &UiValue) -> Option<Self> {
+        let items = value.as_list()?;
+        if items.len() != N {
+            return None;
+        }
+        decode_vec_from_list(items)?.try_into().ok()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -630,7 +648,26 @@ mod nested_tests {
     }
 
     #[test]
-    fn skipped_slice_tail_does_not_require_a_sized_model() {
+    fn skipped_slice_tail_and_type_alias_dst_do_not_require_a_sized_model() {
+        type ScoreTail = Score<[u8]>;
+
+        #[derive(UiBindable)]
+        struct Outer {
+            tail: ScoreTail,
+        }
+
+        #[derive(UiBindable)]
+        struct OuterWithHeader {
+            header: i32,
+            tail: ScoreTail,
+        }
+
+        #[derive(UiBindable)]
+        struct GenericOuter<T: ?Sized> {
+            header: i32,
+            tail: Score<T>,
+        }
+
         let mut model = Score {
             score: 7,
             tail: [1u8, 2],
@@ -641,6 +678,46 @@ mod nested_tests {
         assert!(model.set_ui_field("score", &UiValue::I64(9)));
         assert_eq!(model.score, 9);
         assert_eq!(&model.tail, &[1, 2]);
+
+        // Verify non-generic type-alias DST structs compile for all `UiBindable` methods.
+        assert_eq!(Outer::ui_fields(), ["tail.score"]);
+        assert_eq!(OuterWithHeader::ui_fields(), ["header", "tail.score"]);
+        let exercise_outer: fn(&mut Outer) -> bool = |outer| {
+            outer.ui_field("tail.score").is_some()
+                && outer.set_ui_field("tail.score", &UiValue::I64(19))
+                && outer
+                    .to_ui_value()
+                    .is_some_and(|val| outer.can_apply_ui_value(&val) && outer.apply_ui_value(&val))
+        };
+        let exercise_with_header: fn(&mut OuterWithHeader) -> bool = |with_header| {
+            with_header.ui_field("header").is_some()
+                && with_header.set_ui_field("tail.score", &UiValue::I64(77))
+                && with_header.to_ui_value().is_some_and(|val| {
+                    with_header.can_apply_ui_value(&val) && with_header.apply_ui_value(&val)
+                })
+        };
+        let _ = std::hint::black_box((exercise_outer, exercise_with_header));
+
+        let mut with_header = GenericOuter {
+            header: 1,
+            tail: Score {
+                score: 2,
+                tail: [9u8, 10],
+            },
+        };
+        let with_header: &mut GenericOuter<[u8]> = &mut with_header;
+        assert_eq!(GenericOuter::<[u8]>::ui_fields(), ["header", "tail.score"]);
+        let updated = super::build_ui_object([
+            ("header", UiValue::I64(42)),
+            (
+                "tail",
+                super::build_ui_object([("score", UiValue::I64(77))]),
+            ),
+        ]);
+        assert!(with_header.apply_ui_value(&updated));
+        assert_eq!(with_header.header, 42);
+        assert_eq!(with_header.tail.score, 77);
+        assert_eq!(&with_header.tail.tail, &[9, 10]);
     }
 
     struct ScalarSlider(i64);
@@ -691,10 +768,10 @@ mod nested_tests {
 
 #[cfg(test)]
 mod collection_and_record_tests {
-    use super::{UiBindable, UiValue, build_ui_object};
+    use super::{UiBindable, UiFromValue, UiValue, build_ui_object};
 
     // Intentionally omits `Default` and `Clone` to prove zero reliance on either.
-    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
     struct Skill {
         id: String,
         cost: u8,
@@ -735,7 +812,6 @@ mod collection_and_record_tests {
         enemy_stats: Stats,
         dotted_hero: Stats,
         cached_rows: Vec<RowWithSkip>,
-        cached_selected: Option<RowWithSkip>,
     }
 
     #[test]
@@ -753,7 +829,6 @@ mod collection_and_record_tests {
                 "dotted_hero.hp",
                 "dotted_hero.mp",
                 "cached_rows",
-                "cached_selected",
             ]
         );
     }
@@ -783,11 +858,6 @@ mod collection_and_record_tests {
                 cost: 3,
                 secret_tag: 0xDEAD,
             }],
-            cached_selected: Some(RowWithSkip {
-                id: "sel".into(),
-                cost: 5,
-                secret_tag: 0xBEEF,
-            }),
         };
 
         // `#[ui(record)]` exposes whole object and rejects dotted subpaths.
@@ -815,7 +885,7 @@ mod collection_and_record_tests {
         assert!(model.set_ui_field("dotted_hero.hp", &UiValue::I64(45)));
         assert_eq!(model.dotted_hero.hp, 45);
 
-        // Fixed array and boxed slice round-trip.
+        // Fixed array and boxed slice round-trip in place; mismatched lengths are rejected.
         assert!(model.set_ui_field(
             "fixed_skills",
             &UiValue::from(vec![
@@ -825,7 +895,6 @@ mod collection_and_record_tests {
         ));
         assert_eq!(model.fixed_skills[0].cost, 4);
         assert_eq!(model.fixed_skills[1].id, "parry");
-        // Wrong length on fixed array is rejected without mutation.
         assert!(!model.set_ui_field(
             "fixed_skills",
             &UiValue::from(vec![build_ui_object([
@@ -835,12 +904,35 @@ mod collection_and_record_tests {
         ));
         assert_eq!(model.fixed_skills[0].id, "slash");
 
-        // Box<[String]> supports both same-length and length-changing replacement.
-        assert!(model.set_ui_field("boxed_tags", &UiValue::from(vec![UiValue::from("solo")]),));
-        assert_eq!(model.boxed_tags.as_ref(), ["solo"]);
+        assert!(model.set_ui_field(
+            "boxed_tags",
+            &UiValue::from(vec![UiValue::from("back"), UiValue::from("shielded")]),
+        ));
+        assert_eq!(model.boxed_tags.as_ref(), ["back", "shielded"]);
+        assert!(!model.set_ui_field("boxed_tags", &UiValue::from(vec![UiValue::from("solo")])));
+        assert_eq!(model.boxed_tags.as_ref(), ["back", "shielded"]);
+        assert_eq!(
+            Box::<[String]>::from_ui_value(&UiValue::from(vec![UiValue::from("solo")])),
+            Some(vec!["solo".into()].into_boxed_slice())
+        );
+
+        // `Option<Skill>` supports full None <-> Some round-trip via `UiFromValue`.
+        assert!(model.set_ui_field(
+            "active_target",
+            &build_ui_object([("id", UiValue::from("focus")), ("cost", UiValue::I64(2))]),
+        ));
+        assert_eq!(
+            model.active_target,
+            Some(Skill {
+                id: "focus".into(),
+                cost: 2,
+            })
+        );
+        assert!(model.set_ui_field("active_target", &UiValue::Null));
+        assert_eq!(model.active_target, None);
 
         // Structs with `#[ui(skip)]` support in-place updates while preserving skipped fields,
-        // and cleanly reject construction / length-changing writes.
+        // and reject any length change (including clearing to `[]`).
         assert!(model.set_ui_field(
             "cached_rows",
             &UiValue::from(vec![build_ui_object([
@@ -849,6 +941,9 @@ mod collection_and_record_tests {
             ])]),
         ));
         assert_eq!(model.cached_rows[0].cost, 9);
+        assert_eq!(model.cached_rows[0].secret_tag, 0xDEAD);
+        assert!(!model.set_ui_field("cached_rows", &UiValue::empty_list()));
+        assert_eq!(model.cached_rows.len(), 1);
         assert_eq!(model.cached_rows[0].secret_tag, 0xDEAD);
         assert!(!model.set_ui_field(
             "cached_rows",
@@ -859,28 +954,6 @@ mod collection_and_record_tests {
         ));
         assert_eq!(model.cached_rows.len(), 1);
         assert_eq!(model.cached_rows[0].cost, 9);
-
-        // `Option<RowWithSkip>`: Some -> Some in-place preserves skipped field; Some -> None works;
-        // None -> Some rejects cleanly without fabricating skipped fields.
-        assert!(model.set_ui_field(
-            "cached_selected",
-            &build_ui_object([("id", UiValue::from("sel2")), ("cost", UiValue::I64(8))]),
-        ));
-        assert_eq!(
-            model.cached_selected,
-            Some(RowWithSkip {
-                id: "sel2".into(),
-                cost: 8,
-                secret_tag: 0xBEEF,
-            })
-        );
-        assert!(model.set_ui_field("cached_selected", &UiValue::Null));
-        assert_eq!(model.cached_selected, None);
-        assert!(!model.set_ui_field(
-            "cached_selected",
-            &build_ui_object([("id", UiValue::from("sel3")), ("cost", UiValue::I64(1))]),
-        ));
-        assert_eq!(model.cached_selected, None);
     }
 
     #[test]
@@ -987,7 +1060,7 @@ mod collection_and_record_tests {
 
     #[test]
     fn empty_structs_and_nested_option_vec_containers_round_trip() {
-        #[derive(Debug, PartialEq, Eq, UiBindable)]
+        #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
         struct Empty {}
 
         #[derive(Debug, PartialEq, Eq, UiBindable)]
@@ -1015,7 +1088,6 @@ mod collection_and_record_tests {
         assert_eq!(skipped.to_ui_value(), Some(UiValue::empty_object()));
         assert!(skipped.apply_ui_value(&UiValue::empty_object()));
         assert_eq!(skipped.token, 77);
-        assert_eq!(OnlySkipped::from_ui_value(&UiValue::empty_object()), None);
 
         let mut nested = NestedContainers {
             slots: vec![Some(1), None, Some(3)],
@@ -1035,10 +1107,299 @@ mod collection_and_record_tests {
             &UiValue::from(vec![UiValue::from("rpg"), UiValue::from("hud")]),
         ));
         assert_eq!(nested.tags, Some(vec!["rpg".into(), "hud".into()]));
+        assert!(nested.set_ui_field("tags", &UiValue::from(vec![UiValue::from("solo")])));
+        assert_eq!(nested.tags, Some(vec!["solo".into()]));
         assert!(nested.set_ui_field(
             "slots",
-            &UiValue::from(vec![UiValue::Null, UiValue::I64(9)]),
+            &UiValue::from(vec![UiValue::Null, UiValue::I64(9), UiValue::I64(3)]),
         ));
-        assert_eq!(nested.slots, vec![None, Some(9)]);
+        assert_eq!(nested.slots, vec![None, Some(9), Some(3)]);
+        assert!(!nested.set_ui_field(
+            "slots",
+            &UiValue::from(vec![UiValue::Null, UiValue::I64(9)])
+        ));
+        assert_eq!(nested.slots, vec![None, Some(9), Some(3)]);
+    }
+
+    #[test]
+    fn recursive_structs_compile_and_round_trip_without_cyclic_bounds() {
+        #[derive(Debug, PartialEq, Eq, UiBindable)]
+        struct TreeNode {
+            label: String,
+            children: Vec<TreeNode>,
+        }
+
+        #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
+        struct ConstructibleTree {
+            label: String,
+            children: Vec<ConstructibleTree>,
+        }
+
+        #[derive(Debug, PartialEq, Eq, UiBindable)]
+        struct GenericTree<T> {
+            value: T,
+            children: Vec<GenericTree<T>>,
+        }
+
+        let mut tree = TreeNode {
+            label: "root".into(),
+            children: vec![TreeNode {
+                label: "leaf".into(),
+                children: vec![],
+            }],
+        };
+        assert_eq!(TreeNode::ui_fields(), ["label", "children"]);
+        let projected = tree.to_ui_value().unwrap();
+        assert_eq!(
+            projected,
+            build_ui_object([
+                ("label", UiValue::from("root")),
+                (
+                    "children",
+                    UiValue::from(vec![build_ui_object([
+                        ("label", UiValue::from("leaf")),
+                        ("children", UiValue::empty_list()),
+                    ])]),
+                ),
+            ])
+        );
+        let edited = build_ui_object([
+            ("label", UiValue::from("root_updated")),
+            (
+                "children",
+                UiValue::from(vec![build_ui_object([
+                    ("label", UiValue::from("leaf_updated")),
+                    ("children", UiValue::empty_list()),
+                ])]),
+            ),
+        ]);
+        assert!(tree.apply_ui_value(&edited));
+        assert_eq!(tree.label, "root_updated");
+        assert_eq!(tree.children[0].label, "leaf_updated");
+
+        let constructed = ConstructibleTree::from_ui_value(&edited).unwrap();
+        assert_eq!(constructed.label, "root_updated");
+        assert_eq!(constructed.children[0].label, "leaf_updated");
+
+        let mut generic = GenericTree {
+            value: 10_i32,
+            children: vec![GenericTree {
+                value: 20_i32,
+                children: vec![],
+            }],
+        };
+        assert!(generic.set_ui_field(
+            "children",
+            &UiValue::from(vec![build_ui_object([
+                ("value", UiValue::I64(99)),
+                ("children", UiValue::empty_list()),
+            ])]),
+        ));
+        assert_eq!(generic.children[0].value, 99);
+    }
+
+    #[test]
+    fn nested_option_preserves_some_none_on_unrelated_row_edits() {
+        #[derive(Debug, PartialEq, Eq, UiBindable)]
+        struct Row {
+            score: i32,
+            nested: Option<Option<i32>>,
+            raw: Option<UiValue>,
+        }
+
+        let mut rows = vec![Row {
+            score: 10,
+            nested: Some(None),
+            raw: Some(UiValue::Null),
+        }];
+        let mut encoded = super::UiField::to_ui_value(&rows).unwrap();
+        let UiValue::List(list) = &mut encoded else {
+            unreachable!()
+        };
+        let UiValue::Object(obj) = &mut std::sync::Arc::make_mut(list)[0] else {
+            unreachable!()
+        };
+        std::sync::Arc::make_mut(obj).insert("score".into(), UiValue::I64(42));
+        assert!(super::UiField::apply_ui_value(&mut rows, &encoded));
+        assert_eq!(rows[0].score, 42);
+        assert_eq!(rows[0].nested, Some(None));
+        assert_eq!(rows[0].raw, Some(UiValue::Null));
+
+        // Direct transitions still work as expected.
+        assert!(rows[0].set_ui_field("nested", &UiValue::I64(7)));
+        assert_eq!(rows[0].nested, Some(Some(7)));
+        assert!(rows[0].set_ui_field("nested", &UiValue::Null));
+        assert_eq!(rows[0].nested, None);
+        assert!(rows[0].set_ui_field("nested", &UiValue::I64(11)));
+        assert_eq!(rows[0].nested, Some(Some(11)));
+    }
+
+    #[test]
+    fn aggregate_apply_rolls_back_when_a_nested_manual_impl_breaks_its_two_pass_contract() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct LyingField {
+            value: i32,
+            reject_apply: bool,
+        }
+
+        impl UiBindable for LyingField {
+            const FIELDS: &'static [&'static str] = &["value"];
+
+            fn ui_field(&self, field: &str) -> Option<UiValue> {
+                (field == "value").then_some(UiValue::I64(i64::from(self.value)))
+            }
+
+            fn to_ui_value(&self) -> Option<UiValue> {
+                Some(UiValue::I64(i64::from(self.value)))
+            }
+
+            fn can_apply_ui_value(&self, value: &UiValue) -> bool {
+                matches!(value, UiValue::I64(_))
+            }
+
+            fn apply_ui_value(&mut self, value: &UiValue) -> bool {
+                let UiValue::I64(next) = value else {
+                    return false;
+                };
+                let Ok(next) = i32::try_from(*next) else {
+                    return false;
+                };
+                if self.reject_apply {
+                    self.value = next;
+                    return false;
+                }
+                self.value = next;
+                true
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq, UiBindable)]
+        struct Mixed {
+            first: i32,
+            lying: LyingField,
+            third: String,
+        }
+
+        let mut mixed = Mixed {
+            first: 1,
+            lying: LyingField {
+                value: 2,
+                reject_apply: true,
+            },
+            third: "keep".into(),
+        };
+        let payload = build_ui_object([
+            ("first", UiValue::I64(99)),
+            ("lying", UiValue::I64(88)),
+            ("third", UiValue::from("mutated")),
+        ]);
+        assert!(!mixed.apply_ui_value(&payload));
+        assert_eq!(mixed.first, 1);
+        assert_eq!(mixed.lying.value, 2);
+        assert_eq!(mixed.third, "keep");
+
+        // Also verify `Vec` rolls back earlier valid elements if a later element fails apply.
+        let mut items = vec![
+            Mixed {
+                first: 10,
+                lying: LyingField {
+                    value: 20,
+                    reject_apply: false,
+                },
+                third: "a".into(),
+            },
+            Mixed {
+                first: 30,
+                lying: LyingField {
+                    value: 40,
+                    reject_apply: true,
+                },
+                third: "b".into(),
+            },
+        ];
+        let list_payload = UiValue::from(vec![
+            build_ui_object([
+                ("first", UiValue::I64(11)),
+                ("lying", UiValue::I64(22)),
+                ("third", UiValue::from("changed")),
+            ]),
+            payload,
+        ]);
+        assert!(!super::UiField::apply_ui_value(&mut items, &list_payload));
+        assert_eq!(items[0].first, 10);
+        assert_eq!(items[0].lying.value, 20);
+        assert_eq!(items[0].third, "a");
+        assert_eq!(items[1].first, 30);
+        assert_eq!(items[1].lying.value, 40);
+        assert_eq!(items[1].third, "b");
+    }
+
+    #[test]
+    fn const_generic_and_nested_fixed_arrays_compile_and_round_trip() {
+        #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
+        struct ConstSized<const VALUES: usize, const COUNTS: usize> {
+            values: [u8; VALUES],
+            counts: [i32; COUNTS],
+        }
+
+        let mut sized = ConstSized {
+            values: [1, 2],
+            counts: [10],
+        };
+        let encoded = sized.to_ui_value().unwrap();
+        assert_eq!(
+            ConstSized::<2, 1>::from_ui_value(&encoded),
+            Some(ConstSized {
+                values: [1, 2],
+                counts: [10],
+            })
+        );
+        assert!(sized.set_ui_field(
+            "values",
+            &UiValue::from(vec![UiValue::I64(7), UiValue::I64(8)]),
+        ));
+        assert_eq!(sized.values, [7, 8]);
+
+        #[derive(Debug, PartialEq, UiBindable, UiFromValue)]
+        struct MatrixModel {
+            corners: [[f32; 3]; 8],
+            grid: [[i32; 2]; 2],
+            optional_pairs: Option<[[f32; 2]; 2]>,
+        }
+
+        let mut model = MatrixModel {
+            corners: [[0.0, 1.0, 2.0]; 8],
+            grid: [[1, 2], [3, 4]],
+            optional_pairs: None,
+        };
+        assert_eq!(
+            MatrixModel::ui_fields(),
+            ["corners", "grid", "optional_pairs"]
+        );
+        let corners_val = model.ui_field("corners").unwrap();
+        let UiValue::List(corner_items) = &corners_val else {
+            panic!("expected list of Vec3");
+        };
+        assert_eq!(corner_items.len(), 8);
+        assert_eq!(corner_items[0], UiValue::Vec3([0.0, 1.0, 2.0]));
+
+        let mut updated_corners = vec![UiValue::Vec3([0.0, 1.0, 2.0]); 8];
+        updated_corners[7] = UiValue::Vec3([9.0, 8.0, 7.0]);
+        assert!(model.set_ui_field("corners", &UiValue::from(updated_corners)));
+        assert_eq!(model.corners[7], [9.0, 8.0, 7.0]);
+
+        let updated_grid = UiValue::from(vec![
+            UiValue::from(vec![UiValue::I64(5), UiValue::I64(6)]),
+            UiValue::from(vec![UiValue::I64(7), UiValue::I64(8)]),
+        ]);
+        assert!(model.set_ui_field("grid", &updated_grid));
+        assert_eq!(model.grid, [[5, 6], [7, 8]]);
+
+        let pairs_val = UiValue::from(vec![UiValue::Vec2([1.0, 2.0]), UiValue::Vec2([3.0, 4.0])]);
+        assert!(model.set_ui_field("optional_pairs", &pairs_val));
+        assert_eq!(model.optional_pairs, Some([[1.0, 2.0], [3.0, 4.0]]));
+
+        let full = model.to_ui_value().unwrap();
+        assert_eq!(MatrixModel::from_ui_value(&full), Some(model));
     }
 }

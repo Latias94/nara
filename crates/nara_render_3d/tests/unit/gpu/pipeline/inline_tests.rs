@@ -856,30 +856,42 @@ fn webgpu_core_bloom_mask_pipeline_layouts() {
             PsoAlphaMode::Blend(BlendMode::Straight),
         ] {
             for samples in [MsaaSamples::Off, MsaaSamples::X4] {
-                let mesh = MeshPipeline {
-                    topology: PrimitiveTopology::TriangleList,
-                    alpha,
-                    dithered: false,
-                    double_sided: false,
-                    reflected: false,
-                    indirect: false,
-                    stream: crate::gpu::pipeline::VertexStream::Rest,
-                    has_aux: false,
+                let outlines: &[bool] = if tier == MaterialLayoutTier::MToon {
+                    &[false, true]
+                } else {
+                    &[false]
                 };
-                let pass = PassPipeline::BloomMask(mesh, samples);
-                assert_eq!(pass.uses_material_group(), alpha != PsoAlphaMode::Opaque);
-                let (pass_samples, targets, count) = pass.targets();
-                assert_eq!(pass_samples, samples);
-                assert_eq!(count, 1);
-                let target = targets[0].as_ref().expect("R8Unorm bloom mask target");
-                assert_eq!(target.format, wgpu::TextureFormat::R8Unorm);
-                assert_eq!(target.write_mask, wgpu::ColorWrites::RED);
-                let req = pass
-                    .requirements(&material, None, caps)
-                    .expect("bloom mask requirements");
-                req.check(&core_limits).unwrap_or_else(|err| {
-                    panic!("BloomMask {tier:?}/{alpha:?}/{samples:?} exceeded WebGPU Core: {err:?}")
-                });
+                for &outline in outlines {
+                    let mesh = MeshPipeline {
+                        topology: PrimitiveTopology::TriangleList,
+                        alpha,
+                        dithered: false,
+                        double_sided: false,
+                        reflected: false,
+                        indirect: false,
+                        stream: crate::gpu::pipeline::VertexStream::Rest,
+                        has_aux: false,
+                    };
+                    let pass = PassPipeline::BloomMask(mesh, samples, outline);
+                    assert_eq!(
+                        pass.uses_material_group(),
+                        outline || alpha != PsoAlphaMode::Opaque
+                    );
+                    let (pass_samples, targets, count) = pass.targets();
+                    assert_eq!(pass_samples, samples);
+                    assert_eq!(count, 1);
+                    let target = targets[0].as_ref().expect("R8Unorm bloom mask target");
+                    assert_eq!(target.format, wgpu::TextureFormat::R8Unorm);
+                    assert_eq!(target.write_mask, wgpu::ColorWrites::RED);
+                    let req = pass
+                        .requirements(&material, None, caps)
+                        .expect("bloom mask requirements");
+                    req.check(&core_limits).unwrap_or_else(|err| {
+                        panic!(
+                            "BloomMask {tier:?}/{alpha:?}/{samples:?}/outline={outline} exceeded WebGPU Core: {err:?}"
+                        )
+                    });
+                }
             }
         }
     }

@@ -27,7 +27,6 @@ fn shadow_light(matrix: Mat4, caster_direction: Vec3) -> Vec4 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Slot {
     Camera,
-    BloomMask,
     Cascade(usize),
     Local(usize),
 }
@@ -77,7 +76,7 @@ pub(super) struct Draws {
     depth_map_pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
     batches: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
-    silhouettes: Vec<(Range<u32>, wgpu::BindGroup)>,
+    silhouettes: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
     last_used: u64,
     ready: bool,
 }
@@ -150,9 +149,6 @@ impl Upload {
                 if matches!(slot, Slot::Local(_)) && !item.sprite.cast_local_shadows {
                     continue;
                 }
-                if slot == Slot::BloomMask && !(item.sprite.bloom_contribution < 1.0) {
-                    continue;
-                }
                 if let Some(packed) = instance(item) {
                     if self.instances.len() as u64 >= limit {
                         return Err(WgpuRenderError::Capacity("3D sprite instances"));
@@ -183,15 +179,28 @@ fn reflected(view: &RenderFeature3dView<'_>) -> bool {
 }
 
 pub(super) struct SilhouetteDraw {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Option<wgpu::RenderPipeline>,
+    depth_map_pipeline: Option<wgpu::RenderPipeline>,
     instances: wgpu::BindGroup,
-    batches: Vec<(Range<u32>, wgpu::BindGroup)>,
+    batches: Vec<(Range<u32>, wgpu::BindGroup, bool)>,
 }
 impl SilhouetteDraw {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.instances, &[]);
-        for (range, group) in &self.batches {
+        let mut active_depth_map: Option<bool> = None;
+        for (range, group, has_depth_map) in &self.batches {
+            if active_depth_map != Some(*has_depth_map) {
+                let pipeline = if *has_depth_map {
+                    self.depth_map_pipeline.as_ref()
+                } else {
+                    self.pipeline.as_ref()
+                };
+                let Some(pipeline) = pipeline else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.instances, &[]);
+                active_depth_map = Some(*has_depth_map);
+            }
             pass.set_bind_group(1, group, &[]);
             pass.draw(0..6, range.clone());
         }
@@ -208,28 +217,59 @@ impl Resources {
         if !draws.ready || draws.silhouettes.is_empty() {
             return None;
         }
+        let instances = draws.buffers.as_ref()?.group.clone();
         let batches = draws.silhouettes.clone();
-        let pipeline = self.pipes.as_mut()?.pipeline(
-            gpu.device(),
-            gpu.pipeline_cache(),
-            PipelineSpec {
-                kind: if view.color_format == wgpu::TextureFormat::R8Unorm {
-                    Pass::ReactiveSilhouette
-                } else {
-                    Pass::OccludedSilhouette
+        let kind = if view.color_format == wgpu::TextureFormat::R8Unorm {
+            Pass::ReactiveSilhouette
+        } else {
+            Pass::OccludedSilhouette
+        };
+        let mirrored = reflected(view);
+        let pipes = self.pipes.as_mut()?;
+        let pipeline = batches.iter().any(|(_, _, dm)| !*dm).then(|| {
+            pipes.pipeline(
+                gpu.device(),
+                gpu.pipeline_cache(),
+                PipelineSpec {
+                    kind,
+                    attachment: view.color_format,
+                    samples: view.sample_count,
+                    mirrored,
+                    has_depth_map: false,
                 },
-                attachment: view.color_format,
-                samples: view.sample_count,
-                mirrored: reflected(view),
-                has_depth_map: false,
-            },
-        );
+            )
+        });
+        let depth_map_pipeline = batches.iter().any(|(_, _, dm)| *dm).then(|| {
+            pipes.pipeline(
+                gpu.device(),
+                gpu.pipeline_cache(),
+                PipelineSpec {
+                    kind,
+                    attachment: view.color_format,
+                    samples: view.sample_count,
+                    mirrored,
+                    has_depth_map: true,
+                },
+            )
+        });
         gpu.record_draw_calls(batches.len());
         Some(SilhouetteDraw {
             pipeline,
-            instances: draws.buffers.as_ref()?.group.clone(),
+            depth_map_pipeline,
+            instances,
             batches,
         })
+    }
+    pub fn commit_views(&mut self, views: &[RenderViewId]) {
+        self.layer_cache.commit_views(views);
+    }
+    pub fn discard_views(&mut self, views: &[RenderViewId]) {
+        self.layer_cache.discard_views(views);
+        self.images.prune_retired();
+    }
+    pub fn discard_pending(&mut self) {
+        self.layer_cache.discard_pending();
+        self.images.prune_retired();
     }
     fn bind_epoch(&mut self, epoch: GpuEpoch) {
         if self.epoch != Some(epoch) {
@@ -357,7 +397,15 @@ impl Resources {
         } else {
             for (range, index) in &self.upload.runs {
                 let item = &items[*index];
-                let group = image_group(&mut self.images, &mut self.layer_cache, gpu, pipes, item)?;
+                let group = image_group(
+                    &mut self.images,
+                    &mut self.layer_cache,
+                    gpu,
+                    pipes,
+                    view.view.id,
+                    item,
+                )?;
+                let has_depth_map = item.has_depth_map();
                 if slot == Slot::Camera {
                     let mut start = range.start;
                     for run in self.upload.instances[range.start as usize..range.end as usize]
@@ -365,12 +413,12 @@ impl Resources {
                     {
                         let end = start + run.len() as u32;
                         if run[0].silhouette_enabled() {
-                            silhouettes.push((start..end, group.clone()));
+                            silhouettes.push((start..end, group.clone(), has_depth_map));
                         }
                         start = end;
                     }
                 }
-                batches.push((range.clone(), group, item.has_depth_map()));
+                batches.push((range.clone(), group, has_depth_map));
             }
             if !self.upload.instances.is_empty() {
                 let bytes = bytemuck::cast_slice(&self.upload.instances);
@@ -458,11 +506,12 @@ fn image_group(
     layer_cache: &mut LayerCompositeCache,
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     pipes: &Pipelines,
+    view_id: RenderViewId,
     item: &Item,
 ) -> Result<wgpu::BindGroup, WgpuRenderError> {
     let (albedo_view, albedo_id, albedo_rev, normal_view, normal_id, normal_rev) =
         if !item.layers.is_empty() {
-            let composited = layer_cache.resolve(gpu, &item.layers)?;
+            let composited = layer_cache.resolve(gpu, view_id, &item.layers)?;
             let normal_view = match composited.normal_view {
                 Some(view) => view,
                 None => gpu.white_image()?,

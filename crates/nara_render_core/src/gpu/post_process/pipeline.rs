@@ -241,8 +241,8 @@ mod gpu_native {
             bind_bloom_extract_aux(&layouts.bloom_extract_aux, d, &src, &mask),
         ];
         for (entry, targets) in [
-            ("fs_extract", 1usize),
-            ("fs_extract_karis", 1),
+            ("fs_extract_masked", 1usize),
+            ("fs_extract_karis_masked", 1),
             ("fs_extract_temporal", 2),
         ] {
             let color_targets = [Some(fmt.into()), Some(fmt.into())];
@@ -304,6 +304,53 @@ mod gpu_native {
                 red(1),
                 red(2)
             );
+        }
+
+        // Unmasked non-temporal extract entrypoints keep the 2-group fast path (`with_settings`).
+        for entry in ["fs_extract", "fs_extract_karis"] {
+            let pipe = RasterPipeline {
+                vertex: (&shader, "vs_main"),
+                layout: Some(&layouts.with_settings),
+                ..RasterPipeline::fullscreen(entry, &shader, entry, &[Some(fmt.into())])
+            }
+            .create(d);
+            let out = texture(
+                3,
+                1,
+                fmt,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            )
+            .create_view(&Default::default());
+            let mut encoder = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &groups[0], &[]);
+                pass.set_bind_group(1, &groups[1], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            gpu.submit([encoder.finish()], &[]).unwrap();
+            let pixels = FrameReadback::default()
+                .read_texture(&gpu, out.texture(), std::time::Duration::from_secs(10))
+                .unwrap();
+            let red = |x: usize| {
+                let offset = x * 8;
+                u16::from_le_bytes([pixels[offset], pixels[offset + 1]])
+            };
+            assert!(red(0) > 0, "{entry}: unmasked quad must produce bloom");
+            assert_eq!(red(0), red(1), "{entry}: unmasked path ignores bloom mask");
+            assert_eq!(red(1), red(2), "{entry}: unmasked path ignores bloom mask");
         }
     }
 }

@@ -1178,4 +1178,37 @@ fn sprite3d_bloom_contribution_exempts_bright_sprite_without_affecting_neighbor(
             .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
         "expected zero bloom halo beside bloom_contribution=0.0 sprite (bg={bg:?}, right_halo={right_halo:?})"
     );
+
+    // Coplanar higher-sort_order bloom_contribution=1.0 sprite must win both color and bloom mask
+    // over the equal-depth bloom_contribution=0.0 sprite on the right.
+    scene.change(|w| {
+        w.spawn((
+            white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_sort_order(1.0)
+                .with_bloom_contribution(1.0),
+            Transform::from_xyz(1.2, 0.0, 0.0),
+        ));
+    });
+    let coplanar_frame = scene.render("sprite-selective-bloom-coplanar-winner");
+    let px_coplanar = |x: usize, y: usize| {
+        let i = (y * WIDTH as usize + x) * 4;
+        [
+            coplanar_frame[i],
+            coplanar_frame[i + 1],
+            coplanar_frame[i + 2],
+        ]
+    };
+    let bg_after = px_coplanar(2, 2);
+    let right_halo_after = px_coplanar(
+        (right_xs[right_xs.len() - 1] + 6).min(WIDTH as usize - 1),
+        mid_y,
+    );
+    assert!(
+        right_halo_after[0] > bg_after[0].saturating_add(20),
+        "expected coplanar higher-sort_order bloom=1.0 sprite to overwrite bloom=0.0 mask (bg={bg_after:?}, right_halo={right_halo_after:?})"
+    );
 }

@@ -334,6 +334,12 @@ impl Gpu3dPass {
                 Render3dShared::VELOCITY_LABEL,
                 samples.count(),
             ))
+        } else if step == schedule::FEATURE_BLOOM_MASK_MSAA {
+            Some((
+                crate::FeatureSurfaceOutputs::BloomMask,
+                Render3dShared::BLOOM_MASK_LABEL,
+                samples.count(),
+            ))
         } else {
             schedule::SURFACES
                 .into_iter()

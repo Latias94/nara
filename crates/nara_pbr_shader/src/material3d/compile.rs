@@ -218,10 +218,18 @@ fn compile(
             // keep all default hook stubs for the harness while parsing the authored hooks
             // under private probe names so mismatched signatures report crisp authored diagnostics.
             let mut probe_authored = authored.to_owned();
-            for hook in Hook::ALL.into_iter().filter(|&hook| hooks.contains(hook)) {
-                let decl = format!("fn {}", hook.name());
-                let renamed = format!("fn nara_sig_probe_{}", hook.name());
-                probe_authored = probe_authored.replacen(&decl, &renamed, 1);
+            let mut hook_offsets: Vec<usize> = tokens::declarations(authored)
+                .filter_map(|(declaration, name, offset)| {
+                    (declaration == "fn"
+                        && Hook::ALL
+                            .into_iter()
+                            .any(|hook| hooks.contains(hook) && hook.name() == name))
+                    .then_some(offset)
+                })
+                .collect();
+            hook_offsets.sort_unstable_by(|a, b| b.cmp(a));
+            for offset in hook_offsets {
+                probe_authored.insert_str(offset, "nara_sig_probe_");
             }
             if hooks.shadow_coverage {
                 probe_authored.push_str(

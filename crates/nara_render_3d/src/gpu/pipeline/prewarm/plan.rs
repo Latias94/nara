@@ -39,7 +39,7 @@ fn pass_order(pass: PassPipeline) -> impl Ord {
         MToonOutline(m, f, s, l, cloud) => (7, Some(m), Some(f), s, Some(l), 0, cloud),
         XRaySilhouette(m, f, s) => (8, Some(m), Some(f), s, None, 0, false),
         Shadow(m) => (9, Some(m), None, MsaaSamples::Off, None, 0, false),
-        BloomMask(m, s) => (10, Some(m), None, s, None, 0, false),
+        BloomMask(m, s, outline) => (10, Some(m), None, s, None, u8::from(outline), false),
     };
     let mesh = mesh.map(|m| {
         (

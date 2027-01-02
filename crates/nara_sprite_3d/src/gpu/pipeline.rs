@@ -215,9 +215,7 @@ impl Pipelines {
             has_depth_map,
         } = spec;
         let format = kind.format(attachment);
-        let depth_enabled =
-            has_depth_map && !matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette);
-        let module = match (depth_enabled, samples > 1) {
+        let module = match (has_depth_map, samples > 1) {
             (false, false) => &self.shader,
             (false, true) => self.sample_shader.get_or_init(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -245,7 +243,7 @@ impl Pipelines {
             }),
         };
         self.variants
-            .entry((kind, format, samples, mirrored, depth_enabled))
+            .entry((kind, format, samples, mirrored, has_depth_map))
             .or_insert_with(|| {
                 let groups = self.layouts.each_ref().map(Some);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -419,10 +417,8 @@ mod tests {
             let ep = &module.entry_points[index];
             if stage == Stages::FRAGMENT {
                 let writes_frag_depth = entry_writes_frag_depth(&module, ep);
-                let expect_frag_depth = has_depth_map
-                    && !matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette);
                 assert_eq!(
-                    writes_frag_depth, expect_frag_depth,
+                    writes_frag_depth, has_depth_map,
                     "{label}: unexpected frag_depth presence (Early-Z contract)"
                 );
             }
@@ -513,6 +509,10 @@ mod tests {
     #[test]
     fn webgpu_core_silhouette() {
         check(Pass::OccludedSilhouette)
+    }
+    #[test]
+    fn webgpu_core_reactive_silhouette() {
+        check(Pass::ReactiveSilhouette)
     }
     #[test]
     fn webgpu_core_color() {

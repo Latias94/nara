@@ -88,6 +88,7 @@ fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
     return sprite_vertex(vertex,index,vec2f(1));
 }
+@if(!DEPTH_MAP)
 @vertex fn vs_silhouette(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
     let params = sprites[index].gap_width;
     var v = sprite_vertex(vertex,index,1.0 + params.zw);
@@ -103,6 +104,11 @@ fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
         }
     }
     return v;
+}
+@if(DEPTH_MAP)
+@vertex fn vs_silhouette(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
+    let params = sprites[index].gap_width;
+    return sprite_vertex(vertex,index,1.0 + params.zw);
 }
 fn atlas_uv_for(tex: texture_2d<f32>, uv: vec2f, s: Instance) -> vec2f {
     let half_texel = 0.5 / vec2f(textureDimensions(tex));
@@ -166,11 +172,29 @@ fn silhouette_color(v: Vertex, front: bool) -> vec4f {
     if glow == 0.0 || s.surface.x > 1.0 { discard; }
     return hdr(vec4f(s.silhouette.rgb,s.silhouette.a*0.22*glow));
 }
+@if(!DEPTH_MAP)
 @fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     return silhouette_color(v, front);
 }
+@if(DEPTH_MAP)
+@fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> ColorDepthOut {
+    let s = sprites[v.index];
+    let color = silhouette_color(v, front);
+    let relative = v.relative + depth_map_axis(v, s, s.right.xyz, s.up.xyz) * depth_map_offset(v, s);
+    let tested = relative - camera.forward.xyz * max(s.gap_width.x, 0.0);
+    return ColorDepthOut(color, displaced_frag_depth(tested));
+}
+@if(!DEPTH_MAP)
 @fragment fn fs_silhouette_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
     return saturate(silhouette_color(v, front).a);
+}
+@if(DEPTH_MAP)
+@fragment fn fs_silhouette_reactive(v: Vertex, @builtin(front_facing) front: bool) -> ReactiveDepthOut {
+    let s = sprites[v.index];
+    let reactive = saturate(silhouette_color(v, front).a);
+    let relative = v.relative + depth_map_axis(v, s, s.right.xyz, s.up.xyz) * depth_map_offset(v, s);
+    let tested = relative - camera.forward.xyz * max(s.gap_width.x, 0.0);
+    return ReactiveDepthOut(reactive, displaced_frag_depth(tested));
 }
 // All solid passes share the same coverage decision.
 fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
@@ -226,7 +250,10 @@ fn depth_map_offset(v: Vertex, s: Instance) -> f32 {
 @if(DEPTH_MAP)
 fn displaced_frag_depth(displaced: vec3f) -> f32 {
     let clip = camera.raster * vec4f(displaced, 1.0);
-    return clamp(clip.z / max(clip.w, 1e-6), 0.0, 1.0);
+    if !(clip.w > 0.0) || !(clip.z >= 0.0 && clip.z <= clip.w) {
+        discard;
+    }
+    return clip.z / clip.w;
 }
 fn shade_color(v: Vertex, s: Instance, front: bool, relative: vec3f) -> vec4f {
     // A light-facing caster crosses the visible billboard. Move receivers behind
@@ -269,7 +296,7 @@ fn shade_color(v: Vertex, s: Instance, front: bool, relative: vec3f) -> vec4f {
     let shaded = mix(select(lit,base.rgb,base.a>0.0),vec3f(1.0),s.surface.z);
     return hdr(vec4f(apply_fog_with(shaded,relative,camera.fog,camera.eye,camera.forward.xyz),1.0));
 }
-fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f) -> vec4f {
+fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f, depth_shift: f32) -> vec4f {
     // Reverse-Z near plane is z = w, even when an orthographic near distance is negative.
     let depth = prev.w - prev.z;
     if s.flags.z == 0.0 || prev.w <= 0.0 || curr.w <= 0.0 ||
@@ -278,11 +305,12 @@ fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f) -> vec4f {
     }
     let delta = (curr.xy/curr.w - prev.xy/prev.w)*vec2f(0.5,-0.5);
     if any((bitcast<vec2u>(delta) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) { return vec4f(0.0); }
-    let z = dot(camera.previous_depth, prev);
+    let clamped = clamp(delta, vec2f(-65504.0), vec2f(65504.0));
+    let z = dot(camera.previous_depth, prev) - depth_shift;
     // A negative near plane can admit points behind the eye. Keep their
     // displacement for motion-only consumers, but reject depth-based history.
-    if !(z > 0.0) { return vec4f(delta, 0.0, 0.0); }
-    return vec4f(clamp(delta,vec2f(-65504.0),vec2f(65504.0)), log2(z), 1.0);
+    if !(z > 0.0) { return vec4f(clamped, 0.0, 0.0); }
+    return vec4f(clamped, log2(z), 1.0);
 }
 @if(!DEPTH_MAP)
 @fragment fn fs_main(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
@@ -342,18 +370,28 @@ fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f) -> vec4f {
 @fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let s = sprites[v.index];
     _ = coverage(pixel_uv(v,s),s,front);
-    return encode_velocity(s, v.current, v.previous);
+    return encode_velocity(s, v.current, v.previous, 0.0);
 }
 @if(DEPTH_MAP)
 @fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> ColorDepthOut {
     let s = sprites[v.index];
     let offset = depth_map_offset(v, s);
-    let relative = v.relative + depth_map_axis(v, s, s.right.xyz, s.up.xyz) * offset;
+    let axis = depth_map_axis(v, s, s.right.xyz, s.up.xyz);
+    let relative = v.relative + axis * offset;
     _ = coverage(pixel_uv(v,s),s,front);
-    let curr = camera.current * vec4f(relative, 1.0);
-    let old_disp = depth_map_axis(v, s, s.old_right.xyz, s.old_up.xyz) * offset;
-    let prev = v.previous + camera.previous * vec4f(old_disp, 0.0);
-    return ColorDepthOut(encode_velocity(s, curr, prev), displaced_frag_depth(relative));
+    var velocity: vec4f;
+    if s.depth_params.z > 0.5 {
+        // ViewRay plates stay fixed to the rasterized card XY; adjust only linear depth.
+        let toward_eye = unit(-camera.forward.xyz, vec3f(0.0, 0.0, 1.0));
+        let depth_shift = offset * max(dot(axis, toward_eye), 0.0);
+        velocity = encode_velocity(s, v.current, v.previous, depth_shift);
+    } else {
+        let curr = camera.current * vec4f(relative, 1.0);
+        let old_disp = depth_map_axis(v, s, s.old_right.xyz, s.old_up.xyz) * offset;
+        let prev = v.previous + camera.previous * vec4f(old_disp, 0.0);
+        velocity = encode_velocity(s, curr, prev, 0.0);
+    }
+    return ColorDepthOut(velocity, displaced_frag_depth(relative));
 }
 @if(!DEPTH_MAP)
 @fragment fn fs_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {

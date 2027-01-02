@@ -479,6 +479,8 @@ pub(super) fn plan_bloom_mask(
     depth: GraphTextureHandle,
     scene_color: Option<GraphTextureHandle>,
     multisampled: bool,
+    mesh: bool,
+    features: bool,
 ) -> GpuResult {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
     let extent = graph.extent();
@@ -496,20 +498,39 @@ pub(super) fn plan_bloom_mask(
         let mut descriptor = multisampled_color_descriptor(extent, FORMAT, 4);
         descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         let scratch = graph.transient(texture::BLOOM_MASK, descriptor);
-        let mut reads = [depth, depth];
-        let mut read_count = 1;
-        if let Some(scene_color) = scene_color {
-            reads[read_count] = scene_color;
-            read_count += 1;
+        if mesh {
+            let mut reads = [depth, depth];
+            let mut read_count = 1;
+            if let Some(scene_color) = scene_color {
+                reads[read_count] = scene_color;
+                read_count += 1;
+            }
+            graph.add_pass(
+                PassId(Render3dShared::BLOOM_MASK_LABEL),
+                BLOOM_MASK_FIRST,
+                &reads[..read_count],
+                &[scratch.with_key(texture::COLOR)],
+            );
         }
-        graph.add_pass(
-            PassId(Render3dShared::BLOOM_MASK_LABEL),
-            BLOOM_MASK_FIRST,
-            &reads[..read_count],
-            &[scratch.with_key(texture::COLOR)],
-        );
+        let resolved_source = if features {
+            let inputs = [depth, scratch.with_key(texture::BLOOM_MASK)];
+            let (input_count, output) = if mesh {
+                (2, graph.next_version(scratch))
+            } else {
+                (1, scratch)
+            };
+            graph.add_pass(
+                PassId("3d.feature_bloom_mask_samples"),
+                FEATURE_BLOOM_MASK_MSAA,
+                &inputs[..input_count],
+                &[output.with_key(texture::BLOOM_MASK)],
+            );
+            output
+        } else {
+            scratch
+        };
         let resolve_reads = [
-            scratch.with_key(texture::COPY_SOURCE),
+            resolved_source.with_key(texture::COPY_SOURCE),
             prior.with_key(texture::COPY_DESTINATION),
         ];
         graph.add_pass(

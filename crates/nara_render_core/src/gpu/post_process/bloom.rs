@@ -171,6 +171,7 @@ pub(in crate::gpu) fn history_texture(extent: Extent2d) -> (&'static str, Pooled
 #[derive(Default)]
 pub(super) struct BloomPipelines {
     extract: [Option<FullscreenPipeline>; 2],
+    extract_masked: [Option<FullscreenPipeline>; 2],
     temporal: Option<wgpu::RenderPipeline>,
     classic: Option<[FullscreenPipeline; 2]>,
     mip_chain: Option<[FullscreenPipeline; 2]>,
@@ -311,31 +312,28 @@ impl BloomPipelines {
                     context.mark_history_written(id, HISTORY);
                 } else {
                     let karis = mode == BloomMode::MipChain;
-                    let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {
-                        FullscreenPipeline::new(
-                            device,
-                            shader,
-                            &bindings.layouts.bloom_extract,
-                            SceneComposite::FORMAT,
-                            "nara_bloom_extract",
-                            [
-                                "vs_main",
-                                if karis {
-                                    "fs_extract_karis"
-                                } else {
-                                    "fs_extract"
-                                },
-                            ],
-                            None,
-                            context.pipeline_cache(),
-                        )
-                    });
-                    let aux = bindings.bloom_aux(
-                        context,
-                        source.target.view,
-                        bloom_mask.map_or(source.target.view, |mask| mask.target.view),
-                    );
                     if let Some(mask) = bloom_mask {
+                        let pipeline =
+                            self.extract_masked[usize::from(karis)].get_or_insert_with(|| {
+                                FullscreenPipeline::new(
+                                    device,
+                                    shader,
+                                    &bindings.layouts.bloom_extract,
+                                    SceneComposite::FORMAT,
+                                    "nara_bloom_extract_masked",
+                                    [
+                                        "vs_main",
+                                        if karis {
+                                            "fs_extract_karis_masked"
+                                        } else {
+                                            "fs_extract_masked"
+                                        },
+                                    ],
+                                    None,
+                                    context.pipeline_cache(),
+                                )
+                            });
+                        let aux = bindings.bloom_aux(context, source.target.view, mask.target.view);
                         let mut values = settings.values;
                         values.has_bloom_mask = 1;
                         let active = context
@@ -368,11 +366,26 @@ impl BloomPipelines {
                             &[&source_group, &uniform, &source_group, &aux],
                         );
                     } else {
-                        pipeline.draw_to(
-                            context,
-                            &view,
-                            &[&source_group, &settings.uniform, &source_group, &aux],
-                        );
+                        let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {
+                            FullscreenPipeline::new(
+                                device,
+                                shader,
+                                &bindings.layouts.with_settings,
+                                SceneComposite::FORMAT,
+                                "nara_bloom_extract",
+                                [
+                                    "vs_main",
+                                    if karis {
+                                        "fs_extract_karis"
+                                    } else {
+                                        "fs_extract"
+                                    },
+                                ],
+                                None,
+                                context.pipeline_cache(),
+                            )
+                        });
+                        pipeline.draw_to(context, &view, &[&source_group, &settings.uniform]);
                     }
                 }
             }

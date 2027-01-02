@@ -698,6 +698,11 @@ pub(super) fn plan(
         && shared_plan
             .surface_writes
             .contains(FeatureFlags::WRITE_SURFACE_NORMALS);
+    let msaa_feature_bloom_mask = multisampled
+        && publish_bloom_mask
+        && shared_plan
+            .surface_writes
+            .contains(FeatureFlags::WRITE_BLOOM_MASK);
     let replay_normal = publish_normal && !mrt.normal;
     let opaque_normal = replay_normal && graph.has_opaque_consumer(Render3dShared::NORMAL_LABEL);
     let velocity_pass =
@@ -897,13 +902,15 @@ pub(super) fn plan(
             cloud,
         );
     }
-    if mesh_bloom_mask {
+    if mesh_bloom_mask || msaa_feature_bloom_mask {
         plan_bloom_mask(
             renderer,
             graph,
             raster_depth,
             transparent_scene_color,
             multisampled,
+            mesh_bloom_mask,
+            msaa_feature_bloom_mask,
         )?;
     }
     for (id, (output, label, format)) in surface_passes {
@@ -912,6 +919,10 @@ pub(super) fn plan(
         }
         if msaa_feature_velocity && output == FeatureSurfaceOutputs::Velocity {
             // Already recorded at 4× MSAA into `VELOCITY_SAMPLES` before `MOTION_RESOLVE`.
+            continue;
+        }
+        if msaa_feature_bloom_mask && output == FeatureSurfaceOutputs::BloomMask {
+            // Already recorded at 4× MSAA before `3d.bloom_mask_resolve`.
             continue;
         }
         let key = GraphResourceKey::new("nara.3d", label);

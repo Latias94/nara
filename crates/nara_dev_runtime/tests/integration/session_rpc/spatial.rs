@@ -251,6 +251,7 @@ fn sprite_pick_ignores_hidden_entities_and_non_intersecting_snapshot_layers() {
             sort_key: 0.,
             image: None,
             layer_images: Vec::new(),
+            depth_map: None,
         });
     }
     snapshot.set_fallback_quads(quads);

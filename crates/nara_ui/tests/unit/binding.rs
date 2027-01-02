@@ -3219,7 +3219,7 @@ export component Hud() {
 
 #[test]
 fn derived_option_and_record_fields_round_trip_with_fret_while_preserving_dotted_structs() {
-    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
     struct ChoiceItem {
         id: String,
         title: String,
@@ -3404,4 +3404,301 @@ export component Hud() {
         );
     }
     assert_eq!(value(&app, ui, "selected"), Some(UiValue::Null));
+}
+
+#[test]
+fn live_preview_cancel_restores_option_and_preserves_skipped_rows() {
+    #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
+    struct ChoiceItem {
+        id: String,
+        title: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct RowWithSkip {
+        id: String,
+        cost: u8,
+        #[ui(skip)]
+        secret_tag: u64,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct LiveDialog {
+        selected: Option<ChoiceItem>,
+        rows: Vec<RowWithSkip>,
+    }
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["selected", "rows"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(LiveDialog {
+        selected: Some(ChoiceItem {
+            id: "c1".into(),
+            title: "Parley".into(),
+        }),
+        rows: vec![RowWithSkip {
+            id: "r1".into(),
+            cost: 3,
+            secret_tag: 0xDEAD,
+        }],
+    })
+    .unwrap()
+    .bind_ui_resource_with_mode::<LiveDialog>(ui, "", UiLivePreviewMode::Live)
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    // `Option<ChoiceItem>`: Begin -> Live(Null) -> Cancel restores the full struct.
+    let mut outcomes = app
+        .world()
+        .resource::<Messages<UiTransactionOutcome>>()
+        .get_cursor_current();
+    let opt_tx = TransactionId::allocate();
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Begin,
+        EditMode::Absolute(UiValue::Null),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::Null),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().selected, None);
+    let preview_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(preview_outcomes, [(opt_tx, UiEditPhase::Preview, Ok(true))]);
+
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::Null),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<LiveDialog>().selected,
+        Some(ChoiceItem {
+            id: "c1".into(),
+            title: "Parley".into(),
+        })
+    );
+    let cancel_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(cancel_outcomes, [(opt_tx, UiEditPhase::Cancel, Ok(true))]);
+
+    // `Vec<RowWithSkip>`: Live(empty_list) is rejected without dropping skipped fields.
+    let clear_tx = TransactionId::allocate();
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Begin,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows.len(), 1);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let clear_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(
+        clear_outcomes,
+        [(
+            clear_tx,
+            UiEditPhase::Preview,
+            Err(UiCommitError::FieldWriteRejected)
+        )]
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .for_each(drop);
+
+    // Projected row edit on `Vec<RowWithSkip>` previews and cancels in place with skipped field intact.
+    let (surface, cost_path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = host.document_mut(ui).unwrap();
+        let store = doc.data_mut();
+        let rows_list = store.find_path("rows").unwrap();
+        let cost_path = store
+            .project_row(rows_list, "id", &ValueKey::Str("r1".into()), 0, "cost")
+            .unwrap();
+        (doc.tree().surface_origin(doc.root()), cost_path)
+    };
+    let row_tx = TransactionId::allocate();
+    let send_row = |app: &mut App, phase: EditPhase, cost: i64| {
+        let mut action = edit_action(
+            surface,
+            cost_path,
+            phase,
+            EditMode::Absolute(UiValue::I64(cost)),
+        );
+        if let UiAction::SetPath { tx, .. } = &mut action {
+            *tx = row_tx;
+        }
+        app.world_mut()
+            .unwrap()
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("rows".into()),
+                action,
+            })
+            .unwrap();
+    };
+    send_row(&mut app, EditPhase::Begin, 3);
+    send_row(&mut app, EditPhase::Live, 99);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows[0].cost, 99);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let row_preview_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(
+        row_preview_outcomes,
+        [(row_tx, UiEditPhase::Preview, Ok(true))]
+    );
+
+    send_row(&mut app, EditPhase::Cancel, 99);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows[0].cost, 3);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let row_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(row_outcomes, [(row_tx, UiEditPhase::Cancel, Ok(true))]);
+}
+
+#[test]
+fn row_edit_preserves_nested_option_some_none_and_recursive_tree_projects() {
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct OptionalRow {
+        id: String,
+        score: i32,
+        nested: Option<Option<i32>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct TreeNode {
+        label: String,
+        children: Vec<TreeNode>,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct AuditHud {
+        rows: Vec<OptionalRow>,
+        #[ui(record)]
+        tree: TreeNode,
+    }
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["rows", "tree"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(AuditHud {
+        rows: vec![OptionalRow {
+            id: "a".into(),
+            score: 1,
+            nested: Some(None),
+        }],
+        tree: TreeNode {
+            label: "root".into(),
+            children: vec![TreeNode {
+                label: "child".into(),
+                children: vec![],
+            }],
+        },
+    })
+    .unwrap()
+    .bind_ui_resource::<AuditHud>(ui, "")
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let (surface, score_path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = host.document_mut(ui).unwrap();
+        let store = doc.data_mut();
+        let rows_list = store.find_path("rows").unwrap();
+        let score_path = store
+            .project_row(rows_list, "id", &ValueKey::Str("a".into()), 0, "score")
+            .unwrap();
+        (doc.tree().surface_origin(doc.root()), score_path)
+    };
+    app.world_mut()
+        .unwrap()
+        .write_message(UiActionEvent {
+            ui,
+            name: Some("rows".into()),
+            action: edit_action(
+                surface,
+                score_path,
+                EditPhase::Commit,
+                EditMode::Absolute(UiValue::I64(42)),
+            ),
+        })
+        .unwrap();
+    let updated_tree = build_ui_object([
+        ("label", UiValue::from("root_2")),
+        (
+            "children",
+            UiValue::from(vec![build_ui_object([
+                ("label", UiValue::from("child_2")),
+                ("children", UiValue::empty_list()),
+            ])]),
+        ),
+    ]);
+    let tree_event = edit_event(&app, ui, "tree", EditPhase::Commit, updated_tree.clone());
+    app.world_mut().unwrap().write_message(tree_event).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let hud = app.world().resource::<AuditHud>();
+    assert_eq!(hud.rows[0].score, 42);
+    assert_eq!(hud.rows[0].nested, Some(None));
+    assert_eq!(hud.tree.label, "root_2");
+    assert_eq!(hud.tree.children[0].label, "child_2");
+    assert_eq!(value(&app, ui, "tree"), Some(updated_tree));
 }

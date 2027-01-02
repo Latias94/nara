@@ -778,3 +778,135 @@ fn depth_map_and_bloom_contribution_sanitize_non_finite_values() {
         1.0
     );
 }
+
+#[test]
+fn directional_grid_uv_stays_valid_for_every_cols_and_rows_up_to_sixteen() {
+    let base_regions = [
+        TextureRegion::FULL,
+        TextureRegion::new(Vec2::new(0.1, 0.2), Vec2::new(0.7, 0.6)),
+        TextureRegion::new(
+            Vec2::new(1.0 / 7.0, 1.0 / 11.0),
+            Vec2::new(6.0 / 7.0, 10.0 / 11.0),
+        ),
+    ];
+    for cols in 1..=16u32 {
+        for rows in 1..=16u32 {
+            let grid = Sprite3dDirectionalGrid::uniform(
+                cols,
+                rows,
+                (0..rows).map(Sprite3dDirectionalRow::new).collect(),
+            );
+            for base_uv in base_regions {
+                let parent_max = if base_uv == TextureRegion::FULL {
+                    Vec2::ONE
+                } else {
+                    base_uv.max()
+                };
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let frame = SpriteFrameState {
+                            region: None,
+                            layout: None,
+                            frame_index: col,
+                        };
+                        let region = grid.resolve_region(row, Some(&frame), base_uv);
+                        assert!(
+                            region.is_valid_uv(),
+                            "invalid uv for cols={cols} rows={rows} col={col} row={row} base={base_uv:?}: {region:?}"
+                        );
+                        assert!(
+                            region.max().x <= parent_max.x && region.max().y <= parent_max.y,
+                            "region exceeded parent bounds for cols={cols} rows={rows} col={col} row={row}: {region:?} > {parent_max:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit regression: 7-column 4-way grid on last frame (frame 6) must pass UV validation and picking.
+    let dirs = Sprite3dDirectionalSet::four_way_grid(7, 4).with_logical_facing(Vec3::Z);
+    let last_frame = SpriteFrameState {
+        region: None,
+        layout: None,
+        frame_index: 6,
+    };
+    let s = sprite().with_facing_mode(Sprite3dFacingMode::Fixed);
+    let card = s.resolve(
+        &GlobalTransform::IDENTITY,
+        Vec2::ONE,
+        Vec3::Z,
+        Some(&dirs),
+        Some(&last_frame),
+    );
+    assert!(
+        card.region.is_valid_uv(),
+        "frame 6 region={:?}",
+        card.region
+    );
+    assert!(card.region.max().x <= 1.0);
+    assert!(
+        s.pick_quad(
+            nara_ecs::Entity::PLACEHOLDER,
+            &GlobalTransform::IDENTITY,
+            Vec3::Z,
+            Some(&dirs),
+            Some(&last_frame),
+            s.render_layers,
+            None,
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn headless_simulation_publishes_depth_map_onto_pick_quads() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Sprite3dSimulationPlugin))
+        .unwrap();
+    let depth_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 0, 0, 255],
+        )
+        .unwrap(),
+    );
+    let rear = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            sprite()
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_depth_map(Sprite3dDepthMap::new(Arc::clone(&depth_img), 1.5, -1.5)),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+        ))
+        .id();
+    let front = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            sprite()
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed),
+            Transform::from_xyz(0.0, 0.0, 0.5),
+        ))
+        .id();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let quads = app
+        .world()
+        .resource::<Sprite3dPickSnapshot>()
+        .quads_for_view(None);
+    let q_rear = quads.iter().find(|q| q.entity == rear).unwrap();
+    let q_front = quads.iter().find(|q| q.entity == front).unwrap();
+    assert!(q_rear.depth_map.is_some());
+    assert!(q_front.depth_map.is_none());
+    let ray = nara_core::Ray3d::new(Vec3::new(0.0, 0.0, 6.0), Vec3::NEG_Z).unwrap();
+    let hit_rear = q_rear.intersect_ray(ray, 10.0).unwrap();
+    let hit_front = q_front.intersect_ray(ray, 10.0).unwrap();
+    assert!((hit_rear.distance - 4.5).abs() < 1e-5);
+    assert!((hit_front.distance - 5.5).abs() < 1e-5);
+    assert!(hit_rear.distance < hit_front.distance);
+}

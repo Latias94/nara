@@ -1,12 +1,23 @@
 use std::{collections::HashMap, sync::Arc};
 
-use nara_asset::image::{ImageAsset, ImageFormat, ImageMip, f16_to_f32};
+use nara_asset::image::{
+    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImageMip, f16_to_f32,
+};
 use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Resource};
 use nara_render_frame::{RenderTarget, RenderViewId};
 
 use nara_render_data::RenderLayers;
 pub use nara_scene::components::Sprite3dFilterMode;
+
+/// Displaced depth-map parameters mirrored from `Sprite3dDepthMap` for CPU ray picking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sprite3dPickDepthMap {
+    pub image: Arc<ImageAsset>,
+    pub near_offset: f32,
+    pub far_offset: f32,
+    pub view_ray_axis: bool,
+}
 
 /// GPU-free committed world-space quad for one rendered `Sprite3d` instance.
 ///
@@ -43,6 +54,8 @@ pub struct Sprite3dPickQuad {
     /// Ordered visible `(image, tint_alpha)` stack when the sprite uses `Sprite3dLayers`.
     /// Empty for single-image sprites.
     pub layer_images: Vec<(Arc<ImageAsset>, f32)>,
+    /// Optional depth-map displacement matching GPU `Sprite3dDepthMap` (`None` for flat cards).
+    pub depth_map: Option<Sprite3dPickDepthMap>,
 }
 
 /// Result of intersecting a 3D ray against a committed [`Sprite3dPickQuad`].
@@ -130,19 +143,16 @@ impl Sprite3dPickQuad {
             return None;
         }
         let distance_d = relative.dot(normal_d) / denom;
-        if !distance_d.is_finite() || distance_d < 0.0 || distance_d > f64::from(max_distance) {
+        if !distance_d.is_finite() || distance_d < 0.0 {
             return None;
         }
-        let distance_d = if distance_d == 0.0 { 0.0 } else { distance_d };
-        let distance = (distance_d as f32).abs();
-        if !distance.is_finite() || distance > max_distance {
+        if self.depth_map.is_none() && distance_d > f64::from(max_distance) {
             return None;
         }
         let mut normal = normal_d.as_vec3();
         if denom > 0.0 {
             normal = -normal;
         }
-        let point = (ray.origin().as_dvec3() + dir_d * distance_d).as_vec3();
         let offset = dir_d * distance_d - relative;
         let rhs_x = offset.dot(right_d);
         let rhs_y = offset.dot(up_d);
@@ -177,6 +187,46 @@ impl Sprite3dPickQuad {
                 return None;
             }
         }
+        let (final_rel, final_distance_d) = if let Some(dm) = self.depth_map.as_ref() {
+            if let Some(depth_sample) = sample_depth_map(&dm.image, uv, self.uv_min, self.uv_max) {
+                let near = if dm.near_offset.is_finite() {
+                    dm.near_offset
+                } else {
+                    0.0
+                };
+                let far = if dm.far_offset.is_finite() {
+                    dm.far_offset
+                } else {
+                    0.0
+                };
+                let disp =
+                    f64::from(near) + (f64::from(far) - f64::from(near)) * f64::from(depth_sample);
+                let axis_d = if dm.view_ray_axis { -dir_d } else { normal_d };
+                let displaced_rel = dir_d * distance_d + axis_d * disp;
+                let displaced_dist = displaced_rel.dot(dir_d);
+                (displaced_rel, displaced_dist)
+            } else {
+                (dir_d * distance_d, distance_d)
+            }
+        } else {
+            (dir_d * distance_d, distance_d)
+        };
+        if !final_distance_d.is_finite()
+            || final_distance_d < 0.0
+            || final_distance_d > f64::from(max_distance)
+        {
+            return None;
+        }
+        let final_distance_d = if final_distance_d == 0.0 {
+            0.0
+        } else {
+            final_distance_d
+        };
+        let distance = (final_distance_d as f32).abs();
+        if !distance.is_finite() || distance > max_distance {
+            return None;
+        }
+        let point = (ray.origin().as_dvec3() + final_rel).as_vec3();
         Some((
             Sprite3dPickHit {
                 entity: self.entity,
@@ -190,7 +240,7 @@ impl Sprite3dPickQuad {
                     0.0
                 },
             },
-            distance_d,
+            final_distance_d,
         ))
     }
 
@@ -208,21 +258,27 @@ impl Sprite3dPickQuad {
         }
         let format = image.format();
         let cutoff = self.alpha_cutoff;
-        let uses_nearest = matches!(
-            self.filter_mode,
-            Sprite3dFilterMode::SharpBilinear | Sprite3dFilterMode::Nearest
-        );
-        let neighbor_nearest = self.filter_mode == Sprite3dFilterMode::Nearest;
-        let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
-        // Match GPU `pixel_uv`: sharp bilinear and nearest snap to texel centers.
-        let center = if uses_nearest {
-            let extent = Vec2::new(mip.extent.width as f32, mip.extent.height as f32);
-            let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
-            clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, mip.extent)
-        } else {
-            raw_clamped
+        let (center, alpha) = match self.filter_mode {
+            Sprite3dFilterMode::Nearest => {
+                // Match GPU `pixel_uv` + `nearest_texel`: keep raw UV for outline neighbors.
+                let (x, y) = nearest_texel_coord(uv, self.uv_min, self.uv_max, mip.extent);
+                (uv, uncompressed_texel_alpha(format, mip, x, y))
+            }
+            Sprite3dFilterMode::SharpBilinear => {
+                let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
+                let extent = Vec2::new(mip.extent.width as f32, mip.extent.height as f32);
+                let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
+                let center = clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, mip.extent);
+                (center, sample_uncompressed_alpha(format, mip, center, true))
+            }
+            Sprite3dFilterMode::Linear => {
+                let center = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
+                (
+                    center,
+                    sample_uncompressed_alpha(format, mip, center, false),
+                )
+            }
         };
-        let alpha = sample_uncompressed_alpha(format, mip, center, uses_nearest);
         if alpha >= cutoff {
             return true;
         }
@@ -247,9 +303,16 @@ impl Sprite3dPickQuad {
                 {
                     continue;
                 }
-                let sample_uv =
-                    clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, mip.extent);
-                if sample_uncompressed_alpha(format, mip, sample_uv, neighbor_nearest) >= cutoff {
+                let neighbor_alpha = if self.filter_mode == Sprite3dFilterMode::Nearest {
+                    let (x, y) =
+                        nearest_texel_coord(candidate, self.uv_min, self.uv_max, mip.extent);
+                    uncompressed_texel_alpha(format, mip, x, y)
+                } else {
+                    let sample_uv =
+                        clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, mip.extent);
+                    sample_uncompressed_alpha(format, mip, sample_uv, false)
+                };
+                if neighbor_alpha >= cutoff {
                     return true;
                 }
             }
@@ -257,7 +320,11 @@ impl Sprite3dPickQuad {
         false
     }
 
-    fn composite_layer_alpha(&self, uv: Vec2, nearest: bool) -> f32 {
+    /// Evaluates Porter-Duff source-over composited alpha at one integer composite texel,
+    /// matching GPU `layer_composite.wesl` (nearest layer sampling + UNORM8 target blend).
+    fn composite_texel_alpha(&self, x: u32, y: u32, composite_extent: ImageExtent) -> f32 {
+        let u = (x as f32 + 0.5) / composite_extent.width as f32;
+        let v = (y as f32 + 0.5) / composite_extent.height as f32;
         let mut acc = 0.0_f32;
         for (image, tint_alpha) in &self.layer_images {
             let tint_a = if tint_alpha.is_finite() {
@@ -275,13 +342,60 @@ impl Sprite3dPickQuad {
                 if mip.extent.width == 0 || mip.extent.height == 0 {
                     0.0
                 } else {
-                    let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
-                    sample_uncompressed_alpha(image.format(), mip, clamped, nearest) * tint_a
+                    let lx =
+                        ((u * mip.extent.width as f32).floor() as u32).min(mip.extent.width - 1);
+                    let ly =
+                        ((v * mip.extent.height as f32).floor() as u32).min(mip.extent.height - 1);
+                    uncompressed_texel_alpha(image.format(), mip, lx, ly) * tint_a
                 }
             };
             acc = layer_a + acc * (1.0 - layer_a);
+            acc = (acc.clamp(0.0, 1.0) * 255.0).round() / 255.0;
         }
         acc
+    }
+
+    /// Samples the composited layer alpha at `uv`: composites integer texels first (matching
+    /// the GPU offscreen composite pass), then applies nearest or bilinear filtering.
+    fn sample_layered_alpha(&self, uv: Vec2, composite_extent: ImageExtent, nearest: bool) -> f32 {
+        if nearest {
+            let (x, y) = nearest_texel_coord(uv, self.uv_min, self.uv_max, composite_extent);
+            return self.composite_texel_alpha(x, y, composite_extent);
+        }
+        let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, composite_extent);
+        let u = clamped.x.clamp(0.0, 1.0);
+        let v = clamped.y.clamp(0.0, 1.0);
+        let fx = (u * composite_extent.width as f32 - 0.5)
+            .clamp(0.0, (composite_extent.width - 1) as f32);
+        let fy = (v * composite_extent.height as f32 - 0.5)
+            .clamp(0.0, (composite_extent.height - 1) as f32);
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(composite_extent.width - 1);
+        let y1 = (y0 + 1).min(composite_extent.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let a00 = self.composite_texel_alpha(x0, y0, composite_extent);
+        let a10 = if x1 == x0 {
+            a00
+        } else {
+            self.composite_texel_alpha(x1, y0, composite_extent)
+        };
+        let a01 = if y1 == y0 {
+            a00
+        } else {
+            self.composite_texel_alpha(x0, y1, composite_extent)
+        };
+        let a11 = if x1 == x0 {
+            a01
+        } else if y1 == y0 {
+            a10
+        } else {
+            self.composite_texel_alpha(x1, y1, composite_extent)
+        };
+        let top = a00 + (a10 - a00) * tx;
+        let bottom = a01 + (a11 - a01) * tx;
+        top + (bottom - top) * ty
     }
 
     fn sample_layered_coverage_passes(&self, uv: Vec2) -> bool {
@@ -293,20 +407,31 @@ impl Sprite3dPickQuad {
             return false;
         }
         let cutoff = self.alpha_cutoff;
-        let uses_nearest = matches!(
-            self.filter_mode,
-            Sprite3dFilterMode::SharpBilinear | Sprite3dFilterMode::Nearest
-        );
-        let neighbor_nearest = self.filter_mode == Sprite3dFilterMode::Nearest;
-        let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, logical_extent);
-        let center = if uses_nearest {
-            let extent = Vec2::new(logical_extent.width as f32, logical_extent.height as f32);
-            let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
-            clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, logical_extent)
-        } else {
-            raw_clamped
+        let (center, alpha) = match self.filter_mode {
+            Sprite3dFilterMode::Nearest => {
+                (uv, self.sample_layered_alpha(uv, logical_extent, true))
+            }
+            Sprite3dFilterMode::SharpBilinear => {
+                let raw_clamped =
+                    clamp_uv_inside_region(uv, self.uv_min, self.uv_max, logical_extent);
+                let extent = Vec2::new(logical_extent.width as f32, logical_extent.height as f32);
+                let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
+                let center =
+                    clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, logical_extent);
+                (
+                    center,
+                    self.sample_layered_alpha(center, logical_extent, true),
+                )
+            }
+            Sprite3dFilterMode::Linear => {
+                let center = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, logical_extent);
+                (
+                    center,
+                    self.sample_layered_alpha(center, logical_extent, false),
+                )
+            }
         };
-        if self.composite_layer_alpha(center, uses_nearest) >= cutoff {
+        if alpha >= cutoff {
             return true;
         }
         if self.outline_alpha.is_finite()
@@ -316,6 +441,7 @@ impl Sprite3dPickQuad {
         {
             let dx = self.outline_width_texels / logical_extent.width as f32;
             let dy = self.outline_width_texels / logical_extent.height as f32;
+            let neighbor_nearest = self.filter_mode == Sprite3dFilterMode::Nearest;
             for offset in [
                 Vec2::new(dx, 0.0),
                 Vec2::new(-dx, 0.0),
@@ -330,12 +456,68 @@ impl Sprite3dPickQuad {
                 {
                     continue;
                 }
-                if self.composite_layer_alpha(candidate, neighbor_nearest) >= cutoff {
+                if self.sample_layered_alpha(candidate, logical_extent, neighbor_nearest) >= cutoff
+                {
                     return true;
                 }
             }
         }
         false
+    }
+}
+
+fn nearest_texel_coord(uv: Vec2, uv_min: Vec2, uv_max: Vec2, extent: ImageExtent) -> (u32, u32) {
+    let max_x = (extent.width as i32 - 1).max(0);
+    let max_y = (extent.height as i32 - 1).max(0);
+    let fw = extent.width as f32;
+    let fh = extent.height as f32;
+    let lo_x = ((uv_min.x * fw + 1e-4).floor() as i32).clamp(0, max_x);
+    let lo_y = ((uv_min.y * fh + 1e-4).floor() as i32).clamp(0, max_y);
+    let hi_x = ((uv_max.x * fw - 1e-4).floor() as i32).clamp(lo_x, max_x);
+    let hi_y = ((uv_max.y * fh - 1e-4).floor() as i32).clamp(lo_y, max_y);
+    let x = ((uv.x * fw).floor() as i32).clamp(lo_x, hi_x) as u32;
+    let y = ((uv.y * fh).floor() as i32).clamp(lo_y, hi_y) as u32;
+    (x, y)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn sample_depth_map(image: &ImageAsset, uv: Vec2, uv_min: Vec2, uv_max: Vec2) -> Option<f32> {
+    if !image.format().is_uncompressed() {
+        return None;
+    }
+    let mip = image.resident_base_mip();
+    if mip.extent.width == 0 || mip.extent.height == 0 {
+        return None;
+    }
+    let (x, y) = nearest_texel_coord(uv, uv_min, uv_max, mip.extent);
+    let texel = y as usize * mip.extent.width as usize + x as usize;
+    match image.format() {
+        ImageFormat::Rgba8 => {
+            let r = f32::from(*mip.bytes.get(texel * 4)?) / 255.0;
+            Some(if image.color_space() == ImageColorSpace::Srgb {
+                srgb_to_linear(r)
+            } else {
+                r
+            })
+        }
+        ImageFormat::Rgba16Float => {
+            let offset = texel * 8;
+            let pair = mip.bytes.get(offset..offset + 2)?;
+            let value = f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+            Some(if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            })
+        }
+        _ => None,
     }
 }
 

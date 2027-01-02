@@ -165,7 +165,9 @@ impl Sprite3dFeature {
     }
     fn cancel(&mut self, ids: impl Iterator<Item = RenderViewId>) {
         let mut unowned = HashSet::new();
+        let mut cancelled = Vec::new();
         for id in ids {
+            cancelled.push(id);
             if let Some(history) = self.histories.get_mut(&id) {
                 history.finish(false);
                 if !self.targets.contains_key(&id) {
@@ -173,6 +175,7 @@ impl Sprite3dFeature {
                 }
             }
         }
+        self.resources.discard_views(&cancelled);
         self.retire(&unowned);
     }
     fn active_ids(frames: &[&RenderFramePacket]) -> HashSet<RenderViewId> {
@@ -370,7 +373,11 @@ impl RenderFeature3d for Sprite3dFeature {
                 } else {
                     self.images.resolve(world, &sprite.image)
                 };
-                let Some(quad) = card.pick_quad_with_layers(
+                let depth_map = sprite
+                    .depth_map
+                    .as_ref()
+                    .and_then(|dm| self.images.resolve(world, &dm.image));
+                let Some(mut quad) = card.pick_quad_with_layers(
                     entity.id(),
                     &sprite,
                     layers,
@@ -379,10 +386,7 @@ impl RenderFeature3d for Sprite3dFeature {
                 ) else {
                     continue;
                 };
-                let depth_map = sprite
-                    .depth_map
-                    .as_ref()
-                    .and_then(|dm| self.images.resolve(world, &dm.image));
+                quad.depth_map = crate::simulation::pick_depth_map(&sprite, depth_map.clone());
                 items.push(Item {
                     origin_exempt: is_origin_exempt(world, entity.id()),
                     pose: card.pose,
@@ -457,8 +461,10 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn finish_target_publication(&mut self, frame: &RenderFramePacket, published: bool) {
         let target = frame.temporal_target();
+        let view_ids: Vec<RenderViewId> = frame.views().iter().map(|v| v.id).collect();
         if !published {
-            self.cancel(frame.views().iter().map(|v| v.id));
+            self.resources.discard_views(&view_ids);
+            self.cancel(view_ids.into_iter());
             return;
         }
         let expired = frame.image_registration().is_some_and(|r| !r.is_live());
@@ -475,10 +481,12 @@ impl RenderFeature3d for Sprite3dFeature {
             })
             .collect();
         if expired {
-            missing.extend(frame.views().iter().map(|v| v.id));
+            self.resources.discard_views(&view_ids);
+            missing.extend(view_ids);
             self.retire(&missing);
             return;
         }
+        self.resources.commit_views(&view_ids);
         self.retire(&missing);
         for v in frame.views() {
             if let Some(history) = self.histories.get_mut(&v.id) {
@@ -538,6 +546,7 @@ impl RenderFeature3d for Sprite3dFeature {
             self.retire(&ids);
             self.retirements = ids;
         } else {
+            self.resources.discard_pending();
             let staged = std::mem::take(&mut self.staged_views);
             self.cancel(staged.into_iter());
             self.owners_by_target.clear();
@@ -666,12 +675,7 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let slot = if output == FeatureSurfaceOutputs::BloomMask {
-            Slot::BloomMask
-        } else {
-            Slot::Camera
-        };
-        self.prepare_view(gpu, view, output.into(), slot, None)?;
+        self.prepare_view(gpu, view, output.into(), Slot::Camera, None)?;
         self.reactive_outline = if output == FeatureSurfaceOutputs::ReactiveMask {
             self.resources.silhouette(gpu, view)
         } else {
@@ -681,16 +685,11 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn draw_surface_output(
         &mut self,
-        output: FeatureSurfaceOutputs,
+        _output: FeatureSurfaceOutputs,
         pass: &mut wgpu::RenderPass<'_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let slot = if output == FeatureSurfaceOutputs::BloomMask {
-            Slot::BloomMask
-        } else {
-            Slot::Camera
-        };
-        self.resources.draw(pass, view.view.id, slot);
+        self.resources.draw(pass, view.view.id, Slot::Camera);
         if let Some(outline) = self.reactive_outline.take() {
             outline.draw(pass);
         }

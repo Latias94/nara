@@ -190,7 +190,7 @@ impl MaterialRequests {
         let depth = DrawPass::Depth(samples, wireframe);
         let outline = DrawPass::Outline(samples);
         let xray = DrawPass::XRaySilhouette(format, samples);
-        let bloom_pass = DrawPass::BloomMask(samples);
+        let bloom_pass = DrawPass::BloomMask(samples, false);
         if self.concrete.is_some() {
             let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
             for batch in view.all() {
@@ -226,8 +226,19 @@ impl MaterialRequests {
                 self.add_stock(scene, batch, xray, plain);
             }
             if bloom_mask {
+                let bloom_outline = DrawPass::BloomMask(samples, true);
                 for batch in &view.bloom_masks {
                     self.add_stock(scene, batch, bloom_pass, plain);
+                    if toon && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
+                    {
+                        self.add(
+                            scene,
+                            batch.draw,
+                            bloom_outline,
+                            plain,
+                            batch.indirect.is_some(),
+                        );
+                    }
                 }
             }
         }
@@ -251,8 +262,8 @@ impl MaterialRequests {
             self.add(scene, index, xray, plain, false);
         }
         if bloom_mask {
-            for &index in view.bloom_mask_materials.values() {
-                self.add(scene, index, bloom_pass, plain, false);
+            for (&(_, mesh), &index) in &view.bloom_mask_materials {
+                self.add(scene, index, bloom_pass, plain, mesh.indirect);
             }
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
@@ -279,7 +290,10 @@ impl MaterialRequests {
     ) {
         let draw = &scene.instances.draws[index];
         let slots = indirect || pass.cpu_slots(scene, draw);
-        let outline = matches!(pass, DrawPass::MToonOutline(..));
+        let outline = matches!(
+            pass,
+            DrawPass::MToonOutline(..) | DrawPass::BloomMask(_, true)
+        );
         if !outline
             || scene
                 .instances

@@ -122,6 +122,8 @@ pub(super) fn uses_indirect(step: ViewStepId) -> bool {
             | schedule::REFLECTANCE
             | schedule::SHADING_NORMALS
             | schedule::FINAL_SHADING_NORMALS
+            | schedule::BLOOM_MASK_FIRST
+            | schedule::BLOOM_MASK_NEXT
     )
 }
 #[cfg(not(target_family = "wasm"))]

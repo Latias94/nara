@@ -112,7 +112,7 @@ impl PipelineCompiler {
         };
         let fragment = kind.fragment();
         let primitive = match kind {
-            MToonOutline(key, ..) => key.mtoon_outline_primitive(),
+            MToonOutline(key, ..) | BloomMask(key, _, true) => key.mtoon_outline_primitive(),
             _ => mesh.map_or_else(Default::default, |key| key.primitive()),
         };
         let write = match kind {
@@ -131,7 +131,7 @@ impl PipelineCompiler {
         let compare = match kind {
             Sky(..) | Outline(_, _, true) => Always,
             Mesh(_, _, _, DrawLayer::Opaque, ..) | Motion(_, _, false) => Equal,
-            BloomMask(key, _) if key.alpha.blend().is_none() => Equal,
+            BloomMask(key, ..) if key.alpha.blend().is_none() => Equal,
             SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) => GreaterEqual,
             SurfaceReplay(..) if !write => Equal,
             _ => GreaterEqual,
@@ -619,7 +619,7 @@ impl PassPipeline {
                 },
             ),
             XRaySilhouette(_, f, s) => (s, f.into()),
-            BloomMask(key, s) => {
+            BloomMask(key, s, _) => {
                 let blend = key.alpha.blend().map(|_| {
                     let min = wgpu::BlendComponent {
                         operation: wgpu::BlendOperation::Min,

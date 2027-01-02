@@ -1,6 +1,7 @@
 use crate::{
-    MAX_SPRITE3D_LAYERS, Sprite3d, Sprite3dDirectionalSet, Sprite3dFacingMode, Sprite3dLayers,
-    Sprite3dOccludedSilhouette, Sprite3dShadowPolicy, Sprite3dSortMode,
+    MAX_SPRITE3D_LAYERS, Sprite3d, Sprite3dDepthMapAxis, Sprite3dDirectionalSet,
+    Sprite3dFacingMode, Sprite3dLayers, Sprite3dOccludedSilhouette, Sprite3dShadowPolicy,
+    Sprite3dSortMode,
     geometry::{Card, card_scale},
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -8,7 +9,7 @@ use nara_asset::{AssetResolver, AssetServer, AssetStates, Assets, image::ImageAs
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
-use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
+use nara_render_data_3d::{Sprite3dPickDepthMap, Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialConsumerSet, Transform};
 use nara_sprite_anim::SpriteFrameState;
 use std::sync::Arc;
@@ -181,6 +182,20 @@ impl Sprite3d {
     }
 }
 
+pub(crate) fn pick_depth_map(
+    sprite: &Sprite3d,
+    resolved: Option<Arc<ImageAsset>>,
+) -> Option<Sprite3dPickDepthMap> {
+    let dm = sprite.depth_map.as_ref()?;
+    let image = resolved.or_else(|| dm.image.inline_asset().cloned())?;
+    Some(Sprite3dPickDepthMap {
+        image,
+        near_offset: dm.near_offset,
+        far_offset: dm.far_offset,
+        view_ray_axis: dm.axis == Sprite3dDepthMapAxis::ViewRay,
+    })
+}
+
 impl Card<'_> {
     /// Uses the resolved local mirror axes and split center, even far from the origin.
     pub fn intersect_ray(
@@ -240,6 +255,7 @@ impl Card<'_> {
             sort_key: finite(sort_key, 0.),
             image,
             layer_images,
+            depth_map: pick_depth_map(sprite, None),
         })
     }
 }
@@ -336,15 +352,25 @@ fn publish(
                 &mut cache,
             )
         };
+        let depth_map_image = sprite.depth_map.as_ref().and_then(|dm| {
+            resolve_slot_image(
+                &dm.image,
+                server.as_deref(),
+                states.as_deref(),
+                images.as_deref(),
+                &mut cache,
+            )
+        });
         let sprite = sprite.sanitized();
         let card = sprite.simulation_card(&transform, local, directions, frame);
-        if let Some(q) = card.pick_quad_with_layers(
+        if let Some(mut q) = card.pick_quad_with_layers(
             entity,
             &sprite,
             layers.copied().unwrap_or(sprite.render_layers),
             image,
             layer_images,
         ) {
+            q.depth_map = pick_depth_map(&sprite, depth_map_image);
             batch.push(q, card.pose.anchor, card.pose.local_center_offset);
         }
     }

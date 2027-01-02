@@ -214,19 +214,38 @@ impl DeviceData {
             graph.attachment_eligible_for_memoryless(texture::COLOR),
         );
         let scene_color = graph.read(super::texture::OPAQUE_COLOR).ok();
+        let is_outline = |batch: &crate::gpu::batch::DrawBatch| {
+            crate::gpu::draw::has_mtoon_outline_draw(record.scene, record.batches.shading, batch)
+        };
+        let outline_replay = if crate::gpu::batch::draws_mtoon_outlines(record.batches.shading)
+            && batches.iter().any(is_outline)
+        {
+            let views = self.prepare_camera_replay(
+                context,
+                record,
+                batches.iter().filter(|batch| is_outline(batch)),
+                DrawPass::BloomMask(record.samples, true),
+                (scene_color, None),
+            )?;
+            Some((std::mem::take(&mut self.commands), views))
+        } else {
+            None
+        };
         let views = self.prepare_camera_replay(
             context,
             record,
             batches,
-            DrawPass::BloomMask(record.samples),
+            DrawPass::BloomMask(record.samples, false),
             (scene_color, None),
         )?;
 
         let mut pass = attachments.begin(context, "nara_3d_bloom_mask");
-        let executor = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views);
-        let draws = executor.draw_with(&mut pass, batches, |command, state, pass, batch| {
-            Ok(command.draw(state, pass, record.scene, batch.instances.clone()))
-        })?;
+        let mut draws = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views)
+            .draw_batches(&mut pass, batches)?;
+        if let Some((outline_commands, outline_views)) = &outline_replay {
+            draws += MeshReplayExecutor::begin(&mut pass, record, outline_commands, outline_views)
+                .draw_batches(&mut pass, batches.iter().filter(|batch| is_outline(batch)))?;
+        }
         drop(pass);
         self.finish_replay(context, draws);
         Ok(())

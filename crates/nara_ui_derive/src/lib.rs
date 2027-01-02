@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -10,7 +10,7 @@ use proc_macro2::{Span, TokenStream as Tokens};
 use quote::quote;
 use syn::{
     Data, DeriveInput, Error, Fields, Ident, LitStr, Result, ext::IdentExt, parse_macro_input,
-    parse_quote_spanned, spanned::Spanned,
+    parse_quote_spanned, spanned::Spanned, visit::Visit,
 };
 
 /// Exposes the fields of a named struct as readable and writable UI paths.
@@ -19,84 +19,72 @@ use syn::{
 /// Nested bindable structs expose dotted paths to their leaves by default.
 #[proc_macro_derive(UiBindable, attributes(ui))]
 pub fn derive_ui_bindable(input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as DeriveInput))
+    expand_bindable(parse_macro_input!(input as DeriveInput))
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
-fn expand(input: DeriveInput) -> Result<Tokens> {
+/// Derives by-value construction from a `UiValue::Object` for named structs without `#[ui(skip)]`.
+///
+/// Honors `#[ui(rename = "name")]` and accepts `#[ui(record)]` so a struct can derive both
+/// `UiBindable` and `UiFromValue` with identical field names.
+#[proc_macro_derive(UiFromValue, attributes(ui))]
+pub fn derive_ui_from_value(input: TokenStream) -> TokenStream {
+    expand_from_value(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+struct ParsedField {
+    name: LitStr,
+    member: Ident,
+    ty: syn::Type,
+    is_record: bool,
+}
+
+struct ParsedStruct {
+    ident: Ident,
+    generics: syn::Generics,
+    fields: Vec<ParsedField>,
+    first_skip_span: Option<Span>,
+}
+
+fn parse_struct(input: DeriveInput, derive_name: &str) -> Result<ParsedStruct> {
     if let Some(attr) = input.attrs.iter().find(|attr| attr.path().is_ident("ui")) {
         return Err(Error::new_spanned(
             attr,
-            "UiBindable only accepts #[ui(...)] on fields",
+            format!("{derive_name} only accepts #[ui(...)] on fields"),
         ));
     }
     let ident = input.ident;
     let Data::Struct(data) = input.data else {
         return Err(Error::new(
             ident.span(),
-            "UiBindable requires a named struct",
+            format!("{derive_name} requires a named struct"),
         ));
     };
-    let fields = match data.fields {
+    let named_fields = match data.fields {
         Fields::Named(fields) => fields,
         Fields::Unnamed(fields) => {
             return Err(Error::new_spanned(
                 fields,
-                "UiBindable requires named fields",
+                format!("{derive_name} requires named fields"),
             ));
         }
-        Fields::Unit => return Err(Error::new(ident.span(), "UiBindable requires named fields")),
+        Fields::Unit => {
+            return Err(Error::new(
+                ident.span(),
+                format!("{derive_name} requires named fields"),
+            ));
+        }
     };
-    expand_fields(ident, input.generics, fields, binding_path)
-}
 
-fn has_maybe_sized(generics: &syn::Generics, types: &[syn::Type]) -> bool {
-    let maybe_in_bounds = |bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, _>| {
-        bounds.iter().any(|bound| {
-            matches!(
-                bound,
-                syn::TypeParamBound::Trait(trait_bound)
-                    if matches!(trait_bound.modifier, syn::TraitBoundModifier::Maybe(_))
-            )
-        })
-    };
-    if generics
-        .type_params()
-        .any(|param| maybe_in_bounds(&param.bounds))
-    {
-        return true;
-    }
-    if let Some(where_clause) = &generics.where_clause
-        && where_clause.predicates.iter().any(|predicate| {
-            matches!(
-                predicate,
-                syn::WherePredicate::Type(predicate) if maybe_in_bounds(&predicate.bounds)
-            )
-        })
-    {
-        return true;
-    }
-    types
-        .iter()
-        .any(|ty| matches!(ty, syn::Type::Slice(_) | syn::Type::TraitObject(_)))
-}
-
-fn expand_fields(
-    ident: Ident,
-    mut generics: syn::Generics,
-    fields: syn::FieldsNamed,
-    resolve: impl FnOnce(Span) -> Result<Tokens>,
-) -> Result<Tokens> {
-    let mut names = Vec::new();
-    let mut members = Vec::new();
-    let mut types = Vec::new();
-    let mut records = Vec::new();
+    let mut fields = Vec::new();
     let mut seen = BTreeMap::new();
-    let mut has_skipped = false;
-    for field in fields.named {
+    let mut first_skip_span = None;
+    for field in named_fields.named {
         let member = field.ident.expect("named field");
-        let mut skip = false;
+        let mut skip_span = None;
         let mut rename = None;
         let mut record_span = None;
         for attr in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
@@ -106,11 +94,11 @@ fn expand_fields(
                 return Err(Error::new_spanned(attr, "expected skip, rename, or record"));
             }
             attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("skip") && !skip {
+                if meta.path.is_ident("skip") && skip_span.is_none() {
                     if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                         return Err(meta.error("expected `skip` without arguments"));
                     }
-                    skip = true;
+                    skip_span = Some(meta.path.span());
                 } else if meta.path.is_ident("rename") && rename.is_none() {
                     rename = Some(meta.value()?.parse::<LitStr>()?);
                 } else if meta.path.is_ident("record") && record_span.is_none() {
@@ -126,20 +114,20 @@ fn expand_fields(
                 Ok(())
             })?;
         }
-        if skip {
+        if let Some(span) = skip_span {
             if let Some(rename) = rename {
                 return Err(Error::new(
                     rename.span(),
                     "a skipped field cannot be renamed",
                 ));
             }
-            if let Some(span) = record_span {
+            if let Some(record_span) = record_span {
                 return Err(Error::new(
-                    span,
+                    record_span,
                     "a skipped field cannot be marked as a record",
                 ));
             }
-            has_skipped = true;
+            first_skip_span.get_or_insert(span);
             continue;
         }
         let name =
@@ -161,45 +149,135 @@ fn expand_fields(
             error.combine(Error::new(first, "first declared here"));
             return Err(error);
         }
-        names.push(name);
-        members.push(member);
-        types.push(field.ty);
-        records.push(record_span.is_some());
+        fields.push(ParsedField {
+            name,
+            member,
+            ty: field.ty,
+            is_record: record_span.is_some(),
+        });
     }
 
-    let binding = resolve(ident.span())?;
-    let can_construct = !has_skipped && !has_maybe_sized(&generics, &types);
-    for ty in &types {
-        generics
+    Ok(ParsedStruct {
+        ident,
+        generics: input.generics,
+        fields,
+        first_skip_span,
+    })
+}
+
+struct GenericTypeFinder<'a> {
+    type_params: &'a HashSet<&'a Ident>,
+    self_ident: &'a Ident,
+    uses_type_param: bool,
+    uses_self: bool,
+}
+
+impl<'ast> Visit<'ast> for GenericTypeFinder<'_> {
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        if node.qself.is_none()
+            && node.path.leading_colon.is_none()
+            && let Some(first) = node.path.segments.first()
+        {
+            if self.type_params.contains(&first.ident) {
+                self.uses_type_param = true;
+            }
+            let is_self_path = match node.path.segments.len() {
+                1 => &first.ident == self.self_ident || first.ident == "Self",
+                2 => first.ident == "self" && &node.path.segments[1].ident == self.self_ident,
+                _ => false,
+            };
+            if is_self_path {
+                self.uses_self = true;
+            }
+        }
+        syn::visit::visit_type_path(self, node);
+    }
+}
+
+fn type_needs_bound(ty: &syn::Type, type_params: &HashSet<&Ident>, self_ident: &Ident) -> bool {
+    if type_params.is_empty() {
+        return false;
+    }
+    let mut finder = GenericTypeFinder {
+        type_params,
+        self_ident,
+        uses_type_param: false,
+        uses_self: false,
+    };
+    finder.visit_type(ty);
+    finder.uses_type_param && !finder.uses_self
+}
+
+fn bounded_field_types(
+    generics: &syn::Generics,
+    ident: &Ident,
+    fields: &[ParsedField],
+) -> Vec<syn::Type> {
+    let type_params: HashSet<&Ident> = generics.type_params().map(|param| &param.ident).collect();
+    fields
+        .iter()
+        .filter(|field| type_needs_bound(&field.ty, &type_params, ident))
+        .map(|field| field.ty.clone())
+        .collect()
+}
+
+fn reserved_generic_names(generics: &syn::Generics) -> HashSet<String> {
+    generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Const(param) => Some(param.ident.unraw().to_string()),
+            syn::GenericParam::Type(param) => Some(param.ident.unraw().to_string()),
+            syn::GenericParam::Lifetime(_) => None,
+        })
+        .collect()
+}
+
+fn fresh_local(base: &str, reserved: &mut HashSet<String>) -> Ident {
+    let mut candidate = base.to_owned();
+    while !reserved.insert(candidate.clone()) {
+        candidate.push('_');
+    }
+    Ident::new(&candidate, Span::mixed_site())
+}
+
+fn expand_bindable(input: DeriveInput) -> Result<Tokens> {
+    let parsed = parse_struct(input, "UiBindable")?;
+    expand_bindable_parsed(parsed, binding_path)
+}
+
+fn expand_from_value(input: DeriveInput) -> Result<Tokens> {
+    let parsed = parse_struct(input, "UiFromValue")?;
+    expand_from_value_parsed(parsed, binding_path)
+}
+
+fn expand_bindable_parsed(
+    mut parsed: ParsedStruct,
+    resolve: impl FnOnce(Span) -> Result<Tokens>,
+) -> Result<Tokens> {
+    let binding = resolve(parsed.ident.span())?;
+    for ty in bounded_field_types(&parsed.generics, &parsed.ident, &parsed.fields) {
+        parsed
+            .generics
             .make_where_clause()
             .predicates
             .push(parse_quote_spanned!(ty.span()=> #ty: #binding::UiField));
     }
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let [fields, field, value, name, child, map, key, entry] = [
-        "__nara_fields",
-        "__nara_field",
-        "__nara_value",
-        "__nara_name",
-        "__nara_child",
-        "__nara_map",
-        "__nara_key",
-        "__nara_entry",
-    ]
-    .map(|local| Ident::new(local, Span::mixed_site()));
-    if names.is_empty() {
-        let from_ui_value = can_construct.then(|| {
-            quote! {
-                fn from_ui_value(#value: &#binding::UiValue) -> ::core::option::Option<Self>
-                where
-                    Self: ::core::marker::Sized,
-                {
-                    #binding::UiValue::as_object(#value)
-                        .is_some_and(|#map| #map.is_empty())
-                        .then_some(Self {})
-                }
-            }
-        });
+    let ident = &parsed.ident;
+    let (impl_generics, ty_generics, where_clause) = parsed.generics.split_for_impl();
+    let mut reserved = reserved_generic_names(&parsed.generics);
+    let fields_local = fresh_local("__nara_fields", &mut reserved);
+    let field_local = fresh_local("__nara_field", &mut reserved);
+    let value_local = fresh_local("__nara_value", &mut reserved);
+    let name_local = fresh_local("__nara_name", &mut reserved);
+    let child_local = fresh_local("__nara_child", &mut reserved);
+    let map_local = fresh_local("__nara_map", &mut reserved);
+    let key_local = fresh_local("__nara_key", &mut reserved);
+    let entry_local = fresh_local("__nara_entry", &mut reserved);
+    let rollback_local = fresh_local("__nara_rollback", &mut reserved);
+    let ok_local = fresh_local("__nara_ok", &mut reserved);
+
+    if parsed.fields.is_empty() {
         return Ok(quote! {
             impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
                 fn ui_field(&self, _: &::core::primitive::str) -> ::core::option::Option<#binding::UiValue> {
@@ -210,119 +288,148 @@ fn expand_fields(
                     ::core::option::Option::Some(#binding::UiValue::empty_object())
                 }
 
-                fn can_apply_ui_value(&self, #value: &#binding::UiValue) -> ::core::primitive::bool {
-                    #binding::UiValue::as_object(#value).is_some_and(|#map| #map.is_empty())
+                fn can_apply_ui_value(&self, #value_local: &#binding::UiValue) -> ::core::primitive::bool {
+                    #binding::UiValue::as_object(#value_local).is_some_and(|#map_local| #map_local.is_empty())
                 }
 
-                fn apply_ui_value(&mut self, #value: &#binding::UiValue) -> ::core::primitive::bool {
-                    <Self as #binding::UiBindable>::can_apply_ui_value(self, #value)
+                fn apply_ui_value(&mut self, #value_local: &#binding::UiValue) -> ::core::primitive::bool {
+                    <Self as #binding::UiBindable>::can_apply_ui_value(self, #value_local)
                 }
-
-                #from_ui_value
             }
         });
     }
 
-    let collect_stmts: Vec<_> = names
+    let names: Vec<&LitStr> = parsed.fields.iter().map(|field| &field.name).collect();
+    let members: Vec<&Ident> = parsed.fields.iter().map(|field| &field.member).collect();
+    let types: Vec<&syn::Type> = parsed.fields.iter().map(|field| &field.ty).collect();
+
+    let collect_stmts: Vec<_> = parsed
+        .fields
         .iter()
-        .zip(&types)
-        .zip(&records)
-        .map(|((field_name, ty), &is_record)| {
-            if is_record {
+        .map(|field| {
+            let field_name = &field.name;
+            let ty = &field.ty;
+            if field.is_record {
                 quote! {
-                    #fields.push(::std::borrow::Cow::Borrowed(#field_name));
+                    #fields_local.push(::std::borrow::Cow::Borrowed(#field_name));
                 }
             } else {
                 quote! {
-                    <#ty as #binding::UiField>::collect_paths(#field_name, &mut #fields);
+                    <#ty as #binding::UiField>::collect_paths(#field_name, &mut #fields_local);
                 }
             }
         })
         .collect();
-    let read_arms: Vec<_> = names
+    let read_arms: Vec<_> = parsed
+        .fields
         .iter()
-        .zip(&members)
-        .zip(&records)
-        .map(|((field_name, member), &is_record)| {
-            if is_record {
+        .map(|field| {
+            let field_name = &field.name;
+            let member = &field.member;
+            if field.is_record {
                 quote! {
-                    #field_name => #binding::UiField::read_record(&self.#member, #child),
+                    #field_name => #binding::UiField::read_record(&self.#member, #child_local),
                 }
             } else {
                 quote! {
-                    #field_name => #binding::UiField::read(&self.#member, #child),
+                    #field_name => #binding::UiField::read(&self.#member, #child_local),
                 }
             }
         })
         .collect();
-    let write_arms: Vec<_> = names
+    let write_arms: Vec<_> = parsed
+        .fields
         .iter()
-        .zip(&members)
-        .zip(&records)
-        .map(|((field_name, member), &is_record)| {
-            if is_record {
+        .map(|field| {
+            let field_name = &field.name;
+            let member = &field.member;
+            if field.is_record {
                 quote! {
-                    #field_name => #binding::UiField::write_record(&mut self.#member, #child, #value),
+                    #field_name => #binding::UiField::write_record(&mut self.#member, #child_local, #value_local),
                 }
             } else {
                 quote! {
-                    #field_name => #binding::UiField::write(&mut self.#member, #child, #value),
+                    #field_name => #binding::UiField::write(&mut self.#member, #child_local, #value_local),
                 }
             }
         })
         .collect();
-    let from_ui_value = can_construct.then(|| {
+
+    let apply_body = if parsed.fields.len() == 1 {
+        let field_name = names[0];
+        let member = members[0];
         quote! {
-            fn from_ui_value(#value: &#binding::UiValue) -> ::core::option::Option<Self>
-            where
-                Self: ::core::marker::Sized,
-            {
-                let #map = #binding::UiValue::as_object(#value)?;
-                if !#map.keys().all(|#key| ::core::matches!(
-                    ::core::convert::AsRef::<::core::primitive::str>::as_ref(#key),
-                    #(#names)|*
-                )) {
-                    return ::core::option::Option::None;
+            match #map_local.get(#field_name) {
+                ::core::option::Option::Some(#entry_local) => {
+                    #binding::UiField::apply_ui_value(&mut self.#member, #entry_local)
                 }
-                ::core::option::Option::Some(Self {
-                    #(
-                        #members: match #map.get(#names) {
-                            ::core::option::Option::Some(#entry) => {
-                                <#types as #binding::UiField>::from_ui_value(#entry)?
-                            }
-                            ::core::option::Option::None => {
-                                <#types as #binding::UiField>::from_missing_ui_value()?
-                            }
-                        },
-                    )*
-                })
+                ::core::option::Option::None => {
+                    #binding::UiField::apply_missing_ui_value(&mut self.#member)
+                }
             }
         }
-    });
+    } else {
+        let field_count = parsed.fields.len();
+        let indices: Vec<usize> = (0..field_count).collect();
+        let rev_indices: Vec<usize> = (0..field_count).rev().collect();
+        let rev_members: Vec<&Ident> = members.iter().rev().copied().collect();
+        quote! {
+            let mut #rollback_local =
+                [const { ::core::option::Option::<#binding::UiValue>::None }; #field_count];
+            let mut #ok_local = true;
+            #(
+                if #ok_local {
+                    #rollback_local[#indices] = #binding::UiField::to_ui_value(&self.#members);
+                    #ok_local = match #map_local.get(#names) {
+                        ::core::option::Option::Some(#entry_local) => {
+                            #binding::UiField::apply_ui_value(&mut self.#members, #entry_local)
+                        }
+                        ::core::option::Option::None => {
+                            #binding::UiField::apply_missing_ui_value(&mut self.#members)
+                        }
+                    };
+                }
+            )*
+            if !#ok_local {
+                #(
+                    if let ::core::option::Option::Some(#entry_local) =
+                        #rollback_local[#rev_indices].take()
+                    {
+                        let _ = #binding::UiField::apply_ui_value(
+                            &mut self.#rev_members,
+                            &#entry_local,
+                        );
+                    }
+                )*
+                return false;
+            }
+            true
+        }
+    };
 
     Ok(quote! {
         impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
             const FIELDS: &'static [&'static ::core::primitive::str] = &[#(#names),*];
 
             fn ui_fields() -> ::std::vec::Vec<::std::borrow::Cow<'static, ::core::primitive::str>> {
-                let mut #fields = ::std::vec::Vec::with_capacity(<Self as #binding::UiBindable>::FIELDS.len());
+                let mut #fields_local = ::std::vec::Vec::with_capacity(<Self as #binding::UiBindable>::FIELDS.len());
                 #(#collect_stmts)*
-                #fields
+                #fields_local
             }
 
-            fn ui_field(&self, #field: &::core::primitive::str) -> ::core::option::Option<#binding::UiValue> {
-                let (#name, #child) = <Self as #binding::UiField>::split_path(#field)?;
-                match #name {
+            fn ui_field(&self, #field_local: &::core::primitive::str) -> ::core::option::Option<#binding::UiValue> {
+                let (#name_local, #child_local) = <Self as #binding::UiField>::split_path(#field_local)?;
+                match #name_local {
                     #(#read_arms)*
                     _ => ::core::option::Option::None,
                 }
             }
 
-            fn set_ui_field(&mut self, #field: &::core::primitive::str, #value: &#binding::UiValue) -> ::core::primitive::bool {
-                let ::core::option::Option::Some((#name, #child)) = <Self as #binding::UiField>::split_path(#field) else {
+            fn set_ui_field(&mut self, #field_local: &::core::primitive::str, #value_local: &#binding::UiValue) -> ::core::primitive::bool {
+                let ::core::option::Option::Some((#name_local, #child_local)) = <Self as #binding::UiField>::split_path(#field_local) else {
                     return false;
                 };
-                match #name {
+                match #name_local {
                     #(#write_arms)*
                     _ => false,
                 }
@@ -334,20 +441,20 @@ fn expand_fields(
                 ]))
             }
 
-            fn can_apply_ui_value(&self, #value: &#binding::UiValue) -> ::core::primitive::bool {
-                let ::core::option::Option::Some(#map) = #binding::UiValue::as_object(#value) else {
+            fn can_apply_ui_value(&self, #value_local: &#binding::UiValue) -> ::core::primitive::bool {
+                let ::core::option::Option::Some(#map_local) = #binding::UiValue::as_object(#value_local) else {
                     return false;
                 };
-                if !#map.keys().all(|#key| ::core::matches!(
-                    ::core::convert::AsRef::<::core::primitive::str>::as_ref(#key),
+                if !#map_local.keys().all(|#key_local| ::core::matches!(
+                    ::core::convert::AsRef::<::core::primitive::str>::as_ref(#key_local),
                     #(#names)|*
                 )) {
                     return false;
                 }
                 #(
-                    match #map.get(#names) {
-                        ::core::option::Option::Some(#entry) => {
-                            if !#binding::UiField::can_apply_ui_value(&self.#members, #entry) {
+                    match #map_local.get(#names) {
+                        ::core::option::Option::Some(#entry_local) => {
+                            if !#binding::UiField::can_apply_ui_value(&self.#members, #entry_local) {
                                 return false;
                             }
                         }
@@ -361,31 +468,84 @@ fn expand_fields(
                 true
             }
 
-            fn apply_ui_value(&mut self, #value: &#binding::UiValue) -> ::core::primitive::bool {
-                if !<Self as #binding::UiBindable>::can_apply_ui_value(self, #value) {
+            fn apply_ui_value(&mut self, #value_local: &#binding::UiValue) -> ::core::primitive::bool {
+                if !<Self as #binding::UiBindable>::can_apply_ui_value(self, #value_local) {
                     return false;
                 }
-                let ::core::option::Option::Some(#map) = #binding::UiValue::as_object(#value) else {
+                let ::core::option::Option::Some(#map_local) = #binding::UiValue::as_object(#value_local) else {
                     return false;
                 };
-                #(
-                    match #map.get(#names) {
-                        ::core::option::Option::Some(#entry) => {
-                            if !#binding::UiField::apply_ui_value(&mut self.#members, #entry) {
-                                return false;
-                            }
-                        }
-                        ::core::option::Option::None => {
-                            if !#binding::UiField::apply_missing_ui_value(&mut self.#members) {
-                                return false;
-                            }
-                        }
-                    }
-                )*
-                true
+                #apply_body
             }
+        }
+    })
+}
 
-            #from_ui_value
+fn expand_from_value_parsed(
+    mut parsed: ParsedStruct,
+    resolve: impl FnOnce(Span) -> Result<Tokens>,
+) -> Result<Tokens> {
+    if let Some(span) = parsed.first_skip_span {
+        return Err(Error::new(
+            span,
+            "UiFromValue cannot construct structs with #[ui(skip)] fields",
+        ));
+    }
+    let binding = resolve(parsed.ident.span())?;
+    for ty in bounded_field_types(&parsed.generics, &parsed.ident, &parsed.fields) {
+        parsed
+            .generics
+            .make_where_clause()
+            .predicates
+            .push(parse_quote_spanned!(ty.span()=> #ty: #binding::UiFromValue));
+    }
+    let ident = &parsed.ident;
+    let (impl_generics, ty_generics, where_clause) = parsed.generics.split_for_impl();
+    let mut reserved = reserved_generic_names(&parsed.generics);
+    let value_local = fresh_local("__nara_value", &mut reserved);
+    let map_local = fresh_local("__nara_map", &mut reserved);
+    let key_local = fresh_local("__nara_key", &mut reserved);
+    let entry_local = fresh_local("__nara_entry", &mut reserved);
+
+    if parsed.fields.is_empty() {
+        return Ok(quote! {
+            impl #impl_generics #binding::UiFromValue for #ident #ty_generics #where_clause {
+                fn from_ui_value(#value_local: &#binding::UiValue) -> ::core::option::Option<Self> {
+                    #binding::UiValue::as_object(#value_local)
+                        .is_some_and(|#map_local| #map_local.is_empty())
+                        .then_some(Self {})
+                }
+            }
+        });
+    }
+
+    let names: Vec<&LitStr> = parsed.fields.iter().map(|field| &field.name).collect();
+    let members: Vec<&Ident> = parsed.fields.iter().map(|field| &field.member).collect();
+    let types: Vec<&syn::Type> = parsed.fields.iter().map(|field| &field.ty).collect();
+
+    Ok(quote! {
+        impl #impl_generics #binding::UiFromValue for #ident #ty_generics #where_clause {
+            fn from_ui_value(#value_local: &#binding::UiValue) -> ::core::option::Option<Self> {
+                let #map_local = #binding::UiValue::as_object(#value_local)?;
+                if !#map_local.keys().all(|#key_local| ::core::matches!(
+                    ::core::convert::AsRef::<::core::primitive::str>::as_ref(#key_local),
+                    #(#names)|*
+                )) {
+                    return ::core::option::Option::None;
+                }
+                ::core::option::Option::Some(Self {
+                    #(
+                        #members: match #map_local.get(#names) {
+                            ::core::option::Option::Some(#entry_local) => {
+                                <#types as #binding::UiFromValue>::from_ui_value(#entry_local)?
+                            }
+                            ::core::option::Option::None => {
+                                <#types as #binding::UiFromValue>::from_missing_ui_value()?
+                            }
+                        },
+                    )*
+                })
+            }
         }
     })
 }
@@ -437,6 +597,11 @@ fn binding_path(span: Span) -> Result<Tokens> {
 mod tests {
     use super::*;
 
+    fn test_binding_path(span: Span) -> Result<Tokens> {
+        let name = dependency_ident("nara_ui", span)?;
+        Ok(quote!(::#name::binding))
+    }
+
     #[test]
     fn rejects_controls_in_renamed_fields() {
         for name in ["a\0b", "a\x1fb", "a\x7fb"] {
@@ -447,7 +612,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                expand(input).unwrap_err().to_string(),
+                expand_bindable(input).unwrap_err().to_string(),
                 "expected one nonempty UI path segment"
             );
         }
@@ -470,7 +635,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                expand(input).unwrap_err().to_string(),
+                expand_bindable(input).unwrap_err().to_string(),
                 "UiBindable only accepts #[ui(...)] on fields"
             );
         }
@@ -556,7 +721,12 @@ mod tests {
                 "duplicate UI field name",
             ),
         ] {
-            assert!(expand(input).unwrap_err().to_string().contains(message));
+            assert!(
+                expand_bindable(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
         }
     }
 
@@ -571,17 +741,8 @@ mod tests {
                 regular: HeroRecord,
             }
         );
-        let Data::Struct(data) = input.data else {
-            unreachable!()
-        };
-        let Fields::Named(fields) = data.fields else {
-            unreachable!()
-        };
-        let tokens = expand_fields(input.ident, input.generics, fields, |span| {
-            let name = dependency_ident("nara_ui", span)?;
-            Ok(quote!(::#name::binding))
-        })
-        .unwrap();
+        let parsed = parse_struct(input.clone(), "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, test_binding_path).unwrap();
         let implementation: syn::ItemImpl = syn::parse2(tokens).unwrap();
         let text = quote!(#implementation).to_string();
         assert!(text.contains("read_record"));
@@ -589,11 +750,19 @@ mod tests {
         assert!(text.contains("Cow :: Borrowed (\"hero\")"));
         assert!(text.contains("Cow :: Borrowed (\"target\")"));
         assert!(text.contains("collect_paths (\"regular\""));
-        assert!(text.contains("fn from_ui_value"));
+        assert!(!text.contains("fn from_ui_value"));
+
+        let from_parsed = parse_struct(input, "UiFromValue").unwrap();
+        let from_tokens = expand_from_value_parsed(from_parsed, test_binding_path).unwrap();
+        let from_impl: syn::ItemImpl = syn::parse2(from_tokens).unwrap();
+        let from_text = quote!(#from_impl).to_string();
+        assert!(from_text.contains("UiFromValue"));
+        assert!(from_text.contains("fn from_ui_value"));
+        assert!(from_text.contains("\"hero\""));
     }
 
     #[test]
-    fn skipped_fields_omit_from_ui_value_while_keeping_whole_value_methods() {
+    fn ui_bindable_keeps_whole_value_methods_and_ui_from_value_rejects_skip() {
         let input: syn::DeriveInput = syn::parse_quote!(
             struct CachedRow {
                 id: String,
@@ -601,23 +770,20 @@ mod tests {
                 hash: u64,
             }
         );
-        let Data::Struct(data) = input.data else {
-            unreachable!()
-        };
-        let Fields::Named(fields) = data.fields else {
-            unreachable!()
-        };
-        let tokens = expand_fields(input.ident, input.generics, fields, |span| {
-            let name = dependency_ident("nara_ui", span)?;
-            Ok(quote!(::#name::binding))
-        })
-        .unwrap();
+        let parsed = parse_struct(input.clone(), "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, test_binding_path).unwrap();
         let implementation: syn::ItemImpl = syn::parse2(tokens).unwrap();
         let text = quote!(#implementation).to_string();
         assert!(text.contains("fn to_ui_value"));
         assert!(text.contains("fn can_apply_ui_value"));
         assert!(text.contains("fn apply_ui_value"));
         assert!(!text.contains("fn from_ui_value"));
+
+        let err = expand_from_value(input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "UiFromValue cannot construct structs with #[ui(skip)] fields"
+        );
     }
 
     #[test]
@@ -632,13 +798,8 @@ mod tests {
                 hidden: U,
             }
         );
-        let Data::Struct(data) = generics.data else {
-            unreachable!()
-        };
-        let Fields::Named(fields) = data.fields else {
-            unreachable!()
-        };
-        let tokens = expand_fields(generics.ident, generics.generics, fields, |span| {
+        let parsed = parse_struct(generics, "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, |span| {
             let name = dependency_ident("type", span)?;
             Ok(quote!(::#name::binding))
         })
@@ -658,5 +819,58 @@ mod tests {
         };
         let expr = &fields.expr;
         assert_eq!(quote!(#expr).to_string(), quote!(&["type"]).to_string());
+    }
+
+    #[test]
+    fn recursive_and_concrete_fields_omit_cyclic_where_bounds() {
+        let concrete_recursive: syn::DeriveInput = syn::parse_quote!(
+            struct TreeNode {
+                label: String,
+                children: Vec<TreeNode>,
+            }
+        );
+        let parsed = parse_struct(concrete_recursive, "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, test_binding_path).unwrap();
+        let implementation: syn::ItemImpl = syn::parse2(tokens).unwrap();
+        assert!(implementation.generics.where_clause.is_none());
+
+        let generic_recursive: syn::DeriveInput = syn::parse_quote!(
+            struct GenericTree<T> {
+                value: T,
+                children: Vec<GenericTree<T>>,
+            }
+        );
+        let parsed = parse_struct(generic_recursive, "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, test_binding_path).unwrap();
+        let implementation: syn::ItemImpl = syn::parse2(tokens).unwrap();
+        let predicates = implementation.generics.where_clause.unwrap().predicates;
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(
+            quote!(#predicates).to_string(),
+            quote!(T: ::nara_ui::binding::UiField).to_string()
+        );
+    }
+
+    #[test]
+    fn const_generic_names_do_not_shadow_generated_local_bindings() {
+        let input: syn::DeriveInput = syn::parse_quote!(
+            struct ConstShadow<const __nara_entry: usize, const __nara_map: usize> {
+                values: [u8; __nara_entry],
+                counts: [i32; __nara_map],
+            }
+        );
+        let parsed = parse_struct(input.clone(), "UiBindable").unwrap();
+        let tokens = expand_bindable_parsed(parsed, test_binding_path).unwrap();
+        let implementation: syn::ItemImpl = syn::parse2(tokens).unwrap();
+        let text = quote!(#implementation).to_string();
+        assert!(text.contains("__nara_entry_"));
+        assert!(text.contains("__nara_map_"));
+
+        let from_parsed = parse_struct(input, "UiFromValue").unwrap();
+        let from_tokens = expand_from_value_parsed(from_parsed, test_binding_path).unwrap();
+        let from_impl: syn::ItemImpl = syn::parse2(from_tokens).unwrap();
+        let from_text = quote!(#from_impl).to_string();
+        assert!(from_text.contains("__nara_entry_"));
+        assert!(from_text.contains("__nara_map_"));
     }
 }

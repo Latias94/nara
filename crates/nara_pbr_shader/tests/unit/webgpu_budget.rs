@@ -343,19 +343,17 @@ fn webgpu_core_mtoon_binding_budget() {
         assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_opaque")));
         assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_mask")));
         assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_blend")));
-        if !outline {
-            assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_bloom_mask")));
-            assert!(
-                entries
-                    .iter()
-                    .any(|(id, _)| id.ends_with("/fs_bloom_mask_mask"))
-            );
-            assert!(
-                entries
-                    .iter()
-                    .any(|(id, _)| id.ends_with("/fs_bloom_mask_blend"))
-            );
-        }
+        assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_bloom_mask")));
+        assert!(
+            entries
+                .iter()
+                .any(|(id, _)| id.ends_with("/fs_bloom_mask_mask"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(id, _)| id.ends_with("/fs_bloom_mask_blend"))
+        );
 
         for (entry, counts) in &entries {
             eprintln!("{entry} {counts:?}");

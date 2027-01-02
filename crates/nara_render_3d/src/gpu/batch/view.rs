@@ -310,19 +310,20 @@ impl ViewBatches {
                 &mut self.xray_materials,
             )?;
         }
+        self.partition_layers(scene);
         if scene.instances.materials.has_bloom_exempt()
             && self.shading != CameraShading3d::Wireframe
         {
             bloom_mask_batches(
                 scene,
                 &self.cull,
+                self.camera.forward,
                 &self.batches,
                 indices,
                 &mut self.bloom_masks,
                 &mut self.bloom_mask_materials,
             )?;
         }
-        self.partition_layers(scene);
         self.mtoon_outlines.clear();
         if draws_mtoon_outlines(self.shading) {
             mtoon_outline_batches(

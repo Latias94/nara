@@ -57,21 +57,45 @@ impl Sprite3dDirectionalGrid {
         let active_frame_index = frame.map_or(self.frame_col, |f| f.frame_index);
         let col = col_start + (active_frame_index % effective_col_count);
         let resolved_row = self.row_offset.saturating_add(row).min(rows - 1);
-        let cell_w = 1.0 / cols as f32;
-        let cell_h = 1.0 / rows as f32;
-        let cell = TextureRegion::new(
-            Vec2::new(col as f32 * cell_w, resolved_row as f32 * cell_h),
-            Vec2::new(cell_w, cell_h),
-        );
-        if base_uv == TextureRegion::FULL || !base_uv.is_valid_uv() {
-            cell
-        } else {
-            TextureRegion::new(
-                base_uv.min + cell.min * base_uv.size,
-                cell.size * base_uv.size,
-            )
-        }
+        let (base_min, base_size, base_max) =
+            if base_uv == TextureRegion::FULL || !base_uv.is_valid_uv() {
+                (Vec2::ZERO, Vec2::ONE, Vec2::ONE)
+            } else {
+                (base_uv.min, base_uv.size, base_uv.max().min(Vec2::ONE))
+            };
+        let (min_x, size_x) = grid_axis_span(col, cols, base_min.x, base_size.x, base_max.x);
+        let (min_y, size_y) =
+            grid_axis_span(resolved_row, rows, base_min.y, base_size.y, base_max.y);
+        TextureRegion::new(Vec2::new(min_x, min_y), Vec2::new(size_x, size_y))
     }
+}
+
+fn grid_axis_span(
+    index: u32,
+    count: u32,
+    base_min: f32,
+    base_size: f32,
+    base_max: f32,
+) -> (f32, f32) {
+    let t0 = f64::from(index) / f64::from(count);
+    let t1 = if index + 1 == count {
+        1.0
+    } else {
+        f64::from(index + 1) / f64::from(count)
+    };
+    let min_f64 = f64::from(base_min) + t0 * f64::from(base_size);
+    let max_f64 = if index + 1 == count {
+        f64::from(base_max)
+    } else {
+        f64::from(base_min) + t1 * f64::from(base_size)
+    };
+    let min = (min_f64 as f32).clamp(base_min, base_max);
+    let max = (max_f64 as f32).clamp(min, base_max);
+    let mut size = max - min;
+    if min + size > base_max {
+        size = f32::from_bits(size.to_bits().saturating_sub(1));
+    }
+    (min, size)
 }
 
 #[derive(Clone, Copy, Debug)]
