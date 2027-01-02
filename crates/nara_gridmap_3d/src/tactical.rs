@@ -1,5 +1,13 @@
 //! Sparse tactical columns. Heights are absolute, independent of render origins and chunk order.
+mod cursor;
+mod dynamic;
+mod hazard;
+mod preview;
 mod search;
+pub use cursor::*;
+pub use dynamic::*;
+pub use hazard::*;
+pub use preview::*;
 pub use search::*;
 
 use crate::{
@@ -51,6 +59,7 @@ impl GridMap3d {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColumnCoord {
     pub a: i32,
     pub b: i32,
@@ -83,11 +92,13 @@ impl TacticalClearance {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TacticalSpanId {
     pub column: ColumnCoord,
     pub floor_substeps: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TacticalMoveKind {
     Walk,
     StepUp(u32),
@@ -97,6 +108,7 @@ pub enum TacticalMoveKind {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TacticalEdge {
+    /// Lattice direction, or u8::MAX for a vertical runtime link.
     pub direction: u8,
     pub target: TacticalSpanId,
     pub move_kind: TacticalMoveKind,
@@ -268,11 +280,26 @@ const EIGHT: [[i32; 2]; 8] = [
 ];
 const SIX: [[i32; 2]; 6] = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TacticalGridGraph {
     columns: BTreeMap<ColumnCoord, Arc<TacticalColumnSpans>>,
     topology: GridTopology,
+    cell_size: Vec3,
     rules: TacticalRules,
+    dynamic: dynamic::DynamicLinks,
+}
+// Map construction guarantees finite, positive cell dimensions.
+impl Eq for TacticalGridGraph {}
+impl Default for TacticalGridGraph {
+    fn default() -> Self {
+        Self {
+            columns: BTreeMap::new(),
+            topology: GridTopology::Cube,
+            cell_size: Vec3::ONE,
+            rules: TacticalRules::default(),
+            dynamic: Default::default(),
+        }
+    }
 }
 /// Remaining work for a publication. The caller can share the byte balance
 /// with other products, or lower any limit for a smaller host.
@@ -333,6 +360,7 @@ impl TacticalGridGraph {
     ) -> Result<Self, GridMap3dError> {
         let mut graph = Self {
             topology: map.topology(),
+            cell_size: map.cell_size(),
             rules: *rules,
             ..Default::default()
         };
@@ -359,6 +387,18 @@ impl TacticalGridGraph {
         let column = Arc::make_mut(self.columns.entry(key).or_default());
         column.push(map, p, budget)
     }
+    pub fn topology(&self) -> GridTopology {
+        self.topology
+    }
+    pub fn cell_size(&self) -> Vec3 {
+        self.cell_size
+    }
+    /// Ordered sparse columns, including non-walkable obstacles.
+    pub fn columns(&self) -> impl Iterator<Item = (ColumnCoord, &TacticalColumnSpans)> {
+        self.columns
+            .iter()
+            .map(|(&key, column)| (key, column.as_ref()))
+    }
     pub fn column(&self, c: ColumnCoord) -> Option<&TacticalColumnSpans> {
         self.columns.get(&c).map(Arc::as_ref)
     }
@@ -383,14 +423,14 @@ impl TacticalGridGraph {
         map: &GridMap3d,
         dirty_columns: &[ColumnCoord],
         rules: &TacticalRules,
-    ) {
+    ) -> TacticalDirtySyncReport {
         self.try_update_dirty_columns(
             map,
             dirty_columns,
             rules,
             &mut TacticalBuildBudget::default(),
         )
-        .expect("tactical update exceeded default budget");
+        .expect("tactical update exceeded default budget")
     }
     /// Replace the graph only if the entire dirty set and its reverse links fit.
     pub fn try_update_dirty_columns(
@@ -399,9 +439,15 @@ impl TacticalGridGraph {
         dirty_columns: &[ColumnCoord],
         rules: &TacticalRules,
         budget: &mut TacticalBuildBudget,
-    ) -> Result<(), GridMap3dError> {
-        *self = self.try_with_dirty_columns(map, dirty_columns.iter().copied(), rules, budget)?;
-        Ok(())
+    ) -> Result<TacticalDirtySyncReport, GridMap3dError> {
+        let next =
+            self.try_with_dirty_columns(map, dirty_columns.iter().copied(), rules, budget)?;
+        let report = TacticalDirtySyncReport {
+            requested_columns: dirty_columns.len(),
+            pruned_dynamic_edges: self.pruned_dynamic_edges(&next),
+        };
+        *self = next;
+        Ok(report)
     }
     /// Stage a new graph while retaining the committed graph for a later decision.
     pub fn try_with_dirty_columns(
@@ -411,8 +457,11 @@ impl TacticalGridGraph {
         rules: &TacticalRules,
         budget: &mut TacticalBuildBudget,
     ) -> Result<Self, GridMap3dError> {
-        if self.topology != map.topology() || self.rules != *rules {
-            return Self::try_build_from_map(map, rules, budget);
+        if self.topology != map.topology()
+            || self.cell_size != map.cell_size()
+            || self.rules != *rules
+        {
+            return self.try_rebuild(map, rules, budget);
         }
         let mut dirty = BTreeSet::new();
         for column in dirty_columns {
@@ -425,7 +474,11 @@ impl TacticalGridGraph {
         }
         // Clone the sparse index only. Relinking never copies committed edge buffers.
         charge(&mut budget.bytes, self.columns.len().saturating_mul(96))?;
-        let mut graph = self.clone();
+        let mut graph = Self {
+            columns: self.columns.clone(),
+            dynamic: Default::default(),
+            ..*self
+        };
         let mut chunks = BTreeSet::new();
         for &key in &dirty {
             chunks.insert((
@@ -463,6 +516,7 @@ impl TacticalGridGraph {
             }
         }
         graph.relink(affected, budget)?;
+        graph.retain_links(self, budget)?;
         Ok(graph)
     }
     fn relink(
@@ -714,12 +768,14 @@ impl TacticalGridGraph {
 }
 
 impl TacticalGridGraph {
+    /// Terrain adjacency only. Use [Self::edges_from] for actor traversal.
     pub fn neighbors(&self, id: TacticalSpanId) -> &[TacticalEdge] {
         self.span(id).map_or(&[], |s| &s.edges)
     }
     pub fn cost(&self, edge: &TacticalEdge) -> u32 {
         use TacticalMoveKind::*;
-        let base = if self.directions().len() == 8 && edge.direction % 2 == 1 {
+        let base = if self.directions().len() == 8 && edge.direction < 8 && edge.direction % 2 == 1
+        {
             11u32
         } else {
             8
