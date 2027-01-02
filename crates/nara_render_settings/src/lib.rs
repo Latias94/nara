@@ -40,7 +40,7 @@ pub use scissor::projected_scissor;
 pub mod scene_effects;
 pub use quality::{ParseRenderQualityError, RenderQualityTier};
 
-use nara_core::Color;
+use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
@@ -86,6 +86,13 @@ impl HdrSettings {
             tone_mapping: ToneMapping::Aces,
         }
     }
+
+    #[must_use]
+    pub const fn pbr_neutral() -> Self {
+        Self {
+            tone_mapping: ToneMapping::PbrNeutral,
+        }
+    }
 }
 
 /// Maps straight, scene-linear RGB to display-linear RGB before restoring alpha coverage.
@@ -106,6 +113,9 @@ pub enum ToneMapping {
     #[default]
     #[schema(discriminant = 3)]
     Auto = 3,
+    /// Khronos PBR Neutral tone mapper preserving base-color hue and saturation.
+    #[schema(discriminant = 4)]
+    PbrNeutral = 4,
 }
 
 /// Selects the scratch attachments and blur filter for an enabled [`BloomSettings`] effect.
@@ -441,6 +451,18 @@ pub struct ColorGradingSettings {
     pub temperature: f32,
     /// Tint in `-1..=1`, from green to magenta.
     pub tint: f32,
+    /// Hue rotation in degrees (`-180..=180`).
+    #[schema(default)]
+    pub hue_shift: f32,
+    /// Shadow lift RGB offset (additive, neutral `Vec3::ZERO`).
+    #[schema(default)]
+    pub lift: Vec3,
+    /// Midtone gamma RGB power (neutral `Vec3::ONE`).
+    #[schema(default = Vec3::ONE)]
+    pub gamma: Vec3,
+    /// Highlight gain RGB multiplier (neutral `Vec3::ONE`).
+    #[schema(default = Vec3::ONE)]
+    pub gain: Vec3,
     #[schema(default)]
     pub lut: Option<ColorGradingLut>,
     /// Second lookup table, prepared even at a blend of zero.
@@ -500,6 +522,10 @@ impl Default for ColorGradingSettings {
             saturation: 1.0,
             temperature: 0.0,
             tint: 0.0,
+            hue_shift: 0.0,
+            lift: Vec3::ZERO,
+            gamma: Vec3::ONE,
+            gain: Vec3::ONE,
             lut: None,
             secondary_lut: None,
             lut_blend: 0.0,
@@ -509,6 +535,29 @@ impl Default for ColorGradingSettings {
 }
 
 impl ColorGradingSettings {
+    /// Whether this camera applies any non-neutral color grading or LUT lookup.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        use scene_effects::finite_or;
+        let vec3_active = |v: Vec3, neutral: f32, min: f32, max: f32| {
+            finite_or(v.x, neutral).clamp(min, max) != neutral
+                || finite_or(v.y, neutral).clamp(min, max) != neutral
+                || finite_or(v.z, neutral).clamp(min, max) != neutral
+        };
+        self.enabled
+            && (self.lut.is_some()
+                || self.secondary_lut.is_some()
+                || finite_or(self.exposure, 0.0) != 0.0
+                || finite_or(self.contrast, 1.0) != 1.0
+                || finite_or(self.saturation, 1.0) != 1.0
+                || finite_or(self.temperature, 0.0) != 0.0
+                || finite_or(self.tint, 0.0) != 0.0
+                || finite_or(self.hue_shift, 0.0).clamp(-180.0, 180.0) != 0.0
+                || vec3_active(self.lift, 0.0, -1.0, 1.0)
+                || vec3_active(self.gamma, 1.0, 0.05, 4.0)
+                || vec3_active(self.gain, 1.0, 0.0, 4.0))
+    }
+
     /// Creates neutral grading with a pair of LUTs and a blend weight.
     #[must_use]
     pub fn with_lut_blend(
@@ -552,6 +601,135 @@ impl ColorGradingSettings {
     /// Returns the authored image products in primary, secondary order.
     pub fn lut_products(&self) -> [Option<nara_core::source::AssetProductRef>; 2] {
         [&self.lut, &self.secondary_lut].map(|lut| lut.as_ref()?.image().product_ref())
+    }
+}
+
+/// Radial barrel or pincushion lens distortion applied during compositing.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.LensDistortionSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct LensDistortionSettings {
+    pub enabled: bool,
+    /// Distortion strength in `-1..=1` (negative pincushion, positive barrel).
+    pub intensity: f32,
+    /// Normalized optical center in viewport UV coordinates (default `(0.5, 0.5)`).
+    pub center: Vec2,
+    /// Global UV zoom factor in `0.25..=4.0` (default `1.0`).
+    pub scale: f32,
+}
+
+impl Default for LensDistortionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 0.0,
+            center: Vec2::splat(0.5),
+            scale: 1.0,
+        }
+    }
+}
+
+impl LensDistortionSettings {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        use scene_effects::finite_or;
+        self.enabled
+            && (finite_or(self.intensity, 0.0).clamp(-1.0, 1.0) != 0.0
+                || finite_or(self.scale, 1.0).clamp(0.25, 4.0) != 1.0)
+    }
+}
+
+/// Radial red/blue chromatic dispersion applied in linear HDR space.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.ChromaticAberrationSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct ChromaticAberrationSettings {
+    pub enabled: bool,
+    /// Dispersion strength in `0..=1`. Zero disables chromatic aberration.
+    pub intensity: f32,
+    /// Normalized radial dead-zone radius in `0..=1` before dispersion begins.
+    pub start_offset: f32,
+}
+
+impl Default for ChromaticAberrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 0.0,
+            start_offset: 0.0,
+        }
+    }
+}
+
+impl ChromaticAberrationSettings {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && scene_effects::unit(self.intensity) > 0.0
+    }
+}
+
+/// Photographic film grain applied after tone mapping and color grading.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.FilmGrainSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct FilmGrainSettings {
+    pub enabled: bool,
+    /// Grain amplitude in `0..=1`. Zero disables film grain.
+    pub intensity: f32,
+    /// Luminance rolloff in `0..=1` (higher suppresses grain in bright highlights).
+    pub response: f32,
+    /// Grain texel size in `0.5..=4.0`.
+    pub grain_size: f32,
+    /// Whether the grain seed advances per frame (`true`) or stays deterministic (`false`).
+    pub animated: bool,
+}
+
+impl Default for FilmGrainSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 0.0,
+            response: 0.8,
+            grain_size: 1.0,
+            animated: true,
+        }
+    }
+}
+
+impl FilmGrainSettings {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && scene_effects::unit(self.intensity) > 0.0
     }
 }
 

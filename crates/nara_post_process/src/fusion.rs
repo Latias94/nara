@@ -1,6 +1,6 @@
 //! Stock effect snapshots and the renderer's shared composite ABI.
 pub use nara_render_core::gpu::composite_run::{
-    CompositeUniform, FusedRun, grading_parameters, layout_entries,
+    CompositeUniform, FusedRun, grading_parameters, layout_entries, supports_fused_composite,
 };
 use nara_render_core::{
     RenderFramePacket,

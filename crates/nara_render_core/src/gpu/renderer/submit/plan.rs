@@ -214,7 +214,7 @@ impl Renderer {
             requirements = self.inspect_requirements(world, jobs.iter().map(|(input, _)| input));
             for (input, _) in &mut jobs {
                 if let Some(req) = requirements.get(&input.packet.target().logical_id()) {
-                    req.capture_grading(world, input, &self.passes);
+                    req.capture_grading(world, input, context, &self.passes);
                 }
             }
             let frames: Vec<_> = jobs.iter().map(|(frame, _)| frame.packet()).collect();

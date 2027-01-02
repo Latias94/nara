@@ -38,6 +38,71 @@ public fn agx(rgb: vec3f) -> vec3f {
     // Decode the base look to display-linear light. An sRGB attachment encodes it on store.
     return pow(saturate(outset * contrast), vec3f(2.2));
 }
+
+// Khronos PBR Neutral tone mapper preserving base-color hue and saturation.
+// https://github.com/KhronosGroup/ToneMapping/tree/main/PBR_Neutral
+public fn pbr_neutral(rgb: vec3f) -> vec3f {
+    let start_compression = 0.76;
+    let desaturation = 0.15;
+    let clamped = max(rgb, vec3f(0.0));
+    let x = min(clamped.r, min(clamped.g, clamped.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var color = clamped - vec3f(offset);
+    let peak = max(color.r, max(color.g, color.b));
+    if peak < start_compression {
+        return color;
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color *= new_peak / peak;
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return saturate(mix(color, vec3f(new_peak), g));
+}
+
+// Rodrigues rotation around the achromatic diagonal vec3f(1 / sqrt(3)).
+public fn hue_shift_rgb(rgb: vec3f, radians: f32) -> vec3f {
+    if radians == 0.0 {
+        return rgb;
+    }
+    let k = vec3f(0.57735027);
+    let c = cos(radians);
+    let s = sin(radians);
+    return rgb * c + cross(k, rgb) * s + k * dot(k, rgb) * (1.0 - c);
+}
+
+// Display-linear grading math shared by fused compositing and standalone ColorGrading.
+public fn grade_straight_rgb(
+    straight: vec3f,
+    exposure_mul: f32,
+    contrast: f32,
+    saturation: f32,
+    temperature: f32,
+    tint: f32,
+    hue_radians: f32,
+    lift: vec3f,
+    gamma: vec3f,
+    gain: vec3f,
+) -> vec3f {
+    var graded = straight * exposure_mul;
+    graded = (graded - vec3f(0.18)) * contrast + vec3f(0.18);
+    let warmth = temperature * 0.25;
+    let tint_offset = tint * 0.25;
+    graded = max(
+        graded * vec3f(1.0 + warmth + tint_offset, 1.0 - tint_offset, 1.0 - warmth + tint_offset),
+        vec3f(0.0),
+    );
+    graded = max(hue_shift_rgb(graded, hue_radians), vec3f(0.0));
+    let luminance = dot(graded, vec3f(0.2126, 0.7152, 0.0722));
+    graded = max(mix(vec3f(luminance), graded, saturation), vec3f(0.0));
+    graded = max(graded * gain + lift, vec3f(0.0));
+    if any(gamma != vec3f(1.0)) {
+        let safe = max(graded, vec3f(1e-6));
+        let powered = exp2(clamp(log2(safe) / gamma, vec3f(-126.0), vec3f(16.0)));
+        graded = select(vec3f(0.0), powered, graded > vec3f(0.0));
+    }
+    return min(graded, vec3f(65504.0));
+}
+
 public fn linear_to_srgb(linear: vec3f) -> vec3f {
     return select(1.055 * pow(max(linear, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055,
         linear * 12.92, linear <= vec3f(0.0031308));

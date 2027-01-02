@@ -14,9 +14,12 @@ impl FrameRequirements {
         &self,
         world: &World,
         input: &mut RenderInput,
+        gpu: &GpuContext,
         passes: &RenderPassRegistry,
     ) {
-        if input.packet().world_canvas().is_some() {
+        if input.packet().world_canvas().is_some()
+            || !SceneComposite::supports_fused_composite(&gpu.device().limits())
+        {
             return;
         }
         for effect in &self.candidates {
@@ -25,10 +28,14 @@ impl FrameRequirements {
             };
             let view = &input.packet().views()[index];
             if effect.stage != PostProcessStage::AfterToneMapping
-                || effect.id != COLOR_GRADING_PASS
                 || effect.seed
                 || matches!(view.load, ViewLoadOp::Load)
                 || input.camera_post_process(index).sharpen_strength > 0.
+                || effect.history.is_some()
+                || !effect.labels.is_empty()
+                || effect.optional_label.is_some()
+                || !effect.scratch.as_ref().is_ok_and(Vec::is_empty)
+                || input.grading.contains_key(&index)
             {
                 continue;
             }
@@ -42,12 +49,15 @@ impl FrameRequirements {
             if let Some(parameters @ Params::ColorGrading(_)) =
                 pass.composite_parameters(world, input.packet(), invocation)
             {
-                input.grading.entry(index).or_insert(CompositeInvocation {
-                    pass: effect.id,
-                    effect_index: effect.index,
-                    invocation_index: effect.invocation,
-                    parameters,
-                });
+                input.grading.insert(
+                    index,
+                    CompositeInvocation {
+                        pass: effect.id,
+                        effect_index: effect.index,
+                        invocation_index: effect.invocation,
+                        parameters,
+                    },
+                );
             }
         }
     }
@@ -94,6 +104,12 @@ impl FramePlan {
             let finish = match step {
                 PostProcessStep::Composite { bloom, finish }
                 | PostProcessStep::Graded { bloom, finish } => {
+                    if let Some(lens) = camera.lens_distortion {
+                        ops.push(builtin(Params::LensDistortion(lens)));
+                    }
+                    if let Some(ca) = camera.chromatic_aberration {
+                        ops.push(builtin(Params::ChromaticAberration(ca)));
+                    }
                     let bloom = bloom.and(camera.bloom).map(|settings| {
                         let extent =
                             crate::gpu::post_process::bloom::bloom_extent(view.viewport.extent());
@@ -121,16 +137,23 @@ impl FramePlan {
                     }
                     finish
                 }
-                PostProcessStep::Finish => true,
+                PostProcessStep::FinishCamera(finish) => finish,
                 _ => continue,
             };
-            if finish {
-                if let Some(v) = camera.vignette {
-                    ops.push(builtin(Params::Vignette(v)));
-                }
-                if let Some(f) = camera.fade {
-                    ops.push(builtin(Params::Fade(f)));
-                }
+            if finish.vignette
+                && let Some(v) = camera.vignette
+            {
+                ops.push(builtin(Params::Vignette(v)));
+            }
+            if finish.film_grain
+                && let Some(g) = camera.film_grain
+            {
+                ops.push(builtin(Params::FilmGrain(g)));
+            }
+            if finish.fade
+                && let Some(f) = camera.fade
+            {
+                ops.push(builtin(Params::Fade(f)));
             }
             let output = node.writes[0];
             // Screen overlays version this same attachment. PresentSrgb reads it later.
@@ -140,8 +163,8 @@ impl FramePlan {
                 .map_or(format, |slot| self.graph.slot_descriptors()[slot].format);
             if output == self.declaration.composite_target || output == self.declaration.output {
                 if matches!(
-                    format.remove_srgb_suffix(),
-                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                    format,
+                    wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
                 ) {
                     ops.push(builtin(Params::Dither {
                         quantization_bits: 8,

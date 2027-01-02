@@ -2756,3 +2756,328 @@ fn metal_taa_dejitters_first_frame_and_cuts() {
     frame(&mut runner);
     assert_eq!(*observed.lock().unwrap(), vec![true; 3]);
 }
+
+mod gpu_native {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn ssr_hiz_hits_thin_emissive_strip_at_low_steps_on_odd_viewport_and_is_steady() {
+        let odd_extent = Extent2d {
+            width: 193,
+            height: 145,
+        };
+        let mut builder = fixture();
+        let world = builder.app_mut().world_mut().unwrap();
+        let target = image(world, odd_extent);
+        let reference = image(world, odd_extent);
+        let pose = ssr_camera_pose();
+        world.spawn((
+            HdrSettings::linear(),
+            camera(target, PERSPECTIVE),
+            pose,
+            SsrSettings {
+                max_steps: 16,
+                thickness: 0.24,
+                ..Default::default()
+            },
+        ));
+        world.spawn((HdrSettings::linear(), camera(reference, PERSPECTIVE), pose));
+        world.spawn((
+            floor_mesh(),
+            Transform::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            glossy(),
+        ));
+        // A ~3-pixel-tall horizontal emissive strip ~67 pixels above its floor reflection.
+        // Coarse 16-step uniform marching skips over it; Hi-Z DDA pinpoints it cleanly.
+        world.spawn(cuboid(
+            Vec3::new(4.0, 0.12, 0.12),
+            Vec3::new(0.0, 1.6, -4.7),
+            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 0.1, 0.05)),
+        ));
+        let mut runner = builder.start().unwrap();
+        let mut latest_output = None;
+        for i in 0..7 {
+            let output = frame(&mut runner);
+            if i >= 4 {
+                assert_steady(&output);
+            }
+            latest_output = Some(output);
+        }
+        let output = latest_output.unwrap();
+        let on = Pixels::read(&runner, &output, target);
+        let off = Pixels::read(&runner, &output, reference);
+        on.capture("ssr-hiz-thin-strip-on");
+        off.capture("ssr-hiz-thin-strip-off");
+
+        let direct_strip = (30..62)
+            .flat_map(|y| (30..163).map(move |x| (x, y)))
+            .filter(|&(x, y)| off.at(x, y)[0] > 180 && off.at(x, y)[1] < 90)
+            .count();
+        assert!(
+            direct_strip > 100,
+            "thin emissive strip must be visible ({direct_strip})"
+        );
+        let reflected_strip = (90..140)
+            .flat_map(|y| (30..163).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let ssr = on.at(x, y);
+                let base = off.at(x, y);
+                ssr[0] > base[0].saturating_add(40) && ssr[0] > ssr[2].saturating_add(30)
+            })
+            .count();
+        eprintln!("Hi-Z SSR max_steps=16 odd 193x145 reflected strip pixels: {reflected_strip}");
+        assert!(
+            reflected_strip > 60,
+            "Hi-Z SSR must hit the thin strip at max_steps=16 ({reflected_strip})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn ssr_hiz_grazing_glossy_floor_has_no_self_intersection_and_is_steady() {
+        let odd_extent = Extent2d {
+            width: 193,
+            height: 145,
+        };
+        let mut builder = fixture();
+        let world = builder.app_mut().world_mut().unwrap();
+        let target = image(world, odd_extent);
+        let reference = image(world, odd_extent);
+        // Low grazing camera looking nearly parallel to a long glossy green floor under black sky.
+        let grazing_pose = Transform::from_translation(Vec3::new(0.0, 0.35, 2.0))
+            .try_looking_at(Vec3::new(0.0, 0.32, -10.0), Vec3::Y)
+            .unwrap();
+        world.spawn((
+            HdrSettings::linear(),
+            camera(target, PERSPECTIVE),
+            grazing_pose,
+            SsrSettings {
+                max_steps: 48,
+                thickness: 0.24,
+                ..Default::default()
+            },
+        ));
+        world.spawn((
+            HdrSettings::linear(),
+            camera(reference, PERSPECTIVE),
+            grazing_pose,
+        ));
+        world.spawn((
+            Mesh3d::from_mesh(geometry::plane(Vec2::new(24.0, 48.0)).unwrap()),
+            Transform::from_translation(Vec3::new(0.0, 0.0, -20.0)),
+            StandardMaterial::metal(Color::WHITE, 0.04).emissive(Vec3::new(0.0, 0.25, 0.0)),
+        ));
+        let mut runner = builder.start().unwrap();
+        let mut latest_output = None;
+        for i in 0..7 {
+            let output = frame(&mut runner);
+            if i >= 4 {
+                assert_steady(&output);
+            }
+            latest_output = Some(output);
+        }
+        let output = latest_output.unwrap();
+        let on = Pixels::read(&runner, &output, target);
+        let off = Pixels::read(&runner, &output, reference);
+        on.capture("ssr-hiz-grazing-floor-on");
+        off.capture("ssr-hiz-grazing-floor-off");
+
+        let floor_pixels = (0..odd_extent.height)
+            .flat_map(|y| (0..odd_extent.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| off.at(x, y)[1] > 60)
+            .count();
+        assert!(
+            floor_pixels > 4_000,
+            "grazing floor must cover a substantial viewport region ({floor_pixels})"
+        );
+        let self_hits = (0..odd_extent.height)
+            .flat_map(|y| (0..odd_extent.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| on.at(x, y)[1].abs_diff(off.at(x, y)[1]) > 2)
+            .count();
+        assert_eq!(
+            self_hits, 0,
+            "grazing glossy floor under empty sky must have zero self-intersections ({self_hits})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn ssr_hiz_non_zero_viewport_origin_reflects_thin_strip_and_is_steady() {
+        let attachment_extent = Extent2d {
+            width: 256,
+            height: 208,
+        };
+        let odd_extent = Extent2d {
+            width: 193,
+            height: 145,
+        };
+        let inset = ViewportRect::new(37, 29, odd_extent.width, odd_extent.height).unwrap();
+        let mut builder = fixture();
+        let world = builder.app_mut().world_mut().unwrap();
+        let target = image(world, attachment_extent);
+        let full_ssr = image(world, odd_extent);
+        let baseline = image(world, odd_extent);
+        let pose = ssr_camera_pose();
+        let settings = SsrSettings {
+            max_steps: 16,
+            thickness: 0.24,
+            ..Default::default()
+        };
+        world.spawn((
+            HdrSettings::linear(),
+            Camera {
+                viewport: Some(inset),
+                ..camera(target, PERSPECTIVE)
+            },
+            pose,
+            settings,
+        ));
+        world.spawn((
+            HdrSettings::linear(),
+            camera(full_ssr, PERSPECTIVE),
+            pose,
+            settings,
+        ));
+        world.spawn((HdrSettings::linear(), camera(baseline, PERSPECTIVE), pose));
+        world.spawn((
+            floor_mesh(),
+            Transform::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            glossy(),
+        ));
+        world.spawn(cuboid(
+            Vec3::new(4.0, 0.12, 0.12),
+            Vec3::new(0.0, 1.6, -4.7),
+            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 0.1, 0.05)),
+        ));
+        let mut runner = builder.start().unwrap();
+        let mut latest_output = None;
+        for i in 0..7 {
+            let output = frame(&mut runner);
+            if i >= 4 {
+                assert_steady(&output);
+            }
+            latest_output = Some(output);
+        }
+        let output = latest_output.unwrap();
+        let inset_pixels = Pixels::read(&runner, &output, target);
+        let full_pixels = Pixels::read(&runner, &output, full_ssr);
+        let off_pixels = Pixels::read(&runner, &output, baseline);
+        inset_pixels.capture("ssr-hiz-nonzero-origin-inset");
+        full_pixels.capture("ssr-hiz-nonzero-origin-full");
+
+        let reflected_strip = (90..140)
+            .flat_map(|y| (30..163).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let ssr = inset_pixels.at(inset.physical_x + x, inset.physical_y + y);
+                let base = off_pixels.at(x, y);
+                ssr[0] > base[0].saturating_add(40) && ssr[0] > ssr[2].saturating_add(30)
+            })
+            .count();
+        assert!(
+            reflected_strip > 60,
+            "non-zero viewport origin Hi-Z SSR must reflect thin strip ({reflected_strip})"
+        );
+        let mut max_channel_diff = 0_u8;
+        for y in 0..odd_extent.height {
+            for x in 0..odd_extent.width {
+                let actual = inset_pixels.at(inset.physical_x + x, inset.physical_y + y);
+                let expected = full_pixels.at(x, y);
+                for (a, b) in actual.into_iter().zip(expected) {
+                    max_channel_diff = max_channel_diff.max(a.abs_diff(b));
+                }
+            }
+        }
+        assert!(
+            max_channel_diff <= 4,
+            "inset viewport Hi-Z SSR must match origin-(0,0) RTT within dither tolerance (max_diff={max_channel_diff})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn ssr_hiz_toward_camera_reflection_hits_foreground_thin_wall_without_tunneling() {
+        let odd_extent = Extent2d {
+            width: 193,
+            height: 145,
+        };
+        let mut builder = fixture();
+        let world = builder.app_mut().world_mut().unwrap();
+        let target = image(world, odd_extent);
+        let reference = image(world, odd_extent);
+        // Camera at origin looking down -Z: an angled glossy mirror on the left reflects rays
+        // strongly back toward the camera (+Z) across a thin foreground emissive wall on the right.
+        // With thickness = 0.015m and depth change ~0.04-0.06m/px, evaluating only z_enter tunnels
+        // through the wall; crossing & z_exit handling produces a solid reflection.
+        world.spawn((
+            HdrSettings::linear(),
+            camera(target, PERSPECTIVE),
+            Transform::IDENTITY,
+            SsrSettings {
+                max_steps: 96,
+                thickness: 0.015,
+                max_distance: 20.0,
+                ..Default::default()
+            },
+        ));
+        world.spawn((
+            HdrSettings::linear(),
+            camera(reference, PERSPECTIVE),
+            Transform::IDENTITY,
+        ));
+        let (mirror_mesh, mut mirror_transform, mirror_mat) = cuboid(
+            Vec3::new(2.4, 3.6, 0.1),
+            Vec3::new(-2.0, 0.0, -12.0),
+            glossy(),
+        );
+        mirror_transform.rotation = Quat::from_rotation_y(0.42);
+        world.spawn((mirror_mesh, mirror_transform, mirror_mat));
+        world.spawn(cuboid(
+            Vec3::new(3.1, 5.0, 0.02),
+            Vec3::new(2.05, 0.0, -7.0),
+            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 0.08, 0.04)),
+        ));
+        let mut runner = builder.start().unwrap();
+        let mut latest_output = None;
+        for i in 0..7 {
+            let output = frame(&mut runner);
+            if i >= 4 {
+                assert_steady(&output);
+            }
+            latest_output = Some(output);
+        }
+        let output = latest_output.unwrap();
+        let on = Pixels::read(&runner, &output, target);
+        let off = Pixels::read(&runner, &output, reference);
+        on.capture("ssr-hiz-toward-camera-wall-on");
+        off.capture("ssr-hiz-toward-camera-wall-off");
+
+        let direct_wall = (30..115)
+            .flat_map(|y| (107..169).map(move |x| (x, y)))
+            .filter(|&(x, y)| off.at(x, y)[0] > 180 && off.at(x, y)[2] < 90)
+            .count();
+        assert!(
+            direct_wall > 400,
+            "foreground thin emissive wall must be visible ({direct_wall})"
+        );
+        let is_reflected = |x: u32, y: u32| {
+            let ssr = on.at(x, y);
+            let base = off.at(x, y);
+            ssr[0] > base[0].saturating_add(60) && ssr[0] > ssr[2].saturating_add(60)
+        };
+        let reflected_wall = (45..100)
+            .flat_map(|y| (60..84).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_reflected(x, y))
+            .count();
+        eprintln!("Hi-Z SSR toward-camera thin wall reflected pixels: {reflected_wall}");
+        assert!(
+            reflected_wall > 400,
+            "toward-camera reflection must solidly hit the foreground thin wall ({reflected_wall})"
+        );
+        let tunneled: Vec<u32> = (67..79).filter(|&x| !is_reflected(x, 72)).collect();
+        assert!(
+            tunneled.is_empty(),
+            "toward-camera reflection must not tunnel through the foreground thin wall (missed x={tunneled:?})"
+        );
+    }
+}

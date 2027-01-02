@@ -28,12 +28,13 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        BackBufferCopy2d, BackBufferSprite2d, BloomSettings, ColorGradingSettings,
-        DirectionalLight2d, Emissive2d, FxaaSettings, Gi2dSettings, HdrSettings, LightBlendMode2d,
-        LightInfluence2d, LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d,
-        LightSurface2d, LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d,
-        LocalLightOptics2d, MaterialParameterOverrides, Msaa2d, ScreenFadeSettings, SdfShape2d,
-        SelfShadow2d, SharpenSettings, SplineTerrain2d, SpriteMask2d, SpriteMaskReceiver2d,
+        BackBufferCopy2d, BackBufferSprite2d, BloomSettings, ChromaticAberrationSettings,
+        ColorGradingSettings, DirectionalLight2d, Emissive2d, FilmGrainSettings, FxaaSettings,
+        Gi2dSettings, HdrSettings, LensDistortionSettings, LightBlendMode2d, LightInfluence2d,
+        LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d, LightSurface2d,
+        LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d,
+        MaterialParameterOverrides, Msaa2d, ScreenFadeSettings, SdfShape2d, SelfShadow2d,
+        SharpenSettings, SplineTerrain2d, SpriteMask2d, SpriteMaskReceiver2d,
         TilemapOccluderSource2d, VignetteSettings,
     },
     render_data_3d::{
@@ -188,6 +189,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
                 AudioClipSource::COMPONENT_ID,
                 SpringCollider3d::COMPONENT_ID,
                 VehicleWheelState3d::COMPONENT_ID,
+                RenderDebugView3d::COMPONENT_ID,
             ]));
         }};
     }
@@ -258,6 +260,9 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         ScreenFadeSettings,
         FxaaSettings,
         ColorGradingSettings,
+        LensDistortionSettings,
+        ChromaticAberrationSettings,
+        FilmGrainSettings,
         OutlineSettings3d,
         MotionVectors3d,
         TemporalJitter3d,
@@ -348,7 +353,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 161);
+    assert_eq!(ids.len(), 164);
     check_postcard(
         &check_schema::<RenderDebugView3d>(&catalog, runtime),
         RenderDebugView3d::default(),
@@ -424,6 +429,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         assert_eq!(field.capabilities, inspect, "{}", field.path());
     }
     check_postcard(&wheel_state, VehicleWheelState3d::default());
+
+    let debug_view = check_schema::<RenderDebugView3d>(&catalog, runtime);
+    assert!(debug_view.authoring_initial_value().is_none());
+    check_postcard(&debug_view, RenderDebugView3d::default());
 
     let audio_clip = check_schema::<AudioClipSource>(&catalog, runtime);
     assert!(audio_clip.authoring_initial_value().is_none());

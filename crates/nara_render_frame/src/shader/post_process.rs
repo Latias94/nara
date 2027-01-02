@@ -36,6 +36,14 @@ const _: () = {
         PostProcessSceneTexture::Velocity.binding()
             == post_process::PostProcessSceneTexture::Velocity.binding()
     );
+    assert!(
+        PostProcessSceneInputs::USER_TEXTURE_BINDINGS[0]
+            == post_process::POST_USER_TEXTURE_BINDINGS[0]
+    );
+    assert!(
+        PostProcessSceneInputs::USER_TEXTURE_BINDINGS[1]
+            == post_process::POST_USER_TEXTURE_BINDINGS[1]
+    );
 };
 
 /// Scene texture available to a fullscreen post-process shader.
@@ -59,13 +67,24 @@ impl PostProcessSceneTexture {
 pub struct PostProcessSceneInputs {
     pub textures: [bool; 3],
     pub view_uniform: bool,
+    pub user_textures: [bool; 2],
 }
 
 impl PostProcessSceneInputs {
+    /// Group 0 bindings for optional user-supplied `texture_2d<f32>` slots (`@binding(7..=8)`).
+    pub const USER_TEXTURE_BINDINGS: [u32; 2] = [7, 8];
+
     pub fn textures(self) -> impl Iterator<Item = PostProcessSceneTexture> {
         PostProcessSceneTexture::ALL
             .into_iter()
             .filter(move |texture| self.textures[*texture as usize])
+    }
+
+    pub fn user_texture_slots(self) -> impl Iterator<Item = (usize, u32)> {
+        Self::USER_TEXTURE_BINDINGS
+            .into_iter()
+            .enumerate()
+            .filter(move |&(slot, _)| self.user_textures[slot])
     }
 }
 
@@ -75,9 +94,11 @@ impl PostProcessSceneInputs {
 /// `@location(0)` `vec4f` result. The source texture, linear sampler and optional
 /// parameter struct occupy bindings 0, 1 and 2 of group 0. The struct supports `f32`,
 /// `i32`, `u32`, and two-, three-, or four-component `f32` vectors. Optional 3D scene inputs
-/// occupy bindings 3 through 6 as documented by `CustomPostProcess`. Group 0 resources are
-/// fragment-only. An optional `vs_main` takes the vertex index and returns the clip-space
-/// position. The renderer supplies its stock fullscreen triangle when `vs_main` is absent.
+/// occupy bindings 3 through 5, the optional view uniform occupies binding 6, and optional
+/// user-supplied filterable `texture_2d<f32>` slots occupy bindings 7 and 8 (available on
+/// both 2D and 3D cameras and sampled via binding 1). Group 0 resources are fragment-only.
+/// An optional `vs_main` takes the vertex index and returns the clip-space position.
+/// The renderer supplies its stock fullscreen triangle when `vs_main` is absent.
 #[derive(Clone, Debug)]
 pub struct PostProcessShaderAsset(Arc<ShaderData>);
 
@@ -307,6 +328,7 @@ fn inspect(source: &str) -> Result<ShaderInterface, PostProcessShaderError> {
         scene_inputs: PostProcessSceneInputs {
             textures: interface.scene_inputs.textures,
             view_uniform: interface.scene_inputs.view_uniform,
+            user_textures: interface.scene_inputs.user_textures,
         },
         parameters: interface.parameters,
     })
@@ -340,4 +362,59 @@ fn parameter_layout(
         })
         .collect::<Result<_, _>>()?;
     MaterialParameterLayout::new(fields, size).map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, feature = "shader-reflect"))]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+";
+    const FRAG: &str = "
+@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return textureLoad(scene, vec2i(pos.xy), 0);
+}
+";
+
+    #[test]
+    fn post_process_shader_asset_reflects_user_textures() {
+        let shader = PostProcessShaderAsset::from_wgsl(format!(
+            "{BASE}
+@group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+@group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+{FRAG}"
+        ))
+        .unwrap();
+        assert_eq!(shader.scene_inputs().user_textures, [true, true]);
+        assert_eq!(shader.scene_inputs().textures, [false; 3]);
+        assert!(!shader.scene_inputs().view_uniform);
+        assert_eq!(
+            shader
+                .scene_inputs()
+                .user_texture_slots()
+                .collect::<Vec<_>>(),
+            vec![(0, 7), (1, 8)]
+        );
+    }
+
+    #[test]
+    fn post_process_shader_asset_rejects_bad_user_texture_and_binding_9() {
+        let bad_type = PostProcessShaderAsset::from_wgsl(format!(
+            "{BASE}\n@group(0) @binding(7) var bad: texture_2d<i32>;\n{FRAG}"
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(bad_type, PostProcessShaderError::Abi(msg) if msg.contains("@binding(7)"))
+        );
+
+        let bad_binding = PostProcessShaderAsset::from_wgsl(format!(
+            "{BASE}\n@group(0) @binding(9) var extra: texture_2d<f32>;\n{FRAG}"
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(bad_binding, PostProcessShaderError::Abi(msg) if msg.contains("bindings 0 through 8"))
+        );
+    }
 }

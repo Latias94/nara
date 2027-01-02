@@ -3,7 +3,8 @@ use std::{borrow::Cow, num::NonZeroU64};
 use crate::{
     Extent2d,
     shader::builtin::{
-        DEPTH_PYRAMID, DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE, DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE,
+        DEPTH_PYRAMID, DEPTH_PYRAMID_REDUCE_NEAREST_WORKGROUP_SIZE,
+        DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE, DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE,
         DEPTH_PYRAMID_SEED_WORKGROUP_SIZE, dispatch,
     },
 };
@@ -147,10 +148,64 @@ impl DepthPyramid {
         &mut self,
         context: &mut RenderPassContext<'_>,
         pipelines: &HizPipelines,
-        (depth, residency): (&wgpu::TextureView, Option<GpuAllocationId>),
+        depth: (&wgpu::TextureView, Option<GpuAllocationId>),
         multisampled: bool,
         params: &wgpu::Buffer,
     ) {
+        let active = context
+            .resolved_view_plan()
+            .map_or(self.extent, |p| p.resolution.render_rect.extent());
+        self.record_levels(
+            context,
+            pipelines,
+            depth,
+            multisampled,
+            params,
+            active,
+            2,
+            DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
+        );
+    }
+
+    /// Builds a reverse-Z nearest-depth (`max`) pyramid from a single-sampled depth texture
+    /// over the active `active` region for hierarchical screen-space ray tracing.
+    pub fn record_nearest(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pipelines: &HizPipelines,
+        depth: (&wgpu::TextureView, Option<GpuAllocationId>),
+        params: &wgpu::Buffer,
+        active: Extent2d,
+    ) {
+        self.record_levels(
+            context,
+            pipelines,
+            depth,
+            false,
+            params,
+            active,
+            3,
+            DEPTH_PYRAMID_REDUCE_NEAREST_WORKGROUP_SIZE,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_levels(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pipelines: &HizPipelines,
+        (depth, residency): (&wgpu::TextureView, Option<GpuAllocationId>),
+        multisampled: bool,
+        params: &wgpu::Buffer,
+        mut active: Extent2d,
+        reduce_index: usize,
+        reduce_workgroup: [u32; 3],
+    ) {
+        active.width = active.width.min(self.extent.width);
+        active.height = active.height.min(self.extent.height);
+        if active.width == 0 || active.height == 0 {
+            return;
+        }
         context.retain_for_submission(self.resident.clone());
         let msaa = multisampled;
         let seed = &pipelines.seed[usize::from(msaa)];
@@ -186,11 +241,6 @@ impl DepthPyramid {
         };
         self.seeds.push(entry);
         let group = &self.seeds.last().expect("seed binding inserted").group;
-        let mut active = context
-            .resolved_view_plan()
-            .map_or(self.extent, |p| p.resolution.render_rect.extent());
-        active.width = active.width.min(self.extent.width);
-        active.height = active.height.min(self.extent.height);
         context.write_buffer(
             &self.active,
             0,
@@ -235,10 +285,10 @@ impl DepthPyramid {
             );
             record(
                 context,
-                pipelines.pipeline(device, 2),
+                pipelines.pipeline(device, reduce_index),
                 &level.group,
                 active,
-                DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
+                reduce_workgroup,
             );
         }
     }
@@ -259,7 +309,7 @@ pub struct HizPipelines {
     reduce_layout: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
-    variants: [std::sync::OnceLock<wgpu::ComputePipeline>; 3],
+    variants: [std::sync::OnceLock<wgpu::ComputePipeline>; 4],
 }
 
 impl HizPipelines {
@@ -330,8 +380,8 @@ impl HizPipelines {
         }
     }
     fn pipeline(&self, device: &wgpu::Device, index: usize) -> &wgpu::ComputePipeline {
-        let entry = ["seed", "seed_msaa", "reduce"][index];
-        let layout = if index == 2 {
+        let entry = ["seed", "seed_msaa", "reduce", "reduce_nearest"][index];
+        let layout = if index >= 2 {
             &self.reduce_layout
         } else {
             &self.seed[index].layout
@@ -371,6 +421,87 @@ fn e07_reverse_z_odd_tail_reaches_last_mip() {
                 source = output;
             }
             assert_eq!(source, [0.]);
+        }
+    }
+}
+
+#[test]
+fn reverse_z_nearest_odd_tail_and_drs_sub_extent_reach_last_mip() {
+    // Full-extent odd-tail folding for `reduce_nearest` (`max`).
+    for (w, h) in [(1, 1), (5, 7), (13, 9), (1, 9), (17, 1)] {
+        for nearest in [w - 1, (h - 1) * w, w * h - 1] {
+            let mut size = Extent2d::new(w, h).unwrap();
+            let mut source = vec![0f32; (w * h) as usize];
+            source[nearest as usize] = 1.;
+            while size.width > 1 || size.height > 1 {
+                let next = next_level(size);
+                let mut output = vec![0f32; (next.width * next.height) as usize];
+                for y in 0..size.height {
+                    for x in 0..size.width {
+                        let dest = ((y / 2).min(next.height - 1) * next.width
+                            + (x / 2).min(next.width - 1))
+                            as usize;
+                        output[dest] = output[dest].max(source[(y * size.width + x) as usize]);
+                    }
+                }
+                size = next;
+                source = output;
+            }
+            assert_eq!(source, [1.]);
+        }
+    }
+
+    // DRS sub-extent folding inside a larger physical pyramid allocation must fold the
+    // active odd tail and never pull poisoned padding texels outside `active_size`.
+    let alloc = Extent2d::new(24, 18).unwrap();
+    for (aw, ah) in [(1, 1), (5, 7), (13, 9), (1, 9), (17, 1), (19, 15)] {
+        for (sx, sy) in [(aw - 1, 0), (0, ah - 1), (aw - 1, ah - 1)] {
+            let mut active = Extent2d::new(aw, ah).unwrap();
+            let mut phys = alloc;
+            // Poison the entire physical allocation outside the active DRS rect with 1.0.
+            let mut source = vec![1.0_f32; (phys.width * phys.height) as usize];
+            for y in 0..active.height {
+                for x in 0..active.width {
+                    source[(y * phys.width + x) as usize] = 0.0;
+                }
+            }
+            source[(sy * phys.width + sx) as usize] = 0.75;
+            while active.width > 1 || active.height > 1 {
+                let next_active = next_level(active);
+                let next_phys = next_level(phys);
+                let mut output = vec![1.0_f32; (next_phys.width * next_phys.height) as usize];
+                for oy in 0..next_active.height {
+                    let start_y = oy * 2;
+                    let end_y = if oy == next_active.height - 1 {
+                        active.height
+                    } else {
+                        (start_y + 2).min(active.height)
+                    };
+                    for ox in 0..next_active.width {
+                        let start_x = ox * 2;
+                        let end_x = if ox == next_active.width - 1 {
+                            active.width
+                        } else {
+                            (start_x + 2).min(active.width)
+                        };
+                        let mut nearest = 0.0_f32;
+                        for iy in start_y..end_y {
+                            for ix in start_x..end_x {
+                                nearest = nearest.max(source[(iy * phys.width + ix) as usize]);
+                            }
+                        }
+                        output[(oy * next_phys.width + ox) as usize] = nearest;
+                    }
+                }
+                active = next_active;
+                phys = next_phys;
+                source = output;
+            }
+            assert_eq!(
+                source[0], 0.75,
+                "DRS active {aw}x{ah} in {}x{} spike ({sx},{sy})",
+                alloc.width, alloc.height
+            );
         }
     }
 }

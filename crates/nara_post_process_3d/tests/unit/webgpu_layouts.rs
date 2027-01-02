@@ -276,7 +276,7 @@ fn ssr_rt_preserves_bindings_and_lowers_on_metal() {
             }
         }
     }
-    assert_eq!(slots, [0x1df, 0x3]);
+    assert_eq!(slots, [0x3df, 0x3]);
     #[cfg(target_os = "macos")]
     {
         use naga::back::msl;
@@ -294,6 +294,71 @@ fn ssr_rt_preserves_bindings_and_lowers_on_metal() {
                 (0, 0) => target.buffer = Some(0),
                 (0, 2) => target.sampler = Some(msl::BindSamplerTarget::Resource(0)),
                 (1, slot) => target.buffer = Some(1 + slot as u8),
+                (_, slot) => target.texture = Some(slot as u8),
+            }
+            resources.resources.insert(binding, target);
+        }
+        let options = msl::Options {
+            lang_version: (3, 0),
+            fake_missing_bindings: false,
+            per_entry_point_map: [(entry.name.clone(), resources)].into(),
+            ..Default::default()
+        };
+        let (_, result) = msl::write_string(&module, &info, &options, &Default::default()).unwrap();
+        result.entry_point_names[0].as_ref().unwrap();
+    }
+}
+
+#[test]
+fn ssr_portable_preserves_hiz_binding_and_lowers_on_metal() {
+    use wgpu::naga::{
+        self, ImageClass, ImageDimension, ScalarKind, TypeInner,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let module = naga::front::wgsl::parse_str(crate::builtin::SSR()).unwrap();
+    let info = Validator::new(ValidationFlags::all(), Capabilities::default())
+        .validate(&module)
+        .unwrap();
+    assert_eq!(module.entry_points.len(), 1);
+    let entry = &module.entry_points[0];
+    assert_eq!(entry.workgroup_size, [8, 8, 1]);
+    let mut slots = 0u32;
+    let mut found_hiz = false;
+    for (handle, var) in module.global_variables.iter() {
+        let Some(binding) = var.binding else { continue };
+        assert_eq!(binding.group, 0);
+        slots |= 1 << binding.binding;
+        if binding.binding == 9 {
+            assert!(!info.get_entry_point(0)[handle].is_empty());
+            assert!(matches!(
+                module.types[var.ty].inner,
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class: ImageClass::Sampled {
+                        kind: ScalarKind::Float,
+                        multi: false,
+                    },
+                }
+            ));
+            found_hiz = true;
+        }
+    }
+    assert!(found_hiz);
+    assert_eq!(slots, 0x3df);
+    #[cfg(target_os = "macos")]
+    {
+        use naga::back::msl;
+        let mut resources = msl::EntryPointResources::default();
+        for binding in module
+            .global_variables
+            .iter()
+            .filter_map(|(_, var)| var.binding)
+        {
+            let mut target = msl::BindTarget::default();
+            match (binding.group, binding.binding) {
+                (0, 0) => target.buffer = Some(0),
+                (0, 2) => target.sampler = Some(msl::BindSamplerTarget::Resource(0)),
                 (_, slot) => target.texture = Some(slot as u8),
             }
             resources.resources.insert(binding, target);

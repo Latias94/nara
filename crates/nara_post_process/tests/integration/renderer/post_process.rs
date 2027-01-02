@@ -56,6 +56,7 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
     for (hdr, tone_mapping) in [
         (HdrSettings::agx(), ToneMapping::AgX),
         (HdrSettings::aces(), ToneMapping::Aces),
+        (HdrSettings::pbr_neutral(), ToneMapping::PbrNeutral),
     ] {
         assert_eq!(hdr.tone_mapping, tone_mapping);
     }
@@ -110,6 +111,11 @@ fn camera_components_toggle_stock_passes_and_grade_pixels() {
     let (graded, report) = draw(&mut renderer, &world);
     assert!(
         report
+            .pass_ids(target_id)
+            .contains(&PassId("nara.composite"))
+    );
+    assert!(
+        !report
             .pass_ids(target_id)
             .contains(&PassId("nara.color_grading"))
     );

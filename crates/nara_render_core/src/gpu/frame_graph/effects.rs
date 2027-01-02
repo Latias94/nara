@@ -239,15 +239,18 @@ impl PostChain<'_> {
         self.color = target;
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn camera(
         &mut self,
         settings: CameraPostProcess,
         effects: &mut [PlannedEffect],
         grading: Option<&crate::gpu::CompositeInvocation>,
+        mut is_extra_pre_finish: impl FnMut(&PlannedEffect) -> bool,
         viewport_extent: Extent2d,
         velocity: Option<ResourceId>,
         output: Option<ResourceId>,
     ) {
+        use super::super::post_process::CameraFinish;
         use PostProcessStage::*;
         self.effects(effects, &[AfterView, BeforeToneMapping]);
         let mut bloom = settings.bloom.map(|bloom| {
@@ -277,86 +280,138 @@ impl PostChain<'_> {
             self.effects(effects, &[AfterBloom]);
         }
         let (mode, texture) = bloom.unzip();
-        let mut after = effects
+        let mut after: Vec<_> = effects
             .iter_mut()
             .filter(|effect| effect.stage == AfterToneMapping)
-            .peekable();
+            .collect();
         let fused = grading.is_some_and(|inv| {
-            after.peek().is_some_and(|e| {
+            matches!(
+                inv.parameters,
+                crate::gpu::CompositeParameters::ColorGrading(_)
+            ) && after.first().is_some_and(|e| {
                 e.index == inv.effect_index
                     && e.invocation == inv.invocation_index
-                    && e.id == COLOR_GRADING_PASS
+                    && e.id == inv.pass
                     && !e.seed
                     && e.scratch.is_empty()
                     && e.view_reads.is_empty()
             })
         });
-        if fused {
-            after.next();
-        }
-        let finish = after.peek().is_none();
+        let remaining = if fused {
+            &mut after[1..]
+        } else {
+            &mut after[..]
+        };
+        let pre_finish_len = remaining
+            .iter()
+            .rposition(|effect| {
+                [COLOR_GRADING_PASS, FXAA_PASS].contains(&effect.id) || is_extra_pre_finish(effect)
+            })
+            .map_or(0, |index| index + 1);
+        let finish_all = remaining.is_empty();
+        let fuse_pre_finish = pre_finish_len == 0;
+        let has_vignette = settings.vignette.is_some();
+        let has_grain = settings.film_grain.is_some();
+        let has_fade = settings.fade.is_some();
+        let composite_finish = CameraFinish {
+            vignette: fuse_pre_finish && has_vignette,
+            film_grain: fuse_pre_finish && has_grain,
+            fade: finish_all && has_fade,
+        };
         self.pass(
             "nara.composite",
             if fused {
                 PostProcessStep::Graded {
                     bloom: mode,
-                    finish,
+                    finish: composite_finish,
                 }
             } else {
                 PostProcessStep::Composite {
                     bloom: mode,
-                    finish,
+                    finish: composite_finish,
                 }
             },
             texture,
             output,
-            finish,
+            finish_all,
         );
-        if finish {
+        if finish_all {
             return;
         }
-        while after
-            .peek()
-            .is_some_and(|effect| [COLOR_GRADING_PASS, FXAA_PASS].contains(&effect.id))
-        {
-            let effect = after.next().unwrap();
+        let (pre_finish, post_finish) = remaining.split_at_mut(pre_finish_len);
+        let emit_pre_custom_finish = !fuse_pre_finish && (has_vignette || has_grain);
+        let mut pre = pre_finish.iter_mut().peekable();
+        while let Some(effect) = pre.next() {
             if self.copy_output
-                && after.peek().is_none()
-                && settings.vignette.is_none()
-                && settings.fade.is_none()
+                && pre.peek().is_none()
+                && post_finish.is_empty()
+                && !emit_pre_custom_finish
+                && !has_fade
             {
                 effect.output.usage |= wgpu::TextureUsages::COPY_DST;
             }
             self.append(effect);
         }
-        if settings.vignette.is_some() && settings.fade.is_some() && after.peek().is_none() {
-            self.pass(
-                "nara.post.finish",
-                PostProcessStep::Finish,
-                None,
-                output,
-                true,
-            );
+        if post_finish.is_empty() {
+            if emit_pre_custom_finish || has_fade {
+                let finish = CameraFinish {
+                    vignette: emit_pre_custom_finish && has_vignette,
+                    film_grain: emit_pre_custom_finish && has_grain,
+                    fade: has_fade,
+                };
+                let name = match (finish.vignette, finish.film_grain, finish.fade) {
+                    (true, false, false) => "nara.post.vignette",
+                    (false, false, true) => "nara.post.fade",
+                    _ => "nara.post.finish",
+                };
+                self.pass(
+                    name,
+                    PostProcessStep::FinishCamera(finish),
+                    None,
+                    output,
+                    true,
+                );
+            }
             return;
         }
-        if settings.vignette.is_some() {
-            let direct = after.peek().is_none() && settings.fade.is_none();
+        if emit_pre_custom_finish {
+            let finish = CameraFinish {
+                vignette: has_vignette,
+                film_grain: has_grain,
+                fade: false,
+            };
+            let name = if finish.vignette && !finish.film_grain {
+                "nara.post.vignette"
+            } else {
+                "nara.post.finish"
+            };
             self.pass(
-                "nara.post.vignette",
-                PostProcessStep::Vignette,
+                name,
+                PostProcessStep::FinishCamera(finish),
                 None,
                 output,
-                direct,
+                false,
             );
         }
-        while let Some(effect) = after.next() {
-            if self.copy_output && after.peek().is_none() && settings.fade.is_none() {
+        let mut post = post_finish.iter_mut().peekable();
+        while let Some(effect) = post.next() {
+            if self.copy_output && post.peek().is_none() && !has_fade {
                 effect.output.usage |= wgpu::TextureUsages::COPY_DST;
             }
             self.append(effect);
         }
-        if settings.fade.is_some() {
-            self.pass("nara.post.fade", PostProcessStep::Fade, None, output, true);
+        if has_fade {
+            self.pass(
+                "nara.post.fade",
+                PostProcessStep::FinishCamera(CameraFinish {
+                    vignette: false,
+                    film_grain: false,
+                    fade: true,
+                }),
+                None,
+                output,
+                true,
+            );
         }
     }
 }

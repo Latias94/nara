@@ -20,7 +20,7 @@ pub mod shader {
 
 pub use custom::{
     CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
-    FullscreenShader, MaterialPass, PostProcessRegistryExt,
+    FullscreenShader, MaterialPass, PostBlendMode, PostProcessRegistryExt,
 };
 pub use effects::{ColorGrading, Fxaa, SelectionOutline};
 pub use nara_render_core::gpu::post_process::{

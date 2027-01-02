@@ -158,10 +158,11 @@ pub use pipeline_cache::{
     sanitize_app_key,
 };
 pub use post_process::{
-    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,
-    PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
-    SharpenSettings, ToneMapping, VignetteSettings,
+    BloomMode, BloomSettings, ChromaticAberrationSettings, ColorGradingLut, ColorGradingLutError,
+    ColorGradingSettings, FilmGrainSettings, FxaaSettings, HdrSettings, LensDistortionSettings,
+    LutDomain, PostProcessInvocation, PostProcessPass, PostProcessShaderDiagnostic,
+    PostProcessStage, PostProcessViewScope, ScreenFadeSettings, SharpenSettings, ToneMapping,
+    VignetteSettings,
 };
 pub use producer::{
     ImagePlanContext, ImageProducerContext, ImageProducerPlan, ImageProduction,

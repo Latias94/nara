@@ -5,15 +5,19 @@ use super::RegionTexture;
 use crate::{RenderTarget, RenderViewId, ViewLoadOp, graph::PassId};
 use nara_asset::image::ImageAsset;
 use nara_render_settings::{
-    ColorGradingSettings, ScreenFadeSettings, ToneMapping, VignetteSettings,
+    ChromaticAberrationSettings, ColorGradingSettings, FilmGrainSettings, LensDistortionSettings,
+    ScreenFadeSettings, ToneMapping, VignetteSettings,
 };
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompositeOp {
+    LensDistortion,
+    ChromaticAberration,
     Tonemap,
     ColorGrading,
     Vignette,
+    FilmGrain,
     Fade,
     Dither,
     OutputTransfer,
@@ -55,6 +59,8 @@ impl CompositeBloom {
 }
 #[derive(Clone)]
 pub enum CompositeParameters {
+    LensDistortion(LensDistortionSettings),
+    ChromaticAberration(ChromaticAberrationSettings),
     Tonemap {
         mapping: ToneMapping,
         exposure: Option<RegionTexture>,
@@ -62,6 +68,7 @@ pub enum CompositeParameters {
     },
     ColorGrading(Arc<GradingSnapshot>),
     Vignette(VignetteSettings),
+    FilmGrain(FilmGrainSettings),
     Fade(ScreenFadeSettings),
     Dither {
         quantization_bits: u8,
@@ -83,9 +90,12 @@ pub struct CompositeInvocation {
 impl CompositeInvocation {
     pub fn op(&self) -> CompositeOp {
         match self.parameters {
+            CompositeParameters::LensDistortion(_) => CompositeOp::LensDistortion,
+            CompositeParameters::ChromaticAberration(_) => CompositeOp::ChromaticAberration,
             CompositeParameters::Tonemap { .. } => CompositeOp::Tonemap,
             CompositeParameters::ColorGrading(_) => CompositeOp::ColorGrading,
             CompositeParameters::Vignette(_) => CompositeOp::Vignette,
+            CompositeParameters::FilmGrain(_) => CompositeOp::FilmGrain,
             CompositeParameters::Fade(_) => CompositeOp::Fade,
             CompositeParameters::Dither { .. } => CompositeOp::Dither,
             CompositeParameters::OutputTransfer { .. } => CompositeOp::OutputTransfer,
@@ -104,3 +114,20 @@ pub struct CompositeFusionPlan {
     pub output: RegionTexture,
     pub invocations: Arc<[CompositeInvocation]>,
 }
+
+impl CompositeFusionPlan {
+    /// Returns the fused color grading snapshot captured for this composite run, if any.
+    pub fn color_grading(&self) -> Option<&GradingSnapshot> {
+        self.invocations
+            .iter()
+            .find_map(|invocation| match &invocation.parameters {
+                CompositeParameters::ColorGrading(snapshot) => Some(snapshot.as_ref()),
+                _ => None,
+            })
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompositeFusionPlan>();
+};

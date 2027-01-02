@@ -24,7 +24,8 @@ const MAX_BYTES: usize = HEADER_BYTES
 const CUSTOM_VERTEX: u8 = 1;
 const SCENE_TEXTURES: [u8; 3] = [2, 4, 8];
 const VIEW_UNIFORM: u8 = 16;
-const KNOWN_FLAGS: u8 = 31;
+const USER_TEXTURES: [u8; 2] = [32, 64];
+const KNOWN_FLAGS: u8 = 0x7f;
 // The indices are wire tags, independent of the enum's declaration order.
 const KINDS: [MaterialParameterKind; 6] = [
     MaterialParameterKind::F32,
@@ -56,6 +57,14 @@ pub(super) fn encode(
         .textures
         .into_iter()
         .zip(SCENE_TEXTURES)
+    {
+        flags |= bit * u8::from(present);
+    }
+    for (present, bit) in interface
+        .scene_inputs
+        .user_textures
+        .into_iter()
+        .zip(USER_TEXTURES)
     {
         flags |= bit * u8::from(present);
     }
@@ -123,6 +132,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, ShaderInterface), PostProces
             scene_inputs: PostProcessSceneInputs {
                 textures: SCENE_TEXTURES.map(|bit| flags & bit != 0),
                 view_uniform: flags & VIEW_UNIFORM != 0,
+                user_textures: USER_TEXTURES.map(|bit| flags & bit != 0),
             },
             parameters,
         },
@@ -193,6 +203,7 @@ struct Params { scale: vec3f, alpha: f32 };
             scene_inputs: PostProcessSceneInputs {
                 textures: [true, false, false],
                 view_uniform: false,
+                user_textures: [false, false],
             },
             parameters: Some(MaterialParameterLayout::new(fields, 16).unwrap()),
         };
@@ -284,5 +295,67 @@ struct Params { scale: vec3f, alpha: f32 };
                 "reflection differs from WGSL"
             ))
         ));
+        for bit in USER_TEXTURES {
+            let mut mutated = product();
+            mutated[6] ^= bit;
+            update_digest(&mut mutated);
+            assert!(matches!(
+                PostProcessShaderAsset::from_cooked(&mutated),
+                Err(PostProcessShaderError::Cooked(
+                    "reflection differs from WGSL"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn cooked_v1_roundtrips_user_texture_flag_bits_5_and_6_and_rejects_bit_7() {
+        for (slots, expected_bits) in [
+            ([false, false], 0u8),
+            ([true, false], 32u8),
+            ([false, true], 64u8),
+            ([true, true], 96u8),
+        ] {
+            let mut source = String::from(
+                "@group(0) @binding(0) var scene: texture_2d<f32>;\n\
+                 @group(0) @binding(1) var linear_sampler: sampler;\n",
+            );
+            if slots[0] {
+                source.push_str("@group(0) @binding(7) var user_tex_0: texture_2d<f32>;\n");
+            }
+            if slots[1] {
+                source.push_str("@group(0) @binding(8) var user_tex_1: texture_2d<f32>;\n");
+            }
+            source.push_str(
+                "@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {\n\
+                     return textureLoad(scene, vec2i(pos.xy), 0);\n\
+                 }\n",
+            );
+            let interface = ShaderInterface {
+                custom_vertex: false,
+                scene_inputs: PostProcessSceneInputs {
+                    textures: [false; 3],
+                    view_uniform: false,
+                    user_textures: slots,
+                },
+                parameters: None,
+            };
+            let bytes = encode(&source, &interface).unwrap();
+            assert_eq!(bytes[4], FORMAT_VERSION);
+            assert_eq!(bytes[5], ABI_VERSION);
+            assert_eq!(bytes[6], expected_bits);
+            let decoded = PostProcessShaderAsset::from_cooked(&bytes).unwrap();
+            assert_eq!(decoded.scene_inputs().user_textures, slots);
+            #[cfg(feature = "shader-reflect")]
+            assert_eq!(PostProcessShaderAsset::cook_wgsl(&source).unwrap(), bytes);
+
+            let mut reserved = bytes.clone();
+            reserved[6] |= 128;
+            update_digest(&mut reserved);
+            assert!(matches!(
+                PostProcessShaderAsset::from_cooked(&reserved),
+                Err(PostProcessShaderError::Cooked("unknown interface flags"))
+            ));
+        }
     }
 }

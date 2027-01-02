@@ -294,6 +294,24 @@ pub(super) fn declare_views(
                 settings,
                 &mut planned,
                 frame.grading.get(&index),
+                |effect| {
+                    passes
+                        .post_processes()
+                        .nth(effect.index)
+                        .is_some_and(|(_, _, _, _, pass)| {
+                            matches!(
+                                pass.composite_parameters(
+                                    world,
+                                    packet,
+                                    PostProcessInvocation {
+                                        view: Some(view),
+                                        index: effect.invocation,
+                                    },
+                                ),
+                                Some(crate::gpu::CompositeParameters::ColorGrading(_))
+                            )
+                        })
+                },
                 viewport.extent(),
                 shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
                 direct_output,
