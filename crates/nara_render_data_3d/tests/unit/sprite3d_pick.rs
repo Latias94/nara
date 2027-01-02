@@ -34,11 +34,12 @@ mod hdr_pick_tests {
             flip_y: false,
             alpha_cutoff: 0.5,
             double_sided: true,
-            sharp_bilinear: true,
+            filter_mode: Sprite3dFilterMode::SharpBilinear,
             outline_alpha: 0.0,
             outline_width_texels: 0.0,
             sort_key: 0.0,
             image: Some(image),
+            layer_images: Vec::new(),
         };
         let left_ray = Ray3d::new(Vec3::new(-0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
         let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
@@ -123,7 +124,11 @@ mod hdr_pick_tests {
             .unwrap(),
         ));
 
-        for sharp_bilinear in [true, false] {
+        for filter_mode in [
+            Sprite3dFilterMode::Linear,
+            Sprite3dFilterMode::SharpBilinear,
+            Sprite3dFilterMode::Nearest,
+        ] {
             let quad = Sprite3dPickQuad {
                 entity: Entity::PLACEHOLDER,
                 render_layers: RenderLayers::DEFAULT,
@@ -136,11 +141,12 @@ mod hdr_pick_tests {
                 flip_y: false,
                 alpha_cutoff: 0.5,
                 double_sided: true,
-                sharp_bilinear,
+                filter_mode,
                 outline_alpha: 0.0,
                 outline_width_texels: 0.0,
                 sort_key: 0.0,
                 image: Some(Arc::clone(&image)),
+                layer_images: Vec::new(),
             };
             let mut batch = Sprite3dPickBatch::default();
             batch.push(quad.clone(), Vec3::ZERO, Vec3::ZERO);
@@ -235,11 +241,12 @@ fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.5,
-        sharp_bilinear: false,
+        filter_mode: Sprite3dFilterMode::Linear,
         outline_width_texels: 0.0,
         outline_alpha: 0.0,
         sort_key: 0.0,
         image: None,
+        layer_images: Vec::new(),
     };
     let ray = Ray3d::new(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z).unwrap();
     assert!(quad.intersect_ray(ray, 10.0).is_some());
@@ -276,11 +283,12 @@ fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.75,
-        sharp_bilinear: true,
+        filter_mode: Sprite3dFilterMode::SharpBilinear,
         outline_width_texels: 1.0,
         outline_alpha: 1.0,
         sort_key: 0.0,
         image: Some(image),
+        layer_images: Vec::new(),
     };
     // u = 128.9 / 256 => local_x = 2*u - 1. Snaps to 128.5, left neighbor 127.5 is opaque.
     let u = 128.9_f32 / 256.0;
@@ -331,11 +339,12 @@ fn sprite_pick_preserves_f64_precision_and_positive_zero_at_large_coordinates() 
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.0,
-        sharp_bilinear: false,
+        filter_mode: Sprite3dFilterMode::Linear,
         outline_width_texels: 0.0,
         outline_alpha: 0.0,
         sort_key: 0.0,
         image: None,
+        layer_images: Vec::new(),
     };
     let ray = Ray3d::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z).unwrap();
     let (hit, dist_f64) = quad
@@ -358,4 +367,98 @@ fn sprite_pick_preserves_f64_precision_and_positive_zero_at_large_coordinates() 
         .expect("on-plane hit");
     assert_eq!(zero_hit.distance.to_bits(), 0.0_f32.to_bits());
     assert_eq!(zero_f64.to_bits(), 0.0_f64.to_bits());
+}
+
+#[test]
+fn sprite3d_pick_nearest_filter_mode_and_layered_alpha_union() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent};
+    // 2x1: left opaque, right transparent.
+    let img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, 255, 255, 255, 255, 0],
+        )
+        .unwrap(),
+    );
+    let mut quad = Sprite3dPickQuad {
+        entity: Entity::from_bits(55),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::X,
+        up_half: Vec3::Y,
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        alpha_cutoff: 0.375,
+        double_sided: true,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        outline_alpha: 0.0,
+        outline_width_texels: 0.0,
+        sort_key: 0.0,
+        image: Some(Arc::clone(&img)),
+        layer_images: Vec::new(),
+    };
+    // At x = 0.125 (u = 0.5625), Nearest snaps to right texel (alpha = 0) -> miss,
+    // while Linear interpolates alpha = 0.375 -> hit.
+    let boundary_ray = Ray3d::new(Vec3::new(0.125, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(quad.intersect_ray(boundary_ray, 5.0).is_none());
+    quad.filter_mode = Sprite3dFilterMode::Linear;
+    assert!(quad.intersect_ray(boundary_ray, 5.0).is_some());
+
+    // Multi-layer Porter-Duff alpha union + semi-transparent accumulation + unified outline.
+    let left_layer = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![
+                255, 255, 255, 255, // texel 0: opaque
+                255, 255, 255, 102, // texel 1: ~0.4 alpha
+                0, 0, 0, 0, // texel 2: transparent
+                0, 0, 0, 0, // texel 3: transparent
+            ],
+        )
+        .unwrap(),
+    );
+    let right_layer = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![
+                0, 0, 0, 0, // texel 0: transparent
+                255, 255, 255, 102, // texel 1: ~0.4 alpha -> composite ~0.64 >= 0.5
+                255, 255, 255, 255, // texel 2: opaque
+                0, 0, 0, 0, // texel 3: transparent (1 texel from texel 2 for outline)
+            ],
+        )
+        .unwrap(),
+    );
+    let layered = Sprite3dPickQuad {
+        alpha_cutoff: 0.5,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        image: Some(Arc::clone(&left_layer)),
+        layer_images: vec![(left_layer, 1.0), (right_layer, 1.0)],
+        ..quad
+    };
+    let ray_for_texel = |t: usize| {
+        let u = (t as f32 + 0.5) / 4.0;
+        let x = 2.0 * u - 1.0;
+        Ray3d::new(Vec3::new(x, 0.0, 2.0), Vec3::NEG_Z).unwrap()
+    };
+    assert!(layered.intersect_ray(ray_for_texel(0), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(1), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(2), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(3), 5.0).is_none());
+
+    // Enabling outline catches texel 3 adjacent to right_layer's opaque texel 2.
+    let outlined = Sprite3dPickQuad {
+        outline_alpha: 1.0,
+        outline_width_texels: 1.0,
+        ..layered
+    };
+    assert!(outlined.intersect_ray(ray_for_texel(3), 5.0).is_some());
 }

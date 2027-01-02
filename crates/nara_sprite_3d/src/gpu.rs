@@ -1,4 +1,4 @@
-use crate::Sprite3d;
+use crate::{MAX_SPRITE3D_LAYERS, Sprite3d, Sprite3dLayers};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetSnapshots, image::ImageAsset};
 use nara_core::{Aabb3d, Vec3};
@@ -23,10 +23,12 @@ use std::{
 };
 mod data;
 mod draw;
+mod layers;
 mod pipeline;
 use data::{History, Item, SpriteInstanceGpu, Uniform};
 use draw::{Resources, Slot};
-use pipeline::{Pass, Pipelines};
+use layers::{ResolvedLayer, sanitize_layer_tint};
+use pipeline::{Pass, PipelineSpec, Pipelines};
 const LABEL: &str = "nara_sprite_3d";
 const CLOUD: GraphResourceKey = GraphResourceKey::new("nara.world_3d", "cloud_sun_mask");
 pub const SPRITE_3D_RENDER_PLUGIN_ID: PluginId = PluginId::new("nara.sprite.3d.render");
@@ -334,10 +336,51 @@ impl RenderFeature3d for Sprite3dFeature {
                     entity.get(),
                     entity.get(),
                 );
-                let image = self.images.resolve(world, &sprite.image);
-                let Some(quad) = card.pick_quad(entity.id(), &sprite, layers, image) else {
+                let mut resolved_layers = Vec::new();
+                let mut pick_layer_images = Vec::new();
+                if let Some(stack) = entity.get::<Sprite3dLayers>() {
+                    for layer in stack
+                        .layers
+                        .iter()
+                        .filter(|l| l.visible)
+                        .take(MAX_SPRITE3D_LAYERS)
+                    {
+                        let tint = sanitize_layer_tint(layer.tint);
+                        if tint.a <= 0. {
+                            continue;
+                        }
+                        if let Some(img) = self.images.resolve(world, &layer.image) {
+                            let normal = layer
+                                .normal_map
+                                .as_ref()
+                                .and_then(|n| self.images.resolve(world, n));
+                            pick_layer_images.push((img.clone(), tint.a));
+                            resolved_layers.push(ResolvedLayer {
+                                image: img,
+                                normal,
+                                tint,
+                            });
+                        }
+                    }
+                }
+                let image = if let Some(base) = resolved_layers.first() {
+                    Some(base.image.clone())
+                } else {
+                    self.images.resolve(world, &sprite.image)
+                };
+                let Some(quad) = card.pick_quad_with_layers(
+                    entity.id(),
+                    &sprite,
+                    layers,
+                    image,
+                    pick_layer_images,
+                ) else {
                     continue;
                 };
+                let depth_map = sprite
+                    .depth_map
+                    .as_ref()
+                    .and_then(|dm| self.images.resolve(world, &dm.image));
                 items.push(Item {
                     origin_exempt: is_origin_exempt(world, entity.id()),
                     pose: card.pose,
@@ -346,6 +389,8 @@ impl RenderFeature3d for Sprite3dFeature {
                         .normal_map
                         .as_ref()
                         .and_then(|i| self.images.resolve(world, i)),
+                    depth_map,
+                    layers: resolved_layers,
                     sprite,
                     transform,
                     scale,

@@ -2,8 +2,52 @@ use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_render_data::RenderLayers;
+pub use nara_scene::components::Sprite3dFilterMode;
 use nara_scene::spatial::Transform;
 use nara_sprite_anim::TextureRegion;
+
+/// Maximum number of visible layers composited by [`Sprite3dLayers`].
+pub const MAX_SPRITE3D_LAYERS: usize = 16;
+
+/// Axis along which [`Sprite3dDepthMap`] displaces fragment depth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Sprite3dDepthMapAxis {
+    /// Displace along the sprite card's geometric front normal (camera-invariant 2.5D relief).
+    #[default]
+    PlaneNormal,
+    /// Displace along the camera view ray (classic fixed-camera isometric depth plate).
+    ViewRay,
+}
+
+/// Optional grayscale depth map for 2.5D painted backdrops and relief sprites.
+#[derive(Debug, Clone)]
+pub struct Sprite3dDepthMap {
+    pub image: AssetSlot<ImageAsset>,
+    /// Physical displacement in meters when `depth_map.r == 0.0`
+    /// (positive = toward front/camera, negative = further back).
+    pub near_offset: f32,
+    /// Physical displacement in meters when `depth_map.r == 1.0`.
+    pub far_offset: f32,
+    pub axis: Sprite3dDepthMapAxis,
+}
+
+impl Sprite3dDepthMap {
+    #[must_use]
+    pub fn new(image: impl Into<AssetSlot<ImageAsset>>, near_offset: f32, far_offset: f32) -> Self {
+        Self {
+            image: image.into(),
+            near_offset,
+            far_offset,
+            axis: Sprite3dDepthMapAxis::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_axis(mut self, axis: Sprite3dDepthMapAxis) -> Self {
+        self.axis = axis;
+        self
+    }
+}
 
 /// Orientation of the visible card. The local front is +Z and up is +Y.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -101,8 +145,12 @@ pub struct Sprite3d {
     pub rim_strength: f32,
     /// Temporal history rejection weight for covered pixels.
     pub reactive_strength: f32,
-    /// Limit magnified texel transitions to one screen pixel.
-    pub sharp_bilinear: bool,
+    /// Bloom contribution multiplier in `0.0..=1.0`.
+    pub bloom_contribution: f32,
+    /// Texture filtering mode (`Linear`, `SharpBilinear`, or bit-exact `Nearest`).
+    pub filter_mode: Sprite3dFilterMode,
+    /// Optional grayscale depth map for 2.5D painted backdrops.
+    pub depth_map: Option<Sprite3dDepthMap>,
     pub shadow_policy: Sprite3dShadowPolicy,
     pub cast_local_shadows: bool,
     pub receive_shadows: bool,
@@ -141,7 +189,9 @@ impl Sprite3d {
             rim_color: LinearRgb::WHITE,
             rim_strength: 0.,
             reactive_strength: 0.85,
-            sharp_bilinear: true,
+            bloom_contribution: 1.0,
+            filter_mode: Sprite3dFilterMode::SharpBilinear,
+            depth_map: None,
             shadow_policy: Default::default(),
             cast_local_shadows: true,
             receive_shadows: true,
@@ -255,8 +305,18 @@ impl Sprite3d {
         self
     }
     #[must_use]
-    pub fn with_sharp_bilinear(mut self, value: bool) -> Self {
-        self.sharp_bilinear = value;
+    pub fn with_bloom_contribution(mut self, value: f32) -> Self {
+        self.bloom_contribution = value;
+        self
+    }
+    #[must_use]
+    pub fn with_filter_mode(mut self, value: Sprite3dFilterMode) -> Self {
+        self.filter_mode = value;
+        self
+    }
+    #[must_use]
+    pub fn with_depth_map(mut self, depth_map: Sprite3dDepthMap) -> Self {
+        self.depth_map = Some(depth_map);
         self
     }
     #[must_use]
@@ -312,6 +372,134 @@ impl Sprite3dSlice {
     }
 }
 
+/// One direction slot inside a 2D row × column directional sprite sheet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Sprite3dDirectionalRow {
+    /// Row index relative to [`Sprite3dDirectionalGrid::row_offset`].
+    pub row: u32,
+    /// Mirror the cell horizontally (e.g. for 5-row mirrored 8-way sheets).
+    pub flip_x: bool,
+    /// Named sockets in Y-up fractional quad coordinates.
+    pub sockets: Vec<Sprite3dSocket>,
+}
+
+impl Sprite3dDirectionalRow {
+    #[must_use]
+    pub fn new(row: u32) -> Self {
+        Self {
+            row,
+            flip_x: false,
+            sockets: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sockets(mut self, sockets: Vec<Sprite3dSocket>) -> Self {
+        self.sockets = sockets;
+        self
+    }
+}
+
+/// Uniform 2D grid layout (`row = direction`, `col = animation frame`) for [`Sprite3dDirectionalSet`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sprite3dDirectionalGrid {
+    /// Total columns in the sprite sheet (sanitized `>= 1`).
+    pub cols: u32,
+    /// Total rows in the sprite sheet (sanitized `>= 1`).
+    pub rows: u32,
+    /// Direction slot mappings ordered front-first around `+Y`.
+    pub direction_rows: Vec<Sprite3dDirectionalRow>,
+    /// Base row offset added to each direction's `row` to switch action strips in O(1).
+    pub row_offset: u32,
+    /// First column of the active action clip (clamped to `0..cols`).
+    pub col_start: u32,
+    /// Number of columns in the active action clip (`0` = all remaining columns from `col_start`).
+    pub col_count: u32,
+    /// Fallback column index when no [`nara_sprite_anim::SpriteFrameState`] is attached.
+    pub frame_col: u32,
+}
+
+impl Sprite3dDirectionalGrid {
+    #[must_use]
+    pub fn uniform(cols: u32, rows: u32, direction_rows: Vec<Sprite3dDirectionalRow>) -> Self {
+        Self {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            direction_rows,
+            row_offset: 0,
+            col_start: 0,
+            col_count: 0,
+            frame_col: 0,
+        }
+    }
+
+    /// Standard 4-way layout (front=0, right=1, back=2, left=3).
+    #[must_use]
+    pub fn four_way(cols: u32, rows: u32) -> Self {
+        Self::uniform(
+            cols,
+            rows,
+            (0..4).map(Sprite3dDirectionalRow::new).collect(),
+        )
+    }
+
+    /// Standard 8-way layout (rows 0..8 front-first rotating around `+Y`).
+    #[must_use]
+    pub fn eight_way(cols: u32, rows: u32) -> Self {
+        Self::uniform(
+            cols,
+            rows,
+            (0..8).map(Sprite3dDirectionalRow::new).collect(),
+        )
+    }
+
+    /// 5-row mirrored 8-way layout:
+    /// front=0, front-right=1, right=2, back-right=3, back=4,
+    /// back-left=3+flip_x, left=2+flip_x, front-left=1+flip_x.
+    #[must_use]
+    pub fn eight_way_mirrored_five_rows(cols: u32, rows: u32) -> Self {
+        Self::uniform(
+            cols,
+            rows,
+            vec![
+                Sprite3dDirectionalRow::new(0),
+                Sprite3dDirectionalRow::new(1),
+                Sprite3dDirectionalRow::new(2),
+                Sprite3dDirectionalRow::new(3),
+                Sprite3dDirectionalRow::new(4),
+                Sprite3dDirectionalRow::new(3).with_flip_x(true),
+                Sprite3dDirectionalRow::new(2).with_flip_x(true),
+                Sprite3dDirectionalRow::new(1).with_flip_x(true),
+            ],
+        )
+    }
+
+    #[must_use]
+    pub fn with_row_offset(mut self, row_offset: u32) -> Self {
+        self.row_offset = row_offset;
+        self
+    }
+
+    #[must_use]
+    pub fn with_col_range(mut self, col_start: u32, col_count: u32) -> Self {
+        self.col_start = col_start;
+        self.col_count = col_count;
+        self
+    }
+
+    #[must_use]
+    pub fn with_frame_col(mut self, frame_col: u32) -> Self {
+        self.frame_col = frame_col;
+        self
+    }
+}
+
 /// Slots start at the front and rotate around +Y (from +Z toward +X).
 #[derive(Debug, Clone, Component, Default)]
 pub struct Sprite3dDirectionalSet {
@@ -320,10 +508,114 @@ pub struct Sprite3dDirectionalSet {
     pub mode: Sprite3dDirectionMode,
     /// Missing slots use the sprite's original region and animation.
     pub slices: Vec<Sprite3dSlice>,
+    /// Optional 2D row × column sheet layout (`row = direction`, `col = animation frame`).
+    pub grid: Option<Sprite3dDirectionalGrid>,
+}
+
+impl Sprite3dDirectionalSet {
+    #[must_use]
+    pub fn from_grid(mode: Sprite3dDirectionMode, grid: Sprite3dDirectionalGrid) -> Self {
+        Self {
+            logical_facing: Vec3::ZERO,
+            mode,
+            slices: Vec::new(),
+            grid: Some(grid),
+        }
+    }
+
+    #[must_use]
+    pub fn four_way_grid(cols: u32, rows: u32) -> Self {
+        Self::from_grid(
+            Sprite3dDirectionMode::FourWay,
+            Sprite3dDirectionalGrid::four_way(cols, rows),
+        )
+    }
+
+    #[must_use]
+    pub fn eight_way_grid(cols: u32, rows: u32) -> Self {
+        Self::from_grid(
+            Sprite3dDirectionMode::EightWay,
+            Sprite3dDirectionalGrid::eight_way(cols, rows),
+        )
+    }
+
+    #[must_use]
+    pub fn eight_way_mirrored_five_rows(cols: u32, rows: u32) -> Self {
+        Self::from_grid(
+            Sprite3dDirectionMode::EightWay,
+            Sprite3dDirectionalGrid::eight_way_mirrored_five_rows(cols, rows),
+        )
+    }
+
+    #[must_use]
+    pub fn with_logical_facing(mut self, logical_facing: Vec3) -> Self {
+        self.logical_facing = logical_facing;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedSprite3dDirection<'a> {
     pub index: usize,
     pub slice: Option<&'a Sprite3dSlice>,
+    pub grid_row: Option<&'a Sprite3dDirectionalRow>,
+}
+
+/// One composited layer in [`Sprite3dLayers`].
+#[derive(Debug, Clone)]
+pub struct Sprite3dLayer {
+    pub image: AssetSlot<ImageAsset>,
+    pub normal_map: Option<AssetSlot<ImageAsset>>,
+    pub tint: Color,
+    pub visible: bool,
+}
+
+impl Sprite3dLayer {
+    #[must_use]
+    pub fn new(image: impl Into<AssetSlot<ImageAsset>>) -> Self {
+        Self {
+            image: image.into(),
+            normal_map: None,
+            tint: Color::WHITE,
+            visible: true,
+        }
+    }
+
+    #[must_use]
+    pub fn with_normal_map(mut self, image: impl Into<AssetSlot<ImageAsset>>) -> Self {
+        self.normal_map = Some(image.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    #[must_use]
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+}
+
+/// Optional multi-layer stack composited into a cached GPU atlas before rendering.
+///
+/// When present with at least one visible resolved layer, all passes (including lighting,
+/// outlines, occluded silhouettes, `flash_white`, and shadows) operate on the single
+/// composited sheet. When empty or all layers are hidden, rendering falls back cleanly
+/// to [`Sprite3d::image`].
+#[derive(Component, Debug, Clone, Default)]
+pub struct Sprite3dLayers {
+    pub layers: Vec<Sprite3dLayer>,
+}
+
+impl Sprite3dLayers {
+    #[must_use]
+    pub fn new(layers: impl Into<Vec<Sprite3dLayer>>) -> Self {
+        Self {
+            layers: layers.into(),
+        }
+    }
 }

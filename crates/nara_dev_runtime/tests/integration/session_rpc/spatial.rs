@@ -221,7 +221,7 @@ fn image_camera_resolves_its_normalized_viewport_before_extraction() {
 
 #[test]
 fn sprite_pick_ignores_hidden_entities_and_non_intersecting_snapshot_layers() {
-    use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
+    use nara_render_data_3d::{Sprite3dFilterMode, Sprite3dPickQuad, Sprite3dPickSnapshot};
     let mut app = App::new();
     let world = app.world_mut().unwrap();
     world.spawn((Camera::pbr_3d(), Transform::from_translation(Vec3::Z * 5.)));
@@ -245,11 +245,12 @@ fn sprite_pick_ignores_hidden_entities_and_non_intersecting_snapshot_layers() {
             flip_y: false,
             alpha_cutoff: 0.,
             double_sided: true,
-            sharp_bilinear: false,
+            filter_mode: Sprite3dFilterMode::Linear,
             outline_alpha: 0.,
             outline_width_texels: 0.,
             sort_key: 0.,
             image: None,
+            layer_images: Vec::new(),
         });
     }
     snapshot.set_fallback_quads(quads);

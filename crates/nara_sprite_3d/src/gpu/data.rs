@@ -1,6 +1,9 @@
 use super::*;
-use crate::{Sprite3d, Sprite3dShadowPolicy, geometry::Pose};
+use crate::{
+    Sprite3d, Sprite3dDepthMapAxis, Sprite3dFilterMode, Sprite3dShadowPolicy, geometry::Pose,
+};
 use bytemuck::{Pod, Zeroable};
+use layers::{ResolvedLayer, quantize_tint_bits};
 use nara_core::{Color, Mat4, Vec2};
 use nara_render_data_3d::Sprite3dPickQuad;
 use nara_scene::spatial::GlobalTransform;
@@ -137,6 +140,7 @@ pub(super) struct SpriteInstanceGpu {
     flags: V,
     silhouette: V,
     gap_width: V,
+    depth_params: V,
 }
 
 impl SpriteInstanceGpu {
@@ -151,25 +155,79 @@ impl SpriteInstanceGpu {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct LayerBatchEntry {
+    albedo: [u8; 32],
+    tint_bits: [u32; 4],
+    normal: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AlbedoSourceKey {
+    Single {
+        albedo: Option<[u8; 32]>,
+        normal: Option<[u8; 32]>,
+    },
+    Layers(Vec<LayerBatchEntry>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BatchKey {
+    source: AlbedoSourceKey,
+    depth_map: Option<[u8; 32]>,
+}
+
 pub(super) struct Item {
     pub origin_exempt: bool,
     pub quad: Sprite3dPickQuad,
     pub pose: Pose,
     pub sprite: Sprite3d,
     pub normal: Option<Arc<ImageAsset>>,
+    pub depth_map: Option<Arc<ImageAsset>>,
+    pub layers: Vec<ResolvedLayer>,
     pub transform: GlobalTransform,
     pub scale: Vec2,
     pub offset: Vec2,
     pub extent: Vec2,
 }
 impl Item {
+    pub fn has_depth_map(&self) -> bool {
+        self.sprite.depth_map.is_some() && self.depth_map.is_some()
+    }
     pub fn silhouette_enabled(&self) -> bool {
         self.sprite
             .occluded_silhouette
             .is_some_and(|rim| rim.strength > 0. && rim.outline_width_texels > 0.)
     }
-    pub fn key(&self) -> [Option<[u8; 32]>; 2] {
-        [&self.quad.image, &self.normal].map(|i| i.as_ref().map(|i| i.content_hash().as_bytes()))
+    pub fn key(&self) -> BatchKey {
+        let source = if self.layers.is_empty() {
+            AlbedoSourceKey::Single {
+                albedo: self
+                    .quad
+                    .image
+                    .as_ref()
+                    .map(|i| i.content_hash().as_bytes()),
+                normal: self.normal.as_ref().map(|i| i.content_hash().as_bytes()),
+            }
+        } else {
+            AlbedoSourceKey::Layers(
+                self.layers
+                    .iter()
+                    .map(|l| LayerBatchEntry {
+                        albedo: l.image.content_hash().as_bytes(),
+                        tint_bits: quantize_tint_bits(l.tint),
+                        normal: l.normal.as_ref().map(|n| n.content_hash().as_bytes()),
+                    })
+                    .collect(),
+            )
+        };
+        BatchKey {
+            source,
+            depth_map: self
+                .has_depth_map()
+                .then(|| self.depth_map.as_ref().map(|d| d.content_hash().as_bytes()))
+                .flatten(),
+        }
     }
     pub fn pose(&self) -> Pose {
         self.pose
@@ -243,10 +301,36 @@ impl Item {
         let center = p.checked_center(origin)?;
         let motion = previous.and_then(|old| Some((old, old.checked_center(Vec3::ZERO)?)));
         let (old, old_center) = motion.unwrap_or((p, center));
-        let logical = q.image.as_ref().map_or(Vec2::ONE, |image| {
-            let size = image.extent();
-            Vec2::new(size.width as f32, size.height as f32)
-        });
+        let logical = self
+            .layers
+            .first()
+            .map(|l| l.image.as_ref())
+            .or(q.image.as_deref())
+            .map_or(Vec2::ONE, |image| {
+                let size = image.extent();
+                Vec2::new(size.width as f32, size.height as f32)
+            });
+        let has_normal = if self.layers.is_empty() {
+            self.normal.is_some()
+        } else {
+            self.layers.iter().any(|l| l.normal.is_some())
+        };
+        let filter_flag = match s.filter_mode {
+            Sprite3dFilterMode::Linear => 0.,
+            Sprite3dFilterMode::SharpBilinear => 1.,
+            Sprite3dFilterMode::Nearest => 2.,
+        };
+        let (near_offset, far_offset, axis) = match s.depth_map.as_ref() {
+            Some(dm) if self.depth_map.is_some() => (
+                dm.near_offset,
+                dm.far_offset,
+                match dm.axis {
+                    Sprite3dDepthMapAxis::PlaneNormal => 0.,
+                    Sprite3dDepthMapAxis::ViewRay => 1.,
+                },
+            ),
+            _ => (0., 0., 0.),
+        };
         SpriteInstanceGpu {
             anchor: v((p.anchor.as_dvec3() - origin.as_dvec3()).as_vec3()),
             center: v(center),
@@ -291,10 +375,10 @@ impl Item {
                 s.normal_bend,
                 s.wrap_diffuse,
                 flag(s.receive_shadows),
-                flag(self.normal.is_some()),
+                flag(has_normal),
             ],
             flags: [
-                flag(s.sharp_bilinear),
+                filter_flag,
                 flag(s.double_sided),
                 flag(motion.is_some()),
                 flag(matches!(
@@ -302,6 +386,7 @@ impl Item {
                     Sprite3dShadowPolicy::FaceLight | Sprite3dShadowPolicy::ShadowProxy { .. }
                 )),
             ],
+            depth_params: [near_offset, far_offset, axis, s.bloom_contribution],
         }
         .checked()
     }
@@ -448,6 +533,8 @@ mod tests {
             pose: card.pose,
             quad,
             normal: None,
+            depth_map: None,
+            layers: Vec::new(),
             sprite,
             transform,
             scale: Vec2::ONE,
