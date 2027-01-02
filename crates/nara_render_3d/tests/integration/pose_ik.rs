@@ -141,7 +141,7 @@ fn wait_for_model_joint(app: &mut App, root: Entity) -> Entity {
             return instance.nodes()[0];
         }
         assert!(Instant::now() < deadline, "model did not hydrate");
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 }
 

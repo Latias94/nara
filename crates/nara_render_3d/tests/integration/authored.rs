@@ -566,3 +566,80 @@ fn multimesh_lod_material_requests_shader_product_even_with_ecs_shader_material(
         );
     }
 }
+
+#[test]
+fn fog_tracks_changes_and_only_clears_owned_components() {
+    use nara_render_3d::Fog3d;
+    use nara_scene::components::Fog3dSource;
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let owned = world.spawn(Fog3dSource::default()).id();
+    let runtime = world.spawn((Fog3dSource::default(), Fog3d::default())).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    for entity in [owned, runtime] {
+        world.get_mut::<Fog3d>(entity).unwrap().base_height = 42.0;
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    for entity in [owned, runtime] {
+        assert_eq!(world.get::<Fog3d>(entity).unwrap().base_height, 42.0);
+        world.get_mut::<Fog3dSource>(entity).unwrap().mode = "invalid".into();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<Fog3d>(owned).is_none());
+    assert_eq!(world.get::<Fog3d>(runtime).unwrap().base_height, 42.0);
+    for entity in [owned, runtime] {
+        world.entity_mut(entity).insert(Fog3dSource::default());
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    for entity in [owned, runtime] {
+        assert_eq!(world.get::<Fog3d>(entity), Some(&Fog3d::default()));
+        world.entity_mut(entity).remove::<Fog3dSource>();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.get::<Fog3d>(owned).is_none());
+    assert!(world.get::<Fog3d>(runtime).is_some());
+}
+
+#[test]
+fn removing_a_group_retires_its_resident_state() {
+    use nara_render_3d::{LodGroup3d, LodLevel3d, LodState};
+    let mut app = App::new();
+    app.add_plugins((nara_asset::AssetPlugin, nara_scene::spatial::SpatialPlugin))
+        .unwrap();
+    app.add_plugins(Render3dCorePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let entity = world
+        .spawn(LodGroup3d {
+            levels: vec![LodLevel3d {
+                max_distance: Some(2.0),
+                mesh: nara_asset::allocate_anonymous_handle().unwrap().into(),
+                material: None,
+            }],
+            ..Default::default()
+        })
+        .id();
+    assert!(world.get::<LodState>(entity).is_some());
+    world.entity_mut(entity).remove::<LodGroup3d>();
+    world.flush();
+    assert!(world.get::<LodState>(entity).is_none());
+    let authored = LodGroup3d {
+        levels: vec![LodLevel3d {
+            max_distance: None,
+            mesh: AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap())
+                .into(),
+            material: None,
+        }],
+        ..Default::default()
+    };
+    world.entity_mut(entity).insert(authored.clone());
+    assert_eq!(world.get::<LodGroup3d>(entity), Some(&authored));
+    assert!(world.get::<LodState>(entity).is_some());
+}

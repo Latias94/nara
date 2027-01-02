@@ -25,6 +25,8 @@ mod scene_color;
 #[cfg(feature = "shader-reflect")]
 mod shared_textures;
 #[cfg(feature = "shader-reflect")]
+mod specialization;
+#[cfg(feature = "shader-reflect")]
 mod surface_outputs;
 mod transparent_state;
 #[cfg(feature = "shader-reflect")]

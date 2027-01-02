@@ -358,7 +358,7 @@ fn recoverable_receipt_keeps_close_pending_without_poll_driven_retries() {
     blocked.store(false, Ordering::Relaxed);
     while closing.drive_retirement() != RuntimeCandidateRetirementState::Retired {
         assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::yield_now();
     }
     assert!(!closing.close_evidence().has_terminal_failure());
     let reopened = DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend));
@@ -490,7 +490,7 @@ fn unresolved_checkpoint_survives_quota_failure_during_close() {
     let start = Instant::now();
     while closing.drive_retirement() != RuntimeCandidateRetirementState::Retired {
         assert!(start.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::yield_now();
     }
     assert!(!closing.close_evidence().has_terminal_failure());
     let receipt = block_on(backend.inspect_operation(&config().slot, operation_id))

@@ -9,6 +9,31 @@ use nara_render_core::{
 
 use nara_render_3d::MsaaSamples;
 
+// Some replacements need more than one frame to finish validation. Wake on
+// completion, with a bounded fallback so the renderer can continue polling.
+#[cfg(feature = "shader-reflect")]
+pub(super) fn redraw_waiter(
+    renderer: &mut nara_render_core::gpu::Renderer,
+) -> impl Fn(std::time::Instant) + use<> {
+    use std::sync::{Arc, mpsc};
+    struct Redraw(mpsc::SyncSender<()>);
+    impl std::task::Wake for Redraw {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    renderer
+        .passes_mut()
+        .view_pass_mut::<nara_render_3d::Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .set_redraw_waker(Some(Arc::new(Redraw(tx)).into()));
+    move |deadline| {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = rx.recv_timeout(remaining.min(Duration::from_millis(2)));
+    }
+}
+
 fn submission_timeout(gpu: &GpuContext) -> Duration {
     if gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu {
         // Software Vulkan (llvmpipe) lazily LLVM-JIT-compiles bound shader variants

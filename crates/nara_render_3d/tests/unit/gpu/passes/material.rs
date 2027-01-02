@@ -57,151 +57,95 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
     assert_eq!(bindings.scalar_stats().reserved_bytes, 0);
 }
 
-#[test]
-#[ignore = "requires a native Vulkan adapter"]
-fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
-    use nara_app::App;
-    use nara_render_core::{Extent2d, RenderPlugin, gpu::RenderPass, graph::PassId};
-    use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
+mod gpu_native {
+    use super::*;
 
-    struct Pack {
-        images: ImageBindings,
-        layout: wgpu::BindGroupLayout,
-    }
-    impl RenderPass for Pack {
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            let tier = MaterialLayoutTier::FullPbr;
-            let binding = (tier, &self.layout);
-            let images = scalar_images(4, 37, 1);
-            let first = self
-                .images
-                .material(context, binding, 0, &images, None, 1)?;
-            assert_eq!(
-                self.images
-                    .material(context, binding, 0, &images, None, 1)?,
-                first
-            );
-            assert_eq!(self.images.scalar_stats().reserved_bytes, 64);
-            assert_eq!(self.images.scalar_stats().pending_atlases, 1);
-            assert!(matches!(
-                self.images
-                    .material(context, binding, 1, &scalar_images(4, 51, 1), None, 1),
-                Err(WgpuRenderError::ByteBudget {
-                    requested: 64,
-                    used: 64,
-                    limit: 64,
-                    ..
-                })
-            ));
-            Ok(())
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
+        use nara_app::App;
+        use nara_render_core::{Extent2d, RenderPlugin, gpu::RenderPass, graph::PassId};
+        use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
+
+        struct Pack {
+            images: ImageBindings,
+            layout: wgpu::BindGroupLayout,
         }
-    }
-    let gpu = OffscreenRunner::request_gpu(
-        Some(if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::VULKAN
-        }),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        gpu.adapter().get_info().backend,
-        if cfg!(target_os = "macos") {
-            wgpu::Backend::Metal
-        } else {
-            wgpu::Backend::Vulkan
+        impl RenderPass for Pack {
+            fn execute(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                let tier = MaterialLayoutTier::FullPbr;
+                let binding = (tier, &self.layout);
+                let images = scalar_images(4, 37, 1);
+                let first = self
+                    .images
+                    .material(context, binding, 0, &images, None, 1)?;
+                assert_eq!(
+                    self.images
+                        .material(context, binding, 0, &images, None, 1)?,
+                    first
+                );
+                assert_eq!(self.images.scalar_stats().reserved_bytes, 64);
+                assert_eq!(self.images.scalar_stats().pending_atlases, 1);
+                assert!(matches!(
+                    self.images
+                        .material(context, binding, 1, &scalar_images(4, 51, 1), None, 1),
+                    Err(WgpuRenderError::ByteBudget {
+                        requested: 64,
+                        used: 64,
+                        limit: 64,
+                        ..
+                    })
+                ));
+                Ok(())
+            }
         }
-    );
-    let layout = gpu
-        .device()
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_3d_material_full"),
-            entries: &stock_material_entries(MaterialLayoutTier::FullPbr),
-        });
-    let mut app = App::new();
-    app.add_plugins(RenderPlugin::default()).unwrap();
-    let mut runner = OffscreenRunner::builder(
-        gpu,
-        app,
-        Extent2d::new(4, 4).unwrap(),
-        OffscreenRunnerConfig::default(),
-    )
-    .unwrap()
-    .start()
-    .unwrap();
-    let mut images = ImageBindings::new();
-    images.set_scalar_budget_bytes(64);
-    runner
-        .renderer_mut()
-        .passes_mut()
-        .register_overlay(PassId("test.scalar_atlas_budget"), Pack { images, layout })
+        let gpu = OffscreenRunner::request_gpu(
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
+            None,
+        )
         .unwrap();
-    let output = runner.step(nara_app::FixedTime::DEFAULT_TIMESTEP).unwrap();
-    runner.readback_primary(&output).unwrap();
-    runner.renderer_mut().check_errors().unwrap();
-}
-
-#[test]
-fn stock_material_controls_only_use_reserved_lanes_and_flags() {
-    use nara_asset::model::Material3dDescriptor;
-    use nara_render_data_3d::{DetailLayer3d, surface_packing::pack_surface};
-
-    let stock = MaterialImages::default().surface_data(&Material3dDescriptor::default());
-    let defaults = DetailLayer3d::default();
-    let unchanged = pack_surface(stock, defaults.procedural_key());
-    assert_eq!(bytemuck::bytes_of(&stock), bytemuck::bytes_of(&unchanged));
-    assert_eq!(
-        DetailLayer3d {
-            detail_uv_scale: 8.0,
-            triplanar_sharpness: 4.0,
-            ..Default::default()
-        }
-        .procedural_key(),
-        defaults.procedural_key()
-    );
-    let controls = DetailLayer3d {
-        detail_uv_scale: 8.0,
-        detail_albedo_strength: 0.25,
-        detail_roughness_strength: 0.5,
-        detail_normal_strength: 0.75,
-        triplanar_scale: 2.0,
-        triplanar_sharpness: 6.0,
-        ..Default::default()
-    };
-    let packed = pack_surface(stock, controls.procedural_key());
-    let before: &[[u32; 4]] = bytemuck::cast_slice(std::slice::from_ref(&stock));
-    let after: &[[u32; 4]] = bytemuck::cast_slice(std::slice::from_ref(&packed));
-    assert_eq!(after[5][3], before[5][3] | 48);
-    for (index, row) in after.iter().enumerate() {
-        assert_eq!(&row[..3], &before[index][..3]);
-        if !(10..16).contains(&index) && index != 5 {
-            assert_eq!(row, &before[index]);
-        }
-    }
-    assert_eq!(
-        after[10..16]
-            .iter()
-            .map(|r| f32::from_bits(r[3]))
-            .collect::<Vec<_>>(),
-        [8.0, 0.25, 0.5, 0.75, 2.0, 6.0]
-    );
-    let invalid = DetailLayer3d {
-        detail_uv_scale: f32::NAN,
-        triplanar_scale: -1.0,
-        ..controls.clone()
-    };
-    assert_eq!(invalid.procedural_key(), defaults.procedural_key());
-    for (detail_uv_scale, triplanar_scale, flags) in [(0.0, 1.0, 32), (1.0, 0.0, 16)] {
-        let key = DetailLayer3d {
-            detail_uv_scale,
-            triplanar_scale,
-            ..controls.clone()
-        }
-        .procedural_key();
-        let data = pack_surface(stock, key);
-        let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&data));
-        assert_eq!(words[23] & 48, flags);
+        assert_eq!(
+            gpu.adapter().get_info().backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
+        let layout = gpu
+            .device()
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nara_3d_material_full"),
+                entries: &stock_material_entries(MaterialLayoutTier::FullPbr),
+            });
+        let mut app = App::new();
+        app.add_plugins(RenderPlugin::default()).unwrap();
+        let mut runner = OffscreenRunner::builder(
+            gpu,
+            app,
+            Extent2d::new(4, 4).unwrap(),
+            OffscreenRunnerConfig::default(),
+        )
+        .unwrap()
+        .start()
+        .unwrap();
+        let mut images = ImageBindings::new();
+        images.set_scalar_budget_bytes(64);
+        runner
+            .renderer_mut()
+            .passes_mut()
+            .register_overlay(PassId("test.scalar_atlas_budget"), Pack { images, layout })
+            .unwrap();
+        let output = runner.step(nara_app::FixedTime::DEFAULT_TIMESTEP).unwrap();
+        runner.readback_primary(&output).unwrap();
+        runner.renderer_mut().check_errors().unwrap();
     }
 }
 

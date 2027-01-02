@@ -441,7 +441,7 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
                     std::time::Instant::now() < deadline,
                     "timed out waiting for colliders in mode={mode}"
                 );
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::yield_now();
             }
             let expected_provider = match kind {
                 HostKind::HeadlessPhysicsOnly => ModelColliderProvider::Headless,

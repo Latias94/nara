@@ -4,19 +4,19 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
+    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{Transform, propagate_spatial, register_spatial},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::{
     CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    MultiMesh3dInstance, MultiMesh3dInstances, ShadowConfig3d, SpotLight, StandardMaterial,
+    geometry,
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
@@ -24,8 +24,7 @@ use crate::{
     },
 };
 
-use super::{CASCADE_COUNT, Cascades};
-use nara_render_data_3d::view_geometry::rebase_projection;
+use super::Cascades;
 
 include!("../../../common/cascade_scene.rs");
 

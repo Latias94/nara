@@ -545,108 +545,113 @@ pub(super) mod automatic {
         assert!(requested(&world, &stock));
     }
 
-    #[test]
-    #[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
-    fn bridge_tracks_the_live_world_pool_and_device_epoch() {
-        use nara_render_core::gpu::{GpuDeviceRequirements, RenderViewPass};
+    #[cfg(test)]
+    mod gpu_native {
+        use super::*;
 
-        let request = || {
-            GpuContext::request_with_requirements(
-                wgpu::Instance::new(
-                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-                ),
-                None,
-                GpuDeviceRequirements::default().with_experimental_ray_query(true),
-            )
-            .unwrap()
-        };
-        let gpu = request();
-        if !gpu.supports_inline_ray_query() {
-            eprintln!("Skipping RT on {:?}", gpu.adapter().get_info());
-            return;
-        }
-        let mut scene = World::new();
-        scene.init_resource::<Bridge>();
-        scene.spawn(super::tests::cube());
-        let (views, stock) = mixed_views(&mut scene);
-        scene.insert_resource(views);
-        let pool = MeshPool::default();
-        let mut rt = AutomaticRt::default();
-        rt.prepare_device(&gpu);
-        rt.bind(&scene, &pool);
-        let mut schedule = nara_ecs::Schedule::default();
-        schedule.add_systems(publish);
-        schedule.run(&mut scene);
-        assert!(!scene.contains_resource::<ActiveRtScene>());
-        scene.resource_mut::<ExtractedViews>().push(stock);
-        schedule.run(&mut scene);
-        assert!(scene.contains_resource::<ActiveRtScene>());
-        let mut stale = State::default();
-        stale.revoke(&mut scene);
-        assert!(
-            scene.contains_resource::<ActiveRtScene>(),
-            "explicit scene survives"
-        );
-        stale.published = Arc::downgrade(&scene.resource::<ActiveRtScene>().0);
-        stale.build_failed(&mut scene, WgpuRenderError::GpuBoundaryBusy);
-        assert!(!scene.contains_resource::<ActiveRtScene>());
-        schedule.run(&mut scene);
-        assert!(
-            scene.contains_resource::<ActiveRtScene>(),
-            "automatic scene retries"
-        );
+        #[test]
+        #[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
+        fn bridge_tracks_the_live_world_pool_and_device_epoch() {
+            use nara_render_core::gpu::{GpuDeviceRequirements, RenderViewPass};
 
-        let mut worlds = [World::new(), World::new()];
-        for world in &mut worlds {
-            world.init_resource::<Bridge>();
+            let request = || {
+                GpuContext::request_with_requirements(
+                    wgpu::Instance::new(
+                        wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+                    ),
+                    None,
+                    GpuDeviceRequirements::default().with_experimental_ray_query(true),
+                )
+                .unwrap()
+            };
+            let gpu = request();
+            if !gpu.supports_inline_ray_query() {
+                eprintln!("Skipping RT on {:?}", gpu.adapter().get_info());
+                return;
+            }
+            let mut scene = World::new();
+            scene.init_resource::<Bridge>();
+            scene.spawn(super::super::tests::cube());
+            let (views, stock) = mixed_views(&mut scene);
+            scene.insert_resource(views);
+            let pool = MeshPool::default();
+            let mut rt = AutomaticRt::default();
+            rt.prepare_device(&gpu);
+            rt.bind(&scene, &pool);
+            let mut schedule = nara_ecs::Schedule::default();
+            schedule.add_systems(publish);
+            schedule.run(&mut scene);
+            assert!(!scene.contains_resource::<ActiveRtScene>());
+            scene.resource_mut::<ExtractedViews>().push(stock);
+            schedule.run(&mut scene);
+            assert!(scene.contains_resource::<ActiveRtScene>());
+            let mut stale = State::default();
+            stale.revoke(&mut scene);
+            assert!(
+                scene.contains_resource::<ActiveRtScene>(),
+                "explicit scene survives"
+            );
+            stale.published = Arc::downgrade(&scene.resource::<ActiveRtScene>().0);
+            stale.build_failed(&mut scene, WgpuRenderError::GpuBoundaryBusy);
+            assert!(!scene.contains_resource::<ActiveRtScene>());
+            schedule.run(&mut scene);
+            assert!(
+                scene.contains_resource::<ActiveRtScene>(),
+                "automatic scene retries"
+            );
+
+            let mut worlds = [World::new(), World::new()];
+            for world in &mut worlds {
+                world.init_resource::<Bridge>();
+            }
+            let [a, b] = &worlds;
+            let binding = |world: &World| world.resource::<Bridge>().0.lock().unwrap().clone();
+            let mut pass = Gpu3dPass {
+                automatic_rt: Some(AutomaticRt::default()),
+                ..Default::default()
+            };
+            let extract = |pass: &mut Gpu3dPass, world: &World, gpu: &GpuContext| {
+                pass.prepare_device(gpu);
+                pass.begin_frame_extraction(world, &[], true);
+            };
+            extract(&mut pass, a, &gpu);
+            let first = binding(a).upgrade().unwrap().pool.clone();
+            extract(&mut pass, a, &gpu);
+            assert!(Arc::ptr_eq(&first.0, &binding(a).upgrade().unwrap().pool.0));
+            pass.driven.pool = MeshPool::default();
+            assert!(!first.is_alive());
+            extract(&mut pass, a, &gpu);
+            assert!(binding(a).upgrade().unwrap().pool.is_alive());
+            extract(&mut pass, b, &gpu);
+            assert!(binding(a).upgrade().is_none());
+            let old = binding(b);
+            assert_eq!(old.upgrade().unwrap().gpu.epoch(), gpu.epoch());
+            let next = request();
+            assert!(pass.gpu.is_none());
+            pass.prewarm_pso_manifest(&next, &Default::default(), &Default::default(), |_| None)
+                .unwrap();
+            assert!(old.upgrade().is_none());
+            assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+            extract(&mut pass, b, &next);
+            assert_eq!(binding(b).upgrade().unwrap().gpu.epoch(), next.epoch());
+            pass.clear_caches();
+            assert!(binding(b).upgrade().is_none());
+            extract(&mut pass, b, &next);
+            let rebound = binding(b);
+            assert!(rebound.upgrade().is_some());
+            pass.set_pso_manifest_with_shaders(Default::default(), []);
+            pass.step_background_prewarm(&gpu, 1).unwrap();
+            assert!(rebound.upgrade().is_none());
+            extract(&mut pass, b, &gpu);
+            assert!(binding(b).upgrade().is_some());
+            pass.on_removed();
+            assert!(binding(b).upgrade().is_none());
+            assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+            extract(&mut pass, b, &gpu);
+            assert!(binding(b).upgrade().is_some());
+            drop(pass);
+            assert!(binding(b).upgrade().is_none());
         }
-        let [a, b] = &worlds;
-        let binding = |world: &World| world.resource::<Bridge>().0.lock().unwrap().clone();
-        let mut pass = Gpu3dPass {
-            automatic_rt: Some(AutomaticRt::default()),
-            ..Default::default()
-        };
-        let extract = |pass: &mut Gpu3dPass, world: &World, gpu: &GpuContext| {
-            pass.prepare_device(gpu);
-            pass.begin_frame_extraction(world, &[], true);
-        };
-        extract(&mut pass, a, &gpu);
-        let first = binding(a).upgrade().unwrap().pool.clone();
-        extract(&mut pass, a, &gpu);
-        assert!(Arc::ptr_eq(&first.0, &binding(a).upgrade().unwrap().pool.0));
-        pass.driven.pool = MeshPool::default();
-        assert!(!first.is_alive());
-        extract(&mut pass, a, &gpu);
-        assert!(binding(a).upgrade().unwrap().pool.is_alive());
-        extract(&mut pass, b, &gpu);
-        assert!(binding(a).upgrade().is_none());
-        let old = binding(b);
-        assert_eq!(old.upgrade().unwrap().gpu.epoch(), gpu.epoch());
-        let next = request();
-        assert!(pass.gpu.is_none());
-        pass.prewarm_pso_manifest(&next, &Default::default(), &Default::default(), |_| None)
-            .unwrap();
-        assert!(old.upgrade().is_none());
-        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
-        extract(&mut pass, b, &next);
-        assert_eq!(binding(b).upgrade().unwrap().gpu.epoch(), next.epoch());
-        pass.clear_caches();
-        assert!(binding(b).upgrade().is_none());
-        extract(&mut pass, b, &next);
-        let rebound = binding(b);
-        assert!(rebound.upgrade().is_some());
-        pass.set_pso_manifest_with_shaders(Default::default(), []);
-        pass.step_background_prewarm(&gpu, 1).unwrap();
-        assert!(rebound.upgrade().is_none());
-        extract(&mut pass, b, &gpu);
-        assert!(binding(b).upgrade().is_some());
-        pass.on_removed();
-        assert!(binding(b).upgrade().is_none());
-        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
-        extract(&mut pass, b, &gpu);
-        assert!(binding(b).upgrade().is_some());
-        drop(pass);
-        assert!(binding(b).upgrade().is_none());
     }
 
     pub(super) fn requested(world: &World, view: &ExtractedView) -> bool {

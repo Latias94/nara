@@ -1,0 +1,1 @@
+const SHADER: &str = r#"(schema:1,domain:Surface3d,tier:LeanPbr,parameters:{"tint":(slot:9,default:Vec3((1.0,1.0,1.0)))},nodes:{1:UniformParam(9),2:ConstFloat(1.0),3:SurfaceOutput(base_color:(node:1),roughness:(node:2),metallic:(node:2),emissive:(node:1),normal_strength:(node:2),alpha:(node:2))})"#;

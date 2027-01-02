@@ -173,6 +173,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
             Gpu3dPass::default(),
         )
         .unwrap();
+    let wait_for_redraw = crate::common::redraw_waiter(&mut renderer);
     let draw = |renderer: &mut Renderer, world: &World| {
         let authored_generation = world.get::<ShaderMaterial3d>(mesh).unwrap().material_gen();
         let input = RenderInput::capture(world, packet.clone());
@@ -320,7 +321,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
             Instant::now() < deadline,
             "the replacement pass group did not settle"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        wait_for_redraw(deadline);
     };
     assert_eq!(pixel(&blue, 8), [0, 0, 0, 255]);
     assert!(

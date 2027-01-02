@@ -86,15 +86,13 @@ mod fixture_imports {
     pub(super) use crate::project::AuthoringSession;
     pub(super) use crate::{
         process::ProjectTrust,
-        project::{CargoPackage, ProjectCheckError},
+        project::CargoPackage,
         schema::{SCHEMA_BINARY, SchemaCacheError, read_schema_cache, scene_schemas},
     };
     pub(super) use nara_asset::{AssetProductRef, cook::hash};
     pub(super) use nara_core::{AssetId, ProjectWorkspaceLayout};
-    pub(super) use nara_manifest::BitmaskLabelError;
     #[cfg(feature = "web-export")]
     pub(super) use nara_manifest::ProjectManifest;
-    pub(super) use nara_scene::authoring::prefab::PrefabError;
     pub(super) use std::{
         fs,
         path::{Path, PathBuf},

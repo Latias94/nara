@@ -1,5 +1,20 @@
-use super::*;
-use crate::{
+use nara_asset::{
+    AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetBackend, SegmentCancellation,
+    SegmentError, SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
+    cooked::{AssetBuildManifest, SegmentBudgetConfig, SegmentId},
+};
+use nara_asset_formats::font::FontFace;
+use nara_cook::{delivery::DeliveryError, font_subset::FontRunSpec};
+use nara_core::MemoryCeilingProfile;
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::{Arc, Mutex},
+};
+include!("../../fixtures/segment_transport.rs");
+include!("../../fixtures/segment_key.rs");
+use nara_cook::{
     DeliveryImporters,
     delivery::{FontDeliveryPlan, FontShardPlan, cook_project_with_importers, default_importers},
     process::ProjectTrust,
@@ -25,7 +40,7 @@ fn project_cook_ships_verified_subsets_and_fetches_only_requested_shard() {
     fs::write(assets.join("ui.ttf"), &original).unwrap();
     fs::write(
         assets.join("cjk.otf"),
-        include_bytes!("../../../fixtures/NotoSansSC-Callsign.otf"),
+        include_bytes!("../../fixtures/NotoSansSC-Callsign.otf"),
     )
     .unwrap();
     for (name, asset, importer) in [
@@ -151,8 +166,8 @@ fn project_cook_ships_verified_subsets_and_fetches_only_requested_shard() {
     assert!(
         matches!(
             failure,
-            DeliveryError::FontDelivery(crate::delivery::FontDeliveryError::Subset {
-                source: crate::font_subset::FontSubsetError::UnrenderedCluster { .. },
+            DeliveryError::FontDelivery(nara_cook::delivery::FontDeliveryError::Subset {
+                source: nara_cook::font_subset::FontSubsetError::UnrenderedCluster { .. },
                 ..
             })
         ),

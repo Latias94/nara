@@ -329,7 +329,3 @@ pub fn cook_font_subsets(
         artifacts,
     })
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/delivery/font_subset.rs"]
-mod tests;

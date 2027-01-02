@@ -278,7 +278,3 @@ fn sync_source<S, T, R>(
         });
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/authored.rs"]
-mod tests;

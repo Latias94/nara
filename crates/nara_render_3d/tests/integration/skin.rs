@@ -343,3 +343,47 @@ mod gpu_native {
         }
     }
 }
+
+#[test]
+fn skin_winding_accounts_for_mixed_and_missing_influences() {
+    use nara_asset::model::VertexSkin;
+    use nara_render_data_3d::skinning::{SkinWinding, skin_joint_range};
+    let reflected = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let singular = Mat4::from_scale(Vec3::new(0.0, 1.0, 1.0));
+    let vertex = |joint| VertexSkin {
+        joints: [joint, u16::MAX, 0, 0],
+        weights: [1.0, 0.0, 0.0, 0.0],
+    };
+    let classify = |palette: &[Mat4], skin: &[VertexSkin]| {
+        SkinWinding::from_palette(palette, || skin_joint_range(skin))
+    };
+    let skin = [vertex(0), vertex(1)];
+    assert_eq!(classify(&[], &skin), SkinWinding::Positive);
+    assert_eq!(
+        SkinWinding::from_palette(&[Mat4::IDENTITY, Mat4::IDENTITY], || {
+            panic!("positive palettes do not need mesh skin metadata")
+        }),
+        SkinWinding::Positive
+    );
+    assert_eq!(
+        classify(&[reflected], &[vertex(0)]),
+        SkinWinding::UniformReflection(0)
+    );
+    assert_eq!(
+        classify(&[Mat4::IDENTITY, reflected], &[vertex(1)]),
+        SkinWinding::UniformReflection(1)
+    );
+    assert_eq!(
+        classify(&[reflected, reflected], &skin),
+        SkinWinding::UniformReflection(0)
+    );
+    for palette in [
+        &[reflected, Mat4::IDENTITY][..],
+        &[reflected, singular],
+        &[reflected, Mat4::from_translation(Vec3::X) * reflected],
+        &[reflected],
+    ] {
+        assert_eq!(classify(palette, &skin), SkinWinding::Uncertain);
+    }
+    assert_eq!(classify(&[reflected], &[vertex(1)]), SkinWinding::Positive);
+}

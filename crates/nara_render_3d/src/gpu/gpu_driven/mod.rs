@@ -31,7 +31,7 @@ use super::{
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../../tests/unit/gpu/gpu_driven/render_tests.rs"]
-mod render_tests;
+mod gpu_native;
 
 // A camera and a shadow culler each own one layout and compile their stages lazily.
 struct CullProgram<const N: usize, const SHADOW: bool> {

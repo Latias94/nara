@@ -94,14 +94,11 @@ mod frame;
 mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
-pub(crate) mod history;
-pub(super) mod ibl;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
-mod ibl_capture_tests;
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../tests/unit/gpu/ibl_render_tests.rs"]
-mod ibl_render_tests;
+mod gpu_native;
+pub(crate) mod history;
+pub(super) mod ibl;
 mod instances;
 pub(crate) mod lighting;
 mod lightmap;
