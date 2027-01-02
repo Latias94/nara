@@ -29,7 +29,7 @@ fn nara_surface_fs_normal_mask_lod(input: Varyings, @builtin(front_facing) front
 
 // Replay only ordered transparency and transmission. OIT uses revealage.
 fn nara_surface_reactive(input: Varyings, front: bool, masked: bool, dithered: bool) -> f32 {
-    let index = input.draw_surface.y;
+    let index = input.draw_surface.y & SURFACE_MASK;
     let gradients = material_gradients(input);
     let mapped = material_varyings(input, index, gradients, front);
     let surface = lit_material_surface(mapped, input.uv, index, gradients, front);

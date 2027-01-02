@@ -237,6 +237,17 @@ impl GpuClusterCuller {
     }
 }
 
+fn grow_cluster_buffer_bytes(required: u64, current: u64, limit: u64) -> u64 {
+    let aligned_limit = limit - (limit % wgpu::COPY_BUFFER_ALIGNMENT);
+    let required = required.max(wgpu::COPY_BUFFER_ALIGNMENT);
+    let doubled = current.saturating_mul(2);
+    let geometric = required
+        .checked_next_power_of_two()
+        .unwrap_or(aligned_limit)
+        .max(doubled);
+    geometric.min(aligned_limit).max(required)
+}
+
 impl super::ClusterLists {
     pub(in crate::gpu) fn plan_gpu(
         &mut self,
@@ -302,11 +313,10 @@ impl super::ClusterLists {
         let prefix = u64::from(input.prefix) * 4;
         let bytes = prefix + suffix.map_or(0, |(_, _, size)| size);
         let limits = context.device.limits();
-        if bytes
-            > limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-        {
+        let max_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if bytes > max_bytes || input.mask_bytes() > max_bytes {
             return Err(CAPACITY);
         }
         let mut create = |label, size| {
@@ -317,20 +327,17 @@ impl super::ClusterLists {
                 bindings::STORAGE_UPLOAD | wgpu::BufferUsages::COPY_SRC,
             )
         };
-        if culler
-            .masks
-            .as_ref()
-            .is_none_or(|m| m.size() < input.mask_bytes())
-        {
-            culler.masks = Some(create("nara_cluster_masks", input.mask_bytes()));
+        let current_mask_bytes = culler.masks.as_ref().map_or(0, wgpu::Buffer::size);
+        if current_mask_bytes < input.mask_bytes() {
+            let capacity =
+                grow_cluster_buffer_bytes(input.mask_bytes(), current_mask_bytes, max_bytes);
+            culler.masks = Some(create("nara_cluster_masks", capacity));
         }
-        if culler
-            .outputs
-            .get(slot)
-            .is_none_or(|out| out.buffer.size() < bytes)
-        {
+        let current_output_bytes = culler.outputs.get(slot).map_or(0, |out| out.buffer.size());
+        if current_output_bytes < bytes {
+            let capacity = grow_cluster_buffer_bytes(bytes, current_output_bytes, max_bytes);
             let out = GpuClusterLists {
-                buffer: create("nara_cluster_words", bytes),
+                buffer: create("nara_cluster_words", capacity),
                 allocation: Arc::default(),
                 bytes,
             };
@@ -356,5 +363,28 @@ impl super::ClusterLists {
             }
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::grow_cluster_buffer_bytes;
+
+    #[test]
+    fn cluster_buffer_growth_is_geometric_and_clamped() {
+        let limit = 128 * 1024 * 1024;
+        // Initial allocation rounds up to power-of-two headroom so +1 light counts do not churn.
+        let cap1 = grow_cluster_buffer_bytes(600_000, 0, limit);
+        assert_eq!(cap1, 1024 * 1024);
+        assert!(cap1 >= 600_000 + 13_824);
+
+        // Growing beyond cap1 doubles capacity instead of allocating exact size.
+        let cap2 = grow_cluster_buffer_bytes(cap1 + 13_824, cap1, limit);
+        assert_eq!(cap2, 2 * 1024 * 1024);
+
+        // Clamps cleanly to 4-byte-aligned device limit.
+        let tight = 1002;
+        assert_eq!(grow_cluster_buffer_bytes(900, 512, tight), 1000);
+        assert_eq!(grow_cluster_buffer_bytes(1000, 512, tight), 1000);
     }
 }

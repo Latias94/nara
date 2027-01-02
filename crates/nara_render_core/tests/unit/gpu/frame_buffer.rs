@@ -416,3 +416,92 @@ fn pooled_batch_checks_all_byte_limits_before_recording() {
     assert_eq!(ring.cached_bytes(), 0);
     assert_eq!(work, WgpuNativeWorkStats::default());
 }
+
+#[test]
+fn noop_upload_range_packs_suballocations_and_reuses_arenas_across_frames() {
+    let gpu = limited_gpu();
+    let mut ring = FrameRingBuffer::with_budget(2048, 1024, 4);
+    let mut work = WgpuNativeWorkStats::default();
+
+    // Multiple small VERTEX suballocations pack into one shared arena buffer.
+    let (buf1, r1) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "slots",
+            wgpu::BufferUsages::VERTEX,
+            &[1; 16],
+        )
+        .unwrap();
+    let (buf2, r2) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "slots",
+            wgpu::BufferUsages::VERTEX,
+            &[2; 32],
+        )
+        .unwrap();
+    let (buf3, r3) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "slots",
+            wgpu::BufferUsages::VERTEX,
+            &[3; 16],
+        )
+        .unwrap();
+    assert_eq!(buf1, buf2);
+    assert_eq!(buf2, buf3);
+    assert_eq!(r1, 0..16);
+    assert_eq!(r2, 16..48);
+    assert_eq!(r3, 48..64);
+    assert_eq!(ring.range_recording.len(), 1);
+
+    // Different usage gets its own arena and respects uniform offset alignment.
+    let align = u64::from(gpu.device().limits().min_uniform_buffer_offset_alignment);
+    let (u1, ur1) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "uniforms",
+            wgpu::BufferUsages::UNIFORM,
+            &[4; 16],
+        )
+        .unwrap();
+    let (u2, ur2) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "uniforms",
+            wgpu::BufferUsages::UNIFORM,
+            &[5; 16],
+        )
+        .unwrap();
+    assert_ne!(buf1, u1);
+    assert_eq!(u1, u2);
+    assert_eq!(ur1, 0..16);
+    assert_eq!(ur2, align..align + 16);
+    assert_eq!(ring.range_recording.len(), 2);
+
+    // Completing the frame returns cached arenas to `range_idle` for zero-create reuse.
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    ring.end_frame(&gpu, &owner, Some(&ticket));
+    drop(owner);
+    wait(&gpu, ticket);
+    ring.begin_frame(gpu.epoch());
+    assert_eq!(ring.range_idle.len(), 2);
+
+    let (reused, rr) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "slots",
+            wgpu::BufferUsages::VERTEX,
+            &[6; 16],
+        )
+        .unwrap();
+    assert_eq!(reused, buf1);
+    assert_eq!(rr, 0..16);
+}

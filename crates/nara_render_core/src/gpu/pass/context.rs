@@ -717,6 +717,19 @@ impl<'a> RenderPassContext<'a> {
             .upload(self.gpu, self.encoder, self.work, label, usage, bytes)
     }
 
+    /// Suballocates a usage-aligned byte range from the renderer's pooled frame ring buffer.
+    pub fn upload_buffer_range(
+        &mut self,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) -> Result<(wgpu::Buffer, std::ops::Range<u64>), WgpuRenderError> {
+        self.resources.images.has_pending_queue_writes = true;
+        self.resources
+            .uploads
+            .upload_range(self.gpu, self.work, label, usage, bytes)
+    }
+
     /// Reserves the entire batch before recording copies. Never uses one-shot buffers.
     pub fn upload_pooled_batch<const N: usize>(
         &mut self,

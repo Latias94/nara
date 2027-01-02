@@ -91,11 +91,11 @@ pub(super) fn record_spans<'a>(
         }
         match source {
             ShadowSource::Scene(scene) => {
-                draws += draw.draw_bound_lod(state, pass, scene, slots, lod)
+                draws += draw.draw_bound_lod(state, pass, scene, slots, lod)?
             }
             #[cfg(not(target_family = "wasm"))]
             ShadowSource::Prepared(meshes) => {
-                let slots = draw.direct_shadow_range(state, pass, lod, slots);
+                let slots = draw.direct_shadow_range(state, pass, lod, slots)?;
                 let mesh = meshes[command as usize][lod].expect("prepared shadow LOD");
                 for range in index_ranges(mesh) {
                     state.stats.direct_draw_calls += 1;

@@ -6,7 +6,6 @@ use crate::gpu::{
     instances::{Draw, InstanceTable},
 };
 use nara_core::Aabb3d;
-use wgpu::util::DeviceExt;
 
 pub(in crate::gpu) fn supports_cpu_lod(table: &InstanceTable, draw: &Draw) -> bool {
     draw.multi
@@ -46,6 +45,7 @@ struct Sample {
 pub(in crate::gpu) struct LodHistory {
     view: Option<(nara_render_core::RenderViewId, Option<u64>)>,
     samples: std::collections::HashMap<(nara_ecs::Entity, usize), Sample>,
+    scratch: std::collections::HashMap<(nara_ecs::Entity, usize), Sample>,
 }
 
 impl LodHistory {
@@ -60,7 +60,8 @@ impl LodHistory {
         if self.view.replace(id) != Some(id) {
             self.samples.clear();
         }
-        let mut next = std::collections::HashMap::new();
+        let mut next = std::mem::take(&mut self.scratch);
+        next.clear();
         for batch in view
             .opaque()
             .iter()
@@ -89,7 +90,8 @@ impl LodHistory {
                     .or_insert_with(|| sample(table, draw, bounds, view, self.samples.get(&key)));
             }
         }
-        self.samples = next;
+        self.scratch = std::mem::replace(&mut self.samples, next);
+        self.scratch.clear();
     }
 }
 
@@ -213,33 +215,53 @@ fn dominant_pair(
     [Some((a, q)), (q > 0.).then_some((b, -q))]
 }
 
+#[derive(Default)]
+pub(in crate::gpu) struct CpuSlotsScratch {
+    grouped: [Vec<[u32; 4]>; 4],
+    rows: Vec<[u32; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::gpu) struct CpuSlotsKey {
+    pub(super) batch_draw: usize,
+    pub(super) instances_start: u32,
+    pub(super) instances_end: u32,
+    pub(super) surface_overrides: [u32; 4],
+}
+
+#[derive(Clone)]
 pub(in crate::gpu) struct CpuSlots {
-    buffer: Option<wgpu::Buffer>,
+    buffer: Option<(wgpu::Buffer, Range<u64>)>,
     ranges: [Range<u32>; 4],
 }
 
-fn upload(context: &RenderPassContext<'_>, rows: &[[u32; 4]]) -> GpuResult<wgpu::Buffer> {
-    if std::mem::size_of_val(rows) as u64 > context.device.limits().max_buffer_size {
+fn upload(
+    context: &mut RenderPassContext<'_>,
+    rows: &[[u32; 4]],
+) -> GpuResult<(wgpu::Buffer, Range<u64>)> {
+    let bytes: &[u8] = bytemuck::cast_slice(rows);
+    if bytes.len() as u64 > context.device.limits().max_buffer_size {
         return Err(WgpuRenderError::Capacity("3D direct LOD slots"));
     }
-    Ok(context
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("nara_3d_direct_lod_slots"),
-            contents: bytemuck::cast_slice(rows),
-            usage: wgpu::BufferUsages::VERTEX,
-        }))
+    context.upload_buffer_range(
+        "nara_3d_direct_lod_slots",
+        wgpu::BufferUsages::VERTEX,
+        bytes,
+    )
 }
 
 impl CpuSlots {
     pub(super) fn camera_filtered(
-        context: &RenderPassContext<'_>,
+        context: &mut RenderPassContext<'_>,
+        scratch: &mut CpuSlotsScratch,
         record: ViewRecord<'_>,
         batch: &DrawBatch,
         command: &DrawCommand,
         keep: impl Fn(u32) -> bool,
     ) -> GpuResult<Self> {
-        let mut grouped: [Vec<[u32; 4]>; 4] = Default::default();
+        for group in &mut scratch.grouped {
+            group.clear();
+        }
         let table = &record.scene.instances;
         let view = record.batches;
         for (instance, &slot) in batch
@@ -253,7 +275,7 @@ impl CpuSlots {
             let draw = &table.draws[slot as usize];
             let bounds = draw.effective_bounds(&view.cull, view.camera.forward);
             for (level, fade) in selection(table, draw, bounds, view).into_iter().flatten() {
-                grouped[level].push([
+                scratch.grouped[level].push([
                     slot,
                     instance,
                     fade.to_bits(),
@@ -261,15 +283,15 @@ impl CpuSlots {
                 ]);
             }
         }
-        let mut rows = Vec::new();
-        let ranges = grouped.map(|mut group| {
-            let start = rows.len() as u32;
-            rows.append(&mut group);
-            start..rows.len() as u32
+        scratch.rows.clear();
+        let ranges = std::array::from_fn(|level| {
+            let start = scratch.rows.len() as u32;
+            scratch.rows.extend_from_slice(&scratch.grouped[level]);
+            start..scratch.rows.len() as u32
         });
         Ok(Self {
-            buffer: (!rows.is_empty())
-                .then(|| upload(context, &rows))
+            buffer: (!scratch.rows.is_empty())
+                .then(|| upload(context, &scratch.rows))
                 .transpose()?,
             ranges,
         })
@@ -282,7 +304,7 @@ impl CpuSlots {
         base: &nara_asset::model::MeshAsset,
         views: &PbrViewGroups,
     ) -> GpuResult<usize> {
-        let Some(buffer) = &self.buffer else {
+        let Some((buffer, range_bytes)) = &self.buffer else {
             return Ok(0);
         };
         let mut count = 0;
@@ -299,7 +321,7 @@ impl CpuSlots {
             if !command.bind_mesh_level(state, pass, level, None) {
                 continue;
             }
-            state.bind_indirect_slots(pass, buffer);
+            state.bind_indirect_slots_slice(pass, buffer, range_bytes.clone());
             for indices in index_ranges(command.geometry(level).map_or(base, |(_, mesh)| &mesh.0)) {
                 pass.draw_indexed(indices, 0, range.clone());
                 count += 1;
@@ -335,26 +357,53 @@ fn terminal_fade_quantizes_endpoints_and_never_emits_three_levels() {
 pub(super) struct ShadowSlots {
     indices: Vec<u32>,
     buffer: wgpu::Buffer,
+    range: Range<u64>,
 }
 impl ShadowSlots {
     pub(super) fn new(
-        context: &RenderPassContext<'_>,
-        scene: &Scene,
-        draw: &Draw,
+        context: &mut RenderPassContext<'_>,
+        scratch: &mut CpuSlotsScratch,
+        slots: &[usize],
         surface: u32,
     ) -> GpuResult<Self> {
-        let mut indices: Vec<_> = scene
-            .instances
-            .multi_slots(draw)
-            .iter()
-            .map(|&slot| slot as u32)
-            .collect();
+        if slots.is_empty() {
+            return Err(WgpuRenderError::Validation(
+                "direct shadow MultiMesh slots must be nonempty".into(),
+            ));
+        }
+        let mut indices: Vec<u32> = slots.iter().map(|&slot| slot as u32).collect();
         indices.sort_unstable();
-        let rows: Vec<_> = indices.iter().map(|&slot| [slot, 0, 0, surface]).collect();
+        scratch.rows.clear();
+        scratch
+            .rows
+            .extend(indices.iter().map(|&slot| [slot, 0, 0, surface]));
+        let (buffer, range) = upload(context, &scratch.rows)?;
         Ok(Self {
             indices,
-            buffer: upload(context, &rows)?,
+            buffer,
+            range,
         })
+    }
+
+    pub(super) fn resolve_range(&self, range: Range<u32>) -> GpuResult<Range<u32>> {
+        let start = self.indices.partition_point(|&index| index < range.start);
+        let len = range.len();
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= self.indices.len());
+        let valid = end.is_some_and(|end| {
+            self.indices[start..end]
+                .iter()
+                .enumerate()
+                .all(|(offset, &slot)| slot == range.start + offset as u32)
+        });
+        if !valid {
+            return Err(WgpuRenderError::Validation(format!(
+                "direct shadow slot range {range:?} outside prepared MultiMesh shadow slots"
+            )));
+        }
+        let start = start as u32;
+        Ok(start..start + len as u32)
     }
 }
 impl DrawCommand {
@@ -364,14 +413,277 @@ impl DrawCommand {
         pass: &mut wgpu::RenderPass<'_>,
         level: usize,
         range: Range<u32>,
-    ) -> Range<u32> {
+    ) -> GpuResult<Range<u32>> {
         if let Some(slots) = self.level(level).and_then(|l| l.direct_shadow.as_ref()) {
-            state.bind_indirect_slots(pass, &slots.buffer);
-            let start = slots.indices.partition_point(|&index| index < range.start) as u32;
-            start..start + range.len() as u32
+            let resolved = slots.resolve_range(range)?;
+            state.bind_indirect_slots_slice(pass, &slots.buffer, slots.range.clone());
+            Ok(resolved)
         } else {
             state.clear_indirect_slots(pass);
-            range
+            Ok(range)
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod cpu_slot_tests {
+    use super::*;
+    use nara_asset::{
+        AssetSlot,
+        model::{Material3dAsset, Material3dDescriptor},
+    };
+    use nara_core::{Affine3A, Color, Mat4, Quat, Vec2, Vec3};
+    use nara_ecs::World;
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+        gpu::{GpuFrameResources, RenderTargetView, Renderer, WgpuNativeWorkStats},
+    };
+    use nara_render_data_3d::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
+        OcclusionFadeViewPolicy, ViewOcclusionFades3d,
+    };
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
+    use std::sync::Arc;
+
+    #[test]
+    fn shadow_slots_suballocate_ring_resolve_view_faded_ranges_and_reject_oob() {
+        let gpu = crate::gpu::gpu_driven::noop_gpu(None);
+        let mut resources = GpuFrameResources::new(&gpu);
+        let mut work = WgpuNativeWorkStats::default();
+        let extent = Extent2d::new(8, 8).unwrap();
+        let tex = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_target"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(RenderImagePacket::new(image, extent).unwrap());
+        let packet = builder.build().unwrap().packets()[0].clone();
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        let mut ctx = RenderPassContext::new(
+            &gpu,
+            &mut encoder,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+            },
+            &packet,
+            &mut work,
+            &mut resources,
+        );
+        let mut scratch = CpuSlotsScratch::default();
+        // Two ShadowSlots allocations pack into one shared FrameRingBuffer vertex arena.
+        let a = ShadowSlots::new(&mut ctx, &mut scratch, &[12, 13, 14], 7).unwrap();
+        let b = ShadowSlots::new(&mut ctx, &mut scratch, &[20, 21], 9).unwrap();
+        assert_eq!(a.buffer, b.buffer);
+        assert_eq!(a.range, 0..48);
+        assert_eq!(b.range, 48..80);
+        // Valid view-resolved suffix ranges map cleanly into 0..len.
+        assert_eq!(a.resolve_range(12..15).unwrap(), 0..3);
+        assert_eq!(a.resolve_range(13..15).unwrap(), 1..3);
+        // Unfiltered base slots (0..3) are rejected with a typed validation error rather than
+        // issuing an out-of-bounds vertex draw.
+        assert!(matches!(
+            a.resolve_range(0..3),
+            Err(WgpuRenderError::Validation(_))
+        ));
+        assert!(matches!(
+            a.resolve_range(14..16),
+            Err(WgpuRenderError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn direct_shadow_multimesh_per_lod_override_with_view_occlusion_fades() {
+        let gpu = crate::gpu::gpu_driven::noop_gpu(None);
+        let mut world = World::new();
+        // Force direct shadows so ShadowSlots::new & direct_shadow_range are exercised.
+        world.insert_resource(
+            crate::GpuDrivenConfig::new(nara_render_core::gpu::GpuDrivenMode::CpuDirect)
+                .with_shadow_indirect(false),
+        );
+        let mesh0 = crate::geometry::quad(Vec2::ONE).unwrap();
+        let mesh1 = crate::geometry::quad(Vec2::splat(0.5)).unwrap();
+        let mat0 = Arc::new(Material3dAsset::new(Material3dDescriptor::default()).unwrap());
+        let mat1 = Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::rgb(0.2, 0.8, 0.3),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let instances = MultiMesh3dInstances::new(
+            (0..4)
+                .map(|i| MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(i as f32 * 0.5, 0.0, -10.0)),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut multi = MultiMesh3d::from_mesh(mesh0, instances);
+        multi.material = Some(AssetSlot::inline(mat0));
+        multi.lods.push(MultiMeshLod3d {
+            mesh: AssetSlot::inline(mesh1),
+            material: Some(AssetSlot::inline(mat1)),
+            min_distance: 1.0,
+            max_screen_fraction: None,
+        });
+        let host = world
+            .spawn((
+                multi,
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world.spawn((
+            crate::DirectionalLight {
+                shadows_enabled: true,
+                ..Default::default()
+            },
+            GlobalTransform::from_transform(Transform::from_rotation(Quat::from_rotation_x(-0.8))),
+            InheritedVisibility::VISIBLE,
+        ));
+        let camera = world
+            .spawn((
+                crate::Camera::pbr_3d(),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+
+        let extent = Extent2d::new(64, 64).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let mut fades = ViewOcclusionFades3d::default();
+        fades.set_view_fade(view_id, host, 0.5);
+        fades.set_view_policy(
+            view_id,
+            OcclusionFadeViewPolicy {
+                affect_shadows: true,
+                ..Default::default()
+            },
+        );
+        world.insert_resource(fades);
+
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: view_id,
+            camera_entity: camera,
+            target: RenderTarget::Image(image),
+            viewport,
+            mapping: crate::CameraProjection::default()
+                .view_mapping(Mat4::IDENTITY, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(RenderImagePacket::new(image, extent).unwrap());
+        let frame = builder.build().unwrap();
+
+        let mut renderer = Renderer::new(gpu);
+        crate::Gpu3dPass::default()
+            .register(renderer.passes_mut())
+            .unwrap();
+        renderer.render_frame(&world, &frame, &[]).unwrap();
+
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<crate::Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap();
+        assert!(pass.scene.instances.has_shadow_fades(view_id));
+        let base_draw = pass
+            .scene
+            .instances
+            .draws
+            .iter()
+            .find(|d| d.entity == host)
+            .unwrap();
+        let unfiltered = pass.scene.instances.multi_slots(base_draw);
+        let faded = pass.scene.instances.view_slots(view_id, unfiltered, true);
+        assert_ne!(unfiltered, faded);
+        assert!(faded.iter().all(|&s| s >= pass.scene.instances.order.len()));
+    }
+
+    #[test]
+    fn lod_history_double_buffering_reuses_scratch_capacity() {
+        let mut history = LodHistory::default();
+        let entity = nara_ecs::Entity::from_bits(1);
+        let sample = Sample {
+            layout: (1, 3, 0.0),
+            distance: 5.0,
+            choices: [Some((0, 0.0)), None],
+        };
+        history.samples.insert((entity, 0), sample);
+        history.scratch.reserve(16);
+        let scratch_cap = history.scratch.capacity();
+        assert!(scratch_cap >= 16);
+
+        let id = (RenderViewId::try_acquire().unwrap(), None);
+        history.view = Some(id);
+        let table = InstanceTable::default();
+        let extent = Extent2d::new(32, 32).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let mapping = crate::CameraProjection::default()
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap();
+        let camera = crate::gpu::scene::ViewGeometry::new(mapping).unwrap();
+        let cull = crate::gpu::batch::RelativeViewCull::new(camera, viewport, None, None).unwrap();
+        let mut draws = crate::gpu::batch::ViewDraws::default();
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: id.0,
+            camera_entity: entity,
+            target: RenderTarget::Image(image),
+            viewport,
+            mapping: mapping.into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = nara_render_core::build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            RenderImagePacket::new(image, extent).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let scene_world = crate::gpu::scene::SceneWorld::default();
+        let captured = crate::gpu::scene::CapturedScene::default();
+        draws.prepare(&scene_world.view(&captured), &packet, None, 0.0);
+        let _ = cull;
+        if let Ok(vb) = draws.view(id.0) {
+            history.prepare(id, &table, vb, &draws.instances, false);
+            assert!(history.samples.capacity() >= scratch_cap);
+            assert!(history.scratch.capacity() > 0);
         }
     }
 }

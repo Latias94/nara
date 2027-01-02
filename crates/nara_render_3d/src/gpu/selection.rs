@@ -442,12 +442,20 @@ impl CutoutBindings {
     }
 }
 
+type SelectionMeshQuery = (
+    Entity,
+    &'static Mesh3d,
+    &'static GlobalTransform,
+    &'static InheritedVisibility,
+);
+
 /// Register as an overlay on a mask image, then composite with `SelectionOutline::from_frame_image`.
 /// Mesh buffers use the same device residency and vertex layout as the main renderer.
 pub struct SelectionMask3dPass {
     image: Handle<RenderImage2d>,
     camera: Entity,
     classify: Classifier,
+    mesh_query: nara_ecs::CachedQuery<SelectionMeshQuery>,
     snapshots: AssetSnapshots<MeshAsset>,
     materials: AssetSnapshots<Material3dAsset>,
     images: AssetSnapshots<ImageAsset>,
@@ -484,6 +492,7 @@ impl SelectionMask3dPass {
             image,
             camera,
             classify,
+            mesh_query: Default::default(),
             snapshots: Default::default(),
             materials: Default::default(),
             images: Default::default(),
@@ -535,16 +544,22 @@ impl SelectionMask3dPass {
         snapshot: &mut SelectionSnapshot3d,
         layers: nara_render_data::RenderLayers,
     ) {
-        let visibility = ViewVisibility::with_layers(world, self.camera, layers);
-        let Some(mut query) =
-            world.try_query::<(Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility)>()
-        else {
-            return;
-        };
+        let Self {
+            camera,
+            classify,
+            mesh_query,
+            snapshots,
+            materials,
+            images,
+            skin_model_scratch,
+            skin_palette,
+            ..
+        } = self;
+        let visibility = ViewVisibility::with_layers(world, *camera, layers);
         snapshot
             .joints
             .push(nara_core::Mat4::IDENTITY.to_cols_array_2d());
-        for (entity, mesh, pose, visible) in query.iter(world) {
+        for (entity, mesh, pose, visible) in mesh_query.iter(world) {
             let pose =
                 GlobalTransform::from_affine(crate::gpu::presentation_pose(world, entity, pose));
             if !pose.matrix().is_finite()
@@ -559,7 +574,7 @@ impl SelectionMask3dPass {
             {
                 continue;
             }
-            let selected = match self.classify {
+            let selected = match *classify {
                 Classifier::Entity(classify) => {
                     let Some(selected) = classify(world, entity) else {
                         continue;
@@ -568,8 +583,7 @@ impl SelectionMask3dPass {
                 }
                 Classifier::Material(_) => false,
             };
-            let Some(mesh) = self
-                .snapshots
+            let Some(mesh) = snapshots
                 .resolve(world, &mesh.0)
                 .filter(|m| m.topology() == MeshTopology::TriangleList)
             else {
@@ -585,10 +599,10 @@ impl SelectionMask3dPass {
                         world,
                         Some(entity),
                         inverse,
-                        &mut self.skin_model_scratch,
-                        &mut self.skin_palette,
+                        skin_model_scratch,
+                        skin_palette,
                     );
-                    self.skin_palette.as_slice()
+                    skin_palette.as_slice()
                 } else {
                     world
                         .get::<SkinnedMesh>(entity)
@@ -601,15 +615,16 @@ impl SelectionMask3dPass {
             }
             let material = world
                 .get::<StandardMaterial>(entity)
-                .and_then(|base| self.materials.resolve(world, &base.0));
+                .and_then(|base| materials.resolve(world, &base.0));
             let surface = world
                 .get::<DetailLayer3d>(entity)
                 .cloned()
                 .unwrap_or_default();
             let transform = pose.matrix();
-            let cutout = if let Some(mask) = material.as_deref().and_then(|base| {
-                Cutout::capture(world, &mut self.images, base, &surface, transform)
-            }) {
+            let cutout = if let Some(mask) = material
+                .as_deref()
+                .and_then(|base| Cutout::capture(world, images, base, &surface, transform))
+            {
                 let mut mask = mask;
                 if let Some(color) = world
                     .get::<nara_render_data::MaterialParameterOverrides>(entity)

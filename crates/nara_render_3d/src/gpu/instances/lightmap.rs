@@ -15,6 +15,21 @@ pub(in crate::gpu) struct DrawLightmap {
     pub(in crate::gpu) uv_set: LightmapUvSet,
     pub(in crate::gpu) intensity: f32,
     pub(in crate::gpu) replaces_diffuse_ibl: bool,
+    pub(in crate::gpu) shadowmask_lights: [[u32; 4]; 4],
+}
+
+fn precompute_shadowmask_lights(
+    atlas: &LightmapAtlas3d,
+    instance: Option<SceneInstanceId>,
+) -> [[u32; 4]; 4] {
+    let mut lights = [[0; 4]; 4];
+    for (channel, &uuid) in lights
+        .iter_mut()
+        .zip(&atlas.page_layout().shadowmask_lights)
+    {
+        *channel = crate::gpu::lightmap::shadowmask_key(instance, uuid);
+    }
+    lights
 }
 
 pub(in crate::gpu) fn has_lightmaps(world: &World) -> bool {
@@ -50,14 +65,17 @@ fn bound_lightmap(
     unresolved: &mut bool,
 ) -> Option<DrawLightmap> {
     if let Some(map) = entity.get::<Lightmap3d>() {
+        let instance = entity.get::<SceneMember>().map(|member| member.0);
+        let shadowmask_lights = precompute_shadowmask_lights(&map.atlas, instance);
         return Some(DrawLightmap {
             atlas: map.atlas.as_ref().clone(),
-            instance: entity.get::<SceneMember>().map(|member| member.0),
+            instance,
             layer: map.layer,
             uv_rect: map.uv_rect,
             uv_set: map.uv_set,
             intensity: map.intensity,
             replaces_diffuse_ibl: map.replaces_diffuse_ibl,
+            shadowmask_lights,
         });
     }
     let map = entity.get::<Lightmap3dSource>()?;
@@ -76,6 +94,7 @@ fn bound_lightmap(
         *unresolved = true;
         return None;
     };
+    let shadowmask_lights = precompute_shadowmask_lights(atlas, Some(instance));
     Some(DrawLightmap {
         atlas: atlas.clone(),
         instance: Some(instance),
@@ -84,6 +103,7 @@ fn bound_lightmap(
         uv_set: map.uv_set,
         intensity: map.intensity,
         replaces_diffuse_ibl: map.replaces_diffuse_ibl,
+        shadowmask_lights,
     })
 }
 
