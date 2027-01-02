@@ -31,6 +31,7 @@ struct ViewData {
     // --- Wave 10B-1: Temporal & Camera-Relative ---
     prev_world_to_clip: mat4x4<f32>,
     temporal: vec4<f32>,
+    // Camera world origin (xyz) and directional shadow near distance (w).
     camera_world_origin: vec4<f32>,
     globals: GlobalShaderParams,
     cloud_shadow_bounds: vec4<f32>,
@@ -52,11 +53,13 @@ const SHADING_CLUSTER_DENSITY = 6u;
 const SHADING_LOD_LEVEL = 7u;
 const SURFACE_MASK = 0x00ffffffu;
 
-// Match directional_visibility, including the final fade to the far region.
-fn cascade_color(splits: vec4f, depth: f32) -> vec3f {
-    if splits.z <= 0.0 || depth >= splits.z { return vec3f(0.105, 0.045, 0.21); }
+// Match directional_visibility, including the near-distance cutoff and final fade to the far region.
+fn cascade_color_with_near(splits: vec4f, near_distance: f32, depth: f32) -> vec3f {
+    if splits.z <= 0.0 || (near_distance > 0.0 && depth < near_distance) || depth >= splits.z {
+        return vec3f(0.105, 0.045, 0.21);
+    }
     let level = u32(depth > splits.x) + u32(depth > splits.y);
-    let previous = select(0.0, splits[max(level, 1u) - 1u], level > 0u);
+    let previous = select(near_distance, splits[max(level, 1u) - 1u], level > 0u);
     let end = splits[level];
     let start = mix(end, previous, splits.w);
     if depth > start {
@@ -64,6 +67,10 @@ fn cascade_color(splits: vec4f, depth: f32) -> vec3f {
     }
     return array<vec3f, 3>(vec3f(0.04, 0.92, 0.15), vec3f(1.0, 0.62, 0.035),
         vec3f(0.08, 0.48, 1.0))[level];
+}
+
+fn cascade_color(splits: vec4f, depth: f32) -> vec3f {
+    return cascade_color_with_near(splits, 0.0, depth);
 }
 
 fn density_color(count: u32) -> vec3f {

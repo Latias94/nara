@@ -99,7 +99,8 @@ pub(in crate::gpu) struct Cascades {
     pub(in crate::gpu) frozen: [Option<FrozenCascade>; CASCADE_COUNT],
     origin: Vec3,
     near_center_relative: Vec3,
-    splits: [f32; CASCADE_COUNT],
+    pub(super) near_offset: f32,
+    pub(super) splits: [f32; CASCADE_COUNT],
     pub(in crate::gpu) texel_sizes: [f32; CASCADE_COUNT],
     pub(super) inverse_depth_spans: [f32; CASCADE_COUNT],
     light: usize,
@@ -114,7 +115,8 @@ pub(in crate::gpu) struct CascadeProjection {
     rays: [nara_core::Ray3d; 4],
     origin: Vec3,
     near_center_relative: Vec3,
-    splits: [f32; CASCADE_COUNT],
+    pub(super) near_offset: f32,
+    pub(super) splits: [f32; CASCADE_COUNT],
 }
 
 impl CascadeProjection {
@@ -126,12 +128,18 @@ impl CascadeProjection {
         let far_center_clip = mapping.clip_to_world_matrix().w_axis;
         let far_center = far_center_clip.truncate() / far_center_clip.w;
         let finite_far = distance(far_center);
+        let near_offset = if config.shadow_near_distance.is_finite() {
+            config.shadow_near_distance.max(0.0)
+        } else {
+            0.0
+        };
         let last = if finite_far.is_finite() && finite_far > 0.0 {
             finite_far.min(config.shadow_distance)
         } else {
             config.shadow_distance
         };
-        if last <= 0.0 {
+        let span = last - near_offset;
+        if !last.is_finite() || !span.is_finite() || span <= 0.0 {
             return None;
         }
 
@@ -143,16 +151,23 @@ impl CascadeProjection {
                 .abs()
                 .max(0.01)
         };
+        let d_near = near + near_offset;
         let splits = std::array::from_fn(|i| {
             let fraction = (i + 1) as f32 / CASCADE_COUNT as f32;
-            let linear = last * fraction;
-            if camera.eye.w == 0.0 || i + 1 == CASCADE_COUNT {
+            let linear = near_offset + span * fraction;
+            if i + 1 == CASCADE_COUNT {
+                last
+            } else if camera.eye.w == 0.0 {
                 linear
             } else {
-                let logarithmic = near * ((1.0 + last / near).powf(fraction) - 1.0);
+                let logarithmic =
+                    d_near * ((1.0 + span / d_near).powf(fraction) - 1.0) + near_offset;
                 0.35 * linear + 0.65 * logarithmic
             }
         });
+        if !splits.into_iter().all(f32::is_finite) {
+            return None;
+        }
         let rays = [
             Vec2::NEG_ONE,
             Vec2::new(-1.0, 1.0),
@@ -176,6 +191,7 @@ impl CascadeProjection {
             rays,
             origin,
             near_center_relative,
+            near_offset,
             splits,
         })
     }
@@ -236,6 +252,7 @@ impl Cascades {
             rays,
             origin: projection_origin,
             near_center_relative,
+            near_offset,
             splits,
         } = *projection;
         let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
@@ -338,9 +355,13 @@ impl Cascades {
         let mut inverse_depth_spans = [0.0; CASCADE_COUNT];
         for (index, matrix) in matrices.iter_mut().enumerate() {
             let start = if index == 0 {
-                0.0
+                near_offset
             } else {
-                let prior = if index == 1 { 0.0 } else { splits[index - 2] };
+                let prior = if index == 1 {
+                    near_offset
+                } else {
+                    splits[index - 2]
+                };
                 splits[index - 1] * (1.0 - config.cascade_overlap) + prior * config.cascade_overlap
             };
             let end = splits[index];
@@ -435,6 +456,7 @@ impl Cascades {
             static_bounds,
             origin: projection_origin,
             near_center_relative,
+            near_offset,
             splits,
             texel_sizes,
             inverse_depth_spans,
@@ -449,6 +471,7 @@ impl Cascades {
 
     pub(in crate::gpu) fn write_view(&self, data: &mut ViewData, camera: ViewGeometry) {
         let origin = Vec4::from_array(data.camera_world_origin).truncate();
+        data.camera_world_origin[3] = self.near_offset;
         data.shadow_matrices = self
             .matrices
             .map(|matrix| matrix.relative_to(origin).to_cols_array_2d());
@@ -494,6 +517,7 @@ impl Cascades {
             light_radiance: self.light_radiance,
             is_dominant: self.light == 0,
             filter: self.filter,
+            near_distance: self.near_offset,
             pcss: self.pcss,
             splits: Vec4::new(self.splits[0], self.splits[1], self.splits[2], self.overlap),
             texel_sizes: self.texel_sizes,

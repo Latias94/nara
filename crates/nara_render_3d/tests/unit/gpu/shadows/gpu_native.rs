@@ -998,3 +998,205 @@ mod depth_regressions {
         assert!(occupied(&cached[2]) > 0 && occupied(&cached[2]) < occupied(&summer[2]));
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn telephoto_shadow_near_distance_gpu_sharper_shadows_and_clean_near_cutoff() {
+    let mut world = World::new();
+    let base_config = ShadowConfig3d {
+        cascade_resolution: 64,
+        shadow_distance: 52.0,
+        shadow_near_distance: 0.0,
+        softness: 0.0,
+        static_cascade_cache: true,
+        ..Default::default()
+    };
+    world.insert_resource(base_config);
+    world.spawn(crate::AmbientLight {
+        color: Color::BLACK,
+        intensity: 0.0,
+    });
+    let camera_entity = world
+        .spawn((crate::Camera::pbr_3d(), HdrSettings::linear()))
+        .id();
+
+    // Light angled downward and forward (-Z): illuminates +Z receiver quads while keeping
+    // casters above the camera sightline to y = 0.
+    let light_rotation = Quat::from_rotation_x(-0.55);
+    let toward_light = -(light_rotation * Vec3::NEG_Z);
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 3.0,
+            shadows_enabled: true,
+        },
+        Transform {
+            rotation: light_rotation,
+            ..Default::default()
+        },
+    ));
+
+    let matte = StandardMaterial::default().roughness(1.0).metallic(0.0);
+
+    // 1) Foreground receiver at z = -10.3 (depth = 10.0m, < shadow_near_distance = 20.0),
+    // placed in the left half of the 256x128 viewport (ndc.x = -0.5 -> x = -2.76m).
+    let fg_center = Vec3::new(-2.76, 0.0, -10.3);
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(3.2, 2.4)).unwrap()),
+        Transform::from_translation(fg_center),
+        matte.clone(),
+        crate::NotShadowCaster,
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.2, 0.8, 0.4)).unwrap()),
+        Transform::from_translation(fg_center + toward_light * 2.0),
+        matte.clone(),
+    ));
+
+    // 2) Tabletop receiver at z = -24.3 (depth = 24.0m, inside [20.0, 52.0]),
+    // placed in the right half of the viewport (ndc.x = +0.5 -> x = +6.51m).
+    let board_center = Vec3::new(6.51, 0.0, -24.3);
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(9.0, 6.0)).unwrap()),
+        Transform::from_translation(board_center),
+        matte.clone(),
+        crate::NotShadowCaster,
+    ));
+    // Two narrow bars separated by a 0.65m gap centered at board_center (resolution target):
+    // at resolution = 64, Cascade 2 texels (~0.75m) alias the gap, while Cascade 0 (~0.28m)
+    // resolves both bars and the bright lit slit between them.
+    for dx in [-0.65_f32, 0.65_f32] {
+        world.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.65, 2.2, 0.4)).unwrap()),
+            Transform::from_translation(board_center + Vec3::X * dx + toward_light * 4.0),
+            matte.clone(),
+        ));
+    }
+
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+    spatial.run(&mut world);
+
+    let extent = Extent2d::new(256, 128).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let proj = CameraProjection::Perspective {
+        fov_y: 30.0_f32.to_radians(),
+        near: 0.3,
+        far: Some(120.0),
+    };
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera_entity,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        proj.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    let pipeline = nara_render_core::ViewPipelineId::RENDER_3D;
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    let mut render = |world: &World, frame| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        crate::gpu::readback::wait_for_submission(&gpu, report.submission);
+        renderer.poll_gpu().unwrap();
+        let stats = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap()
+            .cascade_stats(view.id)
+            .unwrap();
+        (read_image(&gpu, &output), stats)
+    };
+
+    let luma = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * 256 + x][0];
+
+    let (baseline_px, baseline_stats) = render(&world, 1);
+    assert_eq!(
+        baseline_stats.static_reasons,
+        [Some(crate::CascadeRedraw::Cold); 3]
+    );
+
+    // Switch shadow_near_distance from 0.0 -> 20.0; static cache must invalidate via Settings.
+    world.insert_resource(base_config.with_shadow_near_distance(20.0));
+    let (compressed_px, compressed_stats) = render(&world, 2);
+    assert_eq!(
+        compressed_stats.static_reasons,
+        [Some(crate::CascadeRedraw::Settings); 3]
+    );
+
+    // 1) Near foreground receiver (depth = 10m < 20m):
+    //    - Baseline (near = 0.0): shadowed at center (64, 64), lit at side (38, 64).
+    //    - Compressed (near = 20.0): cleanly unshadowed (1.0 visibility) at (64, 64).
+    let fg_lit_base = luma(&baseline_px, 38, 64);
+    let fg_center_base = luma(&baseline_px, 64, 64);
+    let fg_lit_comp = luma(&compressed_px, 38, 64);
+    let fg_center_comp = luma(&compressed_px, 64, 64);
+    assert!(
+        fg_lit_base > 100 && fg_center_base < fg_lit_base / 2,
+        "expected foreground shadowed at near=0: lit={fg_lit_base}, center={fg_center_base}"
+    );
+    assert!(
+        fg_lit_comp > 100 && fg_center_comp.abs_diff(fg_lit_comp) <= 2,
+        "expected foreground cleanly unshadowed at near=20: lit={fg_lit_comp}, center={fg_center_comp}"
+    );
+
+    // 2) Tabletop receiver (depth = 24m inside [20m, 52m]):
+    //    Check the lit reference at (156, 64), both bar shadows around x = 186 and x = 198,
+    //    and the bright slit between them at x = 192.
+    let board_lit = luma(&compressed_px, 156, 64);
+    assert!(board_lit > 100, "expected lit tabletop: {board_lit}");
+    let row_slice = |pixels: &[[u8; 4]], x0: usize, x1: usize| -> Vec<u8> {
+        (x0..=x1).map(|x| luma(pixels, x, 64)).collect()
+    };
+    let left_bar_min_comp = *row_slice(&compressed_px, 182, 189).iter().min().unwrap();
+    let right_bar_min_comp = *row_slice(&compressed_px, 195, 202).iter().min().unwrap();
+    let gap_peak_comp = *row_slice(&compressed_px, 190, 194).iter().max().unwrap();
+
+    assert!(
+        left_bar_min_comp < board_lit / 2 && right_bar_min_comp < board_lit / 2,
+        "expected both tabletop bars to cast solid shadows at near=20: lit={board_lit}, left={left_bar_min_comp}, right={right_bar_min_comp}"
+    );
+    assert!(
+        u16::from(gap_peak_comp) > u16::from(board_lit) * 3 / 4,
+        "expected bright resolved slit between bars at near=20: lit={board_lit}, gap={gap_peak_comp}"
+    );
+
+    // Measure bar-gap modulation depth: compressed Cascade 0 must resolve the slit much better
+    // than baseline Cascade 2 (or baseline fails to resolve the slit cleanly).
+    let left_bar_min_base = *row_slice(&baseline_px, 182, 189).iter().min().unwrap();
+    let right_bar_min_base = *row_slice(&baseline_px, 195, 202).iter().min().unwrap();
+    let gap_peak_base = *row_slice(&baseline_px, 190, 194).iter().max().unwrap();
+    let base_slit_contrast =
+        i32::from(gap_peak_base) - i32::from(left_bar_min_base.max(right_bar_min_base));
+    let comp_slit_contrast =
+        i32::from(gap_peak_comp) - i32::from(left_bar_min_comp.max(right_bar_min_comp));
+    assert!(
+        comp_slit_contrast > base_slit_contrast + 20,
+        "expected measurably sharper tabletop shadow resolution with shadow_near_distance=20: \
+         comp_contrast={comp_slit_contrast} (gap={gap_peak_comp}, bars={left_bar_min_comp}/{right_bar_min_comp}) \
+         vs base_contrast={base_slit_contrast} (gap={gap_peak_base}, bars={left_bar_min_base}/{right_bar_min_base})"
+    );
+
+    renderer.check_errors().unwrap();
+}

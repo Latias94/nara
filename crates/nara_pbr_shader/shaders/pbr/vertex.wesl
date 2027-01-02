@@ -2,7 +2,7 @@ import package::core::math::{unit};
 import package::pbr::bindings::{
     REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, appearances, draws, view,
     SURFACE_MASK, SHADING_LOD_LEVEL, SHADING_SHADOW_CASCADES, SHADING_CLUSTER_DENSITY,
-    cascade_color, density_color, debug_form,
+    cascade_color_with_near, density_color, debug_form,
 };
 @if(PBR_LIT) import package::pbr::bindings::cluster_words;
 @if(PBR_LIT) import package::pbr::cluster_grid::{cluster_cell, cluster_table_start};
@@ -74,7 +74,7 @@ fn debug_color(input: Varyings, normal: vec3f, indirect_bits: u32) -> vec3f {
     let mode = view.reflection_view.z;
     if mode == SHADING_SHADOW_CASCADES {
         let depth = dot(vec4f(input.relative, 1.0), view.shadow_depth_axis);
-        return cascade_color(view.shadow_splits, depth) * debug_form(normal);
+        return cascade_color_with_near(view.shadow_splits, view.camera_world_origin.w, depth) * debug_form(normal);
     }
     if mode == SHADING_CLUSTER_DENSITY {
         var count = 0u;

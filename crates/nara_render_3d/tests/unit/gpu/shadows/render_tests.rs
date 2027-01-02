@@ -454,3 +454,334 @@ fn exempt_camera_cascades_ignore_world_offset_for_snapping_and_cache() {
         assert_eq!(a.relative, b.relative);
     }
 }
+
+#[test]
+fn telephoto_shadow_near_distance_compresses_cascades_and_shrinks_texel_size() {
+    use bytemuck::Zeroable;
+
+    let (mut world, image, view) = oblique_cascade_scene();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let proj = CameraProjection::Perspective {
+        fov_y: 30.0_f32.to_radians(),
+        near: 0.3,
+        far: Some(120.0),
+    };
+    let make_pkt = |frame| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            mapping: proj
+                .view_mapping(Mat4::IDENTITY, view.viewport)
+                .unwrap()
+                .into(),
+            ..view
+        });
+        build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut scene = SceneWorld::default();
+    let fit_with = |scene: &mut SceneWorld, world: &mut World, frame, near_distance| {
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 512,
+            shadow_distance: 52.0,
+            shadow_near_distance: near_distance,
+            ..Default::default()
+        });
+        let pkt = make_pkt(frame);
+        let mut target = Default::default();
+        scene.capture(&mut target, world, &pkt, false, &LodViews::default());
+        let camera = ViewGeometry::new(pkt.views()[0].mapping_3d().unwrap()).unwrap();
+        let projection = super::CascadeProjection::new(camera, target.shadow_config).unwrap();
+        let cascades = Cascades::new(
+            &scene.view(&target),
+            camera,
+            &projection,
+            &ViewVisibility::default(),
+            512,
+            &[],
+        )
+        .unwrap();
+        (camera, cascades)
+    };
+
+    let (_, baseline) = fit_with(&mut scene, &mut world, 1, 0.0);
+    let (camera, compressed) = fit_with(&mut scene, &mut world, 2, 20.0);
+
+    assert_eq!(baseline.near_offset, 0.0);
+    assert_eq!(compressed.near_offset, 20.0);
+    assert!(compressed.splits[0] > 20.0 && compressed.splits[0] < compressed.splits[1]);
+    assert!(compressed.splits[1] < compressed.splits[2]);
+    assert!((compressed.splits[2] - 52.0).abs() < 1e-4);
+
+    // Tabletop depth 24m falls into Cascade 2 without shadow_near_distance, and Cascade 0 with it.
+    let tabletop_depth = 24.0;
+    assert!(tabletop_depth > baseline.splits[1] && tabletop_depth <= baseline.splits[2]);
+    assert!(tabletop_depth >= compressed.near_offset && tabletop_depth <= compressed.splits[0]);
+
+    let baseline_tabletop_texel = baseline.texel_sizes[2];
+    let compressed_tabletop_texel = compressed.texel_sizes[0];
+    let gain = baseline_tabletop_texel / compressed_tabletop_texel;
+    assert!(
+        gain >= 2.0,
+        "expected >= 2x finer texel size on tabletop (24m): baseline C2={baseline_tabletop_texel}, compressed C0={compressed_tabletop_texel}, gain={gain:.2}x"
+    );
+    assert!(
+        compressed.texel_sizes[2] < baseline.texel_sizes[2],
+        "far cascade should also tighten: compressed={} vs baseline={}",
+        compressed.texel_sizes[2],
+        baseline.texel_sizes[2]
+    );
+
+    // ViewData packing writes near_offset into camera_world_origin.w without disturbing xyz.
+    let mut data = super::ViewData::zeroed();
+    let origin = Vec3::new(12.5, -3.25, 7.0);
+    data.camera_world_origin = origin.extend(0.0).to_array();
+    compressed.write_view(&mut data, camera);
+    assert_eq!(data.camera_world_origin, [12.5, -3.25, 7.0, 20.0]);
+    assert_eq!(data.shadow_splits[..3], compressed.splits);
+}
+
+#[test]
+fn zero_and_invalid_shadow_near_distance_match_legacy_splits_and_orthographic() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let persp = CameraProjection::Perspective {
+        fov_y: 30.0_f32.to_radians(),
+        near: 0.3,
+        far: Some(120.0),
+    };
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        mapping: persp
+            .view_mapping(Mat4::IDENTITY, view.viewport)
+            .unwrap()
+            .into(),
+        ..view
+    });
+    let pkt = build_image_render_frame_packet(generation, 1, &views, image)
+        .unwrap()
+        .unwrap();
+    let camera = ViewGeometry::new(pkt.views()[0].mapping_3d().unwrap()).unwrap();
+
+    let last = 52.0_f32;
+    let near = 0.3_f32;
+    let expected_legacy: [f32; 3] = std::array::from_fn(|i| {
+        let fraction = (i + 1) as f32 / 3.0;
+        let linear = last * fraction;
+        if i == 2 {
+            linear
+        } else {
+            let logarithmic = near * ((1.0 + last / near).powf(fraction) - 1.0);
+            0.35 * linear + 0.65 * logarithmic
+        }
+    });
+
+    let base_config = ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: last,
+        shadow_near_distance: 0.0,
+        ..Default::default()
+    };
+    let base_proj = super::CascadeProjection::new(camera, base_config).unwrap();
+    assert_eq!(base_proj.near_offset, 0.0);
+    for (actual, expected) in base_proj.splits.into_iter().zip(expected_legacy) {
+        assert!((actual - expected).abs() <= 1e-5, "{actual} != {expected}");
+    }
+
+    let mut scene = SceneWorld::default();
+    world.insert_resource(base_config);
+    let mut target = Default::default();
+    scene.capture(&mut target, &world, &pkt, false, &LodViews::default());
+    let base_cascades = Cascades::new(
+        &scene.view(&target),
+        camera,
+        &base_proj,
+        &ViewVisibility::default(),
+        256,
+        &[],
+    )
+    .unwrap();
+
+    // Non-finite and negative shadow_near_distance must sanitize identically to 0.0 even raw.
+    for invalid in [-15.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let raw_config = ShadowConfig3d {
+            shadow_near_distance: invalid,
+            ..base_config
+        };
+        let proj = super::CascadeProjection::new(camera, raw_config).unwrap();
+        assert_eq!(proj.near_offset, 0.0);
+        assert_eq!(proj.splits, base_proj.splits);
+        let cascades = Cascades::new(
+            &scene.view(&target),
+            camera,
+            &proj,
+            &ViewVisibility::default(),
+            256,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cascades.texel_sizes, base_cascades.texel_sizes);
+    }
+
+    // Orthographic cameras distribute splits linearly across [shadow_near_distance, last].
+    let ortho = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 10.0,
+        near: 0.25,
+        far: 80.0,
+    };
+    let mut ortho_views = ExtractedViews::default();
+    ortho_views.push(ExtractedView {
+        mapping: ortho
+            .view_mapping(Mat4::IDENTITY, view.viewport)
+            .unwrap()
+            .into(),
+        ..view
+    });
+    let ortho_pkt = build_image_render_frame_packet(generation, 2, &ortho_views, image)
+        .unwrap()
+        .unwrap();
+    let ortho_cam = ViewGeometry::new(ortho_pkt.views()[0].mapping_3d().unwrap()).unwrap();
+    let ortho_proj = super::CascadeProjection::new(
+        ortho_cam,
+        ShadowConfig3d {
+            shadow_near_distance: 10.0,
+            shadow_distance: 40.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ortho_proj.near_offset, 10.0);
+    assert_eq!(ortho_proj.splits, [20.0, 30.0, 40.0]);
+}
+
+#[test]
+fn shadow_near_distance_at_or_above_far_disables_cascades_cleanly() {
+    let (_, image, view) = oblique_cascade_scene();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let make_cam = |far| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            mapping: CameraProjection::Perspective {
+                fov_y: 30.0_f32.to_radians(),
+                near: 0.3,
+                far: Some(far),
+            }
+            .view_mapping(Mat4::IDENTITY, view.viewport)
+            .unwrap()
+            .into(),
+            ..view
+        });
+        let pkt = build_image_render_frame_packet(generation, 1, &views, image)
+            .unwrap()
+            .unwrap();
+        ViewGeometry::new(pkt.views()[0].mapping_3d().unwrap()).unwrap()
+    };
+
+    let cam_long = make_cam(120.0);
+    for near_distance in [52.0, 52.001, 100.0] {
+        let config = ShadowConfig3d {
+            shadow_distance: 52.0,
+            shadow_near_distance: near_distance,
+            ..Default::default()
+        };
+        assert!(
+            super::CascadeProjection::new(cam_long, config).is_none(),
+            "expected None when shadow_near_distance ({near_distance}) >= shadow_distance (52.0)"
+        );
+    }
+
+    // Also returns None when camera far plane is closer than shadow_near_distance.
+    let cam_short = make_cam(15.0);
+    let config = ShadowConfig3d {
+        shadow_distance: 52.0,
+        shadow_near_distance: 20.0,
+        ..Default::default()
+    };
+    assert!(super::CascadeProjection::new(cam_short, config).is_none());
+}
+
+#[test]
+fn static_cascade_cache_invalidates_when_shadow_near_distance_changes() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let config0 = ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 52.0,
+        shadow_near_distance: 0.0,
+        static_cascade_cache: true,
+        static_cascade_guard_band: 0.25,
+        static_cascade_snap_texels: 4,
+        ..Default::default()
+    };
+    world.insert_resource(config0);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let proj = CameraProjection::Perspective {
+        fov_y: 30.0_f32.to_radians(),
+        near: 0.3,
+        far: Some(120.0),
+    };
+    let make_pkt = |frame| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            mapping: proj
+                .view_mapping(Mat4::IDENTITY, view.viewport)
+                .unwrap()
+                .into(),
+            ..view
+        });
+        build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut scene = SceneWorld::default();
+    let pkt0 = make_pkt(1);
+    let mut target = Default::default();
+    scene.capture(&mut target, &world, &pkt0, false, &LodViews::default());
+    let cam = ViewGeometry::new(pkt0.views()[0].mapping_3d().unwrap()).unwrap();
+    let c0 = Cascades::new_with_cache(
+        &scene.view(&target),
+        (cam, target.world_origin),
+        &super::CascadeProjection::new(cam, target.shadow_config).unwrap(),
+        &ViewVisibility::default(),
+        config0.cascade_resolution,
+        &[],
+        None,
+    )
+    .unwrap();
+    assert!(c0.frozen.iter().all(Option::is_some));
+
+    let hint = super::StaticPlanHint {
+        resolution: config0.cascade_resolution,
+        config: config0,
+        light_entity: target.lighting(RenderLayers::DEFAULT).sun_entity(),
+        light_direction: c0.light_direction,
+        filter: c0.filter,
+        pcss: c0.pcss,
+        visibility: ViewVisibility::default(),
+        static_bounds: c0.static_bounds.clone(),
+        frozen: c0.frozen,
+    };
+
+    // Changing only shadow_near_distance must reject the cached hint and refit all cascades.
+    let config1 = config0.with_shadow_near_distance(20.0);
+    world.insert_resource(config1);
+    let pkt1 = make_pkt(2);
+    let mut target = Default::default();
+    scene.capture(&mut target, &world, &pkt1, false, &LodViews::default());
+    let c1 = Cascades::new_with_cache(
+        &scene.view(&target),
+        (cam, target.world_origin),
+        &super::CascadeProjection::new(cam, target.shadow_config).unwrap(),
+        &ViewVisibility::default(),
+        config1.cascade_resolution,
+        &[],
+        Some(&hint),
+    )
+    .unwrap();
+    assert_eq!(c1.near_offset, 20.0);
+    assert_ne!(c1.splits, c0.splits);
+    assert_ne!(c1.matrices[0].relative, c0.matrices[0].relative);
+    assert_ne!(c1.texel_sizes[0], c0.texel_sizes[0]);
+}
