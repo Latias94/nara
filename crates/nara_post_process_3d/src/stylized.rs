@@ -57,6 +57,7 @@ struct StylizedUniform {
     parameters: [f32; 4],
     extra: [f32; 4],
     ink: [f32; 4],
+    calligraphy: [f32; 4],
     geometry: nara_render_core::gpu::RegionUniform,
 }
 
@@ -140,7 +141,7 @@ macro_rules! stylized_pass {
                 let viewport = view.viewport;
                 let [dx, dy] = crate::geometry_jitter(context,&view);
                 let projection = view.projection;
-                let (parameters, mut extra, ink) = ($parameters)(settings);
+                let (parameters, mut extra, ink, calligraphy) = ($parameters)(settings);
                 extra[3] = u8::from(graph.has_read(3)).into();
                 let uniform = StylizedUniform {
                     viewport: [viewport.physical_x, viewport.physical_y, viewport.physical_width, viewport.physical_height].map(|pixel| pixel as f32),
@@ -149,6 +150,7 @@ macro_rules! stylized_pass {
                     parameters,
                     extra,
                     ink,
+                    calligraphy,
                     geometry:crate::geometry_uniform(context,&view)?,
                 };
                 self.effect.record(context, graph, bytemuck::bytes_of(&uniform))
@@ -191,6 +193,7 @@ stylized_pass!(
             0.0
         ],
         [0.0; 4],
+        [0.0; 4],
     )
 );
 
@@ -209,7 +212,7 @@ stylized_pass!(
 );
 
 // Keep thickness in display pixels even when geometry runs at a lower resolution.
-fn ink_parameters(settings: InkCreaseSettings3d) -> ([f32; 4], [f32; 4], [f32; 4]) {
+fn ink_parameters(settings: InkCreaseSettings3d) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     (
         [
             settings.thickness,
@@ -223,6 +226,12 @@ fn ink_parameters(settings: InkCreaseSettings3d) -> ([f32; 4], [f32; 4], [f32; 4
             settings.ink_color.g,
             settings.ink_color.b,
             settings.opacity * settings.ink_color.a,
+        ],
+        [
+            settings.far_opacity_scale,
+            settings.far_width_scale,
+            settings.foliage_chatter_suppression,
+            0.0,
         ],
     )
 }

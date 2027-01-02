@@ -768,6 +768,7 @@ impl Gpu3dPass {
                 Ok(())
             }
             schedule::MTOON_OUTLINE
+            | schedule::XRAY_SILHOUETTE
             | schedule::SCENE_COLOR_OPAQUE
             | schedule::TRANSPARENT_Z_WRITE
             | schedule::TRANSPARENT_PRE_OIT

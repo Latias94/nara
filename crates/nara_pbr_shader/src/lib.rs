@@ -18,6 +18,7 @@ pub mod pso_manifest;
 pub mod replay;
 #[cfg(feature = "graph-authoring")]
 pub mod shader_graph;
+mod stylized_ink;
 
 /// Opts an opaque draw out of receiving clustered decals.
 pub const NO_DECAL_RECEIVER_FLAG: u32 = 1 << 6;
@@ -32,8 +33,13 @@ pub fn material_3d_bases_fingerprint() -> [u8; 32] {
 mod import;
 
 #[cfg(feature = "shader-wesl")]
-const NARA_MODULES: &[(&str, &str)] =
-    &[("nara::pbr::brdf", include_str!("../shaders/pbr/brdf.wesl"))];
+const NARA_MODULES: &[(&str, &str)] = &[
+    ("nara::pbr::brdf", include_str!("../shaders/pbr/brdf.wesl")),
+    (
+        "nara::pbr::stylized_ink",
+        include_str!("../shaders/pbr/stylized_ink.wesl"),
+    ),
+];
 
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 pub use import::register_material_3d_wesl_importer;
@@ -73,6 +79,7 @@ pub use pso_manifest::{
     MAX_PSO_MANIFEST_COOKED_BYTES, PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest,
     PsoManifestEntry, PsoManifestError, PsoPassMask, stock_shader_digest,
 };
+pub use stylized_ink::StylizedInkMaterialPreset3d;
 
 #[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../tests/unit/webgpu_budget.rs"]

@@ -470,6 +470,60 @@ impl FrameData {
                 u32::from(temporal.reset_geometry) as f32,
             ];
             data.camera_world_origin = origin.extend(0.0).to_array();
+            data.cutaway_floor = [0.0; 4];
+            data.cutaway_sightline = [0.0; 4];
+            if let Some(cutaway) = settings.and_then(|s| s.tactical_cutaway)
+                && cutaway.is_active()
+            {
+                let world_origin = if settings.is_some_and(|s| s.camera_origin_exempt) {
+                    [0.0; 3]
+                } else {
+                    scene.world_origin.accumulated_offset
+                };
+                let max_loss = (1.0 - cutaway.min_opacity).clamp(0.0, 1.0);
+                if cutaway.floor_active()
+                    && let Some(floor_y) = cutaway.floor_cutaway_y
+                {
+                    let rebased_y =
+                        ((f64::from(floor_y) - world_origin[1]) - f64::from(origin.y)) as f32;
+                    let inv_band = if cutaway.cutaway_transition_band <= 1.0e-4 {
+                        1.0e5
+                    } else {
+                        1.0 / cutaway.cutaway_transition_band
+                    };
+                    data.cutaway_floor[0] = rebased_y;
+                    data.cutaway_floor[1] = inv_band;
+                }
+                data.cutaway_floor[2] = max_loss;
+                if cutaway.sightline_active()
+                    && let Some(target_world) = cutaway.sightline_target_world
+                {
+                    let target_rel = Vec3::new(
+                        ((f64::from(target_world.x) - world_origin[0]) - f64::from(origin.x))
+                            as f32,
+                        ((f64::from(target_world.y) - world_origin[1]) - f64::from(origin.y))
+                            as f32,
+                        ((f64::from(target_world.z) - world_origin[2]) - f64::from(origin.z))
+                            as f32,
+                    );
+                    let projected = clip * target_rel.extend(1.0);
+                    if projected.w > 1.0e-5 && projected.is_finite() {
+                        let ndc = projected.truncate() / projected.w;
+                        let px_x = viewport.physical_x as f32
+                            + (ndc.x * 0.5 + 0.5) * viewport.physical_width as f32;
+                        let px_y = viewport.physical_y as f32
+                            + (0.5 - ndc.y * 0.5) * viewport.physical_height as f32;
+                        let target_depth = target_rel.dot(camera.forward);
+                        data.cutaway_floor[3] = target_depth - cutaway.sightline_depth_margin;
+                        data.cutaway_sightline = [
+                            px_x,
+                            px_y,
+                            cutaway.sightline_radius_px,
+                            cutaway.sightline_softness_px,
+                        ];
+                    }
+                }
+            }
             data.reflection_view[0] = view_index as u32;
             let view_mask = 1 << view_index;
             let probes = ready_probes

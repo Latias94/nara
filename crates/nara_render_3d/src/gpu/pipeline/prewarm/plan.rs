@@ -37,7 +37,8 @@ fn pass_order(pass: PassPipeline) -> impl Ord {
         SurfaceReplay(m, s, output, cloud) => (5, Some(m), None, s, None, output as u8, cloud),
         Outline(m, s, occluded) => (6, Some(m), None, s, None, 0, occluded),
         MToonOutline(m, f, s, l, cloud) => (7, Some(m), Some(f), s, Some(l), 0, cloud),
-        Shadow(m) => (8, Some(m), None, MsaaSamples::Off, None, 0, false),
+        XRaySilhouette(m, f, s) => (8, Some(m), Some(f), s, None, 0, false),
+        Shadow(m) => (9, Some(m), None, MsaaSamples::Off, None, 0, false),
     };
     let mesh = mesh.map(|m| {
         (

@@ -280,10 +280,13 @@ pub struct VisibilityView3d<'a> {
     depth: Option<&'a SoftwareDepthBuffer>,
 }
 impl VisibilityView3d<'_> {
-    pub fn is_visible(&self, id: Entity, bounds: &Aabb3d) -> bool {
+    pub fn is_room_visible(&self, id: Entity, bounds: &Aabb3d) -> bool {
         self.rooms
             .as_ref()
             .is_none_or(|filter| filter.classify(id, bounds) != RoomVisibility::Hidden)
+    }
+    pub fn is_visible(&self, id: Entity, bounds: &Aabb3d) -> bool {
+        self.is_room_visible(id, bounds)
             && self
                 .depth
                 .is_none_or(|depth| !depth.occluded(bounds, self.projection))

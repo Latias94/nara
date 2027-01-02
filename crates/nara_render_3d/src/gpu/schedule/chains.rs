@@ -65,6 +65,7 @@ pub(in crate::gpu) struct RasterSteps {
     pub needs_decals: bool,
     pub decal_exclusions: bool,
     pub has_mtoon_outline: bool,
+    pub has_xray_silhouette: bool,
     pub scene_color_opaque: bool,
     pub reflectance: bool,
     pub before_transparent: bool,
@@ -306,6 +307,7 @@ impl ColorChain {
         let continues_after_opaque =
             steps.before_transparent || transparent || steps.after_transparent;
         let preserve_decal_color = steps.has_mtoon_outline
+            || steps.has_xray_silhouette
             || steps.opaque_project
             || steps.scene_color_opaque
             || continues_after_opaque;
@@ -329,7 +331,10 @@ impl ColorChain {
             single
         };
         let snapshot = (i.wants_scene_color && continues
-            || (steps.reflectance || continues_after_opaque) && msaa && !steps.scene_color_opaque)
+            || (steps.reflectance || continues_after_opaque)
+                && msaa
+                && !steps.scene_color_opaque
+                && !steps.has_xray_silhouette)
             .then_some(single);
         Self {
             raster,
@@ -385,6 +390,7 @@ impl DepthChain {
             || i.needs_screen_depth
             || i.opaque_history
             || steps.needs_decals
+            || steps.has_xray_silhouette
             || steps.transparency_effects
             || i.feature_needs_opaque_depth
             || steps.composite

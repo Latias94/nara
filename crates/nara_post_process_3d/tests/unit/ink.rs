@@ -55,7 +55,7 @@ fn ink_width_is_in_display_pixels() {
         .with_ink_color(nara_core::Color::BLACK)
         .with_opacity(1.)
         .with_crease_weight(0.);
-    let (parameters, extra, ink) = ink_parameters(settings);
+    let (parameters, extra, ink, calligraphy) = ink_parameters(settings);
     for scale in [1., 0.75, 0.5] {
         let size = nara_render_core::quantize_render_axis(16, scale);
         let rect = ViewportRect::new(2, 2, size, size).unwrap();
@@ -66,6 +66,7 @@ fn ink_width_is_in_display_pixels() {
             parameters,
             extra,
             ink,
+            calligraphy,
             geometry: ImageRegion::new(rect, Extent2d::new(20, 20).unwrap())
                 .unwrap()
                 .try_into()

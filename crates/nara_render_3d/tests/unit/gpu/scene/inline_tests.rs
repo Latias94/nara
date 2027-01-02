@@ -130,6 +130,7 @@ fn view_settings() -> ViewSettings {
         ssr: false,
         ssr_with_msaa: false,
         outline: Default::default(),
+        tactical_cutaway: None,
         auto_exposure: None,
         fog: None,
         exposure: 0.0,
@@ -248,6 +249,8 @@ impl ViewData {
             cloud_shadow_bounds => 880,
             cloud_shadow_direction => 896,
             decal_view => 912,
+            cutaway_floor => 928,
+            cutaway_sightline => 944,
         }
     };
 }

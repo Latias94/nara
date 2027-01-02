@@ -166,6 +166,60 @@ fn webgpu_core_full_pbr_lighting_hooks_reuse_all_stock_bindings() {
     }
 }
 
+#[test]
+fn webgpu_core_stylized_ink_preset_uses_zero_extra_bindings() {
+    use crate::StylizedInkMaterialPreset3d;
+    let baseline = compile_material_3d(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+        None,
+        Material3dOptions::default(),
+    )
+    .unwrap();
+    for preset in [
+        StylizedInkMaterialPreset3d::cel_armor(),
+        StylizedInkMaterialPreset3d::ink_architecture(),
+        StylizedInkMaterialPreset3d::silk_garment(),
+    ] {
+        let wgsl = preset.compile_wgsl(Material3dOptions::default()).unwrap();
+        assert!(wgsl.resource_layout().bindings().is_empty());
+        assert!(wgsl.hooks().direct_light_custom);
+        assert!(wgsl.hooks().indirect_light_custom);
+        for cloud in [false, true] {
+            let stock = assert_webgpu_core("stock", &baseline.gpu_source(cloud), true);
+            let stylized = assert_webgpu_core("stylized", &wgsl.gpu_source(cloud), true);
+            let (_, stock_opaque) = stock
+                .iter()
+                .find(|(entry, _)| entry == "stock/fs_opaque")
+                .unwrap();
+            let (_, stylized_opaque) = stylized
+                .iter()
+                .find(|(entry, _)| entry == "stylized/fs_opaque")
+                .unwrap();
+            assert_eq!(stock_opaque, stylized_opaque);
+            assert!(
+                stylized
+                    .iter()
+                    .any(|(entry, _)| entry == "stylized/fs_xray")
+            );
+        }
+        #[cfg(feature = "shader-wesl")]
+        {
+            let wesl = preset.compile_wesl(Material3dOptions::default()).unwrap();
+            assert!(wesl.resource_layout().bindings().is_empty());
+            assert!(wesl.hooks().direct_light_custom);
+            assert!(wesl.hooks().indirect_light_custom);
+            for cloud in [false, true] {
+                let entries = assert_webgpu_core("stylized_wesl", &wesl.gpu_source(cloud), true);
+                let (_, opaque) = entries
+                    .iter()
+                    .find(|(entry, _)| entry == "stylized_wesl/fs_opaque")
+                    .unwrap();
+                assert_eq!(opaque[..2], [13 + u32::from(cloud), 9]);
+            }
+        }
+    }
+}
+
 fn print_counts(name: &str, source: &str, material: bool) {
     for (entry, counts) in assert_webgpu_core(name, source, material) {
         if !material && name.starts_with("PBR") && entry.contains("/fs_") {

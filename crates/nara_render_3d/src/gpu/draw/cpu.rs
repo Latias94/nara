@@ -27,6 +27,7 @@ impl DrawPass {
                 | Self::Motion(_, false)
                 | Self::SurfaceReplay(..)
                 | Self::MToonOutline(_, _, DrawLayer::Opaque)
+                | Self::XRaySilhouette(..)
         ) && supports_cpu_lod(scene.instances, draw)
     }
 }
@@ -64,6 +65,7 @@ impl LodHistory {
             .opaque()
             .iter()
             .filter(|batch| presentation || batch.indirect.is_none())
+            .chain(view.xray_silhouettes.iter())
         {
             if !table.draws[batch.draw]
                 .multi
@@ -83,10 +85,8 @@ impl LodHistory {
                     continue;
                 }
                 let key = (draw.entity, ordinal);
-                next.insert(
-                    key,
-                    sample(table, draw, bounds, view, self.samples.get(&key)),
-                );
+                next.entry(key)
+                    .or_insert_with(|| sample(table, draw, bounds, view, self.samples.get(&key)));
             }
         }
         self.samples = next;

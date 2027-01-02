@@ -1366,7 +1366,8 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
                 .multi_mesh_update_metrics()
                 .motion_upload_bytes
         };
-        assert_eq!(motion_bytes(&mut harness), 2 * (224 + 64));
+        const DRAW_DATA_BYTES: usize = 240;
+        assert_eq!(motion_bytes(&mut harness), 2 * (DRAW_DATA_BYTES + 64));
         #[cfg(feature = "shader-reflect")]
         {
             // After switching to displacement, the history capture writes the palettes.
@@ -1964,7 +1965,8 @@ fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
             .multi_mesh_update_metrics();
         // The first replay populates the pose. The next repacks its weight offset as
         // the current weight becomes zero. Each also uploads one historical weight.
-        assert_eq!(work.motion_upload_bytes, 224 + 4);
+        const DRAW_DATA_BYTES: usize = 240;
+        assert_eq!(work.motion_upload_bytes, DRAW_DATA_BYTES + 4);
         output
     };
     let second = submit(2, 0.36);

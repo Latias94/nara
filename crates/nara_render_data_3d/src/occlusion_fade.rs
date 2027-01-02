@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use nara_core::Vec3;
 use nara_ecs::{Component, Entity, Resource};
 use nara_reflect::{ComponentCodecError, Schema};
 use nara_render_frame::RenderViewId;
@@ -267,4 +268,210 @@ impl ViewOcclusionFades3d {
         });
         camera_iter.chain(view_iter)
     }
+}
+
+/// Per-camera tactical roof/floor height cutaway and screen-space sightline radial dither peeling.
+///
+/// Only entities opted in via [`TacticalCutawayReceiver3d`] are peeled; heroes, tactical units,
+/// ground terrain, and other non-receiver meshes remain 100% solid. Both `floor_cutaway_y` and
+/// `sightline_target_world` are expressed in logical world coordinates and automatically rebased
+/// against `WorldOriginOffset3d`.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.TacticalCutawaySettings3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial,
+    validate = Self::validate_schema
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct TacticalCutawaySettings3d {
+    pub enabled: bool,
+    /// World-space Y height above which cutaway-eligible roofs and upper floors Bayer-dither away.
+    pub floor_cutaway_y: Option<f32>,
+    /// Vertical world-space transition band in meters (`>= 0.0`).
+    pub cutaway_transition_band: f32,
+    /// World-space focus position around which foreground walls peel open a radial peephole.
+    pub sightline_target_world: Option<Vec3>,
+    /// Inner screen-space radius in physical pixels (`>= 0.0`) of the sightline peephole.
+    pub sightline_radius_px: f32,
+    /// Feathered outer softness width in physical pixels (`>= 0.0`) around the sightline peephole.
+    pub sightline_softness_px: f32,
+    /// Minimum residual opacity (`0.0..=1.0`). Zero peels completely transparent.
+    pub min_opacity: f32,
+    /// View-axis depth margin in world units in front of `sightline_target_world` (`>= 0.0`).
+    pub sightline_depth_margin: f32,
+}
+
+impl Default for TacticalCutawaySettings3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            floor_cutaway_y: None,
+            cutaway_transition_band: 0.75,
+            sightline_target_world: None,
+            sightline_radius_px: 96.0,
+            sightline_softness_px: 40.0,
+            min_opacity: 0.0,
+            sightline_depth_margin: 0.35,
+        }
+    }
+}
+
+impl TacticalCutawaySettings3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_floor_cutaway_y(floor_cutaway_y: Option<f32>),
+        with_cutaway_transition_band(cutaway_transition_band: f32),
+        with_sightline_target_world(sightline_target_world: Option<Vec3>),
+        with_sightline_radius_px(sightline_radius_px: f32),
+        with_sightline_softness_px(sightline_softness_px: f32),
+        with_min_opacity(min_opacity: f32),
+        with_sightline_depth_margin(sightline_depth_margin: f32),
+    );
+
+    /// Configures world-Y roof/floor cutaway height and vertical transition band.
+    #[must_use]
+    pub const fn with_floor_cutaway(mut self, floor_y: f32, transition_band: f32) -> Self {
+        self.floor_cutaway_y = Some(floor_y);
+        self.cutaway_transition_band = transition_band;
+        self
+    }
+
+    /// Configures screen-space radial sightline peeling toward `target_world`.
+    #[must_use]
+    pub const fn with_sightline_target(
+        mut self,
+        target_world: Vec3,
+        radius_px: f32,
+        softness_px: f32,
+    ) -> Self {
+        self.sightline_target_world = Some(target_world);
+        self.sightline_radius_px = radius_px;
+        self.sightline_softness_px = softness_px;
+        self
+    }
+
+    /// Whether vertical roof/floor cutaway is currently active.
+    #[must_use]
+    pub fn floor_active(&self) -> bool {
+        self.enabled
+            && self.min_opacity < 1.0
+            && self.floor_cutaway_y.is_some_and(f32::is_finite)
+            && self.validate_schema().is_ok()
+    }
+
+    /// Whether radial screen-space sightline peeling is currently active.
+    #[must_use]
+    pub fn sightline_active(&self) -> bool {
+        self.enabled
+            && self.min_opacity < 1.0
+            && self.sightline_target_world.is_some_and(Vec3::is_finite)
+            && (self.sightline_radius_px > 0.0 || self.sightline_softness_px > 0.0)
+            && self.validate_schema().is_ok()
+    }
+
+    /// Whether either floor cutaway or sightline peeling is active for this camera.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.floor_active() || self.sightline_active()
+    }
+
+    pub fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if self.floor_cutaway_y.is_some_and(|y| !y.is_finite()) {
+            return Err(ComponentCodecError::invalid_field(
+                "floor_cutaway_y",
+                "a finite world Y height or None",
+            ));
+        }
+        crate::validation::nonnegative_field(
+            "cutaway_transition_band",
+            self.cutaway_transition_band,
+        )?;
+        if self
+            .sightline_target_world
+            .is_some_and(|target| !target.is_finite())
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "sightline_target_world",
+                "a finite world position or None",
+            ));
+        }
+        crate::validation::nonnegative_field("sightline_radius_px", self.sightline_radius_px)?;
+        crate::validation::nonnegative_field("sightline_softness_px", self.sightline_softness_px)?;
+        if !(0.0..=1.0).contains(&self.min_opacity) {
+            return Err(ComponentCodecError::invalid_field(
+                "min_opacity",
+                "a finite opacity in 0.0..=1.0",
+            ));
+        }
+        crate::validation::nonnegative_field(
+            "sightline_depth_margin",
+            self.sightline_depth_margin,
+        )?;
+        Ok(())
+    }
+}
+
+/// Opts a mesh or model subtree into camera [`TacticalCutawaySettings3d`] dither peeling.
+///
+/// Entities without this component (such as heroes, tactical units, and ground terrain) are
+/// never clipped by floor cutaway or sightline peepholes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.TacticalCutawayReceiver3d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct TacticalCutawayReceiver3d {
+    /// Whether this mesh peels above `TacticalCutawaySettings3d::floor_cutaway_y`.
+    pub floor_cutaway: bool,
+    /// Whether this mesh peels inside the radial sightline peephole in front of the target.
+    pub sightline_peel: bool,
+}
+
+impl Default for TacticalCutawayReceiver3d {
+    fn default() -> Self {
+        Self::ROOF_AND_WALLS
+    }
+}
+
+impl TacticalCutawayReceiver3d {
+    /// Eligible for both vertical floor cutaway and radial sightline peeling.
+    pub const ROOF_AND_WALLS: Self = Self {
+        floor_cutaway: true,
+        sightline_peel: true,
+    };
+    /// Eligible only for vertical floor/roof height cutaway.
+    pub const FLOOR_ONLY: Self = Self {
+        floor_cutaway: true,
+        sightline_peel: false,
+    };
+    /// Eligible only for radial sightline wall peeling.
+    pub const SIGHTLINE_ONLY: Self = Self {
+        floor_cutaway: false,
+        sightline_peel: true,
+    };
+    /// Opted out of both cutaway modes.
+    pub const NONE: Self = Self {
+        floor_cutaway: false,
+        sightline_peel: false,
+    };
+
+    render_setters!(
+        with_floor_cutaway(floor_cutaway: bool),
+        with_sightline_peel(sightline_peel: bool),
+    );
 }

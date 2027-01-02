@@ -12,6 +12,9 @@ use nara_render_core::{
     gpu::{RenderInput, WgpuRenderError},
 };
 
+const DRAW_DATA_BYTES: usize = 240;
+const DRAW_APPEARANCE_BYTES: usize = 32;
+
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
 fn motion_metrics_accumulate_views_and_reset_before_target_validation() {
@@ -50,8 +53,8 @@ fn motion_metrics_accumulate_views_and_reset_before_target_validation() {
         let second = probe.render(&world, targets);
         probe.finish(second);
         let work = pass(&mut probe).multi_mesh_update_metrics();
-        assert_eq!(work.motion_upload_bytes, 2 * 224);
-        assert_eq!(work.appearance_upload_bytes, 32);
+        assert_eq!(work.motion_upload_bytes, 2 * DRAW_DATA_BYTES);
+        assert_eq!(work.appearance_upload_bytes, DRAW_APPEARANCE_BYTES);
 
         world.entity_mut(host).insert(
             unlit([255; 3])
@@ -159,7 +162,7 @@ fn multi_mesh_custom_appearance_matches_direct_and_indirect_with_motion_and_msaa
             metrics.draw_upload_bytes,
             metrics.appearance_upload_bytes
         ),
-        (1, 224, 32)
+        (1, DRAW_DATA_BYTES, DRAW_APPEARANCE_BYTES)
     );
     assert_pixel(&updated, view, Vec3::new(1.0, 1.0, -3.0), [0, 255, 255]);
     assert_pixel(&updated, view, record.transform.translation.into(), [0; 3]);
@@ -259,7 +262,7 @@ fn multi_mesh_motion_replays_interior_edits_across_layered_targets() {
         if step >= 2 {
             assert_eq!(
                 metrics.motion_upload_bytes,
-                if step == 5 { 224 } else { 0 },
+                if step == 5 { DRAW_DATA_BYTES } else { 0 },
                 "frame {step}"
             );
         }

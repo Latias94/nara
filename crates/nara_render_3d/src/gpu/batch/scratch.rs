@@ -271,6 +271,7 @@ impl BatchScratch {
             draw.multi.is_none()
                 || !scene.cpu_visibility.is_empty()
                 || scene.has_outlines
+                || scene.xray_entity(draw.entity)
                 || draw.no_decal_receiver
                 || draw.has_lightmap_request()
         };

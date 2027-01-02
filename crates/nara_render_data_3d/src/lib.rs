@@ -86,8 +86,8 @@ pub use atmosphere3d::{
 pub use auto_exposure3d::AutoExposure3d;
 pub use components3d::{
     EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d,
-    MaterialInstanceData3d, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
-    Pickable3d, ProceduralSky, ShadowLodPolicy, ShadowMobility3d,
+    MaterialInstanceData3d, NotDecalReceiver, NotShadowCaster, NotShadowReceiver,
+    OccludedSilhouette3d, Outline3d, Pickable3d, ProceduralSky, ShadowLodPolicy, ShadowMobility3d,
 };
 pub use debug_view3d::RenderDebugView3d;
 pub use detail_layer::{DetailLayer3d, SurfaceMapping3d};
@@ -143,7 +143,10 @@ pub use nara_render_settings::{
     UpscalerPreference,
 };
 pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
-pub use occlusion_fade::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+pub use occlusion_fade::{
+    CameraOcclusionFade3d, OcclusionFadeViewPolicy, TacticalCutawayReceiver3d,
+    TacticalCutawaySettings3d, ViewOcclusionFades3d,
+};
 #[cfg(feature = "runtime")]
 pub use pbr_views::*;
 pub use post_process3d::{
@@ -201,7 +204,8 @@ pub mod prelude {
     pub use crate::model_scene::{ModelCharacterRig3d, ModelSkeletalClips3d, ModelTypedClipHandle};
     pub use crate::{
         AdmissionPolicy, CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d,
-        PainterlySettings3d, Pickable3d, RenderDebugView3d, RenderScalePolicy, SurfaceMapping3d,
+        OccludedSilhouette3d, PainterlySettings3d, Pickable3d, RenderDebugView3d,
+        RenderScalePolicy, SurfaceMapping3d, TacticalCutawayReceiver3d, TacticalCutawaySettings3d,
         TemporalUpscaler, UpscalerPreference,
     };
     pub use nara_asset::AssetSlot;
@@ -226,7 +230,10 @@ macro_rules! render_components_3d {
             LodGroup3d,
             LodSettings3d,
             CameraOcclusionFade3d,
+            TacticalCutawaySettings3d,
+            TacticalCutawayReceiver3d,
             Outline3d,
+            OccludedSilhouette3d,
             ProceduralSky,
             GtaoSettings,
             SsilSettings,
@@ -495,6 +502,7 @@ mod catalog_tests {
             "nara.MultiMesh3d",
             "nara.NotShadowCaster",
             "nara.NotShadowReceiver",
+            "nara.OccludedSilhouette3d",
             "nara.Outline3d",
             "nara.OutlineSettings3d",
             "nara.PainterlySettings3d",
@@ -516,6 +524,8 @@ mod catalog_tests {
             "nara.SurfaceAccumulationShelter3d",
             "nara.SurfaceAccumulationWarmSource3d",
             "nara.TaaSettings",
+            "nara.TacticalCutawayReceiver3d",
+            "nara.TacticalCutawaySettings3d",
             "nara.TemporalJitter3d",
             "nara.TemporalUpscaler",
             "nara.Terrain3dSource",

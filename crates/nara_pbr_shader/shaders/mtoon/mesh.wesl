@@ -1,4 +1,6 @@
-import package::pbr::mesh_output::{blend_output, clip_lod, outline_color};
+import package::pbr::mesh_output::{
+    blend_output, clip_lod, clip_lod_only, outline_color, xray_silhouette_color,
+};
 import package::core::math::unit;
 import package::mtoon::bindings::{
     MTOON_HAS_OUTLINE_WIDTH_TEX, MTOON_OUTLINE_NONE, MTOON_OUTLINE_SCREEN,
@@ -326,7 +328,13 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let g = animated_gradients(input, 0.0);
     let surface = material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
     clip_alpha(surface);
-    clip_lod(input);
+    clip_lod_only(input);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_shadow_lod(input: Varyings) {
+    clip_lod_only(input);
 }
 
 @if(!MTOON_OUTLINE)
@@ -401,4 +409,32 @@ fn fs_outline_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> 
     let alpha = coverage_surface(input, front).base_color.a;
     clip_lod(input);
     return outline_color(input, alpha);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_xray(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return xray_silhouette_color(input, front);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_xray_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_lod(input);
+    return xray_silhouette_color(input, front);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_xray_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_alpha(coverage_surface(input, front));
+    return xray_silhouette_color(input, front);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_xray_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_alpha(coverage_surface(input, front));
+    clip_lod(input);
+    return xray_silhouette_color(input, front);
 }

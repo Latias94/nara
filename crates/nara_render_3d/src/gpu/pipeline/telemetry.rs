@@ -102,6 +102,7 @@ impl Telemetry {
             PassPipeline::Motion(..) => "motion",
             PassPipeline::Outline(..) => "outline",
             PassPipeline::MToonOutline(..) => "mtoon_outline",
+            PassPipeline::XRaySilhouette(..) => "xray_silhouette",
             PassPipeline::Wireframe(..) => "wireframe",
             PassPipeline::Sky(..) => "sky",
         }

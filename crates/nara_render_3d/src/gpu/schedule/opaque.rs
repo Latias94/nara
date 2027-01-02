@@ -216,6 +216,7 @@ impl ViewPlanner<'_> {
             surfaces.before_feature(graph, raster_depth, None);
             let later = steps.opaque_project
                 || steps.scene_color_opaque
+                || steps.has_xray_silhouette
                 || steps.reflectance
                 || continues_after_opaque;
             let Layer {
@@ -257,7 +258,10 @@ impl ViewPlanner<'_> {
                 &[snapshot_depth.with_key(texture::DEPTH)],
             );
             let next_color = graph.next_version(mesh_color);
-            let later = steps.scene_color_opaque || steps.reflectance || continues_after_opaque;
+            let later = steps.scene_color_opaque
+                || steps.has_xray_silhouette
+                || steps.reflectance
+                || continues_after_opaque;
             let resolve = if multisampled && !later {
                 scene_color = graph.next_version(prior_scene);
                 Some(scene_color)
@@ -311,7 +315,7 @@ impl ViewPlanner<'_> {
                 graph,
                 SCENE_COLOR_OPAQUE,
                 (mesh_color, raster_depth),
-                steps.reflectance || continues_after_opaque,
+                steps.has_xray_silhouette || steps.reflectance || continues_after_opaque,
                 post_opaque_copy,
             );
             scene_color = scene;
@@ -334,6 +338,63 @@ impl ViewPlanner<'_> {
                     post_copy,
                 );
                 feature_scene_color = Some(post_copy);
+            }
+        }
+
+        if steps.has_xray_silhouette {
+            let mut xray_color_desc = if multisampled {
+                multisampled_color_descriptor(extent, graph.format(), 4)
+            } else {
+                PooledTextureDescriptor::target(extent, graph.format())
+            };
+            xray_color_desc.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+            let xray_color = graph.transient(texture::XRAY_COLOR, xray_color_desc);
+            let xray_depth =
+                graph.transient(texture::XRAY_DEPTH, depth_descriptor(extent, samples, true));
+            graph.add_pass(
+                PassId("3d.xray_silhouette"),
+                XRAY_SILHOUETTE,
+                &[],
+                &[
+                    xray_color.with_key(texture::XRAY_COLOR),
+                    xray_depth.with_key(texture::XRAY_DEPTH),
+                ],
+            );
+            renderer.plan_step(Auxiliary::XRayComposite(graph.format(), samples.count()));
+            let next_color = graph.next_version(mesh_color);
+            let later = steps.reflectance || continues_after_opaque;
+            let resolve = if multisampled && !later {
+                scene_color = graph.next_version(prior_scene);
+                Some(scene_color)
+            } else if multisampled {
+                let resolved = self.snapshot(graph);
+                feature_scene_color = Some(resolved);
+                Some(resolved)
+            } else {
+                None
+            };
+            let reads = [
+                xray_color.with_key(texture::XRAY_COLOR),
+                xray_depth.with_key(texture::XRAY_DEPTH),
+                raster_depth.with_key(texture::DEPTH),
+                mesh_color.with_key(texture::COLOR),
+            ];
+            let mut writes = vec![next_color.with_key(texture::COLOR)];
+            writes.extend(resolve.map(|t| t.with_key(texture::RESOLVE_COLOR)));
+            graph.add_pass(PassId("3d.xray_composite"), XRAY_COMPOSITE, &reads, &writes);
+            mesh_color = next_color;
+            if !multisampled {
+                scene_color = next_color;
+                if continues_after_opaque && feature_needs_scene_color {
+                    let post_copy = self.snapshot(graph);
+                    self.copy_snapshot(
+                        graph,
+                        "3d.post_xray_scene_color_copy",
+                        mesh_color,
+                        post_copy,
+                    );
+                    feature_scene_color = Some(post_copy);
+                }
             }
         }
 
