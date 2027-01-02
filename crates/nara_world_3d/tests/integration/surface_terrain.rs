@@ -1243,7 +1243,11 @@ mod gpu_native {
             Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(3.), 5.).unwrap());
         ridge.settings.skirt_depth = 0.;
         let pose = |z| GlobalTransform::from_transform(Transform::from_xyz(-7., 0., z));
-        let caster = scene.world.spawn((ridge, pose(4.))).id();
+        // Keep the receiver closest to the camera at (0, 23, 15) in XZ. At z=+4
+        // the ridge would take over TERRAIN_HEIGHT export and rebind its source
+        // buffer independently of the far-shadow field being measured here.
+        const CLEAR_Z: f32 = -4.;
+        let caster = scene.world.spawn((ridge, pose(CLEAR_Z))).id();
         for frame in 1..=6 {
             scene.render(frame).unwrap();
         }
@@ -1259,8 +1263,8 @@ mod gpu_native {
         for (frame, z, moved) in [
             (8, 0., true),
             (9, 0., false),
-            (10, 4., true),
-            (11, 4., false),
+            (10, CLEAR_Z, true),
+            (11, CLEAR_Z, false),
         ] {
             if moved {
                 scene.world.entity_mut(caster).insert(pose(z));

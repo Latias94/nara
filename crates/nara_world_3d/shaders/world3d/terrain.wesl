@@ -40,6 +40,7 @@ struct Terrain {
     elevation_detail_bounds: vec4f, // Raster-relative minimum XZ and inverse span.
     elevation_macro_bounds: vec4f,
     elevation_params: vec4f, // Relative base Y, detail/macro pitch, valid and overlap bits.
+    elevation_stacked_bounds: vec4f, // Raster-relative XZ union of same-tier intersections.
     edge_steps: vec4f, // -X, -Z, +X, +Z max outer step. Zero means no neighbor.
     edge_half: vec4f, // -X, -Z, +X, +Z min(self, neighbor) clipmap half-resolution.
     edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), reserved (zw).
@@ -490,12 +491,14 @@ fn terrain_words(i: u32) -> vec4f {
     return vec4f(terrain_word(i), terrain_word(i+1u), terrain_word(i+2u), terrain_word(i+3u));
 }
 
-fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
-    if header.z != 0u {
-        let cell = min(vec2u(max(p, vec2f(0.0))), cells - 1u);
-        let i = cell.y * cells.x + cell.x;
-        if (heights[header.z + (i >> 5u)] & (1u << (i & 31u))) != 0u { return true; }
-    }
+fn carved(header: vec3u, p: vec2f, cells: vec2u) -> bool {
+    if header.z == 0u { return false; }
+    let cell = min(vec2u(max(p, vec2f(0.0))), cells - 1u);
+    let i = cell.y * cells.x + cell.x;
+    return (heights[header.z + (i >> 5u)] & (1u << (i & 31u))) != 0u;
+}
+
+fn cut_out(header: vec3u, xz: vec2f) -> bool {
     for (var i = 0u; i < header.y; i += 1u) {
         let rect = terrain_words(header.x + i * 4u);
         if all(xz >= rect.xy) && all(xz < rect.zw) { return true; }
@@ -503,11 +506,16 @@ fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
     return false;
 }
 
+fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
+    return carved(header, p, cells) || cut_out(header, xz);
+}
+
 @fragment fn fs_depth_coverage(input: TerrainVertex) {
     if uncovered(surface.coverage.xyz, input.anchor_xz, input.grid_position, surface.grid.xy - 1u) { discard; }
 }
 
 const NO_BLOCKER: f32 = -1.0e30;
+const DETAIL_HOLE: f32 = -1.0e25;
 
 // Mask empty taps before interpolation. In particular a zero-weight valid tap
 // next to three holes must not manufacture a zero-height blocker.
@@ -516,14 +524,18 @@ fn elevation_bilinear(h: vec4f, f: vec2f) -> f32 {
     let w = vec4f(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4f(1.0 - f.y, 1.0 - f.y, f.y, f.y);
     let weights = select(vec4f(0.0), w, valid);
     let total = dot(weights, vec4f(1.0));
-    if total <= 0.0 { return NO_BLOCKER; }
+    if total < 0.5 {
+        // Only a majority of unclaimed taps can expose the coarser vista.
+        let owned = dot(select(vec4f(0.0), w, h > vec4f(-1.0e27)), vec4f(1.0));
+        return select(NO_BLOCKER, DETAIL_HOLE, owned >= 0.5);
+    }
     return dot(select(vec4f(0.0), h, valid), weights) / total;
 }
 
 fn elevation_layer(xz: vec2f, bounds: vec4f, layer: i32) -> f32 {
     let size = vec2f(textureDimensions(elevation_field, 0));
     let p = (xz - bounds.xy) * bounds.zw * size - 0.5;
-    if any(p < vec2f(0.0)) || any(p >= size - 1.0) { return NO_BLOCKER; }
+    if !(all(p >= vec2f(0.0)) && all(p < size - 1.0)) { return NO_BLOCKER; }
     let a = vec2i(p);
     let heights4 = vec4f(textureLoad(elevation_field, a, layer, 0).r,
         textureLoad(elevation_field, a + vec2i(1, 0), layer, 0).r,
@@ -537,6 +549,7 @@ fn elevation_at(xz: vec2f, flags: u32) -> vec2f {
     if (flags & 1u) != 0u {
         let detail = elevation_layer(xz, surface.elevation_detail_bounds, 0);
         if detail > -1.0e20 { return vec2f(detail, surface.elevation_params.y); }
+        if detail > -1.0e27 { return vec2f(NO_BLOCKER, 0.0); }
     }
     if (flags & 2u) != 0u {
         return vec2f(elevation_layer(xz, surface.elevation_macro_bounds, 1), surface.elevation_params.z);
@@ -548,6 +561,15 @@ fn far_weight(splits: vec4f, depth: f32) -> f32 {
     let start = mix(splits.z, splits.y, splits.w);
     if start >= splits.z { return step(splits.z, depth); }
     return smoothstep(start, splits.z, depth);
+}
+
+// Inside the receiver, the exact heightfield already tested its own surface.
+// A vista may still see detail (bit 2), or a peer in the same tier (bit 3).
+fn interior_layers(flags: u32, xz: vec2f, stacked: vec4f) -> u32 {
+    if (flags & 8u) != 0u && all(xz >= stacked.xy) && all(xz < stacked.zw) {
+        return flags;
+    }
+    return select(0u, flags & 1u, (flags & 4u) != 0u);
 }
 
 fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
@@ -570,23 +592,34 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
         let point = origin + direction.xz * distance;
         let ray_y = receiver + direction.y * distance + 0.02;
         let inside = all(point >= vec2f(0.0)) && all(point <= size);
+        let ray = world_origin + toward_light * distance;
+        var layers = flags;
         var solid = false;
+        let grid = min(point / cell, last_sample());
         if inside {
-            let grid = min(point / cell, last_sample());
             let h = bilinear_height(grid);
             let blocker = vec4f(point.x - 0.5 * size.x, h, point.y - 0.5 * size.y, 0.0);
-            solid = !uncovered(surface.coverage.xyz, (surface.world_from_local * blocker).xz, grid, surface.grid.xy - 1u);
-            if solid {
-                if h > ray_y { return 0.0; }
-                if (flags & 4u) == 0u { continue; }
+            let cutout = cut_out(surface.coverage.xyz, (surface.world_from_local * blocker).xz);
+            solid = !cutout && !carved(surface.coverage.xyz, grid, surface.grid.xy - 1u);
+            if solid && h > ray_y { return 0.0; }
+            // A carved hole still belongs to this tile. A cutout can expose a parent.
+            if !cutout {
+                layers = interior_layers(flags, ray.xz, surface.elevation_stacked_bounds);
+                if layers == 0u { continue; }
             }
         } else if flags == 0u { break; }
-        let ray = world_origin + toward_light * distance;
-        let coarse = elevation_at(ray.xz, flags);
-        // A stacked receiver can also be present in the coarse taps. Give its
-        // reconstructed surface a pitch-dependent bias only where it is solid.
-        let bias = 0.02 + select(0.0, 0.05 * coarse.y, solid);
-        if coarse.x > -1.0e20 && coarse.x > ray.y - surface.elevation_params.x + bias { return 0.0; }
+        let coarse = elevation_at(ray.xz, layers);
+        let excess = coarse.x - (ray.y - surface.elevation_params.x);
+        if coarse.x > -1.0e20 && excess > 0.02 {
+            // Only a same-tier lookup can include the solid receiver itself.
+            // Bound the reconstruction error by the height change over one texel.
+            if solid && (layers & 8u) != 0u {
+                let n = surface.normal_from_local * terrain_normal(grid);
+                let slope = (abs(n.x) + abs(n.z)) / max(abs(n.y), 1e-5);
+                if excess <= 0.02 + slope * coarse.y { continue; }
+            }
+            return 0.0;
+        }
     }
     return 1.0;
 }

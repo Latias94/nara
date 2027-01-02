@@ -59,7 +59,7 @@ fn webgpu_core_terrain_layout() {
     let requirements = crate::gpu::raster_target(0).requirements(groups);
     assert_eq!(groups[0][8].visibility, wgpu::ShaderStages::FRAGMENT);
     assert_eq!(std::mem::offset_of!(TerrainUniform, elevation) % 16, 0);
-    assert_eq!(size_of::<elevation_field::Uniform>(), 48);
+    assert_eq!(size_of::<elevation_field::Uniform>(), 64);
     use wgpu::DownlevelFlags as Flags;
     assert_eq!(
         requirements.check_against_device(
