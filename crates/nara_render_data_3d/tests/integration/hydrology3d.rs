@@ -1,7 +1,6 @@
 use nara_core::{Affine3A, Vec2, Vec3};
 use nara_render_data_3d::{
-    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
-    Water3d,
+    HydrologyField3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d, Water3d, WaterSample3d,
 };
 use nara_scene::EnvironmentFrame3d;
 
@@ -42,7 +41,6 @@ fn dry_volumes_follow_affine_transforms_layers_and_world_rebases() {
     assert!(field.is_excluded(corner));
     assert!(field.sample(center).is_none());
     assert!(field.sample_mean_water(center).is_none());
-    assert!(field.sample_with_vertical_speed(center).is_none());
     assert!(field.sample(point(Vec3::Y * 1.01)).is_some());
     volume.shape = WaterExclusionShape3d::Cylinder {
         radius: 1.0,
@@ -55,7 +53,7 @@ fn dry_volumes_follow_affine_transforms_layers_and_world_rebases() {
     assert!(!volume.contains_world_point(Vec3::ZERO, Affine3A::from_translation(Vec3::NAN)));
     volume.render_layers = RenderLayers::layer(1);
     field.set_exclusions(origin, [(volume, inverse)]);
-    assert!(field.sample(center).unwrap().submerged);
+    assert!(field.sample(center).unwrap().is_submerged(center[1]));
     volume.enabled = false;
     field.set_exclusions(origin, [(volume, inverse)]);
     assert!(!field.is_excluded(center));
@@ -73,7 +71,10 @@ fn hydrology_stops_at_the_ribbon_endpoints() {
     }
     for z in [0.0, 8.0] {
         assert_eq!(
-            field.sample_river([0.0, 0.0, z]).unwrap().flow_velocity,
+            field
+                .sample_river([0.0, 0.0, z])
+                .unwrap()
+                .horizontal_velocity(),
             Vec2::Y
         );
     }
@@ -102,7 +103,7 @@ fn u_turn_is_wet_past_its_own_start_plane() {
     assert!(point.x < 0.0);
     let sample = field.sample_river(point.as_dvec3().to_array()).unwrap();
     assert!((sample.bank_distance - 0.25).abs() < 1.0e-5);
-    assert!(sample.flow_velocity.x < -0.95);
+    assert!(sample.velocity.x < -0.95);
 }
 
 #[test]
@@ -166,7 +167,7 @@ fn hydrology_skips_subnormal_xz_segments() {
     valid.points[1].position.x = 4.0;
     field.rebuild([&river, &valid], [], EnvironmentFrame3d::default());
     let sample = field.sample_river([4.0, 0.0, 4.0]).unwrap();
-    assert!(sample.surface_y.is_finite() && sample.flow_velocity.is_finite());
+    assert!(sample.surface_y.is_finite() && sample.velocity.is_finite());
 }
 
 #[test]
@@ -196,24 +197,24 @@ fn winter_wave_thickness_matches_the_calm_gpu_field_and_attenuates_buoyancy() {
             seconds: 2.75,
             wind: None,
         };
-        let (animated, wave) = body.evaluate(point).unwrap();
-        assert!(animated.flow_velocity.length() > 0.01);
+        let animated = body.evaluate(point).unwrap();
+        assert!(animated.horizontal_velocity().length() > 0.01);
         assert!(animated.surface_y.abs() > 0.001);
         field.rebuild([], [body.calm()], frame);
         let gpu = field.sample_mean_water(point).unwrap();
         field.rebuild([], [body], frame);
-        let (cpu, vertical_speed) = field.sample_with_vertical_speed(point).unwrap();
+        let cpu = field.sample(point).unwrap();
         assert_eq!(cpu.ice_thickness, gpu.ice_thickness);
         assert!(gpu.ice_thickness > 0.0);
         let transmission = 1.0 - (gpu.ice_thickness / 0.18).clamp(0.0, 1.0);
         assert!(transmission > 0.0 && transmission < 1.0);
         let freeboard =
-            f64::from(gpu.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
+            f64::from(gpu.ice_thickness) * f64::from(WaterSample3d::ICE_FREEBOARD_RATIO);
         let expected = gpu.surface_y
             + (animated.surface_y - gpu.surface_y) * f64::from(transmission)
             + freeboard;
         assert!((cpu.surface_y - expected).abs() < 1.0e-9);
-        assert_eq!(vertical_speed, wave.velocity.y * transmission);
+        assert_eq!(cpu.velocity.y, animated.velocity.y * transmission);
     }
 }
 
@@ -244,7 +245,7 @@ fn prepared_ocean_reuses_one_spectrum_for_a_thousand_field_probes() {
     );
     let mut field = HydrologyField3d::default();
     field.rebuild([], [body], EnvironmentFrame3d::default());
-    let expected = body.evaluate([0.0; 3]).unwrap().0;
+    let expected = body.evaluate([0.0; 3]).unwrap();
     assert_eq!(field.sample([0.0; 3]), Some(expected));
     let allocations = super::DECODE_ALLOCATIONS.with(|count| {
         count.set(Some(0));
@@ -281,11 +282,11 @@ fn frozen_river_includes_freeboard_only_in_surface_queries() {
     let at = [0., 0.001, 4.];
     let mean = field.sample_mean_water(at).unwrap();
     let frozen = field.sample_river(at).unwrap();
-    assert!(frozen.submerged && !mean.submerged);
+    assert!(frozen.is_submerged(at[1]) && !mean.is_submerged(at[1]));
     assert_eq!(
         frozen.surface_y,
         mean.surface_y
-            + f64::from(mean.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO)
+            + f64::from(mean.ice_thickness) * f64::from(WaterSample3d::ICE_FREEBOARD_RATIO)
     );
     assert_eq!(Some(frozen), field.sample(at));
     assert_eq!(field.sample_river([0., f64::NAN, 4.]), None);

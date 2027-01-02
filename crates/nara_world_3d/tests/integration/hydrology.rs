@@ -46,21 +46,23 @@ fn hydrology_freezes_shallow_banks_first_and_preserves_channel_flow() {
     let mut field = HydrologyField3d::default();
     field.rebuild([&river], [], EnvironmentFrame3d::default());
     let summer = field.sample_water([0.0, -0.1, 4.0]).unwrap();
-    assert!(summer.submerged);
+    assert!(summer.is_submerged(-0.1));
     assert_eq!(summer.surface_y, 0.0);
-    assert_eq!(summer.flow_velocity, Vec2::Y);
+    assert_eq!(summer.horizontal_velocity(), Vec2::Y);
     field.rebuild([&river], [], winter());
     let bank = field.sample_water([1.85, 0.1, 4.0]).unwrap();
     let center = field.sample_water([0.0, -0.1, 4.0]).unwrap();
-    assert!(!bank.submerged);
+    assert!(!bank.is_submerged(0.1));
     assert!(bank.bank_distance < 0.2 && bank.depth < 0.15);
+    // Verify solid ice AND independent observable attenuation corresponding to > 60% ice coverage:
+    // wave_transmission drops below 0.5 and rapids foam (authored 0.25) is suppressed below 0.10.
     assert!(
-        bank.ice_coverage > 0.6 && bank.ice_thickness >= 0.08,
+        bank.is_solid_ice() && bank.wave_transmission() < 0.5 && bank.foam < 0.10,
         "{bank:?}"
     );
-    assert!(bank.flow_velocity.length() < 0.03, "{bank:?}");
+    assert!(bank.horizontal_velocity().length() < 0.03, "{bank:?}");
     assert_eq!(center.ice_thickness, 0.0);
-    assert!(center.flow_velocity.y > 0.3);
+    assert!(center.velocity.z > 0.3);
     assert!(field.sample_water([2.1, 0.0, 4.0]).is_none());
 }
 
@@ -99,7 +101,12 @@ fn hydrology_publishes_rebased_water_and_exclusions_inside_the_origin_barrier() 
         let exempt_wet = [4.0, -0.5, 0.0];
         let exempt_dry = [0.0, -0.5, 0.0];
         assert_eq!(field.sample_mean_water(exempt_wet).unwrap().surface_y, 0.0);
-        assert!(field.sample(exempt_wet).unwrap().submerged);
+        assert!(
+            field
+                .sample(exempt_wet)
+                .unwrap()
+                .is_submerged(exempt_wet[1])
+        );
         assert!(field.is_excluded(exempt_dry));
         assert!(field.sample(exempt_dry).is_none());
         assert!(field.sample_mean_water(exempt_dry).is_none());
@@ -107,7 +114,12 @@ fn hydrology_publishes_rebased_water_and_exclusions_inside_the_origin_barrier() 
         assert_eq!(field.sample([82.0, 1.5, 0.0]).unwrap().surface_y, 2.0);
         assert!(field.is_excluded([78.0, 1.5, 0.0]));
         assert!(field.sample([78.0, 1.5, 0.0]).is_none());
-        assert!(field.sample_river([-24.0, -0.5, 4.0]).unwrap().submerged);
+        assert!(
+            field
+                .sample_river([-24.0, -0.5, 4.0])
+                .unwrap()
+                .is_submerged(-0.5)
+        );
         if origin.generation != 0 {
             assert!(!field.is_excluded(origin.local_to_world_f64(Vec3::new(0., -0.5, 0.))));
             assert!(
@@ -118,10 +130,10 @@ fn hydrology_publishes_rebased_water_and_exclusions_inside_the_origin_barrier() 
         }
     }
 
-    fn wave_at_exempt_body(world: &World) -> (nara_world_3d::HydrologySample3d, f32) {
+    fn wave_at_exempt_body(world: &World) -> nara_world_3d::WaterSample3d {
         world
             .resource::<HydrologyField3d>()
-            .sample_with_vertical_speed([4., -0.5, 0.])
+            .sample([4., -0.5, 0.])
             .unwrap()
     }
 

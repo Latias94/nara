@@ -105,9 +105,10 @@ pub use heightfield_sources::{
     TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d, WorldRectXz3d,
 };
 pub use hydrology3d::{
-    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d,
-    River3d, RiverControlPoint3d, WaterPhase3d, WaterProximitySample, WaterSurfaceQuery,
-    WorldBudgetCount3d, freeze_potential,
+    HydrologyField3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d, River3d,
+    RiverControlPoint3d, WaterPhase3d, WaterProximitySample, WaterSample3d, WaterSurfaceQuery,
+    WorldBudgetCount3d, compose_water_sample, finite_water_bank_distance, freeze_potential,
+    river_channel_profile,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,
@@ -181,10 +182,11 @@ pub use volumetric_fog3d::{
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::biome_scatter::*;
 pub use world3d::{
+    BuoyancyModel3d, BuoyancyPontoon3d, BuoyancyProbe3d, HydrostaticHull3d, HydrostaticHullError,
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
-    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceEvaluator,
-    WaterSurfaceSample, WaterWaveModel, WorldInteractor3d, WorldInteractorState3d,
-    resolve_water_subdivisions,
+    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceEvalOptions,
+    WaterSurfaceEvaluator, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
+    WorldInteractorState3d, resolve_water_subdivisions,
 };
 
 pub mod prelude {

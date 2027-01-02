@@ -563,10 +563,165 @@ schema_test!(
 schema_test!(
     floater,
     WaterFloater3d {
-        buoyancy_force: 80.0,
-        ..WaterFloater3d::hull_box(Vec3::ONE, -0.5)
+        fluid_density: WaterFloater3d::SEAWATER_DENSITY,
+        linear_drag: 0.75,
+        quadratic_drag: 0.65,
+        angular_drag: 1.8,
+        ..WaterFloater3d::box_pontoons(Vec3::ONE, -0.5, 0.35)
     }
 );
+
+#[test]
+fn builtin_schema_round_trip_water_floater_covers_all_models_and_rejects_invalid_hull() {
+    use nara_core::UVec3;
+    use nara_reflect::{ComponentCodecError, ComponentValue, Schema};
+    use nara_world_3d::{BuoyancyModel3d, BuoyancyProbe3d, HydrostaticHull3d};
+
+    let variants = [
+        WaterFloater3d {
+            fluid_density: WaterFloater3d::FRESH_WATER_DENSITY,
+            linear_drag: 0.4,
+            quadratic_drag: 0.3,
+            angular_drag: 1.2,
+            ..WaterFloater3d::from_probes(vec![BuoyancyProbe3d {
+                offset: Vec3::new(0.2, -0.3, 0.4),
+                volume: 0.15,
+                draft: 0.5,
+            }])
+        },
+        WaterFloater3d {
+            fluid_density: WaterFloater3d::SEAWATER_DENSITY,
+            ..WaterFloater3d::box_pontoons(Vec3::new(1.0, 0.4, 2.0), -0.25, 0.3)
+        },
+        WaterFloater3d {
+            fluid_density: WaterFloater3d::SEAWATER_DENSITY,
+            ..WaterFloater3d::from_hull(HydrostaticHull3d::from_box(Vec3::splat(0.5)).unwrap())
+        },
+    ];
+    for expected in variants {
+        let encoded = expected.encode_component().unwrap();
+        let decoded = WaterFloater3d::decode_component((&encoded).into()).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.encode_component().unwrap(), encoded);
+    }
+
+    // Mutate an encoded HydrostaticHull payload into an open-boundary hull and verify decode rejects it.
+    let valid_hull =
+        WaterFloater3d::from_hull(HydrostaticHull3d::from_box(Vec3::splat(0.5)).unwrap());
+    let mut encoded = valid_hull.encode_component().unwrap();
+    if let ComponentValue::Map(fields) = &mut encoded
+        && let Some(ComponentValue::Map(model_map)) = fields.get_mut("model")
+        && let Some(ComponentValue::Map(hull_fields)) = model_map.get_mut("HydrostaticHull")
+        && let Some(ComponentValue::List(tris)) = hull_fields.get_mut("triangles")
+    {
+        tris.pop();
+    } else {
+        panic!("unexpected encoded WaterFloater3d structure: {encoded:?}");
+    }
+    assert!(
+        matches!(
+            WaterFloater3d::decode_component((&encoded).into()),
+            Err(ComponentCodecError::InvalidField { ref field, .. }) if field == "model"
+        ),
+        "invalid open-boundary HydrostaticHull must fail schema decode"
+    );
+
+    // Also verify invalid hulls (inward-wound, duplicate shell, bowtie vertex join, and inverted
+    // disconnected sub-shell) fail BOTH encode AND decode through WaterFloater3d schema validation.
+    let unit_box = HydrostaticHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    let small_box = HydrostaticHull3d::from_box(Vec3::splat(0.25)).unwrap();
+
+    // 1. Inward-wound shell
+    let mut inward = unit_box.clone();
+    for tri in &mut inward.triangles {
+        *tri = UVec3::new(tri.x, tri.z, tri.y);
+    }
+
+    // 2. Duplicate shell with independent indices
+    let mut dup_verts = unit_box.vertices.clone();
+    dup_verts.extend(unit_box.vertices.iter().copied());
+    let mut dup_tris = unit_box.triangles.clone();
+    dup_tris.extend(unit_box.triangles.iter().map(|t| *t + UVec3::splat(8)));
+    let dup_shell = HydrostaticHull3d {
+        vertices: dup_verts,
+        triangles: dup_tris,
+    };
+
+    // 3. Bowtie single-vertex join between two closed boxes
+    let mut bowtie_verts = unit_box.vertices.clone();
+    let mut map = [0u32; 8];
+    map[0] = 6;
+    for (i, &v) in unit_box.vertices.iter().enumerate().skip(1) {
+        map[i] = bowtie_verts.len() as u32;
+        bowtie_verts.push(v + Vec3::ONE);
+    }
+    let mut bowtie_tris = unit_box.triangles.clone();
+    bowtie_tris.extend(
+        unit_box
+            .triangles
+            .iter()
+            .map(|t| UVec3::new(map[t.x as usize], map[t.y as usize], map[t.z as usize])),
+    );
+    let bowtie = HydrostaticHull3d {
+        vertices: bowtie_verts,
+        triangles: bowtie_tris,
+    };
+
+    // 4. Disconnected sub-shell where smaller shell is inverted (net volume still positive +0.875)
+    let mut mixed_verts = unit_box.vertices.clone();
+    let base = mixed_verts.len() as u32;
+    mixed_verts.extend(small_box.vertices.iter().map(|&v| v + Vec3::X * 3.0));
+    let mut mixed_tris = unit_box.triangles.clone();
+    mixed_tris.extend(
+        small_box
+            .triangles
+            .iter()
+            .map(|t| UVec3::new(base + t.x, base + t.z, base + t.y)),
+    );
+    let inverted_subshell = HydrostaticHull3d {
+        vertices: mixed_verts,
+        triangles: mixed_tris,
+    };
+
+    let encode_raw_hull = |hull: &HydrostaticHull3d| {
+        let mut payload = valid_hull.encode_component().unwrap();
+        let ComponentValue::Map(fields) = &mut payload else {
+            unreachable!()
+        };
+        let Some(ComponentValue::Map(model_map)) = fields.get_mut("model") else {
+            unreachable!()
+        };
+        model_map.insert(
+            "HydrostaticHull".into(),
+            nara_reflect::SchemaValue::encode(hull).unwrap(),
+        );
+        payload
+    };
+
+    for (label, invalid_hull) in [
+        ("inward", inward),
+        ("duplicate_shell", dup_shell),
+        ("bowtie_vertex", bowtie),
+        ("inverted_subshell", inverted_subshell),
+    ] {
+        let raw_payload = encode_raw_hull(&invalid_hull);
+        assert!(
+            matches!(
+                WaterFloater3d::decode_component((&raw_payload).into()),
+                Err(ComponentCodecError::InvalidField { ref field, .. }) if field == "model"
+            ),
+            "{label} hull must fail schema decode"
+        );
+        let bad = WaterFloater3d {
+            model: BuoyancyModel3d::HydrostaticHull(invalid_hull),
+            ..Default::default()
+        };
+        assert!(
+            bad.encode_component().is_err(),
+            "{label} hull must fail encode"
+        );
+    }
+}
 schema_test!(
     terrain_source,
     Terrain3dSource {

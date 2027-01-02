@@ -63,24 +63,25 @@ pub use interactors::{
 pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use nara_render_data_3d::{
     AerialPerspectiveSettings3d, BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d,
-    BiomeTerrainSample3d, DepthOfFieldSettings, FogGridDimensions, FogNoiseChannel3d,
-    FogNoiseSpace3d, FogVolume3d, FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d,
-    FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
-    FoliageSpeciesWeight3d, ImpostorBakeError, MotionBlurSettings, OceanSpectrumConfig,
+    BiomeTerrainSample3d, BuoyancyModel3d, BuoyancyPontoon3d, BuoyancyProbe3d,
+    DepthOfFieldSettings, FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d, FogVolume3d,
+    FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d, FoliageField3dSource, FoliageSettings3d,
+    FoliageSpeciesKind3d, FoliageSpeciesMix3d, FoliageSpeciesWeight3d, HydrostaticHull3d,
+    HydrostaticHullError, ImpostorBakeError, MotionBlurSettings, OceanSpectrumConfig,
     OctahedralImpostorAtlas, OctahedralImpostorBakeConfig, OctahedralImpostorFrameMode,
     OctahedralImpostorManifest, ScalarRange3d, SpeciesWind3d, SplatRule3d, SsrSettings,
     TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
     VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
-    WaterFloater3d, WaterSurfaceSample, WaterWaveModel, WorldRectXz3d,
+    WaterFloater3d, WaterSurfaceEvalOptions, WaterSurfaceSample, WaterWaveModel, WorldRectXz3d,
 };
 pub use nara_render_data_3d::{
     CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
 };
 pub use nara_render_data_3d::{
-    HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
+    HydrologyField3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
     SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
-    TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSplatTexel3d, WaterPhase3d,
-    WaterSurfaceQuery, WorldBudgetCount3d,
+    TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSplatTexel3d, WaterPhase3d, WaterSample3d,
+    WaterSurfaceQuery, WorldBudgetCount3d, compose_water_sample,
 };
 #[cfg(feature = "render")]
 pub use surface_accumulation::SurfaceAccumulationFeature3d;
@@ -103,10 +104,10 @@ pub use water::{
     PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d, WaterFeature3d,
     WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections, WaterPreset3d,
     WaterSurfaceError, WaterSurfaceHook, WaterSurfaceHookError, WaterSurfaceParams3d,
-    WaterSurfaceSample3d, WaterSurfaceSampler3d, plan_planar_reflection_view,
+    WaterSurfaceSampler3d, plan_planar_reflection_view,
 };
 #[cfg(not(feature = "render"))]
-pub use water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler3d};
+pub use water_presets::{WaterPreset3d, WaterSurfaceSampler3d};
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
@@ -118,12 +119,13 @@ pub mod prelude {
     };
     pub use crate::{
         AerialPerspectiveSettings3d, BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d,
-        BiomeTerrainSample3d, BranchSkeleton, CanopyCluster, FogGridDimensions, FogNoiseChannel3d,
-        FogNoiseSpace3d, FogVolume3d, FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d,
-        FoliageField3d, FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d,
-        FoliageSpeciesMix3d, FoliageSpeciesWeight3d, GeneratedTreeLods, Heightfield3dAsset,
-        Heightfield3dLoader, HeightfieldError, HydrologyField3d, HydrologySample3d,
-        ImpostorBakeError, InteractorShape3d, OceanSpectrumConfig, OctahedralImpostorAtlas,
+        BiomeTerrainSample3d, BranchSkeleton, BuoyancyModel3d, BuoyancyPontoon3d, BuoyancyProbe3d,
+        CanopyCluster, FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d, FogVolume3d,
+        FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d, FoliageField3d, FoliageField3dSource,
+        FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d, FoliageSpeciesWeight3d,
+        GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader, HeightfieldError,
+        HydrologyField3d, HydrostaticHull3d, HydrostaticHullError, ImpostorBakeError,
+        InteractorShape3d, OceanSpectrumConfig, OctahedralImpostorAtlas,
         OctahedralImpostorBakeConfig, OctahedralImpostorFrameMode, OctahedralImpostorManifest,
         PART_BARK, PART_BLOSSOM, PART_LEAF, PhenologyCurve, PhenologyState3d, ProceduralTree3d,
         River3d, RiverControlPoint3d, ScalarRange3d, SpeciesWind3d, SplatRule3d,
@@ -132,9 +134,10 @@ pub mod prelude {
         TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
         TreeBranch, TreeGenerationError, TreeParams, TreeSpecies3d, VolumetricClouds3d,
         VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
-        WaterFloater3d, WaterPhase3d, WaterPreset3d, WaterSurfaceQuery, WaterSurfaceSample,
-        WaterSurfaceSample3d, WaterSurfaceSampler3d, WaterWaveModel, World3dSimulationPlugin,
-        WorldInteractor3d, WorldInteractorState3d, WorldRectXz3d,
+        WaterFloater3d, WaterPhase3d, WaterPreset3d, WaterSample3d, WaterSurfaceEvalOptions,
+        WaterSurfaceQuery, WaterSurfaceSample, WaterSurfaceSampler3d, WaterWaveModel,
+        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d, WorldRectXz3d,
+        compose_water_sample,
     };
     #[cfg(feature = "render")]
     pub use crate::{

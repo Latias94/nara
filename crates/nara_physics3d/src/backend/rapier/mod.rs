@@ -18,15 +18,15 @@ use rapier3d::{
     math::{Pose, Vector},
     prelude::{
         ActiveHooks, ColliderHandle, EventHandler, ImpulseJointSet, PairFilterContext,
-        PhysicsHooks, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyPosition, RigidBodyType,
-        SolverFlags,
+        PhysicsHooks, PhysicsWorld, RigidBody, RigidBodyBuilder, RigidBodyHandle,
+        RigidBodyPosition, RigidBodyType, SolverFlags,
     },
 };
 
 use crate::{
-    Collider3d, ColliderGeometry3d, ColliderSpec, CompoundColliderGeometry3d, Joint3d,
-    JointMotor3d, MassProperties3d, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, RayHit3d,
-    RigidBody3d, Sleeping3d, Velocity3d,
+    BodyMassInput3d, BodyMassProperties3d, Collider3d, ColliderGeometry3d, ColliderSpec,
+    CompoundColliderGeometry3d, Joint3d, JointMotor3d, MassProperties3d, PhysicsError3d,
+    PhysicsPose3d, PhysicsQueryFilter3d, RayHit3d, RigidBody3d, Sleeping3d, Velocity3d,
     events::PhysicsMessages3d,
     joint::{JointInputs, JointState},
     native_vector, scene_vector,
@@ -39,6 +39,59 @@ use crate::{
         refresh_vehicle_queries,
     },
 };
+
+fn rapier_body_mass_properties(body: &RigidBody) -> BodyMassProperties3d {
+    let mass_props = body.mass_properties();
+    let inv_i = mass_props.effective_world_inv_inertia;
+    let effective_world_inv_inertia = Mat3::from_cols(
+        scene_vector(inv_i * Vector::X),
+        scene_vector(inv_i * Vector::Y),
+        scene_vector(inv_i * Vector::Z),
+    );
+    BodyMassProperties3d {
+        mass: if body.is_dynamic() { body.mass() } else { 0.0 },
+        effective_inv_mass: scene_vector(mass_props.effective_inv_mass),
+        effective_world_inv_inertia,
+        center_of_mass: scene_vector(body.center_of_mass()),
+    }
+}
+
+pub(crate) fn compute_body_mass_properties(
+    input: BodyMassInput3d<'_>,
+) -> Option<BodyMassProperties3d> {
+    if input.body != RigidBody3d::Dynamic {
+        return None;
+    }
+    let body_pose = input.pose.native().ok()?;
+    let local_pose = input
+        .collider_offset
+        .map_or(PhysicsPose3d::IDENTITY, |offset| offset.0)
+        .native()
+        .ok()?;
+    let shape = match (input.collider, input.compound) {
+        (Some(collider), None) => {
+            if collider.is_concave() {
+                return None;
+            }
+            collider.native_shape().ok()?
+        }
+        (None, Some(compound)) => compound.inner.0.rapier.clone(),
+        _ => return None,
+    };
+    let collider_mp = input
+        .mass
+        .unwrap_or_default()
+        .native(shape.as_ref(), &local_pose)
+        .ok()?;
+    let body_local_mp = collider_mp.transform_by(&local_pose);
+    let mut body = RigidBodyBuilder::dynamic()
+        .pose(body_pose)
+        .locked_axes(input.locked_axes.unwrap_or_default().native())
+        .additional_mass_properties(body_local_mp)
+        .build();
+    body.recompute_mass_properties_from_colliders(&rapier3d::prelude::ColliderSet::new());
+    Some(rapier_body_mass_properties(&body))
+}
 
 #[derive(Default)]
 pub(crate) struct RapierWorld3d {
@@ -143,6 +196,11 @@ impl RapierWorld3d {
     pub(crate) fn body_pose(&self, entity: Entity) -> Option<PhysicsPose3d> {
         let body = self.native.bodies.get(self.body_handle(entity)?)?;
         Some(PhysicsPose3d::from_native(body.position()))
+    }
+
+    pub(crate) fn body_mass_properties(&self, entity: Entity) -> Option<BodyMassProperties3d> {
+        let body = self.native.bodies.get(self.body_handle(entity)?)?;
+        Some(rapier_body_mass_properties(body))
     }
 
     pub(crate) fn colliders(&self) -> Vec<ColliderGeometry3d<'_>> {
