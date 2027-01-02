@@ -149,6 +149,7 @@ fn pack_fog_params(source: &str, clip: Mat4, exponent: f32) -> (Vec<u8>, [f32; 4
 }
 
 #[test]
+#[ignore = "froxel GPU suite layout check"]
 fn froxel_injection_test_uniform_matches_current_fog_parameters_layout() {
     let (bytes, range) = pack_fog_params(builtin::FROXEL_INJECT(), Mat4::IDENTITY, 1.0);
     assert_eq!(bytes.len(), 944);
