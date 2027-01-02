@@ -610,6 +610,18 @@ impl<'a> RenderPassContext<'a> {
         self.resources.view_exposure.get(&view)
     }
 
+    /// Publishes the resolved linear scene pre-exposure multiplier for this view in the current
+    /// submission so downstream post-process passes share the 3D pass's single source of truth
+    /// (including downlevel fallbacks when auto-exposure is unavailable).
+    pub fn publish_view_pre_exposure(&mut self, view: RenderViewId, pre_exposure: f32) {
+        self.resources.view_pre_exposure.insert(view, pre_exposure);
+    }
+
+    /// Looks up the resolved linear scene pre-exposure multiplier published for this view.
+    pub fn view_pre_exposure(&self, view: RenderViewId) -> Option<f32> {
+        self.resources.view_pre_exposure.get(&view).copied()
+    }
+
     /// Publishes or replaces the metadata for this view in the current submission.
     pub fn publish_view_frame_context_3d(
         &mut self,

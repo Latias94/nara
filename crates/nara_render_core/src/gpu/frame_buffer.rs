@@ -39,7 +39,6 @@ struct RangeArena {
     buffer: wgpu::Buffer,
     cursor: u64,
     last_used: u64,
-    cached: bool,
 }
 
 impl RangeArena {
@@ -70,6 +69,7 @@ pub struct FrameRingBuffer {
     range_in_flight: Vec<(RangeArena, GpuSubmission)>,
     cached_bytes: u64,
     uncached_recording_bytes: u64,
+    uncached_range_writes: bool,
     uncached_in_flight: Vec<(u64, GpuSubmission)>,
     uncached_in_flight_bytes: u64,
     max_cached_bytes: u64,
@@ -99,6 +99,7 @@ impl FrameRingBuffer {
             range_in_flight: Vec::new(),
             cached_bytes: 0,
             uncached_recording_bytes: 0,
+            uncached_range_writes: false,
             uncached_in_flight: Vec::new(),
             uncached_in_flight_bytes: 0,
             max_cached_bytes,
@@ -252,6 +253,10 @@ impl FrameRingBuffer {
         self.recording.iter().map(|upload| &upload.staging)
     }
 
+    pub(super) fn has_recording_ranges(&self) -> bool {
+        !self.range_recording.is_empty() || self.uncached_range_writes
+    }
+
     pub(super) fn finish_mapped(&mut self, maps: Vec<Result<GpuMap, WgpuRenderError>>) {
         let mut maps = maps.into_iter();
         for upload in self.recording.drain(..) {
@@ -284,9 +289,6 @@ impl FrameRingBuffer {
             }
         }
         for mut arena in self.range_recording.drain(..) {
-            if !arena.cached {
-                continue;
-            }
             match submission.map(GpuSubmission::status) {
                 Some(GpuWorkStatus::Complete) => {
                     arena.cursor = 0;
@@ -301,6 +303,7 @@ impl FrameRingBuffer {
                 }
             }
         }
+        self.uncached_range_writes = false;
         let uncached = std::mem::take(&mut self.uncached_recording_bytes);
         if uncached > 0
             && let Some(submission) = submission
@@ -369,6 +372,8 @@ impl FrameRingBuffer {
         }
 
         let aligned_limit = limit - limit % wgpu::COPY_BUFFER_ALIGNMENT;
+        let aligned_max_single =
+            self.max_single_bytes - self.max_single_bytes % wgpu::COPY_BUFFER_ALIGNMENT;
         let pinned_slots = self.pinned_slot_count();
         let idle_bytes = self.idle.iter().map(Upload::bytes).sum::<u64>()
             + self.range_idle.iter().map(RangeArena::bytes).sum::<u64>();
@@ -381,23 +386,23 @@ impl FrameRingBuffer {
             .and_then(|budget| budget.checked_sub(self.cached_bytes - idle_bytes));
 
         let cached_size = if pinned_slots < self.max_slots
-            && length <= self.max_single_bytes
+            && length <= aligned_max_single
             && let Some(free) = cached_free
         {
             let min_chunk = MIN_RANGE_ARENA_BYTES
-                .min(self.max_single_bytes)
+                .min(aligned_max_single)
                 .min(self.max_cached_bytes)
                 .max(wgpu::COPY_BUFFER_ALIGNMENT);
             let preferred = length
                 .max(min_chunk)
                 .checked_next_power_of_two()
                 .unwrap_or(aligned_limit)
-                .min(self.max_single_bytes)
+                .min(aligned_max_single)
                 .min(aligned_limit);
             let rounded = length
                 .checked_next_power_of_two()
                 .unwrap_or(aligned_limit)
-                .min(self.max_single_bytes)
+                .min(aligned_max_single)
                 .min(aligned_limit);
             if preferred <= free {
                 Some(preferred)
@@ -449,21 +454,22 @@ impl FrameRingBuffer {
             work.issued_buffer_write_calls += 1;
             work.record_upload(bytes.len());
         }
-        self.use_counter = self.use_counter.saturating_add(1);
         if cached {
+            self.use_counter = self.use_counter.saturating_add(1);
             self.cached_bytes += size;
+            let result = buffer.clone();
+            self.range_recording.push(RangeArena {
+                usage: full_usage,
+                buffer,
+                cursor: length,
+                last_used: self.use_counter,
+            });
+            Ok((result, 0..length))
         } else {
             self.uncached_recording_bytes = self.uncached_recording_bytes.saturating_add(size);
+            self.uncached_range_writes = true;
+            Ok((buffer, 0..length))
         }
-        let result = buffer.clone();
-        self.range_recording.push(RangeArena {
-            usage: full_usage,
-            buffer,
-            cursor: length,
-            last_used: self.use_counter,
-            cached,
-        });
-        Ok((result, 0..length))
     }
 
     pub fn upload(

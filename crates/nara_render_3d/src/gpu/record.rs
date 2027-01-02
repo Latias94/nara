@@ -72,8 +72,8 @@ impl Gpu3dPass {
         let viewport = plan.resolution.render_rect;
         let (bounds, _) = super::scene::scene_viewport(viewport, attachment_extent);
         let lighting = capture.scene.feature_lighting(view.id);
-        let (fog_color, fog_params, fog_mode) =
-            capture.scene.view_fog(view.id, camera).metadata_fields();
+        let view_fog = capture.scene.view_fog(view.id, camera);
+        let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
         let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
         let projection = jitter.raster_clip(super::scene::post_projection(camera, settings));
         let current = jitter.raster_clip(camera.relative_clip(origin));
@@ -105,6 +105,7 @@ impl Gpu3dPass {
             temporal,
         };
         context.publish_view_frame_context_3d(view.id, metadata);
+        context.publish_view_pre_exposure(view.id, view_fog.pre_exposure());
         Ok(metadata)
     }
 

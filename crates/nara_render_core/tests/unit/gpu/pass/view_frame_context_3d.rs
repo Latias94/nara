@@ -70,3 +70,106 @@ fn geometry_cut_reprojects_to_current_jittered_raster() {
     assert_eq!(frame.previous_jitter_pixels, frame.jitter_pixels);
     assert_eq!(frame.view_to_prev_clip, frame.projection);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn view_pre_exposure_publishes_per_view_and_clears_each_frame() {
+    use crate::{
+        ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp,
+        gpu::{
+            GpuContext, GpuFrameResources, RenderPassContext, RenderTargetView, WgpuNativeWorkStats,
+        },
+    };
+    use nara_ecs::World;
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+
+    let extent = Extent2d::new(4, 4).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut world = World::new();
+    let first = RenderViewId::try_acquire().unwrap();
+    let second = RenderViewId::try_acquire().unwrap();
+    let mut views = ExtractedViews::default();
+    for (order, id) in [(0, first), (1, second)] {
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id,
+            camera_entity: world.spawn_empty().id(),
+            target: RenderTarget::Image(image),
+            order,
+            viewport,
+            mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+            load: ViewLoadOp::Clear(crate::Color::BLACK),
+        });
+    }
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let packet = crate::build_image_render_frame_packet(
+        source,
+        1,
+        &views,
+        RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let next = crate::build_image_render_frame_packet(
+        source,
+        2,
+        &views,
+        RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("pre_exposure_test_target"),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &view,
+        extent,
+        format,
+    };
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let mut work = WgpuNativeWorkStats::default();
+
+    resources.begin_frame(gpu.epoch());
+    {
+        let mut ctx = RenderPassContext::new(
+            &gpu,
+            &mut encoder,
+            target,
+            &packet,
+            &mut work,
+            &mut resources,
+        );
+        assert_eq!(ctx.view_pre_exposure(first), None);
+        ctx.publish_view_pre_exposure(first, 0.25);
+        ctx.publish_view_pre_exposure(second, 4.0);
+        assert_eq!(ctx.view_pre_exposure(first), Some(0.25));
+        assert_eq!(ctx.view_pre_exposure(second), Some(4.0));
+    }
+
+    resources.begin_frame(gpu.epoch());
+    let ctx = RenderPassContext::new(&gpu, &mut encoder, target, &next, &mut work, &mut resources);
+    assert_eq!(ctx.view_pre_exposure(first), None);
+    assert_eq!(ctx.view_pre_exposure(second), None);
+}

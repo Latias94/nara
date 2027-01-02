@@ -1807,3 +1807,178 @@ fn reconstruct_only_multi_view_preserves_prior_view_and_avoids_read_only_write()
         assert!(!compiled.pass_ids.contains(&PassId("nara.reconstruct.copy")));
     }
 }
+
+#[test]
+fn reconstruct_only_spatial_propagates_downstream_copy_dst_usage() {
+    use crate::gpu::{
+        ReconstructionBinding, ReconstructionContext, ReconstructionMode, ReconstructionPass,
+        ReconstructionRequirements, RenderPass, RenderPassContext, RenderViewPass,
+        ResolvedViewPlan, ViewStepId,
+    };
+
+    struct PassView(&'static str);
+    impl RenderViewPass for PassView {
+        fn plan(
+            &self,
+            g: &mut ViewGraph<'_>,
+            view: &crate::ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let prev = g.scene_color();
+            let next = g.next_version(prev);
+            let reads = if matches!(view.load, ViewLoadOp::Load) {
+                vec![prev]
+            } else {
+                Vec::new()
+            };
+            g.add_pass(PassId(self.0), ViewStepId::new(self.0), &reads, &[next]);
+            g.set_scene_color(next);
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &crate::ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct SpatialReconstruct;
+    impl ReconstructionPass for SpatialReconstruct {
+        fn requirements(
+            &self,
+            _: &ResolvedViewPlan,
+        ) -> Result<ReconstructionRequirements, WgpuRenderError> {
+            Ok(ReconstructionRequirements {
+                output: SceneComposite::FORMAT,
+                history: None,
+                usage: wgpu::TextureUsages::empty(),
+            })
+        }
+        fn record(
+            &mut self,
+            _: ReconstructionContext<'_>,
+            _: ReconstructionBinding<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct CopyDstOverlay(bool);
+    impl RenderPass for CopyDstOverlay {
+        fn needs_target_copy_dst(&self) -> bool {
+            self.0
+        }
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let full = crate::ViewportRect::from_extent(extent).unwrap();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let mut world = World::new();
+
+    for needs_copy in [false, true] {
+        let mut passes = RenderPassRegistry::default();
+        passes.register_reconstruction(SpatialReconstruct).unwrap();
+        passes
+            .register_view_pass(ViewPipelineId::RENDER_3D, PassView("test.main_3d"))
+            .unwrap();
+        passes
+            .register_view_pass(ViewPipelineId::RENDER_2D, PassView("test.hud_2d"))
+            .unwrap();
+        passes
+            .register_view_overlay(
+                crate::ViewDimension::TwoD,
+                PassId("test.hud_copy_overlay"),
+                CopyDstOverlay(needs_copy),
+            )
+            .unwrap();
+
+        let v0 = crate::ExtractedView {
+            view_layers: Default::default(),
+            id: crate::RenderViewId::try_acquire().unwrap(),
+            camera_entity: world.spawn_empty().id(),
+            target: crate::RenderTarget::Image(image),
+            viewport: full,
+            mapping: crate::ViewMapping3d::new(nara_core::Mat4::IDENTITY)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(crate::Color::BLACK),
+        };
+        let v1 = crate::ExtractedView {
+            view_layers: Default::default(),
+            id: crate::RenderViewId::try_acquire().unwrap(),
+            camera_entity: world.spawn_empty().id(),
+            target: crate::RenderTarget::Image(image),
+            viewport: full,
+            mapping: crate::ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, full)
+                .unwrap()
+                .into(),
+            order: 1,
+            load: ViewLoadOp::Load,
+        };
+        let mut extracted = crate::ExtractedViews::default();
+        extracted.push(v0);
+        extracted.push(v1);
+        let source = crate::RenderFrameSourceGeneration::try_acquire().unwrap();
+        let packet = crate::build_image_render_frame_packet(
+            source,
+            1,
+            &extracted,
+            crate::RenderImagePacket::new(image, extent)
+                .unwrap()
+                .with_hdr()
+                .with_post_process_mode(PostProcessMode::ReconstructOnly),
+        )
+        .unwrap()
+        .unwrap();
+        let mut input = RenderInput::capture(&world, packet);
+        let mut spatial_plan =
+            ResolvedViewPlan::native(crate::ViewResolution::native(full, extent).unwrap());
+        spatial_plan.reconstruction = ReconstructionMode::Spatial;
+        input = input.with_view_plan(v0.id, spatial_plan).unwrap();
+        input = input
+            .with_view_plan(
+                v1.id,
+                ResolvedViewPlan::native(crate::ViewResolution::native(full, extent).unwrap()),
+            )
+            .unwrap();
+
+        let requirements = FrameRequirements::inspect(&world, &input, &gpu, &passes);
+        let compiled = FrameDeclaration::new(
+            &world,
+            &input,
+            &gpu,
+            SceneComposite::FORMAT,
+            &mut passes,
+            None,
+            requirements,
+        )
+        .unwrap()
+        .compile()
+        .unwrap();
+        let reconstruct_pass = compiled
+            .graph
+            .passes()
+            .iter()
+            .find(|p| p.id == PassId("nara.reconstruct"))
+            .expect("spatial reconstruction pass must be scheduled");
+        let output_resource = reconstruct_pass.writes[0];
+        let slot = compiled.graph.slot(output_resource).unwrap();
+        let usage = compiled.graph.slot_descriptors()[slot].usage;
+        assert_eq!(
+            usage.contains(wgpu::TextureUsages::COPY_DST),
+            needs_copy,
+            "ReconstructOnly Spatial output must preserve downstream COPY_DST demand (needs_copy={needs_copy})"
+        );
+    }
+}

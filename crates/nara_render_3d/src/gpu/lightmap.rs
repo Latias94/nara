@@ -218,7 +218,6 @@ pub(super) struct LightmapCache {
     footprints: Vec<packing::Footprint>,
     failed: Vec<LightAtlasSource>,
     dropped: Vec<LightAtlasDrop>,
-    regions_revision: u64,
     applied_size: wgpu::Extent3d,
     applied_table_epoch: u64,
     report: LightAtlasAdmission,
@@ -479,7 +478,6 @@ impl LightmapCache {
             || size != self.applied_size
             || self.applied_table_epoch != instances.lightmap_epoch.0;
         if regions_changed {
-            self.regions_revision = self.regions_revision.saturating_add(1);
             self.applied_size = size;
             self.applied_table_epoch = instances.lightmap_epoch.0;
             let lightmap_slots = std::mem::take(&mut instances.lightmap_slots);
