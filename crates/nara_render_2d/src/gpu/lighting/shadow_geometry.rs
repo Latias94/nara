@@ -13,9 +13,10 @@ type Word = [u32; 4];
 /// Packed arena shared by the storage-buffer and unsigned-texture shadow variants.
 /// The header stores the end of the node array. Nodes link to contour records, and each
 /// contour points to XY vertices packed two per word. All addresses count four-u32 words.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(super) struct ShadowGeometry {
     words: Vec<Word>,
+    bounds: Vec<Leaf>,
 }
 
 impl ShadowGeometry {
@@ -36,14 +37,24 @@ impl ShadowGeometry {
         (Self::word_count(occluders) * size_of::<Word>()) as u64
     }
 
+    #[cfg(test)]
     pub(super) fn build(occluders: &[ExtractedLightOccluder2d]) -> Self {
+        let mut geometry = Self::default();
+        geometry.build_into(occluders);
+        geometry
+    }
+
+    pub(super) fn build_into(&mut self, occluders: &[ExtractedLightOccluder2d]) {
         let contour_base = Self::contour_base(occluders);
         let vertex_base = contour_base + occluders.len() * CONTOUR_WORDS;
-        let mut words = Vec::with_capacity(Self::word_count(occluders));
-        words.resize(vertex_base, [0; 4]);
-        words[0][0] = contour_base as u32;
+        let total_words = Self::word_count(occluders);
+        self.words.clear();
+        self.words.reserve(total_words);
+        self.words.resize(vertex_base, [0; 4]);
+        self.words[0][0] = contour_base as u32;
 
-        let mut bounds = Vec::with_capacity(occluders.len());
+        self.bounds.clear();
+        self.bounds.reserve(occluders.len());
         for (index, caster) in occluders.iter().enumerate() {
             let metadata = caster.metadata;
             let options = metadata.options;
@@ -51,26 +62,27 @@ impl ShadowGeometry {
                 | (u32::from(options.top.is_some()) * FINITE_TOP);
             let contour = contour_base + index * CONTOUR_WORDS;
             let [owner_lo, owner_hi] = owner_words(metadata.owner);
-            words[contour] = [
-                words.len() as u32,
+            self.words[contour] = [
+                self.words.len() as u32,
                 caster.vertex_count() as u32,
                 options.occluder_mask,
                 flags,
             ];
-            words[contour + 1] = [
+            self.words[contour + 1] = [
                 owner_lo,
                 owner_hi,
                 options.top.unwrap_or(0.0).to_bits(),
                 metadata.transmittance.reference_thickness.to_bits(),
             ];
             let [r, g, b] = metadata.transmission().to_array().map(f32::to_bits);
-            words[contour + 2] = [r, g, b, 0];
+            self.words[contour + 2] = [r, g, b, 0];
             let mut vertices = caster.vertices();
             while let Some(first) = vertices.next() {
                 let second = vertices.next().unwrap_or(Vec2::ZERO);
-                words.push([first.x, first.y, second.x, second.y].map(f32::to_bits));
+                self.words
+                    .push([first.x, first.y, second.x, second.y].map(f32::to_bits));
             }
-            bounds.push(Leaf {
+            self.bounds.push(Leaf {
                 min: caster.min,
                 max: caster.max,
                 mask: options.occluder_mask,
@@ -78,18 +90,22 @@ impl ShadowGeometry {
             });
         }
 
-        if !bounds.is_empty() {
-            write_subtree(&mut words, HEADER_WORDS, &mut bounds);
+        if !self.bounds.is_empty() {
+            write_subtree(&mut self.words, HEADER_WORDS, &mut self.bounds);
         }
-        Self { words }
     }
 
     pub(super) fn words(&self) -> &[[u32; 4]] {
         &self.words
     }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.words.capacity(), self.bounds.capacity())
+    }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Leaf {
     min: Vec2,
     max: Vec2,

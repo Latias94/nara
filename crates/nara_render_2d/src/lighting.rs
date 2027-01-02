@@ -220,35 +220,55 @@ fn capture_spot(
     })
 }
 
-fn capture_occluder(
+fn capture_occluder_into(
     blocker: &LightOccluder2d,
     shape: Option<&LightOccluderShape2d>,
     transform: &GlobalTransform,
     metadata: CasterMetadata2d,
-) -> Option<ExtractedLightOccluder2d> {
+    arena: &mut Vec<Vec2>,
+) -> Option<PendingOccluder> {
     let trim = metadata.options.trim_scale;
     let affine = crate::projected_affine(transform)?;
     if let Some(LightOccluderShape2d::Polygon(vertices)) = shape {
         let vertices = vertices.as_slice();
         let center = (vertices.iter().copied().reduce(Vec2::min)? * 0.5)
             + (vertices.iter().copied().reduce(Vec2::max)? * 0.5);
-        let points: Arc<[Vec2]> = vertices
-            .iter()
-            .map(|&point| {
-                let point = if trim == 1.0 {
-                    point
-                } else {
-                    center.lerp(point, trim)
-                };
-                affine.transform_point2(point)
-            })
-            .collect();
-        let (min, max) = contour_bounds(&points)?;
-        return Some(ExtractedLightOccluder2d {
+        let transform_point = |point: Vec2| {
+            let point = if trim == 1.0 {
+                point
+            } else {
+                center.lerp(point, trim)
+            };
+            affine.transform_point2(point)
+        };
+        if let &[a, b, c, d] = vertices {
+            let points = [a, b, c, d].map(transform_point);
+            let (min, max) = contour_bounds(&points)?;
+            return Some(PendingOccluder {
+                min,
+                max,
+                vertices: PendingVertices::Quad(points),
+                metadata,
+            });
+        }
+        let start = arena.len();
+        arena.extend(vertices.iter().copied().map(transform_point));
+        let Some((min, max)) = contour_bounds(&arena[start..]) else {
+            arena.truncate(start);
+            return None;
+        };
+        let (Ok(start_u32), Ok(len_u32)) = (u32::try_from(start), u32::try_from(vertices.len()))
+        else {
+            arena.truncate(start);
+            return None;
+        };
+        return Some(PendingOccluder {
             min,
             max,
-            polygon: Some(points),
-            translation: Vec2::ZERO,
+            vertices: PendingVertices::Arena {
+                start: start_u32,
+                len: len_u32,
+            },
             metadata,
         });
     }
@@ -272,11 +292,10 @@ fn capture_occluder(
         if signed_area < 0.0 {
             corners.reverse();
         }
-        return Some(ExtractedLightOccluder2d {
+        return Some(PendingOccluder {
             min,
             max,
-            polygon: Some(corners.into()),
-            translation: Vec2::ZERO,
+            vertices: PendingVertices::Quad(corners),
             metadata,
         });
     }
@@ -284,8 +303,12 @@ fn capture_occluder(
     let center = affine.translation;
     let min = center - half_extents;
     let max = center + half_extents;
-    (min.is_finite() && max.is_finite() && min.cmplt(max).all())
-        .then(|| ExtractedLightOccluder2d::rect(min, max).with_metadata(metadata))
+    (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some(PendingOccluder {
+        min,
+        max,
+        vertices: PendingVertices::Rect,
+        metadata,
+    })
 }
 
 fn contour_bounds(vertices: &[Vec2]) -> Option<(Vec2, Vec2)> {
@@ -359,14 +382,142 @@ pub struct ExtractedSpotLight2d {
     pub outer_cos: f32,
 }
 
+#[derive(Debug, Clone)]
+enum OccluderVertices {
+    Rect,
+    Quad([Vec2; 4]),
+    Arena {
+        vertices: Arc<[Vec2]>,
+        start: u32,
+        len: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PendingVertices {
+    Rect,
+    Quad([Vec2; 4]),
+    Arena { start: u32, len: u32 },
+}
+
+impl PendingVertices {
+    fn push_arena(arena: &mut Vec<Vec2>, points: &[Vec2]) -> Option<Self> {
+        let start = u32::try_from(arena.len()).ok()?;
+        let len = u32::try_from(points.len()).ok()?;
+        arena.extend_from_slice(points);
+        Some(Self::Arena { start, len })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingOccluder {
+    min: Vec2,
+    max: Vec2,
+    vertices: PendingVertices,
+    metadata: CasterMetadata2d,
+}
+
+impl PendingOccluder {
+    fn new(min: Vec2, max: Vec2, vertices: PendingVertices) -> Self {
+        Self {
+            min,
+            max,
+            vertices,
+            metadata: CasterMetadata2d::default(),
+        }
+    }
+
+    fn with_metadata(mut self, metadata: CasterMetadata2d) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    fn freeze(self, shared: Option<&Arc<[Vec2]>>) -> ExtractedLightOccluder2d {
+        let vertices = match self.vertices {
+            PendingVertices::Rect => OccluderVertices::Rect,
+            PendingVertices::Quad(points) => OccluderVertices::Quad(points),
+            PendingVertices::Arena { start, len } => OccluderVertices::Arena {
+                vertices: Arc::clone(
+                    shared.expect("arena occluder requires non-empty shared polygon arena"),
+                ),
+                start,
+                len,
+            },
+        };
+        ExtractedLightOccluder2d {
+            min: self.min,
+            max: self.max,
+            vertices,
+            translation: Vec2::ZERO,
+            metadata: self.metadata,
+        }
+    }
+}
+
+enum OccluderVerticesIter<'a> {
+    Inline {
+        points: [Vec2; 4],
+        index: usize,
+    },
+    Arena {
+        points: std::slice::Iter<'a, Vec2>,
+        translation: Vec2,
+    },
+}
+
+impl Iterator for OccluderVerticesIter<'_> {
+    type Item = Vec2;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { points, index } => {
+                let point = *points.get(*index)?;
+                *index += 1;
+                Some(point)
+            }
+            Self::Arena {
+                points,
+                translation,
+            } => points.next().map(|&point| point + *translation),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.len();
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for OccluderVerticesIter<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { index, .. } => 4 - *index,
+            Self::Arena { points, .. } => points.len(),
+        }
+    }
+}
+
 /// A captured shadow blocker with conservative world-space bounds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExtractedLightOccluder2d {
     pub min: Vec2,
     pub max: Vec2,
-    polygon: Option<Arc<[Vec2]>>,
+    vertices: OccluderVertices,
     translation: Vec2,
     pub(crate) metadata: CasterMetadata2d,
+}
+
+impl PartialEq for ExtractedLightOccluder2d {
+    fn eq(&self, other: &Self) -> bool {
+        self.min == other.min
+            && self.max == other.max
+            && self.metadata == other.metadata
+            && (matches!(
+                (&self.vertices, &other.vertices),
+                (OccluderVertices::Rect, OccluderVertices::Rect)
+            ) || (self.vertex_count() == other.vertex_count()
+                && self.vertices().eq(other.vertices())))
+    }
 }
 
 impl ExtractedLightOccluder2d {
@@ -378,59 +529,121 @@ impl ExtractedLightOccluder2d {
         {
             return None;
         }
-        capture_occluder(
+        let mut arena = Vec::new();
+        let pending = capture_occluder_into(
             world.get::<LightOccluder2d>(entity)?,
             world.get(entity),
             world.get::<GlobalTransform>(entity)?,
             CasterMetadata2d::capture(world, entity),
-        )
+            &mut arena,
+        )?;
+        let shared = (!arena.is_empty()).then(|| Arc::from(arena.as_slice()));
+        Some(pending.freeze(shared.as_ref()))
     }
 
+    #[cfg(test)]
     fn rect(min: Vec2, max: Vec2) -> Self {
         Self {
             min,
             max,
-            polygon: None,
+            vertices: OccluderVertices::Rect,
             translation: Vec2::ZERO,
             metadata: CasterMetadata2d::default(),
         }
     }
 
+    #[cfg(test)]
     fn with_metadata(mut self, metadata: CasterMetadata2d) -> Self {
         self.metadata = metadata;
         self
     }
 
-    /// World-space outline in winding order. The final edge closes the outline.
-    pub fn vertices(&self) -> impl Iterator<Item = Vec2> + '_ {
-        let [min, max] = [self.min, self.max];
-        let rect = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
-        let polygon = self.polygon.as_deref().unwrap_or(&[]);
-        rect.into_iter()
-            .take(if self.polygon.is_none() {
-                rect.len()
-            } else {
-                0
-            })
-            .chain(polygon.iter().map(|point| *point + self.translation))
+    #[cfg(test)]
+    pub(super) fn is_rect(&self) -> bool {
+        matches!(self.vertices, OccluderVertices::Rect)
     }
 
-    #[cfg(feature = "wgpu")]
+    #[cfg(test)]
+    pub(super) fn is_quad(&self) -> bool {
+        matches!(self.vertices, OccluderVertices::Quad(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn arena_arc(&self) -> Option<&Arc<[Vec2]>> {
+        match &self.vertices {
+            OccluderVertices::Arena { vertices, .. } => Some(vertices),
+            OccluderVertices::Rect | OccluderVertices::Quad(_) => None,
+        }
+    }
+
+    /// World-space outline in winding order. The final edge closes the outline.
+    pub fn vertices(&self) -> impl Iterator<Item = Vec2> + '_ {
+        match &self.vertices {
+            OccluderVertices::Rect => {
+                let [min, max] = [self.min, self.max];
+                OccluderVerticesIter::Inline {
+                    points: [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)],
+                    index: 0,
+                }
+            }
+            OccluderVertices::Quad(points) => OccluderVerticesIter::Inline {
+                points: if self.translation == Vec2::ZERO {
+                    *points
+                } else {
+                    points.map(|point| point + self.translation)
+                },
+                index: 0,
+            },
+            OccluderVertices::Arena {
+                vertices,
+                start,
+                len,
+            } => {
+                let start = *start as usize;
+                let end = start + *len as usize;
+                OccluderVerticesIter::Arena {
+                    points: vertices[start..end].iter(),
+                    translation: self.translation,
+                }
+            }
+        }
+    }
+
     pub(crate) fn vertex_count(&self) -> usize {
-        self.polygon.as_ref().map_or(4, |polygon| polygon.len())
+        match &self.vertices {
+            OccluderVertices::Rect | OccluderVertices::Quad(_) => 4,
+            OccluderVertices::Arena { len, .. } => *len as usize,
+        }
     }
 
     fn translated(&self, min: Vec2, max: Vec2) -> Self {
-        Self {
-            min,
-            max,
-            polygon: self.polygon.clone(),
-            translation: if self.polygon.is_some() {
-                min - self.min
-            } else {
-                Vec2::ZERO
+        let delta = min - self.min;
+        match &self.vertices {
+            OccluderVertices::Rect => Self {
+                min,
+                max,
+                vertices: OccluderVertices::Rect,
+                translation: Vec2::ZERO,
+                metadata: self.metadata,
             },
-            metadata: self.metadata,
+            OccluderVertices::Quad(points) => Self {
+                min,
+                max,
+                vertices: OccluderVertices::Quad(if delta == Vec2::ZERO {
+                    *points
+                } else {
+                    points.map(|point| point + delta)
+                }),
+                translation: Vec2::ZERO,
+                metadata: self.metadata,
+            },
+            OccluderVertices::Arena { .. } => Self {
+                min,
+                max,
+                vertices: self.vertices.clone(),
+                translation: self.translation + delta,
+                metadata: self.metadata,
+            },
         }
     }
 
@@ -762,6 +975,9 @@ struct LightingExtractor2d {
     blockers: Option<QueryState<SourceQuery<LightOccluder2d>>>,
     tilemaps: Option<QueryState<SourceQuery<TilemapOccluder2d>>>,
     parallax: Option<QueryState<(), With<ParallaxLayer2d>>>,
+    polygon_arena: Vec<Vec2>,
+    pending_occluders: Vec<LightSource<PendingOccluder>>,
+    tilemap_scratch: Vec<PendingOccluder>,
 }
 
 impl LightingExtractor2d {
@@ -844,29 +1060,62 @@ impl LightingExtractor2d {
         {
             Vec::new()
         } else {
-            let mut blockers =
-                capture_sources(&mut self.blockers, world, |entity, blocker, transform| {
-                    capture_occluder(
+            self.polygon_arena.clear();
+            self.pending_occluders.clear();
+            for_each_source(
+                &mut self.blockers,
+                world,
+                |entity, layers, blocker, transform| {
+                    if let Some(value) = capture_occluder_into(
                         blocker,
                         world.get(entity),
                         transform,
                         CasterMetadata2d::capture(world, entity),
-                    )
-                });
-            let groups = capture_sources(&mut self.tilemaps, world, |entity, cache, transform| {
-                Some(cache.capture(world.get::<crate::tilemap::Tilemap>(entity)?, transform))
-            });
-            for group in groups {
-                let mut metadata = CasterMetadata2d::capture(world, group.entity);
-                // Separate collision runs must keep sharing their authored edges.
-                metadata.options.trim_scale = 1.0;
-                blockers.extend(group.value.into_iter().map(|value| LightSource {
-                    entity: group.entity,
-                    layers: group.layers,
-                    value: value.with_metadata(metadata),
-                }));
-            }
-            blockers
+                        &mut self.polygon_arena,
+                    ) {
+                        self.pending_occluders.push(LightSource {
+                            entity,
+                            layers,
+                            value,
+                        });
+                    }
+                },
+            );
+            for_each_source(
+                &mut self.tilemaps,
+                world,
+                |entity, layers, cache, transform| {
+                    let Some(map) = world.get::<crate::tilemap::Tilemap>(entity) else {
+                        return;
+                    };
+                    let mut metadata = CasterMetadata2d::capture(world, entity);
+                    // Separate collision runs must keep sharing their authored edges.
+                    metadata.options.trim_scale = 1.0;
+                    self.tilemap_scratch.clear();
+                    cache.capture_into(
+                        map,
+                        transform,
+                        &mut self.polygon_arena,
+                        &mut self.tilemap_scratch,
+                    );
+                    self.pending_occluders
+                        .extend(self.tilemap_scratch.drain(..).map(|value| LightSource {
+                            entity,
+                            layers,
+                            value: value.with_metadata(metadata),
+                        }));
+                },
+            );
+            let shared =
+                (!self.polygon_arena.is_empty()).then(|| Arc::from(self.polygon_arena.as_slice()));
+            self.pending_occluders
+                .drain(..)
+                .map(|source| LightSource {
+                    entity: source.entity,
+                    layers: source.layers,
+                    value: source.value.freeze(shared.as_ref()),
+                })
+                .collect()
         };
         let mut anchors = nara_ecs::bevy_ecs::entity::EntityHashMap::default();
         if (gi || !lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world) {
@@ -913,6 +1162,34 @@ impl LightingExtractor2d {
 
 fn ambient_radiance(color: Color) -> Option<Vec3> {
     nonnegative_rgb(color).map(|rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)))
+}
+
+fn for_each_source<C: Component>(
+    query: &mut Option<QueryState<SourceQuery<C>>>,
+    world: &World,
+    mut visit: impl FnMut(Entity, RenderLayers, &C, &GlobalTransform),
+) {
+    let query = if let Some(query) = query {
+        query.update_archetypes(world);
+        query
+    } else if let Some(state) = QueryState::try_new(world) {
+        query.insert(state)
+    } else {
+        return;
+    };
+    for (entity, component, transform, visibility) in query.iter_manual(world) {
+        if !visibility.get() {
+            continue;
+        }
+        let layers = world
+            .get::<RenderLayers>(entity)
+            .copied()
+            .unwrap_or_default();
+        if layers == RenderLayers::NONE {
+            continue;
+        }
+        visit(entity, layers, component, transform);
+    }
 }
 
 fn capture_sources<C: Component, T>(

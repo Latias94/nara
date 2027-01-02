@@ -258,12 +258,10 @@ impl AudioPlayerUpdate<'_, '_> {
                         ..*o
                     }
                     .mix();
-                    settings.occlusion = Some(
-                        occlusion
-                            .and_then(|m| m.mix().1)
-                            .filter(|m| m.cutoff_hz < filter.cutoff_hz)
-                            .unwrap_or(filter),
-                    );
+                    settings.occlusion = Some(OcclusionLowPass::combine(
+                        occlusion.and_then(|m| m.mix().1),
+                        filter,
+                    ));
                 }
                 Ok(settings)
             };

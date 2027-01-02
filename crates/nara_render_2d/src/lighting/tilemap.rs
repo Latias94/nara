@@ -1,11 +1,14 @@
-use super::{ExtractedLightOccluder2d, GlobalTransform, TilemapOccluderSource2d, contour_bounds};
+use super::{
+    ExtractedLightOccluder2d, GlobalTransform, PendingOccluder, PendingVertices,
+    TilemapOccluderSource2d, contour_bounds,
+};
 use crate::tilemap::{
     TileCoord, TileGridProjection2d, Tilemap, TilemapConsumer, TilemapMutationLog, TilemapSnapshot,
 };
 use nara_core::{Affine2, Vec2};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// Opt in to shadows from ordinary solid tiles. Cache runs or projected cell coordinates so
@@ -133,7 +136,8 @@ fn projected_cell(
     inset: f32,
     affine: Affine2,
     mirrored: bool,
-) -> Option<ExtractedLightOccluder2d> {
+    arena: &mut Vec<Vec2>,
+) -> Option<PendingOccluder> {
     let (mut corners, count) = projection.cell_corners_local(coord, tile_size);
     if count == 0 {
         return None;
@@ -174,9 +178,12 @@ fn projected_cell(
             return None;
         }
     }
-    let mut blocker = ExtractedLightOccluder2d::rect(min, max);
-    blocker.polygon = Some(points.into());
-    Some(blocker)
+    let vertices = if let &[a, b, c, d] = &*points {
+        PendingVertices::Quad([a, b, c, d])
+    } else {
+        PendingVertices::push_arena(arena, points)?
+    };
+    Some(PendingOccluder::new(min, max, vertices))
 }
 
 struct Run {
@@ -211,7 +218,8 @@ impl Exposure {
         length: f32,
         affine: Affine2,
         mirrored: bool,
-    ) -> Option<ExtractedLightOccluder2d> {
+        arena: &mut Vec<Vec2>,
+    ) -> Option<PendingOccluder> {
         // Use the shorter side for both legs to preserve 45 degrees on non-square tiles.
         let cut = length.min((0.48 * (max - min).min_element()).next_down());
         let dx = Vec2::X * cut;
@@ -244,11 +252,17 @@ impl Exposure {
             points.reverse();
         }
         let (min, max) = contour_bounds(points)?;
-        let mut blocker = ExtractedLightOccluder2d::rect(min, max);
-        if count > 4 || affine.matrix2.x_axis.y != 0.0 || affine.matrix2.y_axis.x != 0.0 {
-            blocker.polygon = Some(points.into());
-        }
-        Some(blocker)
+        let vertices = if count > 4 {
+            PendingVertices::push_arena(arena, points)?
+        } else if affine.matrix2.x_axis.y != 0.0 || affine.matrix2.y_axis.x != 0.0 {
+            let &[a, b, c, d] = &*points else {
+                return None;
+            };
+            PendingVertices::Quad([a, b, c, d])
+        } else {
+            PendingVertices::Rect
+        };
+        Some(PendingOccluder::new(min, max, vertices))
     }
 }
 
@@ -280,8 +294,25 @@ impl TilemapOccluder2d {
         map: &Tilemap,
         global: &GlobalTransform,
     ) -> Vec<ExtractedLightOccluder2d> {
+        let mut arena = Vec::new();
+        let mut pending = Vec::new();
+        self.capture_into(map, global, &mut arena, &mut pending);
+        let shared = (!arena.is_empty()).then(|| Arc::from(arena.as_slice()));
+        pending
+            .into_iter()
+            .map(|blocker| blocker.freeze(shared.as_ref()))
+            .collect()
+    }
+
+    pub(super) fn capture_into(
+        &self,
+        map: &Tilemap,
+        global: &GlobalTransform,
+        arena: &mut Vec<Vec2>,
+        blockers: &mut Vec<PendingOccluder>,
+    ) {
         let Some(affine) = crate::projected_affine(global) else {
-            return Vec::new();
+            return;
         };
         let mut cache = crate::lock_or_reset(&self.cache);
         let shape = TilemapOccluderSource2d {
@@ -294,67 +325,80 @@ impl TilemapOccluder2d {
         let axis_aligned = affine.matrix2.x_axis.y == 0. && affine.matrix2.y_axis.x == 0.;
         let basis = affine.matrix2;
         let mirrored = basis.x_axis.as_dvec2().perp_dot(basis.y_axis.as_dvec2()) < 0.0;
-        let mut blockers = Vec::new();
         for chunk in cache.chunks.values() {
             match chunk {
-                Chunk::Cells(cells) => blockers.extend(cells.iter().filter_map(|&coord| {
-                    projected_cell(
-                        map.projection,
-                        coord,
-                        map.tile_size,
-                        shape.inset,
-                        affine,
-                        mirrored,
-                    )
-                })),
-                Chunk::Runs(runs) => blockers.extend(runs.iter().filter_map(|run| {
-                    let mut min = Vec2::new(run.x as f32, run.start as f32) * tile_size;
-                    let mut max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * tile_size;
-                    if shaped {
-                        let open = run.open;
-                        if open.left {
-                            min.x += inset.x;
-                        }
-                        if open.right {
-                            max.x -= inset.x;
-                        }
-                        if open.bottom {
-                            min.y += inset.y;
-                        }
-                        if open.top {
-                            max.y -= inset.y;
-                        }
-                        if max.x <= min.x + 1e-4 || max.y <= min.y + 1e-4 {
-                            return None;
-                        }
-                        if shape.corner_chamfer > 0.0
-                            && (open.left || open.right)
-                            && (open.bottom || open.top)
-                        {
-                            return open.chamfered(
-                                min,
-                                max,
-                                shape.corner_chamfer,
-                                affine,
-                                mirrored,
-                            );
+                Chunk::Cells(cells) => {
+                    for &coord in cells {
+                        if let Some(blocker) = projected_cell(
+                            map.projection,
+                            coord,
+                            map.tile_size,
+                            shape.inset,
+                            affine,
+                            mirrored,
+                            arena,
+                        ) {
+                            blockers.push(blocker);
                         }
                     }
-                    let mut points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
-                        .map(|point| affine.transform_point2(point));
-                    let (min, max) = contour_bounds(&points)?;
-                    let mut blocker = ExtractedLightOccluder2d::rect(min, max);
-                    if !axis_aligned {
-                        if mirrored {
-                            points.reverse();
+                }
+                Chunk::Runs(runs) => {
+                    for run in runs {
+                        let mut min = Vec2::new(run.x as f32, run.start as f32) * tile_size;
+                        let mut max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * tile_size;
+                        if shaped {
+                            let open = run.open;
+                            if open.left {
+                                min.x += inset.x;
+                            }
+                            if open.right {
+                                max.x -= inset.x;
+                            }
+                            if open.bottom {
+                                min.y += inset.y;
+                            }
+                            if open.top {
+                                max.y -= inset.y;
+                            }
+                            if max.x <= min.x + 1e-4 || max.y <= min.y + 1e-4 {
+                                continue;
+                            }
+                            if shape.corner_chamfer > 0.0
+                                && (open.left || open.right)
+                                && (open.bottom || open.top)
+                            {
+                                if let Some(blocker) = open.chamfered(
+                                    min,
+                                    max,
+                                    shape.corner_chamfer,
+                                    affine,
+                                    mirrored,
+                                    arena,
+                                ) {
+                                    blockers.push(blocker);
+                                }
+                                continue;
+                            }
                         }
-                        blocker.polygon = Some(points.into());
+                        let mut points =
+                            [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
+                                .map(|point| affine.transform_point2(point));
+                        let Some((min, max)) = contour_bounds(&points) else {
+                            continue;
+                        };
+                        let vertices = if axis_aligned {
+                            PendingVertices::Rect
+                        } else {
+                            if mirrored {
+                                points.reverse();
+                            }
+                            PendingVertices::Quad(points)
+                        };
+                        blockers.push(PendingOccluder::new(min, max, vertices));
                     }
-                    Some(blocker)
-                })),
+                }
             }
         }
-        blockers
     }
 }
 
@@ -433,7 +477,7 @@ mod tests {
         let [left, right] = capture.as_slice() else {
             panic!("two rectangles")
         };
-        assert!(left.polygon.is_none() && right.polygon.is_none());
+        assert!(left.is_rect() && right.is_rect());
         assert_eq!(left.min, Vec2::ONE);
         assert_eq!(left.max, Vec2::new(10.0, 9.0));
         assert_eq!(left.max.x, right.min.x);
@@ -469,11 +513,12 @@ mod tests {
     }
 
     fn assert_convex_ccw(blocker: &ExtractedLightOccluder2d, count: usize) {
-        let points = blocker.polygon.as_deref().unwrap();
+        assert!(!blocker.is_rect());
+        let points: Vec<_> = blocker.vertices().collect();
         assert_eq!(points.len(), count);
         for (i, &a) in points.iter().enumerate() {
             let b = points[(i + 1) % count];
-            for &p in points {
+            for &p in &points {
                 if p != a && p != b {
                     assert!((b - a).perp_dot(p - a) > 0.0, "{points:?}");
                 }
@@ -532,8 +577,13 @@ mod tests {
                         panic!("expected a single {projection:?} cell")
                     };
                     assert_convex_ccw(cell, count);
-                    let vertices = cell.polygon.as_deref().unwrap();
-                    assert_eq!(contour_bounds(vertices), Some((cell.min, cell.max)));
+                    if count == 4 {
+                        assert!(cell.is_quad());
+                    } else {
+                        assert!(cell.arena_arc().is_some());
+                    }
+                    let vertices: Vec<_> = cell.vertices().collect();
+                    assert_eq!(contour_bounds(&vertices), Some((cell.min, cell.max)));
                     let affine = crate::projected_affine(&transform).unwrap();
                     for (i, &point) in vertices.iter().enumerate() {
                         let corner = corners[if reverse { count - 1 - i } else { i }];
@@ -569,7 +619,7 @@ mod tests {
             assert_eq!(map.sync_revisions().lighting.last_scanned_cells, 3);
             let (corners, count) =
                 projection.cell_corners_local(TileCoord::new(0, 1), map.tile_size);
-            assert_eq!(full[1].polygon.as_deref(), Some(&corners[..count]));
+            assert_eq!(full[1].vertices().collect::<Vec<_>>(), &corners[..count]);
             occluder.inset = 0.5;
             map.remove_cell(TileCoord::new(0, 1));
             assert_eq!(capture(&map, &occluder).len(), 2);
@@ -586,7 +636,7 @@ mod tests {
         map.set_projection(TileGridProjection2d::Orthogonal);
         let runs = capture(&map, &occluder);
         assert_eq!(runs.len(), 2);
-        assert!(runs.iter().all(|run| run.polygon.is_none()));
+        assert!(runs.iter().all(ExtractedLightOccluder2d::is_rect));
         assert_eq!(runs[0].max.y, 20.0);
     }
 
@@ -680,7 +730,7 @@ mod tests {
         for end in [left, stem, right] {
             assert_convex_ccw(end, 6);
         }
-        assert!(center.polygon.is_none());
+        assert!(center.is_rect());
         assert_eq!(center.min, Vec2::new(10., 10.));
         assert_eq!(center.max, Vec2::new(20., 19.));
         assert_eq!(left.max.x, center.min.x);
@@ -744,7 +794,7 @@ mod tests {
         assert_eq!(inset.len(), 2);
         assert_eq!(inset[0].min, Vec2::ONE);
         assert_eq!(inset[0].max.y, inset[1].min.y);
-        assert!(inset[0].polygon.is_none());
+        assert!(inset[0].is_rect());
         world
             .get_mut::<TilemapOccluderSource2d>(id)
             .unwrap()

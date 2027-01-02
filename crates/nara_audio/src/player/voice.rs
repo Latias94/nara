@@ -14,13 +14,7 @@ impl AudioPlayer {
         let (spatial_occlusion_gain, occlusion) =
             occlusion_3d.map_or((1.0, manual_filter), |occlusion| {
                 let (gain, filter) = occlusion.mix();
-                let low_pass = match manual_filter {
-                    Some(manual) if !filter.enabled || manual.cutoff_hz <= filter.cutoff_hz => {
-                        manual
-                    }
-                    _ => filter,
-                };
-                (gain, Some(low_pass))
+                (gain, Some(OcclusionLowPass::combine(manual_filter, filter)))
             });
         Ok(VoiceSettings {
             gain: self.volume * spatial.gain * occlusion_gain * spatial_occlusion_gain,

@@ -252,6 +252,23 @@ impl FixedCheckpoint for AudioPlayer {
                 if *world.resource::<AudioDopplerSettings>() != doppler {
                     world.insert_resource(doppler);
                 }
+                if world
+                    .get_resource::<crate::acoustics::AcousticCache>()
+                    .is_some_and(|cache| {
+                        fixed
+                            .iter()
+                            .chain(extra)
+                            .chain(&probes)
+                            .chain(&acoustic)
+                            .any(|e| cache.high.contains_key(e))
+                    })
+                    && let Some(mut cache) =
+                        world.get_resource_mut::<crate::acoustics::AcousticCache>()
+                {
+                    for &e in fixed.iter().chain(extra).chain(&probes).chain(&acoustic) {
+                        cache.high.remove(&e);
+                    }
+                }
                 let paused = {
                     let settings = world.resource::<RuntimeTimeSettings>();
                     let real_time = world.resource::<RealTime>();

@@ -108,10 +108,13 @@ fn extract(
     images: SubtreeAssets,
     skin_scene: SkinScene,
     orders: RenderOrderScene,
-    mut warnings: Local<SkinWarnings>,
+    mut skin_state: Local<SkinExtractState>,
 ) {
     extracted.0.clear();
-    warnings.0.retain(|entity, _| entities.contains(*entity));
+    skin_state
+        .warnings
+        .0
+        .retain(|entity, _| entities.contains(*entity));
     extracted.0.extend(entities.iter().filter_map(
         |(
             entity,
@@ -138,9 +141,15 @@ fn extract(
             let geometry = images.published(&meshes, mesh.mesh)?.clone();
             let palette = geometry
                 .skin_weights()
-                .map(|_| skin_scene.palette(entity, affine, &geometry))
+                .map(|_| {
+                    skin_scene.palette_into(entity, affine, &geometry, &mut skin_state.palette)
+                })
                 .transpose();
-            let palette = warnings.palette_for_draw(entity, palette, emit_diagnostic_to_tracing)?;
+            let palette = skin_state.warnings.palette_for_draw(
+                entity,
+                palette,
+                emit_diagnostic_to_tracing,
+            )?;
             // A pending primary image only matters in views without a preceding copy.
             let image = images
                 .texture(mesh.texture.as_ref())
@@ -201,6 +210,12 @@ fn extract(
             })
         },
     ));
+}
+
+#[derive(Default)]
+struct SkinExtractState {
+    warnings: SkinWarnings,
+    palette: Vec<Affine2>,
 }
 
 #[derive(Default)]

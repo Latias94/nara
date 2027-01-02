@@ -759,3 +759,46 @@ fn paused_stop_fade_holds_the_physical_transport_until_resume() {
         PlaybackState::Stopped
     );
 }
+
+#[test]
+fn rollback_finalize_evicts_stale_acoustic_cache_high_for_restored_entities() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(clip, impulse());
+    let gameplay = world
+        .spawn((
+            AudioPlayer::new(clip).with_looping(true),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let probe = world
+        .spawn((SpatialAudio3d::default(), AudioOcclusion3d::default()))
+        .id();
+    let realtime = world
+        .spawn((
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_clock_mode(AudioClockMode::Realtime),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+
+    let world = app.world_mut().unwrap();
+    let mut cache = world.resource_mut::<crate::acoustics::AcousticCache>();
+    cache.high.insert(gameplay, 0.7);
+    cache.high.insert(probe, 0.6);
+    cache.high.insert(realtime, 0.8);
+
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let cache = app.world().resource::<crate::acoustics::AcousticCache>();
+    assert!(!cache.high.contains_key(&gameplay));
+    assert!(!cache.high.contains_key(&probe));
+    assert_eq!(cache.high.get(&realtime), Some(&0.8));
+}

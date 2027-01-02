@@ -75,3 +75,45 @@ fn the_owner_sentinel_does_not_alias_an_entity_and_keeps_generations() {
         reused.to_bits()
     );
 }
+
+#[test]
+fn shadow_geometry_build_into_reuses_buffer_capacities_and_matches_build() {
+    let mut world = World::new();
+    world.spawn((PointLight2d::default(), InheritedVisibility::VISIBLE));
+    let vertices: Vec<_> = (0..6)
+        .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 6.0))
+        .collect();
+    let shape = LightOccluderShape2d::polygon(vertices).unwrap();
+    for i in 0..32 {
+        world.spawn((
+            LightOccluder2d::default(),
+            shape.clone(),
+            Transform::from_xy(i as f32 * 0.1, 0.0),
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let casters = snapshot.selected_occluders(false);
+
+    let mut reusable = ShadowGeometry::default();
+    reusable.build_into(casters);
+    let expected_full = ShadowGeometry::build(casters);
+    assert_eq!(reusable.words(), expected_full.words());
+
+    let warmed = reusable.capacities();
+    let words_ptr = reusable.words().as_ptr();
+    assert!(warmed.0 > 0 && warmed.1 >= casters.len());
+
+    reusable.build_into(&casters[..16]);
+    assert_eq!(
+        reusable.words(),
+        ShadowGeometry::build(&casters[..16]).words()
+    );
+    assert_eq!(reusable.capacities(), warmed);
+    assert_eq!(reusable.words().as_ptr(), words_ptr);
+
+    reusable.build_into(casters);
+    assert_eq!(reusable.words(), expected_full.words());
+    assert_eq!(reusable.capacities(), warmed);
+    assert_eq!(reusable.words().as_ptr(), words_ptr);
+}
