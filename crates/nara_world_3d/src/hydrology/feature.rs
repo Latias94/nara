@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
+    sync::{Arc, Mutex},
 };
 
 use nara_core::{Vec2, Vec3};
@@ -69,6 +70,33 @@ struct HydrologyView {
     position: [f64; 3],
 }
 
+/// Per-view published hydrology field key & world bounds shared with downstream
+/// `PreVisibility` producers such as [`crate::SurfaceAccumulationFeature3d`] (P0-3).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublishedHydrologyScope {
+    pub(crate) key: nara_render_core::gpu::GraphResourceKey,
+    pub(crate) metadata: WorldHydrologyFieldMetadata,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PublishedHydrologyScopes(
+    pub(crate) Arc<Mutex<HashMap<RenderViewId, PublishedHydrologyScope>>>,
+);
+
+impl PublishedHydrologyScopes {
+    pub(crate) fn clear(&self) {
+        crate::gpu::cache_lock(&self.0).clear();
+    }
+
+    pub(crate) fn insert(&self, view: RenderViewId, scope: PublishedHydrologyScope) {
+        crate::gpu::cache_lock(&self.0).insert(view, scope);
+    }
+
+    pub(crate) fn get(&self, view: RenderViewId) -> Option<PublishedHydrologyScope> {
+        crate::gpu::cache_lock(&self.0).get(&view).copied()
+    }
+}
+
 /// Publishes a calm water column for each distinct set of visible sources.
 #[derive(Default)]
 pub struct HydrologyFeature3d {
@@ -77,10 +105,21 @@ pub struct HydrologyFeature3d {
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
     volumes: nara_ecs::CachedQuery<super::ExclusionQuery<'static>>,
+    hulls: nara_ecs::CachedQuery<super::HullExclusionQuery<'static>>,
     exclusions: super::Exclusions,
+    published_scopes: PublishedHydrologyScopes,
     dormant: crate::gpu::retention::DormantScopes<HydrologyScope>,
     pipelines: Option<DevicePipelines>,
     scopes: BTreeMap<WorldFieldScope, HydrologyScope>,
+}
+
+impl HydrologyFeature3d {
+    pub(crate) fn with_published_scopes(published_scopes: PublishedHydrologyScopes) -> Self {
+        Self {
+            published_scopes,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +173,7 @@ impl RenderFeature3d for HydrologyFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.published_scopes.clear();
         if self.compute_unavailable {
             self.dormant = Default::default();
             self.scopes.clear();
@@ -187,8 +227,9 @@ impl RenderFeature3d for HydrologyFeature3d {
             .unwrap_or_default();
         let environment = EnvironmentSnapshot3d::capture(world)
             .current(crate::gpu::virtual_elapsed(world, frames));
-        self.exclusions.capture_all(
+        self.exclusions.capture_all_with_hulls(
             self.volumes.iter(world),
+            self.hulls.iter(world),
             world.get_resource::<nara_render_data::CameraPresentationPoses>(),
         );
         self.exclusions.active.sort_unstable_by_key(|row| row.0);
@@ -285,6 +326,15 @@ impl RenderFeature3d for HydrologyFeature3d {
                     .map(|(_, volume, inverse, _)| (*volume, *inverse)),
             );
             field.rebuild(rivers, waters, environment, origin);
+            if let Some(content) = field.content {
+                let published = PublishedHydrologyScope {
+                    key: field.scope.key(KEY),
+                    metadata: content.metadata,
+                };
+                for consumer in &field.consumers {
+                    self.published_scopes.insert(consumer.id, published);
+                }
+            }
         }
     }
     fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
@@ -348,11 +398,7 @@ impl HydrologyScope {
         if !self.exclusions.is_empty() {
             origin.accumulated_offset.map(f64::to_bits).hash(&mut hash);
             for (volume, inverse) in &self.exclusions {
-                std::mem::discriminant(&volume.shape).hash(&mut hash);
-                volume
-                    .half_extents()
-                    .map(|v| v.to_array().map(f32::to_bits))
-                    .hash(&mut hash);
+                super::hash_exclusion_shape(&volume.shape, &mut hash);
                 volume.render_layers.bits().hash(&mut hash);
                 inverse.to_cols_array().map(f32::to_bits).hash(&mut hash);
             }

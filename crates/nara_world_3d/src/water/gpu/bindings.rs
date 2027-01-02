@@ -66,8 +66,8 @@ pub(in crate::water) struct WaterReactiveViewUniform {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::water) struct WaterReactiveBindingKey {
-    pub(in crate::water) textures: [wgpu::TextureView; 5],
-    pub(in crate::water) residency: [Option<GpuAllocationId>; 4],
+    pub(in crate::water) textures: [wgpu::TextureView; 6],
+    pub(in crate::water) residency: [Option<GpuAllocationId>; 5],
 }
 
 #[derive(Clone)]
@@ -78,8 +78,8 @@ pub(in crate::water) struct WaterReactiveBinding {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::water) struct WaterBindingKey {
-    pub(in crate::water) textures: [wgpu::TextureView; 9],
-    pub(in crate::water) residency: [Option<GpuAllocationId>; 8],
+    pub(in crate::water) textures: [wgpu::TextureView; 10],
+    pub(in crate::water) residency: [Option<GpuAllocationId>; 9],
 }
 impl WaterGpu {
     pub(in crate::water) fn begin_bindings(&mut self) {
@@ -108,7 +108,7 @@ impl WaterGpu {
         {
             self.reactive_bindings.remove(&old);
         }
-        let [displacement, normal, foam, hydrology, wind] = &key.textures;
+        let [displacement, normal, foam, hydrology, wind, terrain_height] = &key.textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
             wgpu::BindGroupEntry {
@@ -123,6 +123,7 @@ impl WaterGpu {
             wake_entry(9, parameters),
             texture_entry(10, hydrology),
             texture_entry(11, wind),
+            texture_entry(12, terrain_height),
         ];
         let group = bind_group(
             device,
@@ -175,7 +176,7 @@ impl WaterBindings {
         device: &wgpu::Device,
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
-        textures: &[wgpu::TextureView; 9],
+        textures: &[wgpu::TextureView; 10],
     ) -> Self {
         let [
             color,
@@ -187,6 +188,7 @@ impl WaterBindings {
             previous,
             hydrology,
             wind,
+            terrain_height,
         ] = textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
@@ -201,6 +203,7 @@ impl WaterBindings {
             wake_entry(9, parameters),
             texture_entry(10, hydrology),
             texture_entry(11, wind),
+            texture_entry(12, terrain_height),
         ];
         let group = bind_group(device, WATER_LABEL, &state.cache.surface_layout, &entries);
         let compute = bind_group(

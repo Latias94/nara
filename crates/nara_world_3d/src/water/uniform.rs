@@ -80,7 +80,10 @@ pub(super) struct WaterUniform {
     pub(super) custom_params: [f32; 4],
     pub(super) pixel: PixelWater,
     pub(super) wind_tile: [f32; 4],
-    pub(super) exclusions: [[[f32; 4]; 4]; MAX_WATER_EXCLUSIONS],
+    pub(super) wake_region: [f32; 4],
+    pub(super) terrain_height_uv: [f32; 4],
+    pub(super) terrain_height_meta: [f32; 4],
+    pub(super) exclusions: [[[f32; 4]; 6]; MAX_WATER_EXCLUSIONS],
     pub(super) jitter_pixels: [f32; 4],
     pub(super) planar_region: nara_render_core::gpu::RegionUniform,
 }
@@ -91,8 +94,11 @@ const _: () = {
     assert!(size_of::<PixelWater>() == 16);
     assert!(offset_of!(WaterUniform, pixel) == 800);
     assert!(offset_of!(WaterUniform, wind_tile) == 816);
-    assert!(offset_of!(WaterUniform, exclusions) == 832);
-    assert!(size_of::<WaterUniform>() == 880 + 64 * MAX_WATER_EXCLUSIONS);
+    assert!(offset_of!(WaterUniform, wake_region) == 832);
+    assert!(offset_of!(WaterUniform, terrain_height_uv) == 848);
+    assert!(offset_of!(WaterUniform, terrain_height_meta) == 864);
+    assert!(offset_of!(WaterUniform, exclusions) == 880);
+    assert!(size_of::<WaterUniform>() == 928 + 96 * MAX_WATER_EXCLUSIONS);
     assert!(size_of::<WaterUniform>() <= 16 * 1024);
     assert!(offset_of!(WaterUniform, relative_from_local) == 0);
     assert!(offset_of!(WaterUniform, normal_from_local) == 64);
@@ -157,13 +163,34 @@ impl WaterUniform {
             let (_, volume, inverse, _) = exclusions.active[index];
             let mut relative = Mat4::from(inverse).as_dmat4();
             relative.w_axis = relative * origin.as_dvec3().extend(1.0);
-            let mut rows = relative.as_mat4().transpose().to_cols_array_2d();
-            let cylinder = matches!(volume.shape, crate::WaterExclusionShape3d::Cylinder { .. });
-            rows[3] = volume
-                .half_extents()
-                .expect("active volume")
-                .extend(u32::from(cylinder) as f32)
-                .to_array();
+            let mat_rows = relative.as_mat4().transpose().to_cols_array_2d();
+            let mut rows = [[0.0_f32; 4]; 6];
+            rows[0] = mat_rows[0];
+            rows[1] = mat_rows[1];
+            rows[2] = mat_rows[2];
+            let half = volume.half_extents().expect("active volume");
+            match volume.shape {
+                crate::WaterExclusionShape3d::Box { .. } => {
+                    rows[3] = half.extend(0.0).to_array();
+                }
+                crate::WaterExclusionShape3d::Cylinder { .. } => {
+                    rows[3] = half.extend(1.0).to_array();
+                }
+                crate::WaterExclusionShape3d::Hull {
+                    half_length,
+                    half_beam,
+                    keel_y,
+                    deck_y,
+                    bow_power,
+                    stern_power,
+                    transom_ratio,
+                    wall_inset,
+                } => {
+                    rows[3] = half.extend(2.0).to_array();
+                    rows[4] = [half_length, half_beam, keel_y, deck_y];
+                    rows[5] = [bow_power, stern_power, transom_ratio, wall_inset];
+                }
+            }
             self.exclusions[count] = rows;
             count += 1;
         }

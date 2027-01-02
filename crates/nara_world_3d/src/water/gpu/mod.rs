@@ -22,8 +22,9 @@ use crate::{
 
 use super::{
     OceanSpectrumConfig, PendingWater, Water3d, WaterUniform,
-    foam::{FOAM_LABEL, FOAM_SIZE, FoamCompute, FoamPose, FoamUniform, relative_region},
+    foam::{FOAM_LABEL, FoamCompute, FoamPose, FoamUniform, relative_region},
     ocean::{OceanCompute, OceanMaps, OceanUniform},
+    wake::{WakeCompute, WakeDomainPool},
 };
 
 const WATER_LABEL: &str = "nara_water3d";
@@ -65,7 +66,7 @@ pub(super) struct WaterGpu {
     reactive_view: wgpu::Buffer,
     pub(super) bindings: HashMap<WaterBindingKey, WaterBindings>,
     pub(super) reactive_bindings: HashMap<WaterReactiveBindingKey, WaterReactiveBinding>,
-    pub(super) foam_jobs: Vec<(wgpu::BindGroup, [u32; 2])>,
+    pub(super) foam_jobs: Vec<(wgpu::BindGroup, [u32; 2], u32)>,
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
     pub(super) flat_ocean: wgpu::TextureView,
@@ -75,9 +76,11 @@ pub(super) struct WaterGpu {
     demand: crate::gpu::retention::BufferDemand,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
     pub(super) ocean_budget: GpuByteBudget,
-    frame: u64,
+    pub(super) frame: u64,
     pub(super) foam: FoamCompute,
     pub(super) foam_frames: Vec<FoamFrame>,
+    pub(super) wake: WakeCompute,
+    pub(super) wake_pool: WakeDomainPool,
 }
 
 // Protect maps already encoded for other views and reuse visible FFTs before new builds.
@@ -188,6 +191,10 @@ impl WaterGpu {
             .foam
             .take()
             .unwrap_or_else(|| FoamCompute::new(device, gpu.pipeline_cache()));
+        let wake = cache
+            .wake
+            .take()
+            .unwrap_or_else(|| WakeCompute::new(device, gpu.pipeline_cache()));
         Self {
             cache,
             parameters: None,
@@ -208,6 +215,8 @@ impl WaterGpu {
             demand: Default::default(),
             foam,
             foam_frames: Vec::new(),
+            wake,
+            wake_pool: WakeDomainPool::new(20 << 20),
         }
     }
 
@@ -266,9 +275,12 @@ impl WaterGpu {
     }
 
     pub(super) fn begin_frame(&mut self, world: &World) {
-        let limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
-            .resolved_ocean_budget_bytes();
+        let budget = nara_render_core::gpu::RenderMemoryPressure::budget(world);
+        let limit = budget.resolved_ocean_budget_bytes();
         self.ocean_budget.set_limit(limit);
+        self.wake_pool
+            .budget
+            .set_limit(crate::water::wake::wake_preset_caps(budget.preset).budget_bytes);
 
         self.oceans.retain(|&entity, maps| {
             world.get_entity(entity).is_ok_and(|entity| {
@@ -276,6 +288,7 @@ impl WaterGpu {
                     && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
+        self.wake_pool.prune_idle(self.frame, OCEAN_IDLE_FRAMES);
         self.begin_bindings();
     }
 

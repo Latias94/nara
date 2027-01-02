@@ -110,6 +110,8 @@ struct AccumulationParams {
     climate: vec4f, // Temperature, precipitation, moisture, elapsed seconds.
     terrain: vec4f, // Slope falloff, terrain height offset, snowline, fallback height.
     wind: vec4f,
+    hydrology_uv: vec4f, // World-field UV params (min_x, min_z, inv_w, inv_h) in field basis.
+    hydrology_meta: vec4f, // (height_offset, shoreline_band_m, min_valid_height, enabled_flag)
     counts: vec4u, // Previous cascades, sources, update seed, unused.
 }
 
@@ -124,6 +126,7 @@ struct Source {
 @group(0) @binding(2) var history: texture_2d_array<f32>;
 @group(0) @binding(3) var terrain_height: texture_2d<f32>;
 @group(0) @binding(4) var coverage_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(5) var hydrology_field: texture_2d<f32>;
 
 fn shelter_exposure(source: Source, point: vec3f) -> f32 {
     let origin = (source.local_from_field * vec4f(point, 1.0)).xyz;
@@ -183,6 +186,42 @@ fn stochastic_half(value: f32, seed: u32) -> f32 {
     return select(nearest, other, random_unit(seed) < fraction);
 }
 
+// Sub-texel-smooth 2x2 valid-only bilinear interpolation of HYDROLOGY water_y (P1-5).
+fn sample_hydrology_smooth(xz: vec2f) -> vec2f {
+    if field.hydrology_meta.w <= 0.5 || any(field.hydrology_uv.zw <= vec2f(0.0)) {
+        return vec2f(0.0, 0.0);
+    }
+    let uv = (xz - field.hydrology_uv.xy) * field.hydrology_uv.zw;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return vec2f(0.0, 0.0);
+    }
+    let dims = vec2i(textureDimensions(hydrology_field));
+    let p = uv * vec2f(dims) - 0.5;
+    let base = vec2i(floor(p));
+    let f = fract(p);
+    let max_coord = dims - vec2i(1);
+    let min_valid = field.hydrology_meta.z;
+    var sum_y = 0.0;
+    var sum_w = 0.0;
+    for (var oz = 0; oz <= 1; oz += 1) {
+        for (var ox = 0; ox <= 1; ox += 1) {
+            let c = clamp(base + vec2i(ox, oz), vec2i(0), max_coord);
+            let wx = select(1.0 - f.x, f.x, ox == 1);
+            let wz = select(1.0 - f.y, f.y, oz == 1);
+            let h = textureLoad(hydrology_field, c, 0).x;
+            if h >= min_valid {
+                let w = wx * wz;
+                sum_y += h * w;
+                sum_w += w;
+            }
+        }
+    }
+    if sum_w <= 1e-4 {
+        return vec2f(0.0, 0.0);
+    }
+    return vec2f(sum_y / sum_w + field.hydrology_meta.x, saturate(sum_w));
+}
+
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) id: vec3u) {
     let dimensions = textureDimensions(coverage_out);
@@ -193,7 +232,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
     let xz = cascade.xy + (vec2f(id.xy) + 0.5) * cascade.z;
     let old = previous_coverage(xz, id.z);
     let instant = field.rise == vec4f(0.0);
-    if field.climate.w == 0.0 && !any(instant) {
+    if field.climate.w == 0.0 && !any(instant) && field.hydrology_meta.w <= 0.5 {
         textureStore(coverage_out, id.xy, id.z, old);
         return;
     }
@@ -208,6 +247,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
     var snow_melt = 0.0;
     var dry = 0.0;
     var track = 0.0;
+    var splash_wet = 0.0;
     for (var index = 0u; index < field.counts.y; index += 1u) {
         let source = sources[index];
         switch u32(source.params.w) {
@@ -216,6 +256,16 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
                 let heat = (1.0 - smoothstep(0.2, 1.0, distance(point, source.shape.xyz) / source.shape.w)) * source.params.z;
                 snow_melt += heat * source.params.x;
                 dry += heat * source.params.y;
+            }
+            case 3u: {
+                // P1-9: gate waterfall plunge wetness by both horizontal radius and 3D vertical
+                // elevation band so an upper-terrace waterfall never wets terrain directly below it.
+                let dist = distance(point.xz, source.shape.xz);
+                let vert = abs(point.y - source.shape.y);
+                let vert_band = max(source.shape.w * 0.75, 2.0);
+                let h_fade = 1.0 - smoothstep(0.2 * source.shape.w, source.shape.w, dist);
+                let v_fade = 1.0 - smoothstep(0.35 * vert_band, vert_band, vert);
+                splash_wet = max(splash_wet, h_fade * v_fade * source.params.z);
             }
             default: {
                 let previous_position = source.local_from_field[0].xyz;
@@ -228,6 +278,13 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
             }
         }
     }
+    let hydro = sample_hydrology_smooth(xz);
+    var shore_wet = splash_wet;
+    if hydro.y > 0.0 && terrain_sample.w > 0.0 {
+        let height_above_water = y - hydro.x;
+        let band = max(field.hydrology_meta.y, 0.25);
+        shore_wet = max(shore_wet, hydro.y * (1.0 - smoothstep(-0.15, band, height_above_water)));
+    }
     let up = sqrt(max(0.0, 1.0 - dot(terrain_sample.yz, terrain_sample.yz)));
     let slope = pow(max(up, 0.0001), field.terrain.x);
     let snowline_offset = y - field.terrain.z + clamp(-field.climate.x, 0.0, 20.0) * 5.0;
@@ -239,14 +296,21 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
         slope,
         cold * mix(0.4, 1.0, field.climate.z),
     );
-    let target_value = clamp(field.targets * weather * exposure, vec4f(0.0), vec4f(1.0));
+    var target_value = clamp(field.targets * weather * exposure, vec4f(0.0), vec4f(1.0));
+    target_value.y = max(target_value.y, shore_wet);
     let rise = select(field.rise, field.decay, instant);
-    let rate = select(field.decay, rise, target_value > old);
+    var rate = select(field.decay, rise, target_value > old);
+    if shore_wet > old.y {
+        rate.y = max(rate.y, 4.0);
+    }
     let clearing = vec4f(snow_melt, dry, 0.0, snow_melt) + track * vec4f(12.0, 6.0, 9.0, 10.0);
     let total = rate + clearing;
     let equilibrium = select(vec4f(0.0), target_value * rate / max(total, vec4f(1e-12)), total > vec4f(0.0));
     let integrated = equilibrium + (old - equilibrium) * exp(-field.climate.w * total);
-    let next = select(integrated, old, field.climate.w == 0.0);
+    var next = select(integrated, old, field.climate.w == 0.0);
+    if field.climate.w == 0.0 && shore_wet > 0.0 {
+        next.y = max(next.y, shore_wet);
+    }
     let seed = id.x + dimensions.x * (id.y + dimensions.y * id.z) + field.counts.z * 0x9e3779b9u;
     // Immediate accumulation keeps the weather target as the lower bound.
     let value = clamp(select(next, max(next, target_value), instant), vec4f(0.0), vec4f(1.0));

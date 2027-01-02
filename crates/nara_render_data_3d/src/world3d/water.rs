@@ -13,13 +13,83 @@ use nara_scene::{
 };
 use std::f32::consts::TAU;
 
-/// Local dimensions before applying the full affine transform. Cylinders follow local Y.
+/// Local dimensions before applying the full affine transform. Cylinders follow local Y;
+/// hulls orient bow along `+Z`, stern along `-Z`, beam along `±X`, and keel-to-deck along `+Y`.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub enum WaterExclusionShape3d {
     #[schema(discriminant = 0)]
     Box { half_extents: Vec3 },
     #[schema(discriminant = 1)]
     Cylinder { radius: f32, half_height: f32 },
+    #[schema(discriminant = 2)]
+    Hull {
+        half_length: f32,
+        half_beam: f32,
+        keel_y: f32,
+        deck_y: f32,
+        bow_power: f32,
+        stern_power: f32,
+        transom_ratio: f32,
+        wall_inset: f32,
+    },
+}
+
+/// Evaluates the closed-form analytic signed distance (negative inside) for an open-top
+/// [`WaterExclusionShape3d::Hull`] in hull-local coordinates (`+Z` bow, `+X` beam, `+Y` up).
+/// Mirrors the WGSL implementation in `water.wesl` to keep CPU hydrology, waterline evaluation,
+/// and GPU rendering bit-consistent.
+impl WaterExclusionShape3d {
+    /// Returns the analytic signed distance (negative inside) when `self` is a valid `Hull`.
+    #[must_use]
+    pub fn hull_sdf_local(&self, local: Vec3) -> Option<f32> {
+        let Self::Hull {
+            half_length,
+            half_beam,
+            keel_y,
+            deck_y,
+            bow_power,
+            stern_power,
+            transom_ratio,
+            wall_inset,
+        } = *self
+        else {
+            return None;
+        };
+        if ![
+            half_length,
+            half_beam,
+            keel_y,
+            deck_y,
+            bow_power,
+            stern_power,
+            transom_ratio,
+            wall_inset,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            || half_length <= 0.0
+            || half_beam <= 0.0
+            || deck_y <= keel_y
+        {
+            return None;
+        }
+        let inset = wall_inset.max(0.0);
+        let inner_keel = keel_y + inset;
+        let inner_len = (half_length - inset).max(0.0);
+        let d_y = (local.y - deck_y).max(inner_keel - local.y);
+        let d_z = local.z.abs() - inner_len;
+        let u = (local.z / half_length.max(1.0e-5)).clamp(-1.0, 1.0);
+        let transom = transom_ratio.clamp(0.0, 1.0);
+        let plan = if u >= 0.0 {
+            (1.0 - u.powf(bow_power.clamp(0.25, 12.0))).max(0.0)
+        } else {
+            transom + (1.0 - transom) * (1.0 - (-u).powf(stern_power.clamp(0.25, 12.0))).max(0.0)
+        };
+        let v_t = ((local.y - keel_y) / (deck_y - keel_y).max(1.0e-5)).clamp(0.0, 1.0);
+        let half_w = (half_beam * plan * v_t.sqrt() - inset).max(0.0);
+        let d_x = local.x.abs() - half_w;
+        Some(d_x.max(d_y).max(d_z))
+    }
 }
 
 /// Keeps matching water surfaces and buoyancy probes dry inside the closed volume.
@@ -60,6 +130,34 @@ impl WaterExclusion3d {
                 radius,
                 half_height,
             } => Vec3::new(radius, half_height, radius),
+            WaterExclusionShape3d::Hull {
+                half_length,
+                half_beam,
+                keel_y,
+                deck_y,
+                bow_power,
+                stern_power,
+                transom_ratio,
+                wall_inset,
+            } => {
+                if ![
+                    half_length,
+                    half_beam,
+                    keel_y,
+                    deck_y,
+                    bow_power,
+                    stern_power,
+                    transom_ratio,
+                    wall_inset,
+                ]
+                .into_iter()
+                .all(f32::is_finite)
+                    || deck_y <= keel_y
+                {
+                    return None;
+                }
+                Vec3::new(half_beam, 0.5 * (deck_y - keel_y), half_length)
+            }
         };
         (self.enabled && half.is_finite() && half.min_element() > 0.0).then_some(half)
     }
@@ -74,14 +172,16 @@ impl WaterExclusion3d {
             return false;
         }
         let local = inverse_transform.transform_point3(world_point);
-        if !local.abs().cmple(half).all() {
-            return false;
-        }
         match self.shape {
-            WaterExclusionShape3d::Box { .. } => true,
+            WaterExclusionShape3d::Box { .. } => local.abs().cmple(half).all(),
             WaterExclusionShape3d::Cylinder { radius, .. } => {
-                (horizontal(local) / radius).length_squared() <= 1.0
+                local.abs().cmple(half).all()
+                    && (horizontal(local) / radius).length_squared() <= 1.0
             }
+            WaterExclusionShape3d::Hull { .. } => self
+                .shape
+                .hull_sdf_local(local)
+                .is_some_and(|sdf| sdf <= 0.0),
         }
     }
 }

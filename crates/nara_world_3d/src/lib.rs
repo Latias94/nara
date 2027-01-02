@@ -39,6 +39,10 @@ mod trees;
 mod water;
 #[path = "water/presets.rs"]
 mod water_presets;
+// Water-2B
+pub mod shallow_water;
+#[cfg(feature = "render")]
+mod waterfall;
 
 #[cfg(feature = "render")]
 pub use clouds::VolumetricCloudsFeature3d;
@@ -78,11 +82,19 @@ pub use nara_render_data_3d::{
     CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
 };
 pub use nara_render_data_3d::{
-    HydrologyField3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
+    HydrologyField3d, HydrologyShallowWater3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
     SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
     TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSplatTexel3d, WaterPhase3d, WaterSample3d,
     WaterSurfaceQuery, WorldBudgetCount3d, compose_water_sample,
 };
+// Water-2B
+pub use nara_render_data_3d::{
+    HullProfile3d, ShallowWaterBoundary3d, ShallowWaterDomain3d, ShallowWaterInitialFill3d,
+    ShallowWaterSource3d, WaterWakeAnchor3d, WaterWakeField3d, Waterfall3d, WaterfallCrestPoint3d,
+    WaterfallPlungeImpact3d, WaterfallSheetSample3d,
+};
+#[cfg(feature = "render")]
+pub use shallow_water::ShallowWaterFeature3d;
 #[cfg(feature = "render")]
 pub use surface_accumulation::SurfaceAccumulationFeature3d;
 pub use terrain::Terrain3d;
@@ -108,6 +120,8 @@ pub use water::{
 };
 #[cfg(not(feature = "render"))]
 pub use water_presets::{WaterPreset3d, WaterSurfaceSampler3d};
+#[cfg(feature = "render")]
+pub use waterfall::WaterfallFeature3d;
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
@@ -152,6 +166,14 @@ pub mod prelude {
         CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d,
         HeroCloudVolume3d,
     };
+    // Water-2B
+    pub use crate::{
+        HullProfile3d, ShallowWaterBoundary3d, ShallowWaterDomain3d, ShallowWaterInitialFill3d,
+        ShallowWaterSource3d, WaterWakeAnchor3d, WaterWakeField3d, Waterfall3d,
+        WaterfallCrestPoint3d, WaterfallPlungeImpact3d, WaterfallSheetSample3d,
+    };
+    #[cfg(feature = "render")]
+    pub use crate::{ShallowWaterFeature3d, WaterfallFeature3d};
 }
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -288,14 +310,25 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
 #[cfg(feature = "render")]
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
-    SurfaceAccumulationFeature3d::with_heightfield_buffers(heightfield_buffers.clone())
-        .register(pass);
+    // Water-2B (P0-3): Register HydrologyFeature3d BEFORE SurfaceAccumulationFeature3d with shared
+    // PublishedHydrologyScopes so shoreline wetness consumes the exact scoped HYDROLOGY field.
+    let published_hydrology = hydrology::PublishedHydrologyScopes::default();
+    pass.register_feature(HydrologyFeature3d::with_published_scopes(
+        published_hydrology.clone(),
+    ));
+    SurfaceAccumulationFeature3d::with_shared_fields(
+        heightfield_buffers.clone(),
+        published_hydrology,
+    )
+    .register(pass);
     pass.register_feature(TerrainFeature3d::with_heightfield_buffers(
         heightfield_buffers.clone(),
     ));
     FoliageFeature3d::with_heightfield_buffers(heightfield_buffers).register(pass);
     pass.register_feature(WaterFeature3d::default());
-    pass.register_feature(HydrologyFeature3d::default());
+    // Water-2B
+    pass.register_feature(ShallowWaterFeature3d::default());
+    pass.register_feature(WaterfallFeature3d::default());
     let noise = gpu::volume_noise::WorldVolumeNoise::default();
     pass.register_feature(VolumetricCloudsFeature3d::with_noise(noise.clone()));
     pass.register_feature(VolumetricGodraysFeature3d::default());

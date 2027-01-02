@@ -127,6 +127,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
             Name::new("Tideport sea"),
             Transform::from_translation(Vec3::new(0.0, SEA_LEVEL, 0.0)),
             harbor_water,
+            WaterWakeField3d::default(),
             water_reflection,
         ))
         .id();

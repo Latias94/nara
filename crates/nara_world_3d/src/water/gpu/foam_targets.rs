@@ -35,7 +35,13 @@ impl WaterGpu {
     pub(in crate::water) fn foam_targets(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        (view, view_mask, layers): (RenderViewId, RenderLayers, u32),
+        (view, view_mask, foam_layers, wake_layers, foam_resolution): (
+            RenderViewId,
+            RenderLayers,
+            u32,
+            u32,
+            u32,
+        ),
         pending: &mut [PendingWater],
         reset_geometry: bool,
     ) -> Result<FoamTargets, WgpuRenderError> {
@@ -44,6 +50,9 @@ impl WaterGpu {
         if let Some(draw) = pending.first() {
             self.ocean_budget
                 .set_limit(draw.foam_pose.ocean_budget_bytes);
+            self.wake_pool.budget.set_limit(
+                crate::water::wake::wake_preset_caps(draw.foam_pose.preset).budget_bytes,
+            );
         }
         self.plan_oceans(pending);
         for (index, draw) in pending.iter_mut().enumerate() {
@@ -51,12 +60,14 @@ impl WaterGpu {
                 && !self.prepare_ocean_maps(gpu, draw.entity, config)
             {
                 draw.spectrum = None;
-                draw.uniform.control[0] = 0;
+                draw.uniform.control[0] &= !3;
                 draw.foam.layers[2] = 0;
             }
-            let layer = (index as u32).min(layers);
+            let layer = (index as u32).min(foam_layers);
             draw.foam.layers[0] = layer;
-            draw.uniform.control[1] = if layer < layers { layer } else { 0 };
+            // P2-1: encode regular foam layer as `layer + 1` (0 = none) so wake-only Gerstner
+            // surfaces never misread wake layer 0 as regular foam history.
+            draw.uniform.control[1] = if layer < foam_layers { layer + 1 } else { 0 };
         }
         let fallback = || FoamTargets {
             current: self.flat_ocean.clone(),
@@ -65,16 +76,16 @@ impl WaterGpu {
             previous_residency: None,
             writable: false,
         };
-        if layers == 0 {
+        let total_layers = foam_layers + wake_layers;
+        if total_layers == 0 {
             return Ok(fallback());
         }
-        let pending = &mut pending[..layers as usize];
         let backend = gpu.gpu_context().adapter().get_info().backend;
         let [pair] = match gpu.prepare_history_group(
             view,
             [(
                 FOAM_LABEL,
-                foam_descriptor(layers, Some(backend)),
+                foam_descriptor(foam_resolution, total_layers, Some(backend)),
                 reset_geometry,
             )],
         ) {
@@ -97,6 +108,8 @@ impl WaterGpu {
             previous_residency: pair.prev_residency,
             writable: true,
         };
+        let foam_count = pending.len().min(foam_layers as usize);
+        let foam_slice = &mut pending[..foam_count];
         self.foam_frames.retain(|frame| frame.residency.is_live());
         if pair.history_valid
             && let Some(previous) = &targets.previous_residency
@@ -105,7 +118,7 @@ impl WaterGpu {
                 .iter()
                 .find(|frame| frame.residency == *previous && frame.view_mask == view_mask)
         {
-            for draw in pending.iter_mut() {
+            for draw in foam_slice.iter_mut() {
                 if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
                     tile.entity == draw.entity && tile.pose.matches(draw.foam_pose)
                 }) {
@@ -142,7 +155,7 @@ impl WaterGpu {
         };
         // Associate coordinates with the writable lease. A rejected encoder never publishes
         // that lease as previous, so a retry cannot read this frame's uncommitted region.
-        for draw in pending.iter_mut() {
+        for draw in foam_slice.iter_mut() {
             if draw.spectrum.is_none() && draw.wake_lifetime == 0.0 {
                 draw.uniform.control[1] = 0;
             }
@@ -150,7 +163,7 @@ impl WaterGpu {
         frame.view = view;
         frame.view_mask = view_mask;
         frame.tiles.clear();
-        frame.tiles.extend(pending.iter().map(|draw| FoamTile {
+        frame.tiles.extend(foam_slice.iter().map(|draw| FoamTile {
             entity: draw.entity,
             pose: draw.foam_pose,
             region: draw.absolute_foam_region,
@@ -162,16 +175,18 @@ impl WaterGpu {
 }
 
 pub(in crate::water) fn foam_descriptor(
+    resolution: u32,
     layers: u32,
     backend: Option<wgpu::Backend>,
 ) -> PooledTextureDescriptor {
+    let side = resolution.max(64);
     let extent = Extent2d {
-        width: FOAM_SIZE,
-        height: FOAM_SIZE,
+        width: side,
+        height: side,
     };
     let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
     descriptor.size.depth_or_array_layers = backend.map_or(layers, |backend| {
-        nara_render_core::gpu::gl_safe_d2_array_layers(backend, FOAM_SIZE, FOAM_SIZE, layers)
+        nara_render_core::gpu::gl_safe_d2_array_layers(backend, side, side, layers)
     });
     descriptor.view_dimension = Some(ARRAY_VIEW);
     descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;

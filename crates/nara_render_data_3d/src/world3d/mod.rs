@@ -16,4 +16,14 @@ pub use surface_eval::*;
 pub use volumetrics::*;
 pub use water::*;
 
+// Water-2B
+mod hull;
+mod shallow_water;
+mod wake;
+mod waterfall;
+pub use hull::*;
+pub use shallow_water::*;
+pub use wake::*;
+pub use waterfall::*;
+
 const GRAVITY: f32 = 9.81;
