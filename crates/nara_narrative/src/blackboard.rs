@@ -1,5 +1,6 @@
 //! Deterministic narrative blackboard, strictly typed conditions, checked mutations, and commands.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use nara_reflect::SchemaValue;
@@ -104,6 +105,58 @@ impl From<&str> for NarrativeValue {
     }
 }
 
+/// Read-only narrative state. Return borrowed stored values or inline owned primitives.
+/// Hosts must supply deterministic values for the current simulation tick, including replay.
+/// External state is never captured in narrative snapshots.
+pub trait NarrativeContextView {
+    fn get(&self, key: &str) -> Option<Cow<'_, NarrativeValue>>;
+}
+
+impl<T: NarrativeContextView + ?Sized> NarrativeContextView for &T {
+    fn get(&self, key: &str) -> Option<Cow<'_, NarrativeValue>> {
+        T::get(*self, key)
+    }
+}
+
+impl NarrativeContextView for NarrativeBlackboard {
+    fn get(&self, key: &str) -> Option<Cow<'_, NarrativeValue>> {
+        self.get(key).map(Cow::Borrowed)
+    }
+}
+
+pub(crate) struct EmptyContext;
+
+impl NarrativeContextView for EmptyContext {
+    fn get(&self, _: &str) -> Option<Cow<'_, NarrativeValue>> {
+        None
+    }
+}
+
+/// Looks up missing keys in a fallback view. Any primary value shadows the fallback,
+/// including false, zero, and values of a different type.
+#[derive(Debug)]
+pub struct OverlayContextView<'a, P: ?Sized, F: ?Sized> {
+    primary: &'a P,
+    fallback: &'a F,
+}
+
+impl<'a, P: NarrativeContextView + ?Sized, F: NarrativeContextView + ?Sized>
+    OverlayContextView<'a, P, F>
+{
+    #[must_use]
+    pub const fn new(primary: &'a P, fallback: &'a F) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl<P: NarrativeContextView + ?Sized, F: NarrativeContextView + ?Sized> NarrativeContextView
+    for OverlayContextView<'_, P, F>
+{
+    fn get(&self, key: &str) -> Option<Cow<'_, NarrativeValue>> {
+        self.primary.get(key).or_else(|| self.fallback.get(key))
+    }
+}
+
 /// Comparison operator for strictly typed [`NarrativeCondition::IntCompare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SchemaValue)]
 #[schema(crate = "nara_reflect")]
@@ -151,7 +204,7 @@ impl CompareOp {
     }
 }
 
-/// Pure-data predicate evaluated against a [`NarrativeBlackboard`] without implicit type coercion.
+/// Pure-data predicate evaluated against a [`NarrativeContextView`] without implicit type coercion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
@@ -255,24 +308,24 @@ impl NarrativeCondition {
         }
     }
 
-    /// Evaluates the condition against `blackboard` with strict type matching.
+    /// Evaluates the condition against `context` with strict type matching.
     #[must_use]
-    pub fn evaluate(&self, blackboard: &NarrativeBlackboard) -> bool {
-        let Ok(value) = self.try_evaluate(blackboard, || Ok::<_, std::convert::Infallible>(()));
+    pub fn evaluate(&self, context: &dyn NarrativeContextView) -> bool {
+        let Ok(value) = self.try_evaluate(context, || Ok::<_, std::convert::Infallible>(()));
         value
     }
 
     pub(crate) fn try_evaluate<E>(
         &self,
-        blackboard: &NarrativeBlackboard,
+        context: &dyn NarrativeContextView,
         mut visit: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        self.evaluate_depth(blackboard, 1, &mut visit)
+        self.evaluate_depth(context, 1, &mut visit)
     }
 
     fn evaluate_depth<E>(
         &self,
-        blackboard: &NarrativeBlackboard,
+        context: &dyn NarrativeContextView,
         depth: usize,
         visit: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
@@ -281,23 +334,26 @@ impl NarrativeCondition {
             return Ok(false);
         }
         Ok(match self {
-            Self::FlagSet(key) => matches!(blackboard.get(key), Some(NarrativeValue::Bool(true))),
-            Self::Equals { key, value } => blackboard.get(key) == Some(value),
-            Self::NotEquals { key, value } => blackboard.get(key) != Some(value),
-            Self::IntCompare { key, op, rhs } => match blackboard.get(key) {
+            Self::FlagSet(key) => matches!(
+                context.get(key).as_deref(),
+                Some(NarrativeValue::Bool(true))
+            ),
+            Self::Equals { key, value } => context.get(key).as_deref() == Some(value),
+            Self::NotEquals { key, value } => context.get(key).as_deref() != Some(value),
+            Self::IntCompare { key, op, rhs } => match context.get(key).as_deref() {
                 Some(NarrativeValue::Int(lhs)) => op.eval(*lhs, *rhs),
                 _ => false,
             },
             Self::All(children) | Self::Any(children) => {
                 let all = matches!(self, Self::All(_));
                 for child in children {
-                    if child.evaluate_depth(blackboard, depth + 1, visit)? != all {
+                    if child.evaluate_depth(context, depth + 1, visit)? != all {
                         return Ok(!all);
                     }
                 }
                 all
             }
-            Self::Not(inner) => !inner.evaluate_depth(blackboard, depth + 1, visit)?,
+            Self::Not(inner) => !inner.evaluate_depth(context, depth + 1, visit)?,
         })
     }
 }
@@ -524,9 +580,20 @@ impl NarrativeBlackboard {
         key: impl Into<String>,
         delta: i64,
     ) -> Result<i64, BlackboardError> {
-        let key = key.into();
+        self.increment_with_context(key.into(), delta, &EmptyContext)
+    }
+
+    fn increment_with_context(
+        &mut self,
+        key: String,
+        delta: i64,
+        external: &dyn NarrativeContextView,
+    ) -> Result<i64, BlackboardError> {
         validate_identifier(&key, "blackboard key")?;
-        let current = match self.entries.get(&key) {
+        if self.entries.len() >= MAX_BLACKBOARD_ENTRIES && !self.contains_key(&key) {
+            return Err(BlackboardError::CapacityExceeded);
+        }
+        let current = match OverlayContextView::new(self, external).get(&key).as_deref() {
             Some(NarrativeValue::Int(v)) => *v,
             Some(other) => {
                 return Err(BlackboardError::TypeMismatch {
@@ -535,12 +602,7 @@ impl NarrativeBlackboard {
                     found: other.kind_name(),
                 });
             }
-            None => {
-                if self.entries.len() >= MAX_BLACKBOARD_ENTRIES {
-                    return Err(BlackboardError::CapacityExceeded);
-                }
-                0
-            }
+            None => 0,
         };
         let next = current
             .checked_add(delta)
@@ -560,12 +622,20 @@ impl NarrativeBlackboard {
 
     /// Applies one mutation to this blackboard.
     pub fn apply(&mut self, mutation: &NarrativeMutation) -> Result<(), BlackboardError> {
+        self.apply_with_context(mutation, &EmptyContext)
+    }
+
+    fn apply_with_context(
+        &mut self,
+        mutation: &NarrativeMutation,
+        external: &dyn NarrativeContextView,
+    ) -> Result<(), BlackboardError> {
         match mutation {
             NarrativeMutation::Set { key, value } => {
                 self.set(key.clone(), value.clone())?;
             }
             NarrativeMutation::Increment { key, delta } => {
-                self.increment(key.clone(), *delta)?;
+                self.increment_with_context(key.clone(), *delta, external)?;
             }
             NarrativeMutation::Clear { key } => {
                 validate_identifier(key, "blackboard key")?;
@@ -579,18 +649,9 @@ impl NarrativeBlackboard {
     /// batch is rolled back.
     pub fn apply_batch(&mut self, mutations: &[NarrativeMutation]) -> Result<(), BlackboardError> {
         let mut undo: Vec<(String, Option<NarrativeValue>)> = Vec::new();
-        for mutation in mutations {
-            let key = match mutation {
-                NarrativeMutation::Set { key, .. }
-                | NarrativeMutation::Increment { key, .. }
-                | NarrativeMutation::Clear { key } => key,
-            };
-            let previous = self.entries.get(key).cloned();
-            if let Err(err) = self.apply(mutation) {
-                self.rollback_undo(undo);
-                return Err(err);
-            }
-            undo.push((key.clone(), previous));
+        if let Err(error) = self.apply_batch_recording_undo(mutations, &mut undo, &EmptyContext) {
+            self.rollback_undo(undo);
+            return Err(error);
         }
         Ok(())
     }
@@ -599,6 +660,7 @@ impl NarrativeBlackboard {
         &mut self,
         mutations: &[NarrativeMutation],
         undo: &mut Vec<(String, Option<NarrativeValue>)>,
+        external: &dyn NarrativeContextView,
     ) -> Result<(), BlackboardError> {
         for mutation in mutations {
             let key = match mutation {
@@ -607,7 +669,7 @@ impl NarrativeBlackboard {
                 | NarrativeMutation::Clear { key } => key,
             };
             let previous = self.entries.get(key).cloned();
-            self.apply(mutation)?;
+            self.apply_with_context(mutation, external)?;
             undo.push((key.clone(), previous));
         }
         Ok(())

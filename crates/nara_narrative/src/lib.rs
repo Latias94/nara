@@ -24,10 +24,14 @@ pub mod snapshot;
 pub mod wire;
 
 #[cfg(feature = "authoring")]
-pub use authoring::{DialogueGraphSource, NarrativeSourceError, QuestCatalogSource};
+pub use authoring::{
+    CompiledDialogueScript, DialogueDslError, DialogueDslErrorKind, DialogueGraphSource,
+    DialoguePresentation, NarrativeSourceError, QuestCatalogSource, compile_dialogue_markdown,
+    compile_dialogue_markdown_to_ron, glossary_terms,
+};
 pub use blackboard::{
     BlackboardError, CompareOp, NarrativeBlackboard, NarrativeCommand, NarrativeCondition,
-    NarrativeMutation, NarrativeValue,
+    NarrativeContextView, NarrativeMutation, NarrativeValue, OverlayContextView,
 };
 #[cfg(feature = "cook")]
 pub use cook::{
@@ -89,10 +93,13 @@ pub fn validate_cooked_quest(bytes: &[u8]) -> Result<(), NarrativeCodecError> {
 /// Common narrative types enabled according to active crate features.
 pub mod prelude {
     #[cfg(feature = "authoring")]
-    pub use crate::authoring::{DialogueGraphSource, QuestCatalogSource};
+    pub use crate::authoring::{
+        CompiledDialogueScript, DialogueGraphSource, QuestCatalogSource, compile_dialogue_markdown,
+        compile_dialogue_markdown_to_ron, glossary_terms,
+    };
     pub use crate::blackboard::{
-        CompareOp, NarrativeBlackboard, NarrativeCommand, NarrativeCondition, NarrativeMutation,
-        NarrativeValue,
+        CompareOp, NarrativeBlackboard, NarrativeCommand, NarrativeCondition, NarrativeContextView,
+        NarrativeMutation, NarrativeValue, OverlayContextView,
     };
     pub use crate::dialogue::{
         DialogueChoiceOption, DialogueGraphAsset, DialogueNode, DialogueNodeKind, DialogueSession,

@@ -11,7 +11,10 @@ use nara_reflect::SchemaValue;
 use thiserror::Error;
 
 use crate::{
-    blackboard::{BlackboardError, NarrativeBlackboard, NarrativeCommand},
+    blackboard::{
+        BlackboardError, EmptyContext, NarrativeBlackboard, NarrativeCommand, NarrativeContextView,
+        OverlayContextView,
+    },
     dialogue::{DialogueGraphAsset, DialogueSession, DialogueWaitState},
     digest::ContentDigest,
     limits::{
@@ -388,11 +391,26 @@ impl NarrativeSnapshot {
         graph: &DialogueGraphAsset,
         policy: ContentMismatchPolicy,
     ) -> Result<Option<(DialogueSession, ReconcileOutcome)>, NarrativeRestoreError> {
+        self.restore_dialogue_with_context(graph, policy, &EmptyContext)
+    }
+
+    /// Reconcile using the saved blackboard layered over the restored host state.
+    pub fn restore_dialogue_with_context(
+        &self,
+        graph: &DialogueGraphAsset,
+        policy: ContentMismatchPolicy,
+        external: &dyn NarrativeContextView,
+    ) -> Result<Option<(DialogueSession, ReconcileOutcome)>, NarrativeRestoreError> {
         self.validate()?;
         let Some(dialogue) = &self.active_dialogue else {
             return Ok(None);
         };
-        let restored = DialogueSession::from_snapshot(dialogue, graph, &self.blackboard, policy)?;
+        let restored = DialogueSession::from_snapshot(
+            dialogue,
+            graph,
+            &OverlayContextView::new(&self.blackboard, external),
+            policy,
+        )?;
         Ok(Some(restored))
     }
 
