@@ -63,10 +63,9 @@ fn fs_fused(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     if enabled(8u) {
         let size = vec2f(run.view.zw);
         let scale = mix(vec2f(1.0), size / min(size.x, size.y), run.vignette.z);
-        c = vec4f(c.rgb * vignette_multiplier(local / size, scale, run.vignette.x, run.vignette.y), c.a);
+        c = raster_precision(vec4f(c.rgb * vignette_multiplier(local / size, scale, run.vignette.x, run.vignette.y), c.a));
     }
-    if enabled(16u) { c = run.fade + c * (1.0 - run.fade.a); }
-    if enabled(8u | 16u) { c = raster_precision(c); }
+    if enabled(16u) { c = raster_precision(run.fade + c * (1.0 - run.fade.a)); }
     if enabled(32u) {
         c = quantize(c, pixel, run.light.y, run.stages.w);
         if enabled(64u) { c = vec4f(linear_to_srgb(c.rgb), c.a); }

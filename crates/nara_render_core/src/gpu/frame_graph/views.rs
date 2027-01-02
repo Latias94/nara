@@ -73,7 +73,7 @@ pub(super) fn declare_views(
             settings.bloom = None;
         }
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
-        let isolated = enabled
+        let isolated = (enabled || packet.post_process_mode() == PostProcessMode::ReconstructOnly)
             && linear
             && (!matches!(view.load, ViewLoadOp::Load)
                 || view.dimension() == crate::ViewDimension::ThreeD
@@ -243,7 +243,7 @@ pub(super) fn declare_views(
                 last,
             },
         )?;
-        if isolated {
+        if isolated && packet.post_process_mode() == PostProcessMode::Inherit {
             let mut chain = PostChain {
                 exposure: extras
                     .exposures

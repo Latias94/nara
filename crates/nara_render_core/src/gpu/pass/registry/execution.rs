@@ -408,7 +408,7 @@ impl RenderPassRegistry {
             self.retire_native(|_| true);
         } else if let Some(dispatcher) = self.native_reconstruction_mut() {
             dispatcher.reset_device(epoch);
-            self.adapters = Default::default();
+            self.adapters.reset();
         }
         #[cfg(target_family = "wasm")]
         let _ = epoch;

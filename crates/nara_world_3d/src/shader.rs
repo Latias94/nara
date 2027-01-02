@@ -30,6 +30,20 @@ pub(crate) fn audit_surface_layout(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn water_replays_share_color_coverage() {
+        let src = include_str!("../shaders/world3d/water.wesl");
+        for entry in ["fs_main", "fs_reactive", "fs_invalid_motion"] {
+            let body = src
+                .split_once(&format!("fn {entry}("))
+                .unwrap()
+                .1
+                .split("\n}")
+                .next()
+                .unwrap();
+            assert!(body.contains("discard_uncovered_water(input);"));
+        }
+    }
     use std::collections::HashSet;
 
     use naga::{

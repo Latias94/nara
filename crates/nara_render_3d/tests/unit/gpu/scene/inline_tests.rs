@@ -171,6 +171,7 @@ fn view_settings() -> ViewSettings {
         motion_vectors: false,
         taa: false,
         ssr: false,
+        ssr_with_msaa: false,
         outline: Default::default(),
         auto_exposure: None,
         fog: None,
@@ -367,8 +368,10 @@ fn ssr_policy_aligns_with_post_hardware_msaa_and_budget() {
         skipped.push((name, reason));
     });
     assert_eq!(settings.samples, MsaaSamples::X4);
-    assert!(!settings.ssr);
-    assert_eq!(skipped, vec![("reflectance", PipelineSkip3d::Budget)]);
+    assert!(!settings.produces_ssr(4));
+    // Admission can lower coverage without mutating the camera.
+    assert!(settings.produces_ssr(1));
+    assert!(skipped.is_empty());
 
     // CompactTbdr + 4x MSAA downgraded by device to Off: SSR stays enabled on High.
     let support_no_msaa = ViewSupport {

@@ -40,8 +40,22 @@ struct PendingUpscalers(
     HashMap<RenderViewId, Entity>,
 );
 
-fn freeze_requests(world: &mut World) {
+fn freeze_requests(world: &mut World) -> Result<(), BevyError> {
     let mut pending = std::mem::take(&mut *world.resource_mut::<PendingUpscalers>());
+    // Auxiliary producers join after the regular camera query. Freeze their requests
+    // with the same generation as their image dependencies.
+    if let Some(merged) = world.get_resource::<nara_render_frame::view_values::MergedCameraViews>()
+    {
+        for &(id, entity) in &merged.cameras {
+            if !pending.3.contains_key(&id)
+                && let Some(policy) = world.get::<TemporalUpscaler>(entity)
+            {
+                pending
+                    .0
+                    .insert(id, policy.freeze(id).map_err(BevyError::error)?);
+            }
+        }
+    }
     let mut exemptions = ViewOverrides::default();
     exemptions.begin(world.resource::<OverrideSnapshot>().generation());
     for (id, entity) in pending.3.drain() {
@@ -73,6 +87,7 @@ fn freeze_requests(world: &mut World) {
     }
     snapshot.capture(&cuts);
     *world.resource_mut::<PendingUpscalers>() = pending;
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -408,7 +423,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 id,
                 TemporalCameraRequest {
                     samples: camera.pbr().map_or(1, |config| config.msaa.count()),
-                    taa: taa.map(|t| t.enabled),
+                    taa: taa.and_then(|t| t.temporal_request()),
                     motion: motion.is_none_or(|m| m.enabled),
                     jitter: jitter.is_none_or(|j| j.enabled && j.scale.is_finite() && j.scale > 0.),
                     sharpen_strength: taa.copied().unwrap_or_default().sharpen_strength,

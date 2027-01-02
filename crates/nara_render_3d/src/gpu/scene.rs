@@ -281,6 +281,7 @@ pub(super) struct ViewSettings {
     pub(super) jitter: Option<crate::TemporalJitter3d>,
     pub(super) motion_vectors: bool,
     pub(super) ssr: bool,
+    ssr_with_msaa: bool,
     pub(super) outline: crate::OutlineSettings3d,
     pub(super) taa: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
@@ -346,16 +347,18 @@ impl ViewSettings {
         config: nara_render_settings::ResolvedRenderConfig,
         mut skip: impl FnMut(&'static str, super::pipeline::PipelineSkip3d),
     ) {
+        self.ssr_with_msaa = config.allows_ssr(true);
         if !self.ssr {
             return;
         }
         if config.quality == crate::RenderQualityTier::Low {
             skip("reflectance", super::pipeline::PipelineSkip3d::Quality);
             self.ssr = false;
-        } else if !config.allows_ssr(self.samples == MsaaSamples::X4) {
-            skip("reflectance", super::pipeline::PipelineSkip3d::Budget);
-            self.ssr = false;
         }
+    }
+
+    pub(super) fn produces_ssr(&self, sample_count: u32) -> bool {
+        self.ssr && (sample_count == 1 || self.ssr_with_msaa)
     }
 
     pub(super) fn effective_jitter(&self) -> Option<crate::TemporalJitter3d> {
@@ -611,6 +614,7 @@ impl SceneWorld {
                         .copied()
                         .unwrap_or_default(),
                     ssr: false,
+                    ssr_with_msaa: false,
                     auto_exposure: world
                         .get::<crate::AutoExposure3d>(view.camera_entity)
                         .copied()

@@ -334,6 +334,7 @@ struct GpuTextureHandle {
 #[derive(Debug)]
 struct CachedTexture<H = GpuTextureHandle> {
     handle: H,
+    ordinal: u64,
     allocation: OnceLock<GpuAllocation>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
@@ -446,6 +447,19 @@ fn lock_pool<H: Send + 'static>(
     }
 }
 impl<H> TexturePool<H> {
+    // Lease drops can arrive in any order. Prefer the most recently used cohort,
+    // then restore its creation order so stable graph slots keep their bindings.
+    fn take_matching(&mut self, descriptor: PooledTextureDescriptor) -> Option<CachedTexture<H>> {
+        let index = self
+            .textures
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| entry.descriptor == descriptor)
+            .max_by_key(|(_, entry)| (entry.last_used_frame, std::cmp::Reverse(entry.ordinal)))?
+            .0;
+        self.textures.remove(index)
+    }
     fn estimated_idle_bytes(&self) -> u64 {
         // Admission bounds this sum by the previous budget.
         self.textures
@@ -615,11 +629,7 @@ impl TextureCache {
             let mut pools = lock_pool(&self.0);
             let idle = pools.pool(self.1);
             check_pool(idle, epoch)?;
-            let cached = idle
-                .textures
-                .iter()
-                .rposition(|entry| entry.descriptor == descriptor)
-                .and_then(|index| idle.textures.remove(index));
+            let cached = idle.take_matching(descriptor);
             cached.map(|cached| {
                 idle.reused += 1;
                 (cached, ActiveReservation::new(self, idle))
@@ -629,14 +639,14 @@ impl TextureCache {
             cached
         } else {
             descriptor.validate_on(context)?;
-            let (reservation, frame) = {
+            let (reservation, frame, ordinal) = {
                 let mut pools = lock_pool(&self.0);
                 let idle = pools.pool(self.1);
                 check_pool(idle, epoch)?;
                 idle.epoch = Some(epoch);
                 idle.created += 1;
                 let frame = idle.frame;
-                (ActiveReservation::new(self, idle), frame)
+                (ActiveReservation::new(self, idle), frame, idle.created)
             };
             let allocation = descriptor.allocation_descriptor("nara_render_target");
             let texture = device.create_texture(&allocation);
@@ -667,6 +677,7 @@ impl TextureCache {
             let estimated_bytes =
                 estimated_allocation_bytes(&allocation, context.memoryless_attachments());
             let cached = CachedTexture {
+                ordinal,
                 handle: GpuTextureHandle {
                     texture,
                     view,

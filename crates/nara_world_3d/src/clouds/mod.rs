@@ -637,7 +637,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 extent,
                 scale: clouds.resolution_scale,
                 depth,
-                source: &state.noise,
+                source: (&state.noise, None),
                 sampler: &state.sampler,
                 weather: Some(authored::weather_bindings(
                     state.weather_override.as_ref().map(|v| &v.0),

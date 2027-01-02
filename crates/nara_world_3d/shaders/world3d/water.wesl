@@ -954,10 +954,14 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         behind_water, bottom, column, path, shore, base.foam, base.fade);
 }
 
+fn discard_uncovered_water(input: WaterVertex) {
+    if water_excluded(input.relative) || horizon_fade(ocean_distance(input.xz)) >= 1.0 { discard; }
+}
+
 // Reuse the displaced surface and its exact holes. No previous wave field is retained.
 @if(WATER_REACTIVE)
 @fragment fn fs_invalid_motion(input: WaterVertex) -> @location(0) vec4f {
-    _ = sample_water_waves(input, reactive_view.forward_exposure.xyz, relative_eye(reactive_view.clip_to_world));
+    discard_uncovered_water(input);
     return vec4f(0.0);
 }
 
@@ -968,7 +972,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         reactive_view.forward_exposure.xyz,
         relative_eye(reactive_view.clip_to_world),
     );
-    if water_excluded(input.relative) || horizon_fade(ocean_distance(input.xz)) >= 1.0 { discard; }
+    discard_uncovered_water(input);
     let f0 = vec3f(mix(surface.optical.y, 0.052, water.ice.y));
     let l = -reactive_view.sun_direction.xyz;
     let roughness = capillary_roughness(input.relative);
@@ -1030,7 +1034,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
 
     // All quad derivatives, including caustic shadow footprints, have run.
     // Leave cleared sky depth untouched beyond the continuous color fade.
-    if water_excluded(input.relative) || horizon_fade(ocean_distance(input.xz)) >= 1.0 { discard; }
+    discard_uncovered_water(input);
     let nv = unit(surface.world_normal_to_view * n, vec3f(0.0, 1.0, 0.0));
     let offset = vec2f(nv.x, -nv.y) * surface.optical.x;
     let shallow_fade = smoothstep(0.0, max(surface.foam.w, 0.15), column);

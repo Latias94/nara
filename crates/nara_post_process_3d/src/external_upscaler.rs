@@ -5,9 +5,16 @@ pub use nara_render_core::gpu::external_upscaler::*;
 use nara_render_core::gpu::{GpuEpoch, RenderPassRegistry, WgpuRenderError};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 mod lifecycle;
-pub use lifecycle::{ExternalRetryBatch, ExternalSession};
+pub use lifecycle::ExternalSession;
 
 impl NativeReconstructionDispatcher for ExternalUpscalerRegistry {
+    fn explicit_recovery(
+        &self,
+        view: nara_render_core::gpu::TemporalViewId,
+        backend: u64,
+    ) -> Option<UpscalerRecovery> {
+        self.session.as_ref()?.recovery(view, backend)
+    }
     fn backend(&mut self, id: u64) -> Option<&mut dyn ExternalUpscalerBackend> {
         self.get_mut(id)
     }

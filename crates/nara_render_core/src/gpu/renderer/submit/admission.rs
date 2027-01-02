@@ -164,7 +164,7 @@ impl Choice {
         if c.current.reconstruction != Mode::Identity
             && ((passes.reconstruction().is_none()
                 && !matches!(c.current.reconstruction, Mode::External(_)))
-                || packet.post_process_mode() != PostProcessMode::Inherit)
+                || packet.post_process_mode() == PostProcessMode::Disabled)
         {
             c.fallback(id, Reason::IncompatiblePass, Mode::Identity)?;
         }
@@ -173,7 +173,7 @@ impl Choice {
             c.fallback(id, Reason::UnsupportedMsaa, c.current.reconstruction)?;
             c.current.sample_count = 1;
         }
-        let temporal_formats = [Rgba16Float, Depth32Float, R32Float, R8Unorm];
+        let temporal_formats = [Rgba16Float, Depth32Float, R16Float, R8Unorm];
         if !matches!(c.current.reconstruction, Mode::Identity | Mode::Spatial) {
             let limits = gpu.device().limits();
             let fallback = if passes.reconstruction().is_some() {
@@ -182,7 +182,7 @@ impl Choice {
                 Mode::Identity
             };
             if limits.max_color_attachments < 2
-                || limits.max_color_attachment_bytes_per_sample < 12
+                || limits.max_color_attachment_bytes_per_sample < 10
                 || limits.max_sampled_textures_per_shader_stage < 7
             {
                 c.fallback(id, Reason::UnsupportedDevice, fallback)?;
@@ -207,7 +207,7 @@ impl Choice {
         }
         if c.current.reconstruction == Mode::BuiltinTier1
             && (gpu.device().limits().max_color_attachments < 3
-                || gpu.device().limits().max_color_attachment_bytes_per_sample < 20
+                || gpu.device().limits().max_color_attachment_bytes_per_sample < 18
                 || gpu.device().limits().max_sampled_textures_per_shader_stage < 8)
         {
             c.fallback(id, Reason::UnsupportedDevice, Mode::BuiltinTier0)?;
@@ -372,9 +372,19 @@ impl Batch {
     ) -> Result<bool, WgpuRenderError> {
         let mut changed = false;
         for (index, view) in input.packet.views().iter().enumerate() {
+            if !req.common_grid(index) {
+                continue;
+            }
+            if input.explicit_plans.contains(&view.id)
+                && input.plans[&view.id].reconstruction != Mode::Identity
+            {
+                return Err(WgpuRenderError::Admission {
+                    view: view.id,
+                    reason: Reason::IncompatiblePass,
+                });
+            }
             if let Some(c) = self.choices.get_mut(&view.id)
                 && c.current.reconstruction != Mode::Identity
-                && req.common_grid(index)
             {
                 c.fallback(view.id, Reason::IncompatiblePass, Mode::Identity)?;
                 changed = true;
@@ -662,140 +672,153 @@ impl Batch {
         use crate::gpu::external_upscaler::*;
         let mut private = 0u64;
         let mut serial = HashSet::new();
+        // Fixed plans cannot be degraded. Reserve them first, then strict requests,
+        // then optional requests in stable packet order.
+        let mut requests = Vec::new();
         for ((frame, _), target) in jobs.iter().zip(plans) {
             for (index, view) in frame.packet.views().iter().enumerate() {
                 let id = view.id;
-                let Some(c) = self.choices.get_mut(&id) else {
+                let Some(plan) = frame.plans.get(&id) else {
                     continue;
                 };
-                let plan = &frame.plans[&id];
                 let Mode::External(key) = plan.reconstruction else {
                     continue;
                 };
-                let r = plan.resolution;
-                let fallback = if passes.reconstruction().is_some() {
-                    Mode::BuiltinTier0
+                if let Some(choice) = self.choices.get(&id) {
+                    requests.push((!choice.strict, frame, target, index, id, plan, key));
                 } else {
-                    Mode::Identity
-                };
-                let Some(resources) = target
-                    .plan
-                    .graph()
-                    .and_then(|graph| graph.adapter_resources(index))
-                else {
-                    c.fallback(id, Reason::UnsupportedFormat, fallback)?;
-                    return Ok(None);
-                };
-                let identity = identity(&frame.packet, gpu.epoch(), id);
-                if passes.native_failed(identity, key) {
-                    c.fallback(id, Reason::BackendUnavailable, fallback)?;
-                    return Ok(None);
-                }
-                if let Some(external) = &c.external
-                    && external.admitted.resources == resources
-                    && external.admitted.scale == (c.min..=c.density.maximum_scale)
-                    && external.admitted.max_render == r.render_allocation
-                    && external.max_in_flight == c.current.history.max_in_flight
-                {
-                    if external.recovery == UpscalerRecovery::SerialReset
+                    let identity = plan
+                        .transaction
+                        .ok_or(WgpuRenderError::StaleSubmission)?
+                        .view();
+                    let recovery = passes
+                        .native_reconstruction_mut()
+                        .and_then(|d| d.explicit_recovery(identity, key));
+                    if recovery == Some(UpscalerRecovery::SerialReset)
                         && (!serial.insert(key) || passes.serial_pending(key))
                     {
-                        c.fallback(id, Reason::BackendUnavailable, fallback)?;
-                        return Ok(None);
+                        return Err(WgpuRenderError::GpuBoundaryBusy);
                     }
-                    if !passes.has_native(external) {
-                        private = private.saturating_add(external.private_bytes);
-                    }
-                    continue;
                 }
-                let request = ExternalUpscalerRequest {
-                    adapter: gpu.adapter_facts(),
-                    epoch: gpu.epoch(),
-                    display: r.display_rect.extent(),
-                    max_render: r.render_allocation,
-                    scale: c.min..=c.density.maximum_scale,
-                    resources,
-                    motion: MotionVectorConvention::CurrentMinusPreviousUv,
-                    hdr: UpscalerHdrDomain::SceneLinearPremultiplied,
-                };
-                let within = |v: Extent2d, min: Extent2d, max: Extent2d| {
-                    (min.width..=max.width).contains(&v.width)
-                        && (min.height..=max.height).contains(&v.height)
-                };
-                let support = passes
-                    .native_reconstruction_mut()
-                    .and_then(|d| d.backend(key))
-                    .filter(|b| b.id() == key)
-                    .map(|b| b.probe(&request));
-                let support = match support {
-                    Some(Err(ExternalUpscalerError::DeviceLost)) => {
-                        return Err(WgpuRenderError::DeviceLost);
-                    }
-                    Some(Ok(s)) => Some(s),
-                    _ => None,
-                }
-                .filter(|s| {
-                    let u = s.required_usage;
-                    within(request.display, s.min_display, s.max_display)
-                        && within(request.max_render, s.min_render, s.max_render)
-                        && within(
-                            crate::quantize_render_extent(request.display, c.min),
-                            s.min_render,
-                            s.max_render,
-                        )
-                        && s.scale.contains(request.scale.start())
-                        && s.scale.contains(request.scale.end())
-                        && s.max_in_flight > 0
-                        && [
-                            (resources.color, u.color),
-                            (resources.motion, u.motion),
-                            (resources.depth, u.depth),
-                            (resources.reactive, u.reactive),
-                            (resources.exposure, u.exposure),
-                            (resources.output, u.output),
-                        ]
-                        .iter()
-                        .all(|(spec, usage)| spec.usage.contains(*usage))
-                });
-                let Some(s) = support else {
+            }
+        }
+        requests.sort_by_key(|r| r.0);
+        for (_, frame, target, index, id, plan, key) in requests {
+            let c = self.choices.get_mut(&id).unwrap();
+            let r = plan.resolution;
+            let fallback = if passes.reconstruction().is_some() {
+                Mode::BuiltinTier0
+            } else {
+                Mode::Identity
+            };
+            let Some(resources) = target
+                .plan
+                .graph()
+                .and_then(|graph| graph.adapter_resources(index))
+            else {
+                c.fallback(id, Reason::UnsupportedFormat, fallback)?;
+                return Ok(None);
+            };
+            let identity = identity(&frame.packet, gpu.epoch(), id);
+            if frame.external_retry.failure(identity, key, key).is_some() {
+                c.fallback(id, Reason::BackendUnavailable, fallback)?;
+                return Ok(None);
+            }
+            if let Some(external) = &c.external
+                && external.admitted.resources == resources
+                && external.admitted.scale == (c.min..=c.density.maximum_scale)
+                && external.admitted.max_render == r.render_allocation
+                && external.max_in_flight == c.current.history.max_in_flight
+            {
+                if external.recovery == UpscalerRecovery::SerialReset
+                    && (!serial.insert(key) || passes.serial_pending(key))
+                {
                     c.fallback(id, Reason::BackendUnavailable, fallback)?;
                     return Ok(None);
-                };
-                let k = if s.recovery == UpscalerRecovery::SerialReset {
-                    if !serial.insert(key) || passes.serial_pending(key) {
-                        c.fallback(id, Reason::BackendUnavailable, fallback)?;
-                        return Ok(None);
-                    }
-                    1
-                } else {
-                    s.max_in_flight
-                };
-                let replan = c.current.history.max_in_flight > k;
-                if replan {
-                    c.steps.push(AdmissionStep {
-                        reason: Reason::UnsupportedDevice,
-                        change: AdmissionChange::InFlight {
-                            from: c.current.history.max_in_flight,
-                            to: k,
-                        },
-                    });
                 }
-                c.current.history.max_in_flight = c.current.history.max_in_flight.min(k);
-                c.external = Some(ExternalUpscalerPlan {
-                    view: identity,
-                    backend_generation: key,
-                    quality_mode: 0,
-                    admitted: request,
-                    private_bytes: s.max_private_bytes,
-                    max_in_flight: c.current.history.max_in_flight,
-                    recovery: s.recovery,
-                });
-                if replan {
+                if !passes.has_native(external) {
+                    private = private.saturating_add(external.private_bytes);
+                }
+                continue;
+            }
+            let request = ExternalUpscalerRequest {
+                adapter: gpu.adapter_facts(),
+                epoch: gpu.epoch(),
+                display: r.display_rect.extent(),
+                max_render: r.render_allocation,
+                scale: c.min..=c.density.maximum_scale,
+                resources,
+                motion: MotionVectorConvention::CurrentMinusPreviousUv,
+                hdr: UpscalerHdrDomain::SceneLinearPremultiplied,
+            };
+            let within = |v: Extent2d, min: Extent2d, max: Extent2d| {
+                (min.width..=max.width).contains(&v.width)
+                    && (min.height..=max.height).contains(&v.height)
+            };
+            let support = passes
+                .native_reconstruction_mut()
+                .and_then(|d| d.backend(key))
+                .filter(|b| b.id() == key)
+                .map(|b| b.probe(&request));
+            let support = match support {
+                Some(Err(ExternalUpscalerError::DeviceLost)) => {
+                    return Err(WgpuRenderError::DeviceLost);
+                }
+                Some(Ok(s)) => Some(s),
+                _ => None,
+            }
+            .filter(|s| {
+                let u = s.required_usage;
+                within(request.display, s.min_display, s.max_display)
+                    && within(request.max_render, s.min_render, s.max_render)
+                    && within(
+                        crate::quantize_render_extent(request.display, c.min),
+                        s.min_render,
+                        s.max_render,
+                    )
+                    && s.scale.contains(request.scale.start())
+                    && s.scale.contains(request.scale.end())
+                    && s.max_in_flight > 0
+                    && resources.supports(u)
+            });
+            let Some(s) = support else {
+                c.fallback(id, Reason::BackendUnavailable, fallback)?;
+                return Ok(None);
+            };
+            let k = if s.recovery == UpscalerRecovery::SerialReset {
+                if !serial.insert(key) || passes.serial_pending(key) {
+                    c.fallback(id, Reason::BackendUnavailable, fallback)?;
                     return Ok(None);
                 }
-                if !passes.has_native(c.external.as_ref().unwrap()) {
-                    private = private.saturating_add(s.max_private_bytes);
-                }
+                1
+            } else {
+                s.max_in_flight
+            };
+            let replan = c.current.history.max_in_flight > k;
+            if replan {
+                c.steps.push(AdmissionStep {
+                    reason: Reason::UnsupportedDevice,
+                    change: AdmissionChange::InFlight {
+                        from: c.current.history.max_in_flight,
+                        to: k,
+                    },
+                });
+            }
+            c.current.history.max_in_flight = c.current.history.max_in_flight.min(k);
+            c.external = Some(ExternalUpscalerPlan {
+                view: identity,
+                backend_generation: key,
+                quality_mode: 0,
+                admitted: request,
+                private_bytes: s.max_private_bytes,
+                max_in_flight: c.current.history.max_in_flight,
+                recovery: s.recovery,
+            });
+            if replan {
+                return Ok(None);
+            }
+            if !passes.has_native(c.external.as_ref().unwrap()) {
+                private = private.saturating_add(s.max_private_bytes);
             }
         }
         Ok(Some(private))

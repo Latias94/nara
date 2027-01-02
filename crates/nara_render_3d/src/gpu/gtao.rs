@@ -107,7 +107,7 @@ impl GtaoPipelines {
             shader,
             cache: cache.cloned(),
             variants: Default::default(),
-            evaluate_groups: Default::default(),
+            evaluate_groups: PassBindings::rotating(64),
             blur_groups: Default::default(),
 
             history: None,

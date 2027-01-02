@@ -7,7 +7,8 @@ use nara_render_core::{
 use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
 use nara_telemetry::{Measurement, SubmissionTicket as Ticket};
 use nara_test_support::{
-    nara_render_core, nara_telemetry, nara_ui, nara_video, nara_video_render, wgpu,
+    nara_render_core, nara_render_host, nara_telemetry, nara_ui, nara_video, nara_video_render,
+    wgpu,
 };
 use nara_ui::{Ui, UiDocument, UiSurfaceMode};
 use nara_video::*;

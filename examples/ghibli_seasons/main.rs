@@ -255,7 +255,10 @@ pub fn setup_world(
             if quality.dyn_res {
                 world
                     .entity_mut(reflection_rig.camera_entity)
-                    .insert(upscaler(quality));
+                    .insert(TemporalUpscaler {
+                        backend: UpscalerPreference::Spatial,
+                        ..upscaler(quality)
+                    });
             }
             world.spawn(reflection_rig);
         }

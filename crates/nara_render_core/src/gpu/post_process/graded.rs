@@ -4,19 +4,29 @@ use crate::gpu::{
 };
 use nara_asset::image::ImageContentHash;
 type GradeKey = (wgpu::Buffer, [wgpu::TextureView; 5]);
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum LutKey {
+    Edit(crate::RenderViewId),
+    Snapshot(Option<ImageContentHash>),
+}
+struct LutTexture {
+    view: wgpu::TextureView,
+    resident: crate::gpu::ResidentBytes,
+    uploaded: std::cell::Cell<Option<ImageContentHash>>,
+}
 pub(super) struct Graded {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     groups: BindingCache<GradeKey, wgpu::BindGroup>,
-    luts: BindingCache<
-        (u32, Option<ImageContentHash>),
-        (wgpu::TextureView, crate::gpu::ResidentBytes),
-    >,
+    luts: HashMap<(u32, LutKey), (LutTexture, (u64, u64))>,
+    lut_use: u64,
     frame: u64,
 }
 impl Graded {
+    const MAX_CACHED_LUTS: usize = 32;
+
     pub fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_fused"),
@@ -37,14 +47,31 @@ impl Graded {
             shader,
             pipelines: HashMap::new(),
             groups: Default::default(),
-            luts: Default::default(),
+            luts: HashMap::new(),
+            lut_use: 0,
             frame: 0,
         }
     }
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.groups.prune(self.frame);
-        self.luts.prune(self.frame);
+        self.trim_luts(Self::MAX_CACHED_LUTS);
+    }
+    fn trim_luts(&mut self, max: usize) {
+        while self.luts.len() > max {
+            let Some(oldest) = self
+                .luts
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(&key, _)| key)
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.luts.remove(&oldest) {
+                self.groups
+                    .retain(|(_, views)| views[1] != evicted.view && views[2] != evicted.view);
+            }
+        }
     }
     fn lut(
         &mut self,
@@ -68,48 +95,67 @@ impl Graded {
         } else {
             1.
         };
-        let view = self.luts.get_or_create(
-            &(side, image.map(|im| im.content_hash())),
-            self.frame,
-            || {
-                let size = wgpu::Extent3d {
-                    width: side,
-                    height: side,
-                    depth_or_array_layers: side,
-                };
-                let texture = context.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("nara_fused_lut"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D3,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                if let Some(pixels) = image.and_then(|im| im.try_resident_base_pixels()) {
-                    context.write_texture(
-                        texture.as_image_copy(),
-                        pixels,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(side * 4),
-                            rows_per_image: Some(side),
-                        },
-                        size,
-                    );
-                }
-                (
-                    texture.create_view(&Default::default()),
-                    context
+        let hash = image.map(|im| im.content_hash());
+        // One grading invocation per view per submission. Queue writes are ordered
+        // after the previous submission. Dual snapshots must never share an edit slot.
+        let key = match context.active_view_id() {
+            Some(view) if i == 0 && grade.settings.secondary_lut.is_none() && image.is_some() => {
+                LutKey::Edit(view)
+            }
+            _ => LutKey::Snapshot(hash),
+        };
+        let cache_key = (side, key);
+        if !self.luts.contains_key(&cache_key) {
+            self.trim_luts(Self::MAX_CACHED_LUTS.saturating_sub(1));
+        }
+        self.lut_use = self.lut_use.saturating_add(1);
+        let (view, used) = self.luts.entry(cache_key).or_insert_with(|| {
+            let size = wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: side,
+            };
+            let texture = context.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_fused_lut"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            (
+                LutTexture {
+                    view: texture.create_view(&Default::default()),
+                    resident: context
                         .gpu_context()
                         .callbacks()
                         .track_residency(u64::from(side).pow(3) * 4),
-                )
-            },
-        );
-        context.retain_for_submission(view.1.clone());
-        (view.0.clone(), domain)
+                    uploaded: Default::default(),
+                },
+                (self.frame, self.lut_use),
+            )
+        });
+        *used = (self.frame, self.lut_use);
+        if view.uploaded.get() != hash
+            && let Some(pixels) = image.and_then(|im| im.try_resident_base_pixels())
+        {
+            let texture = view.view.texture();
+            context.write_texture(
+                texture.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                texture.size(),
+            );
+            view.uploaded.set(hash);
+        }
+        context.retain_for_submission(view.resident.clone());
+        (view.view.clone(), domain)
     }
     pub fn draw(
         &mut self,

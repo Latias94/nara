@@ -342,7 +342,12 @@ impl GpuParticles {
                 },
             )?;
             view_state.used = self.capture;
-            if simulate && collision.is_none() && view_state.collision_uniform.take().is_some() {
+            // A cut or reset can invalidate the depth sample for one frame. Keep the
+            // camera's uniform until collision is disabled, the view retires or pressure
+            // evicts optional resources. Only the binding depends on sample validity.
+            if emitter.settings.collision_camera.is_none()
+                && view_state.collision_uniform.take().is_some()
+            {
                 view_state.bindings.clear();
             }
             if collision.is_some() && view_state.collision_uniform.is_none() {

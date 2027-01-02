@@ -29,7 +29,7 @@ struct Uniform {
     projection: [f32; 4],
 }
 const SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<Uniform>() as u64);
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const fn load_only(index: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
@@ -60,14 +60,15 @@ pub(super) const ENTRIES: [wgpu::BindGroupLayoutEntry; 10] = [
     texture_layout_entry(9),
 ];
 // Each pipeline owns its layout and its device's immutable uniform/sampler pair.
-// Physical lease IDs distinguish rotated versions. Unpooled inputs use the view itself.
+// A physical allocation can have many layer or mip views.
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct BindingKey {
-    view: nara_render_core::gpu::TemporalViewId,
-    inputs: [(Option<GpuAllocationId>, Option<wgpu::TextureView>); 8],
+    inputs: [(Option<GpuAllocationId>, wgpu::TextureView); 8],
 }
+type ViewBindings<K, V> =
+    HashMap<nara_render_core::gpu::TemporalViewId, nara_render_core::gpu::BindingCache<K, V>>;
 struct Pipeline {
-    groups: nara_render_core::gpu::BindingCache<BindingKey, wgpu::BindGroup>,
+    groups: ViewBindings<BindingKey, wgpu::BindGroup>,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
 }
@@ -232,7 +233,8 @@ impl ReconstructionPass for BuiltinReconstruction {
                 ReconstructionHistory {
                     color: HDR_SCENE_FORMAT,
                     depth: DEPTH,
-                    statistics: (mode == Mode::BuiltinTier1).then_some(HDR_SCENE_FORMAT),
+                    statistics: (mode == Mode::BuiltinTier1)
+                        .then_some(wgpu::TextureFormat::Rgba8Unorm),
                 },
             ),
         })
@@ -246,12 +248,13 @@ impl ReconstructionPass for BuiltinReconstruction {
     fn retire_views(&mut self, matches: &dyn Fn(nara_render_core::gpu::TemporalViewId) -> bool) {
         if let Some(r) = &mut self.resources {
             for pipeline in r.pipelines.iter_mut().flatten() {
-                pipeline.groups.retain(|key| {
-                    !matches(key.view)
-                        && key
-                            .inputs
+                pipeline.groups.retain(|view, groups| {
+                    groups.retain(|key| {
+                        key.inputs
                             .iter()
                             .all(|(id, _)| id.is_none_or(|id| id.is_live()))
+                    });
+                    !matches(*view)
                 });
             }
         }
@@ -294,7 +297,7 @@ impl ReconstructionPass for BuiltinReconstruction {
         let limits = device.limits();
         let targets = index + 1;
         if limits.max_color_attachments < targets as u32
-            || limits.max_color_attachment_bytes_per_sample < [8, 12, 20][index]
+            || limits.max_color_attachment_bytes_per_sample < [8, 10, 18][index]
             || limits.max_sampled_textures_per_shader_stage < count as u32 - 2
         {
             return Err(WgpuRenderError::Capacity("reconstruction layout"));
@@ -419,7 +422,8 @@ impl ReconstructionPass for BuiltinReconstruction {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let formats = [HDR_SCENE_FORMAT, DEPTH, HDR_SCENE_FORMAT].map(|f| Some(f.into()));
+            let formats =
+                [HDR_SCENE_FORMAT, DEPTH, wgpu::TextureFormat::Rgba8Unorm].map(|f| Some(f.into()));
             let pipeline = RasterPipeline {
                 vertex: (&r.shader, "vs_main"),
                 layout: Some(&pl),
@@ -448,29 +452,27 @@ impl ReconstructionPass for BuiltinReconstruction {
             )
         });
         let key = BindingKey {
-            view: b.view,
-            inputs: textures.map(|t| {
-                (
-                    t.allocation_id,
-                    t.allocation_id
-                        .is_none_or(|id| id == GpuAllocationId::UNTRACKED)
-                        .then(|| t.target.view.clone()),
-                )
-            }),
+            inputs: textures.map(|t| (t.allocation_id, t.target.view.clone())),
         };
-        let group = pipeline.groups.get_or_create(
-            &key,
-            b.plan.transaction.map_or(0, |t| t.id().serial),
-            || {
-                nara_render_core::gpu::bind_group_with_kind(
-                    device,
-                    nara_render_core::gpu::BindGroupKind::PostProcess,
-                    entry,
-                    &pipeline.layout,
-                    &entries[..count],
-                )
-            },
-        );
+        let capacity = b.plan.transaction.map_or(1, |t| t.version_count());
+        let group = pipeline
+            .groups
+            .entry(b.view)
+            .or_default()
+            .get_or_create_bounded(
+                &key,
+                b.plan.transaction.map_or(0, |t| t.id().serial),
+                capacity,
+                || {
+                    nara_render_core::gpu::bind_group_with_kind(
+                        device,
+                        nara_render_core::gpu::BindGroupKind::PostProcess,
+                        entry,
+                        &pipeline.layout,
+                        &entries[..count],
+                    )
+                },
+            );
         let load =
             crate::Coverage::for_target(b.output.region.active, b.output.region.allocation).load();
         let attachments = outputs.map(|v| color_attachment(v, load, None));
@@ -484,4 +486,42 @@ impl ReconstructionPass for BuiltinReconstruction {
         });
         Ok(())
     }
+}
+
+#[test]
+fn tracked_layers_have_distinct_binding_keys() {
+    use nara_render_core::gpu::{GpuAllocation, GpuContext};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_SCENE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let allocation = GpuAllocation::default();
+    let layer = |base_array_layer| {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        BindingKey {
+            inputs: std::array::from_fn(|_| (Some(allocation.id()), view.clone())),
+        }
+    };
+    let a = layer(0);
+    assert!(a == a.clone());
+    assert!(a != layer(1));
 }

@@ -268,7 +268,7 @@ pub(super) fn plan(
         temporal || graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
     let reflectance = graph.format() == reflectance::FORMAT
         && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
-        && settings.is_some_and(|settings| settings.ssr)
+        && settings.is_some_and(|settings| settings.produces_ssr(admitted.sample_count))
         && !batches.all_opaque().is_empty();
 
     let reflection_depth = graph.has_shared_transient_consumer(Render3dShared::SSR_DEPTH_LABEL);

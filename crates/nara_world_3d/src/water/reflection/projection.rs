@@ -161,10 +161,16 @@ pub fn plan_planar_reflection_view(
             0,
             Some(Color::TRANSPARENT),
         ),
-        target: rig
-            .target
-            .with_hdr()
-            .with_post_process_mode(PostProcessMode::Disabled),
+        target: rig.target.with_hdr().with_post_process_mode(
+            if world
+                .get::<nara_render_3d::TemporalUpscaler>(rig.camera_entity)
+                .is_some()
+            {
+                PostProcessMode::ReconstructOnly
+            } else {
+                PostProcessMode::Disabled
+            },
+        ),
         dependency: RenderTargetDependency {
             producer: rig.target.image(),
             consumer: main.target,

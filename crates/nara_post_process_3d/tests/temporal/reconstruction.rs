@@ -4,9 +4,15 @@ use std::{cell::Cell, rc::Rc};
 use wgpu::TextureFormat as Format;
 
 #[derive(Clone, Default)]
-struct Events(Rc<std::cell::RefCell<Vec<Event>>>);
+struct Events(
+    Rc<std::cell::RefCell<Vec<Event>>>,
+    Rc<Cell<Option<(HistoryTransactionId, SubmissionTicket)>>>,
+);
 type Event = (&'static str, HistoryTransactionId);
 impl HistoryHook for Events {
+    fn submitted(&mut self, id: HistoryTransactionId, ticket: SubmissionTicket) {
+        self.1.set(Some((id, ticket)));
+    }
     fn commit(&mut self, id: HistoryTransactionId) {
         self.0.borrow_mut().push(("commit", id));
     }
@@ -19,6 +25,9 @@ impl HistoryHook for Events {
 }
 struct Effect(ResolvedViewPlan, Events);
 impl PostProcessPass for Effect {
+    fn view_scope(&self, _: &nara_ecs::World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        PostProcessViewScope::Views(frame.views().iter().map(|v| v.id).collect())
+    }
     fn history_hook(&mut self) -> Option<&mut dyn HistoryHook> {
         Some(&mut self.1)
     }
@@ -40,6 +49,10 @@ impl PostProcessPass for Effect {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         assert_eq!(self.resolved_view_plan(context), Some(self.0));
+        assert_eq!(
+            context.scene_color_dejittered(),
+            self.0.reconstruction != ReconstructionMode::Spatial
+        );
         assert_eq!(
             pass.read(0)?.target.extent,
             self.0.resolution.display_allocation
@@ -116,12 +129,15 @@ impl RenderViewPass for Producer {
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        _: &ExtractedView,
+        view: &ExtractedView,
         step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         assert_eq!(self.resolved_view_plan(context), Some(self.plan));
-        if step != ViewStepId::new("inputs") {
+        if step == ViewStepId::new("inputs") {
+            let metadata = ViewFrameContext3d::build(context, view, Default::default())?;
+            context.publish_view_frame_context_3d(view.id, metadata);
+        } else {
             assert_eq!(
                 pass.has_read(REACTIVE_MASK),
                 step != ViewStepId::new("opaque")
@@ -371,13 +387,8 @@ fn graph_records_reconstruction_after_all_mask_writers_or_zero_fallback() {
         assert_eq!(node.writes.len(), expected);
         assert!(recorded.get());
         assert!(transactions.record(transaction));
-        assert!(transactions.submit(
-            transaction,
-            SubmissionTicket {
-                epoch: gpu.epoch(),
-                serial: 1
-            }
-        ));
+        assert_eq!(events.1.get(), Some((transaction, report.ticket.ticket())));
+        assert!(transactions.submit(transaction, report.ticket.ticket()));
         let hooks = renderer.passes_mut();
         if writers {
             assert!(transactions.commit(transaction, hooks));

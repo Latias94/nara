@@ -346,7 +346,7 @@ impl RenderViewPass for Gpu3dPass {
         let taa = world.get::<crate::TaaSettings>(e);
         Some(nara_render_settings::TemporalCameraRequest {
             samples: camera.pbr().map_or(1, |p| p.msaa.count()),
-            taa: taa.map(|t| t.enabled),
+            taa: taa.and_then(|t| t.temporal_request()),
             motion: world
                 .get::<crate::MotionVectors3d>(e)
                 .is_none_or(|m| m.enabled),

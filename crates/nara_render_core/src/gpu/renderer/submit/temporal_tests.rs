@@ -15,7 +15,9 @@ use nara_render_settings::{
     AdmissionPolicy, RenderScalePolicy, TemporalCameraRequest, UpscalerPreference, UpscalerRequest,
 };
 use std::{cell::RefCell, rc::Rc};
-struct Scene;
+struct Scene {
+    exposure: bool,
+}
 impl RenderViewPass for Scene {
     fn plan(&self, g: &mut ViewGraph<'_>, _: &ExtractedView) -> Result<(), WgpuRenderError> {
         let region = g.render_region();
@@ -53,7 +55,7 @@ impl RenderViewPass for Scene {
             depth,
             motion,
             exposure: TemporalExposure {
-                display_exposure: Some(exposure),
+                display_exposure: self.exposure.then_some(exposure),
                 scene_pre_exposure: 1.,
                 previous_pre_exposure: 2.,
             },
@@ -100,6 +102,10 @@ impl crate::gpu::HistoryHook for Kernel {
     }
 }
 impl ReconstructionPass for Kernel {
+    fn clear_caches(&mut self) {
+        // Readback textures belong to the device that recorded the copy.
+        self.0.borrow_mut().read = None;
+    }
     fn history_hook(&mut self) -> Option<&mut dyn crate::gpu::HistoryHook> {
         Some(self)
     }
@@ -212,7 +218,7 @@ fn fixture() -> (Renderer, World, Rc<RefCell<Trace>>) {
 fn fixture_on(mut r: Renderer) -> (Renderer, World, Rc<RefCell<Trace>>) {
     let trace = Rc::new(RefCell::new(Trace::default()));
     r.passes_mut()
-        .register_view_pass(ViewPipelineId::RENDER_3D, Scene)
+        .register_view_pass(ViewPipelineId::RENDER_3D, Scene { exposure: true })
         .unwrap();
     r.passes_mut()
         .register_reconstruction(Kernel(trace.clone()))
@@ -274,11 +280,47 @@ fn backend_views(
     views
 }
 #[test]
+fn auxiliary_hdr_reflection_follows_host_density_on_a_fixed_image() {
+    let (mut renderer, mut world, _) = fixture();
+    let image = super::admission_tests::image()
+        .with_hdr()
+        .with_post_process_mode(PostProcessMode::ReconstructOnly);
+    let id = RenderViewId::try_acquire().unwrap();
+    let views = backend_views(
+        &[(id, RenderTarget::Image(image.image()))],
+        AdmissionPolicy::Strict,
+        UpscalerPreference::Spatial,
+    );
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image(image);
+    let frame = builder.build().unwrap();
+    for (scale, width) in [(0.75, 6), (0.5, 4)] {
+        world.insert_resource(HostResolution {
+            density: Some((scale, 1.)),
+            ..Default::default()
+        });
+        renderer.render_frame(&world, &frame, &[]).unwrap();
+        let report = &renderer.admission_reports()[0];
+        assert_eq!(report.resolved.reconstruction, ReconstructionMode::Spatial);
+        assert_eq!(report.resolution.render_rect.extent().width, width);
+        assert_eq!(report.resolution.display_rect.extent().width, 8);
+        renderer.poll_gpu().unwrap();
+    }
+}
+
+#[test]
 fn native_taa_ignores_host_density_and_legacy_depth_pass_requires_common_grid() {
-    struct Legacy;
+    struct Legacy(bool);
     impl PostProcessPass for Legacy {
+        fn render_domain(&self) -> Option<crate::gpu::RenderDomain> {
+            self.0.then_some(crate::gpu::RenderDomain::Display)
+        }
         fn required_view_transients(&self) -> &[&'static str] {
-            &["depth", "velocity"]
+            &["3d.depth", "3d.velocity", "3d.normal"]
         }
         fn record(
             &mut self,
@@ -323,11 +365,32 @@ fn native_taa_ignores_host_density_and_legacy_depth_pass_requires_common_grid() 
     let size = trace.borrow().plans[0].resolution;
     assert_eq!(size.render_rect, size.display_rect);
     assert_eq!(size.render_allocation, size.display_allocation);
+    let (mut display, _, _) = fixture();
+    display
+        .passes_mut()
+        .register_post_process(
+            PassId("display.depth"),
+            PostProcessStage::AfterToneMapping,
+            Legacy(true),
+        )
+        .unwrap();
+    let pair = views(
+        &[ids[0], (RenderViewId::try_acquire().unwrap(), ids[0].1)],
+        AdmissionPolicy::PreferTemporal,
+    );
+    display.render_frame(&w, &frame(&pair), &[]).unwrap();
+    assert_eq!(display.admission_reports().len(), 2);
+    assert!(
+        display
+            .admission_reports()
+            .iter()
+            .all(|report| report.resolved.reconstruction == ReconstructionMode::Identity)
+    );
     r.passes_mut()
         .register_post_process(
             PassId("legacy.depth"),
             PostProcessStage::BeforeToneMapping,
-            Legacy,
+            Legacy(false),
         )
         .unwrap();
     for policy in [AdmissionPolicy::PreferTemporal, AdmissionPolicy::Strict] {
@@ -558,7 +621,7 @@ fn e17_e18_e20_e24_pending_window_rollback_protects_the_last_committed_texture()
     r.poll_gpu().unwrap();
     let parent = r.render_to_view(&world, &input, image.target()).unwrap();
     let warm = r.admission_reports()[0];
-    assert!(warm.bytes < cold.bytes && warm.resident_peak_bytes >= cold.bytes);
+    assert!(warm.bytes == cold.bytes && warm.resident_peak_bytes >= cold.bytes);
     let mut child = r.render_to_view(&world, &input, image.target()).unwrap();
     assert_eq!(r.admission_reports()[0].bytes, warm.bytes);
     r.poll_gpu().unwrap();
@@ -623,6 +686,16 @@ fn e17_e18_e20_e24_pending_window_rollback_protects_the_last_committed_texture()
         Some(true)
     );
     assert_eq!(trace.borrow().plans[4].sampling.current.phase_index, 0);
+    let key = trace.borrow().plans[4].transaction.unwrap().view();
+    assert!(r.resources.journal.previous(key).is_some());
+    let late = r.render_to_view(&world, &input, fresh.target()).unwrap();
+    r.resources.journal.retire_views(&|v| v == key);
+    assert!(r.resources.journal.previous(key).is_none());
+    r.resources
+        .journal
+        .publish(late.recorded_packet(target).unwrap(), true);
+    r.poll_gpu().unwrap();
+    assert!(r.resources.journal.previous(key).is_none());
 }
 
 #[test]
@@ -878,7 +951,7 @@ fn check_camera_fusion(renderer: Renderer) {
 }
 
 #[test]
-fn transfer_only_belongs_to_a_terminal_fused_attachment() {
+fn quantization_precedes_screen_and_surface_transfer_barriers() {
     struct Screen;
     impl crate::gpu::RenderPass for Screen {
         fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
@@ -944,7 +1017,21 @@ fn transfer_only_belongs_to_a_terminal_fused_attachment() {
                 .flat_map(|p| p.invocations.iter())
                 .filter(|i| matches!(i.parameters, CompositeParameters::OutputTransfer { .. }))
                 .count();
-            assert_eq!(transfer, usize::from(!overlay && format.is_srgb()));
+            assert_eq!(transfer, 1, "{overlay} {format:?}");
+            assert_eq!(
+                job.jobs[0]
+                    .0
+                    .composite_plans()
+                    .flat_map(|p| p.invocations.iter())
+                    .filter(|i| matches!(
+                        i.parameters,
+                        CompositeParameters::Dither {
+                            quantization_bits: 8
+                        }
+                    ))
+                    .count(),
+                1
+            );
             let graph = job.active_plans[0].plan.graph().unwrap();
             assert_eq!(
                 matches!(
@@ -967,6 +1054,13 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
         Rc<std::cell::Cell<bool>>,
     );
     impl NativeReconstructionDispatcher for Adapter {
+        fn explicit_recovery(
+            &self,
+            _: crate::gpu::TemporalViewId,
+            backend: u64,
+        ) -> Option<UpscalerRecovery> {
+            (backend == 7).then_some(UpscalerRecovery::SerialReset)
+        }
         fn backend(&mut self, id: u64) -> Option<&mut dyn ExternalUpscalerBackend> {
             (id == 7).then_some(self)
         }
@@ -986,17 +1080,14 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
             if self.2.get() {
                 return Err(ExternalUpscalerError::DeviceLost);
             }
-            assert_eq!(
-                request.resources.exposure.format,
-                wgpu::TextureFormat::Rgba32Float
-            );
-            assert!(
-                request
-                    .resources
-                    .exposure
-                    .usage
-                    .contains(wgpu::TextureUsages::STORAGE_BINDING)
-            );
+            if let Some(exposure) = request.resources.exposure {
+                assert_eq!(exposure.format, wgpu::TextureFormat::Rgba32Float);
+                assert!(
+                    exposure
+                        .usage
+                        .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                );
+            }
             let read = wgpu::TextureUsages::TEXTURE_BINDING;
             let min = Extent2d::new(1, 1).unwrap();
             Ok(ExternalUpscalerSupport {
@@ -1010,7 +1101,7 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
                     depth: read,
                     motion: read,
                     reactive: read,
-                    exposure: read,
+                    exposure: request.resources.exposure.map(|_| read),
                     output: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 },
                 max_private_bytes: 8192,
@@ -1038,9 +1129,12 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
             frame: ExternalUpscalerFrame<'_>,
         ) -> Result<ExternalUpscalerAttempt, ExternalUpscalerError> {
             self.0.borrow_mut().push("encode");
-            let exposure = frame.exposure.unwrap();
-            assert_eq!(exposure.format, wgpu::TextureFormat::Rgba32Float);
-            assert_eq!(exposure.region.allocation, Extent2d::new(1, 1).unwrap());
+            if let Some(exposure) = frame.exposure {
+                assert_eq!(exposure.format, wgpu::TextureFormat::Rgba32Float);
+                assert_eq!(exposure.region.allocation, Extent2d::new(1, 1).unwrap());
+            } else {
+                self.0.borrow_mut().push("unexposed");
+            }
             if let Some(error) = self.1.take() {
                 return Err(error);
             }
@@ -1149,6 +1243,41 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
     r.retire_lost();
     assert_eq!(log.borrow().last(), Some(&"reset"));
 
+    // An independent strict capture retries after a transient encode error, without exposure.
+    let mut r = super::admission_tests::renderer();
+    r.passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Scene { exposure: false })
+        .unwrap();
+    let adapter = Adapter::default();
+    let log = adapter.0.clone();
+    adapter.1.set(Some(ExternalUpscalerError::EncodeFailed));
+    r.passes_mut()
+        .install_native_reconstruction(adapter)
+        .unwrap();
+    let image = super::admission_tests::image();
+    let v = backend_views(
+        &[(id, RenderTarget::Image(image.image()))],
+        AdmissionPolicy::Strict,
+        UpscalerPreference::External(7),
+    );
+    let mut b = RenderFrameBuilder::new(RenderFrameSourceGeneration::try_acquire().unwrap(), 1, &v);
+    b.add_image(image);
+    let frame = b.build().unwrap();
+    let input = || RenderInput::capture(&world, frame.packets()[0].clone());
+    assert!(matches!(
+        r.render_to_image(&world, &input()),
+        Err(WgpuRenderError::External(
+            ExternalUpscalerError::EncodeFailed
+        ))
+    ));
+    r.render_to_image(&world, &input()).unwrap();
+    r.poll_gpu().unwrap();
+    assert_eq!(
+        log.borrow().iter().filter(|&&e| e == "unexposed").count(),
+        2
+    );
+    assert_eq!(log.borrow().last(), Some(&"commit"));
+
     // The serial slot must be assigned before either camera begins encoding.
     let (mut r, world, trace) = fixture();
     let adapter = Adapter::default();
@@ -1158,14 +1287,31 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
         .unwrap();
     let image = super::admission_tests::image();
     let destination = RenderTarget::Image(image.image());
-    let pair = backend_views(
-        &[
-            (id, destination),
-            (RenderViewId::try_acquire().unwrap(), destination),
-        ],
+    let strict_id = RenderViewId::try_acquire().unwrap();
+    let mut pair = backend_views(
+        &[(id, destination), (strict_id, destination)],
         AdmissionPolicy::PreferTemporal,
         UpscalerPreference::External(7),
     );
+    let mut snapshot = OverrideSnapshot::new(1);
+    let mut policies = ViewOverrides::default();
+    policies.begin(1);
+    for (view, policy) in [
+        (id, AdmissionPolicy::PreferTemporal),
+        (strict_id, AdmissionPolicy::Strict),
+    ] {
+        policies.insert(
+            view,
+            UpscalerRequest::new(
+                RenderScalePolicy::Dynamic { min: 0.5, max: 1. },
+                UpscalerPreference::External(7),
+                policy,
+            )
+            .unwrap(),
+        );
+    }
+    snapshot.capture(&policies);
+    pair.set_overrides(snapshot);
     let mut builder = RenderFrameBuilder::new(
         RenderFrameSourceGeneration::try_acquire().unwrap(),
         1,
@@ -1174,6 +1320,36 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
     builder.add_image(image);
     let batch = builder.build().unwrap();
     let inputs = RenderInput::capture_batch(&world, &batch);
+    // A fixed serial view and a strict automatic view cannot share this backend.
+    let mut tx = crate::gpu::HistoryTransactions::new(r.context().epoch());
+    let key = crate::gpu::TemporalViewId {
+        view_id: id,
+        epoch: r.context().epoch(),
+        target: destination,
+        source: inputs[0].packet().source_generation(),
+        registration_generation: 0,
+    };
+    let transaction = tx
+        .reserve(
+            key,
+            crate::gpu::HistoryVersionPoolConfig { max_in_flight: 1 },
+            vec![],
+        )
+        .unwrap();
+    let mut explicit = inputs[0].view_plan(id).unwrap();
+    explicit.transaction = tx.handle(transaction);
+    explicit.reconstruction = ReconstructionMode::External(7);
+    let mixed = inputs[0].clone().with_view_plan(id, explicit).unwrap();
+    assert!(
+        matches!(r.render_to_image(&world,&mixed),Err(WgpuRenderError::Admission{view,reason:crate::gpu::FallbackReason::BackendUnavailable}) if view==strict_id)
+    );
+    let lease = r.passes_mut().serial_slots().acquire(7).unwrap();
+    assert!(matches!(
+        r.render_to_image(&world, &mixed),
+        Err(WgpuRenderError::GpuBoundaryBusy)
+    ));
+    drop(lease);
+    assert!(!log.borrow().contains(&"encode"));
     r.render_to_image(&world, &inputs[0]).unwrap();
     r.poll_gpu().unwrap();
     assert_eq!(log.borrow().iter().filter(|&&e| e == "encode").count(), 1);
@@ -1219,7 +1395,7 @@ mod gpu_native {
         let mut r = Renderer::new(gpu.clone());
         let trace = Rc::new(RefCell::new(Trace::default()));
         r.passes_mut()
-            .register_view_pass(ViewPipelineId::RENDER_3D, Scene)
+            .register_view_pass(ViewPipelineId::RENDER_3D, Scene { exposure: true })
             .unwrap();
         r.passes_mut()
             .register_reconstruction(Kernel(trace.clone()))
@@ -1386,7 +1562,7 @@ fn check_overlay(mut r: Renderer) {
     let calls = Rc::new(std::cell::Cell::new(0));
     let registry = r.passes_mut();
     registry
-        .register_view_pass(ViewPipelineId::RENDER_3D, Scene)
+        .register_view_pass(ViewPipelineId::RENDER_3D, Scene { exposure: true })
         .unwrap();
     registry
         .register_reconstruction(Kernel(Default::default()))
@@ -1657,7 +1833,7 @@ fn check_oscillation(renderer: Renderer, readback: bool) {
             0 => cold = report.bytes,
             1 => {
                 warm = report.bytes;
-                assert!(warm < cold);
+                assert_eq!(warm, cold);
             }
             672 => assert!(report.bytes > cold),
             _ => assert_eq!(report.bytes, warm),
@@ -1706,7 +1882,7 @@ fn check_oscillation(renderer: Renderer, readback: bool) {
 fn e17_missing_kernel_rejects_strict_before_acquire_and_elides_identity() {
     let mut r = super::admission_tests::renderer();
     r.passes_mut()
-        .register_view_pass(ViewPipelineId::RENDER_3D, Scene)
+        .register_view_pass(ViewPipelineId::RENDER_3D, Scene { exposure: true })
         .unwrap();
     let world = World::new();
     let image = super::admission_tests::image();

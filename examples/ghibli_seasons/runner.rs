@@ -345,6 +345,22 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
             print_frame_stats(&mut runner, &output);
         }
     }
+    for report in runner.renderer().admission_reports() {
+        let r = report.resolution.render_rect.extent();
+        let d = report.resolution.display_rect.extent();
+        println!(
+            "view={:?} R={}x{} D={}x{} mode={:?} fallback={:?} versions={} active_submission_bytes={}",
+            report.view_id,
+            r.width,
+            r.height,
+            d.width,
+            d.height,
+            report.resolved.reconstruction,
+            report.reason,
+            report.resolved.history.version_count(),
+            report.bytes
+        );
+    }
     let timing = runner.timing_summary();
     println!("Offscreen | {timing}");
     if let Some(gpu) = timing.gpu.filter(|gpu| !gpu.median.is_zero()) {

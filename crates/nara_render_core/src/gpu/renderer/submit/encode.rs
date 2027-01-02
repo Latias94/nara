@@ -411,6 +411,17 @@ impl Renderer {
                     self.resources.uploads.recording_staging(),
                 )?
             };
+            for (frame, _) in &active_jobs {
+                for view in &frame.explicit_plans {
+                    if let Some(handle) = frame.plans[view].transaction {
+                        crate::gpu::HistoryHook::submitted(
+                            &mut self.passes,
+                            handle.id(),
+                            ticket.ticket(),
+                        );
+                    }
+                }
+            }
             self.resources.journal.submitted(
                 &ticket,
                 targets.iter().map(|t| t.packet.temporal_target()),

@@ -83,8 +83,8 @@ fn render(
     let width = if split { 16 } else { 8 };
     let extent = Extent2d::new(width, 8).unwrap();
     let output = texture(gpu, F::Rgba16Float, width, 8, &[]);
-    let z = texture(gpu, F::R32Float, width, 8, &[]);
-    let stats = texture(gpu, F::Rgba16Float, width, 8, &[]);
+    let z = texture(gpu, F::R16Float, width, 8, &[]);
+    let stats = texture(gpu, F::Rgba8Unorm, width, 8, &[]);
     let depth = texture(gpu, F::Depth32Float, 12, 12, &[]);
     let mut encoder = device.create_command_encoder(&Default::default());
     if case.surfaces {
@@ -199,6 +199,7 @@ fn render(
             }
         })),
     );
+    let prior_stats = texture(gpu, F::Rgba8Unorm, 12, 12, &[9, 0, 128, 255].repeat(144));
     let tier1 = case.mode == ReconstructionMode::BuiltinTier1;
     for x in (0..width).step_by(8) {
         let display = ImageRegion::new(ViewportRect::new(x, 0, 8, 8).unwrap(), extent).unwrap();
@@ -233,7 +234,7 @@ fn render(
                 previous: (!case.first).then_some(ReconstructionHistory {
                     color: bound(&history, previous),
                     depth: bound(&old_z, previous),
-                    statistics: tier1.then_some(bound(&history, previous)),
+                    statistics: tier1.then_some(bound(&prior_stats, previous)),
                 }),
                 candidate: ReconstructionHistory {
                     color,
@@ -266,28 +267,31 @@ fn render(
             .unwrap()
     };
     if case.mode != ReconstructionMode::Spatial {
-        for (i, bytes) in read(&z).as_chunks::<4>().0.iter().enumerate() {
+        for (i, bytes) in read(&z).as_chunks::<2>().0.iter().enumerate() {
             let x = i % 8;
             let expected = if case.surfaces {
                 // The first background column must borrow the foreground motion and depth.
                 if x < 4 + 8 / case.width as usize {
-                    0.75
+                    0x3a00
                 } else {
-                    0.25
+                    0x3400
                 }
             } else {
-                0.5
+                HALF
             };
-            assert_eq!(f32::from_le_bytes(*bytes), expected, "D column {x}");
+            assert_eq!(u16::from_le_bytes(*bytes), expected, "D column {x}");
         }
         if tier1 && !case.translucent {
-            assert!(
-                read(&stats)
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .all(|v| v[..2] != [0, 0])
-            );
+            let packed = read(&stats);
+            if case.first && case.color == 0x3000 {
+                // Constant 1/8 luminance. An unseeded pixel has no variance, confidence or lock.
+                let expected = 1.125_f32.log2();
+                for &[mean, sigma, trust, lock] in packed.as_chunks::<4>().0 {
+                    assert!((f32::from(mean) * 16. / 255. - expected).abs() <= 8. / 255.);
+                    assert_eq!((sigma, trust, lock), (0, 0, 0));
+                }
+            }
+            assert!(packed.as_chunks::<4>().0.iter().all(|v| v[..2] != [0, 0]));
         }
     }
     read(&output)
@@ -411,6 +415,13 @@ mod gpu_native {
                 }
                 if mode == ReconstructionMode::Spatial {
                     continue;
+                }
+                if mode == ReconstructionMode::BuiltinTier1 {
+                    run(Case {
+                        color: 0x3000,
+                        first: true,
+                        ..case
+                    });
                 }
                 let blended = run(Case {
                     translucent: true,

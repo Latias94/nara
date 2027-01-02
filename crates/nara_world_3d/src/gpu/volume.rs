@@ -346,7 +346,11 @@ pub(crate) struct VolumeInputs<'a> {
     pub(crate) extent: Extent2d,
     pub(crate) scale: f32,
     pub(crate) depth: &'a wgpu::TextureView,
-    pub(crate) source: &'a wgpu::TextureView,
+    // Pass-owned cloud noise has no pool token. Only godrays sample cascades.
+    pub(crate) source: (
+        &'a wgpu::TextureView,
+        Option<nara_render_core::gpu::GpuAllocationId>,
+    ),
     pub(crate) sampler: &'a wgpu::Sampler,
     pub(crate) weather: Option<[wgpu::BindGroupEntry<'a>; 2]>,
     pub(crate) wind_field: &'a nara_render_3d::WindField3d,
@@ -673,7 +677,7 @@ impl VolumePass {
             composite: pipelines.composite,
             uniform: uniform_buffer::<T>(gpu, label),
             dummy_geometry,
-            bindings: Default::default(),
+            bindings: ResidencyBindGroupCache::rotating(64),
             active: None,
             draw: None,
         }
@@ -801,7 +805,7 @@ impl VolumePass {
         let (march, grid) = mode.grids(input.extent, self.checkerboard);
         let textures = [
             input.depth,
-            input.source,
+            input.source.0,
             raw,
             &current,
             previous.as_ref().unwrap_or(raw),
@@ -811,7 +815,7 @@ impl VolumePass {
         ];
         let residency = [
             view.opaque_depth_residency,
-            view.shadow_cascades_residency,
+            input.source.1,
             raw_residency,
             current_token,
             previous_token,
@@ -854,7 +858,7 @@ impl VolumePass {
                         raw
                     },
                 ),
-                texture_entry(4, input.source),
+                texture_entry(4, input.source.0),
                 sampler_entry(5, input.sampler),
                 texture_entry(6, &geometry),
                 texture_entry(12, &input.wind_field.noise),

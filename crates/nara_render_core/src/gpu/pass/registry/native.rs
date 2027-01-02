@@ -26,6 +26,7 @@ impl Instance {
     }
 }
 struct Pending {
+    _lease: Option<SerialLease>,
     handle: ExternalUpscalerInstance,
     token: Option<ExternalUpscalerAttempt>,
 }
@@ -33,29 +34,28 @@ struct Pending {
 pub(super) struct Adapters {
     instances: Vec<Instance>,
     pending: HashMap<Id, Pending>,
-    failed: HashMap<TemporalViewId, (u64, Id)>,
+    serial: SerialSlots,
     pub(super) reset_pending: Option<crate::gpu::GpuEpoch>,
 }
 impl Adapters {
+    pub(super) fn reset(&mut self) {
+        self.instances.clear();
+        self.pending.clear();
+        self.reset_pending = None;
+    }
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 }
 impl RenderPassRegistry {
+    pub fn serial_slots(&self) -> SerialSlots {
+        self.adapters.serial.clone()
+    }
     pub(in crate::gpu) fn serial_pending(&self, backend: u64) -> bool {
-        self.adapters
-            .pending
-            .values()
-            .any(|p| p.handle.backend_generation == backend)
+        self.adapters.serial.busy(backend)
     }
     pub(in crate::gpu) fn has_native(&self, plan: &ExternalUpscalerPlan) -> bool {
         self.adapters.instances.iter().any(|s| s.matches(plan))
-    }
-    pub(in crate::gpu) fn native_failed(&self, view: TemporalViewId, backend: u64) -> bool {
-        self.adapters
-            .failed
-            .get(&view)
-            .is_some_and(|(key, _)| *key == backend)
     }
     pub(in crate::gpu) fn prepare_native(
         &mut self,
@@ -66,9 +66,6 @@ impl RenderPassRegistry {
         if self.adapters.reset_pending.is_some() {
             return Err(ExternalUpscalerError::Unavailable);
         }
-        self.adapters
-            .failed
-            .retain(|v, _| v.view_id != plan.view.view_id || v.target != plan.view.target);
         let mut reuse = false;
         for slot in &mut self.adapters.instances {
             let old = &slot.plan;
@@ -107,7 +104,6 @@ impl RenderPassRegistry {
         Ok(true)
     }
     pub(in crate::gpu) fn retire_native(&mut self, filter: impl Fn(TemporalViewId) -> bool) {
-        self.adapters.failed.retain(|view, _| !filter(*view));
         for s in &mut self.adapters.instances {
             s.retired |= filter(s.plan.view);
         }
@@ -173,16 +169,19 @@ impl RenderPassRegistry {
             || !matches(src.depth, expected.depth)
             || !matches(src.motion, expected.motion)
             || !matches(src.reactive, expected.reactive)
-            || !src
-                .exposure
-                .display_exposure
-                .is_some_and(|e| matches(e, expected.exposure))
+            || match (src.exposure.display_exposure, expected.exposure) {
+                (Some(t), Some(spec)) => !matches(t, spec),
+                (None, None) => false,
+                _ => true,
+            }
             || !matches(b.output, expected.output)
         {
-            self.adapters.failed.insert(b.view, (slot.backend, id));
             slot.retired = true;
             return Err(ExternalUpscalerError::Unsupported.into());
         }
+        let lease = (slot.plan.recovery == UpscalerRecovery::SerialReset)
+            .then(|| self.adapters.serial.acquire(slot.backend))
+            .transpose()?;
         let handle = slot.handle;
         let frame = ExternalUpscalerFrame {
             view_id: b.view.view_id,
@@ -203,20 +202,18 @@ impl RenderPassRegistry {
             Ok(t) => {
                 adapter.settle(t, ExternalUpscalerOutcome::Aborted(None));
                 slot.retired = true;
-                self.adapters.failed.insert(b.view, (slot.backend, id));
                 return Err(ExternalUpscalerError::EncodeFailed.into());
             }
             Err(e) => {
                 slot.retired = true;
-                if e != ExternalUpscalerError::DeviceLost {
-                    self.adapters.failed.insert(b.view, (slot.backend, id));
-                }
+
                 return Err(e.into());
             }
         };
         self.adapters.pending.insert(
             id,
             Pending {
+                _lease: lease,
                 handle,
                 token: Some(token),
             },
@@ -257,7 +254,7 @@ impl RenderPassRegistry {
                 && let Some(dispatcher) = self.native_reconstruction_mut()
             {
                 dispatcher.reset_device(epoch);
-                self.adapters = Default::default();
+                self.adapters.reset();
             }
         }
     }

@@ -926,6 +926,14 @@ macro_rules! raster_hooks {
 pub trait RenderFeature3d: Send + Sync + 'static {
     crate::render_effects::effect_pso_hooks!();
 
+    /// Stage CPU history once per admitted camera, including frames without visible draws.
+    fn stage_view_history(
+        &mut self,
+        _handle: nara_render_core::gpu::HistoryTransactionHandle,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Resolve device-dependent demand before extraction and graph resource declarations.
     fn prepare_device(
         &mut self,

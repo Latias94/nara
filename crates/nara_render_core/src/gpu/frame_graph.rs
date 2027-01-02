@@ -163,23 +163,27 @@ pub(super) struct FrameRequirements {
 }
 impl FrameRequirements {
     pub(in crate::gpu) fn common_grid(&self, index: usize) -> bool {
-        self.candidates.iter().any(|e| {
-            e.applies_to(index)
-                && match e.stage {
-                    _ if e.domain.is_none()
-                        && (!e.labels.is_empty()
-                            || !e.view_demands.is_empty()
-                            || e.optional_label.is_some()) =>
-                    {
-                        true
+        use crate::gpu::post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL};
+        self.target_consumers
+            .iter()
+            .any(|&label| matches!(label, DEPTH_LABEL | VELOCITY_LABEL | NORMAL_LABEL))
+            || self.candidates.iter().any(|e| {
+                e.applies_to(index)
+                    && match e.stage {
+                        _ if e.domain.is_none()
+                            && (!e.labels.is_empty()
+                                || !e.view_demands.is_empty()
+                                || e.optional_label.is_some()) =>
+                        {
+                            true
+                        }
+                        PostProcessStage::AfterView => e.domain.is_none(),
+                        PostProcessStage::BeforeTransparent => {
+                            e.domain == Some(crate::gpu::RenderDomain::Display)
+                        }
+                        _ => e.domain == Some(crate::gpu::RenderDomain::Render),
                     }
-                    PostProcessStage::AfterView => e.domain.is_none(),
-                    PostProcessStage::BeforeTransparent => {
-                        e.domain == Some(crate::gpu::RenderDomain::Display)
-                    }
-                    _ => e.domain == Some(crate::gpu::RenderDomain::Render),
-                }
-        })
+            })
     }
     pub fn inspect(
         world: &World,
@@ -280,7 +284,8 @@ impl FrameDeclaration {
             target_consumers,
             shared_consumers,
         } = requirements;
-        let needs_hdr = passes.extract_views(world, packet, &shared_consumers);
+        let needs_hdr = passes.extract_views(world, packet, &shared_consumers)
+            || packet.post_process_mode() == PostProcessMode::ReconstructOnly;
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
         let wants_composite = frame.has_camera_post_process()
             || enabled

@@ -342,18 +342,25 @@ impl Renderer {
                         context.set_node(pass.write(0)?.target, Some(views[view]), None, None);
                         let binding = bindings.reconstruct(index, identity, admitted)?;
                         #[cfg(not(target_family = "wasm"))]
-                        if matches!(
-                            admitted.reconstruction,
-                            crate::gpu::ReconstructionMode::External(_)
-                        ) && !frame.explicit_plans.contains(&view_id)
+                        if let crate::gpu::ReconstructionMode::External(backend) =
+                            admitted.reconstruction
+                            && !frame.explicit_plans.contains(&view_id)
                         {
-                            self.passes.encode_native(
-                                context.encoder,
-                                binding,
-                                packet
-                                    .virtual_time()
-                                    .map_or(0., |t| t.delta_seconds().max(0.)),
-                            )?;
+                            self.passes
+                                .encode_native(
+                                    context.encoder,
+                                    binding,
+                                    packet
+                                        .virtual_time()
+                                        .map_or(0., |t| t.delta_seconds().max(0.)),
+                                )
+                                .inspect_err(|e| {
+                                    if let WgpuRenderError::External(error) = e {
+                                        frame
+                                            .external_retry
+                                            .record_failure(identity, backend, backend, *error);
+                                    }
+                                })?;
                             context.mark_scene_color_dejittered();
                             return Ok(());
                         }
@@ -362,7 +369,9 @@ impl Renderer {
                             context.encoder,
                             binding,
                         )?;
-                        context.mark_scene_color_dejittered();
+                        if admitted.reconstruction != crate::gpu::ReconstructionMode::Spatial {
+                            context.mark_scene_color_dejittered();
+                        }
                     }
                     FrameNode::ViewOverlay {
                         mask,

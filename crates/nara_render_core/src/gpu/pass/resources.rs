@@ -743,6 +743,9 @@ impl GpuFrameResources {
         let mut needed = 0;
         for (key, desc) in plan {
             let versions = self.journal.versions(key.view);
+            // Every planned version belongs to the active set, even on a cache hit.
+            // Only checkout pressure below depends on previous residency.
+            bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(versions as u64));
             peak += versions;
             if !switching && let Some(entry) = self.persistent.get(key) {
                 if entry.textures[0].descriptor() == *desc
@@ -753,7 +756,6 @@ impl GpuFrameResources {
                 }
                 peak += entry.textures.len();
             }
-            bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(versions as u64));
             needed += versions * usize::from(!self.pending_persistent.contains_key(key));
         }
         if let Some(budget) = &self.images.attachments {

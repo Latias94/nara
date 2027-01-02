@@ -13,18 +13,6 @@ fn within(n: Extent2d, min: Extent2d, max: Extent2d) -> bool {
     (min.width..=max.width).contains(&n.width) && (min.height..=max.height).contains(&n.height)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct BackendKey {
-    view: TemporalViewId,
-    backend: u64,
-    generation: u64,
-}
-type Failures = RefCell<HashMap<BackendKey, Error>>;
-
-/// A batch shares failure decisions through all replans until its last prepared view is released.
-#[derive(Default)]
-pub struct ExternalRetryBatch(Rc<Failures>);
-
 // The dispatcher and the transaction hook share a device-thread object. Never clone
 // a graph texture or retain the encoder across calls.
 #[derive(Clone)]
@@ -65,16 +53,18 @@ struct View {
     backend: u64,
     instance: ExternalUpscalerInstance,
     plan: ExternalUpscalerPlan,
-    batch: Rc<Failures>,
+    batch: ExternalRetryBatch,
     delta_seconds: f32,
 }
 struct Pending {
+    _lease: Option<SerialLease>,
     view: TemporalViewId,
-    // None holds a submitted, logically aborted serial lease until physical retirement.
+    // None holds a submitted, logically aborted lease until physical retirement.
     attempt: Option<ExternalUpscalerAttempt>,
     ticket: Option<SubmissionTicket>,
 }
 struct State {
+    serial: SerialSlots,
     adapters: BTreeMap<u64, Adapter>,
     views: HashMap<TemporalViewId, View>,
     pending: HashMap<HistoryTransactionId, Pending>,
@@ -114,12 +104,17 @@ impl State {
                 return;
             }
             self.discard(view);
+        } else if p.ticket.is_some() {
+            // Rollback can reuse logical history, but the submission still owns its lease.
+            return;
         }
         self.pending.remove(&id);
     }
     fn retire(&mut self, id: HistoryTransactionId) {
         self.settle(id, false);
-        if let Some(lease) = self.pending.remove(&id) {
+        if let Some(lease) = self.pending.remove(&id)
+            && self.views[&lease.view].plan.recovery == UpscalerRecovery::SerialReset
+        {
             self.discard(lease.view);
         }
     }
@@ -166,6 +161,7 @@ impl ExternalUpscalerRegistry {
             ));
         }
         let session = ExternalSession(Rc::new(RefCell::new(State {
+            serial: passes.serial_slots(),
             adapters: self.backends.clone(),
             views: HashMap::new(),
             pending: HashMap::new(),
@@ -178,6 +174,14 @@ impl ExternalUpscalerRegistry {
     }
 }
 impl ExternalSession {
+    pub(super) fn recovery(&self, view: TemporalViewId, backend: u64) -> Option<UpscalerRecovery> {
+        self.0
+            .borrow()
+            .views
+            .get(&view)
+            .filter(|v| v.backend == backend)
+            .map(|v| v.plan.recovery)
+    }
     /// Return an explicit replan reason. Busy chains wait for settlement, never silently downgrade.
     pub fn prepare(
         &self,
@@ -190,12 +194,7 @@ impl ExternalSession {
         let mut s = self.0.borrow_mut();
         let fallback = |reason| Ok((ReconstructionMode::BuiltinTier0, Some(reason)));
         let view = plan.view;
-        let key = BackendKey {
-            view,
-            backend,
-            generation: plan.backend_generation,
-        };
-        if let Some(&reason) = batch.0.borrow().get(&key) {
+        if let Some(reason) = batch.failure(view, backend, plan.backend_generation) {
             return fallback(reason);
         }
         let Some(mut adapter) = s.adapters.get(&backend).cloned() else {
@@ -229,12 +228,7 @@ impl ExternalSession {
             || plan.max_in_flight == 0
             || plan.max_in_flight > probe.max_in_flight
             || plan.recovery != probe.recovery
-            || !r.color.usage.contains(u.color)
-            || !r.motion.usage.contains(u.motion)
-            || !r.depth.usage.contains(u.depth)
-            || !r.reactive.usage.contains(u.reactive)
-            || !r.exposure.usage.contains(u.exposure)
-            || !r.output.usage.contains(u.output)
+            || !r.supports(u)
         {
             return fallback(Error::Unsupported);
         }
@@ -243,17 +237,14 @@ impl ExternalSession {
         }
         if plan.recovery == UpscalerRecovery::SerialReset
             && s.views.iter().any(|(other, v)| {
-                *other != view && v.backend == backend && Rc::ptr_eq(&v.batch, &batch.0)
+                *other != view && v.backend == backend && v.batch.same_batch(batch)
             })
         {
             return fallback(Error::Unavailable);
         }
         let busy = s.pending.values().filter(|p| p.view == view).count();
         if busy >= usize::from(plan.max_in_flight)
-            || (plan.recovery == UpscalerRecovery::SerialReset
-                && s.pending
-                    .values()
-                    .any(|p| s.views[&p.view].backend == backend))
+            || (plan.recovery == UpscalerRecovery::SerialReset && s.serial.busy(backend))
         {
             return Err(WgpuRenderError::GpuBoundaryBusy);
         }
@@ -275,7 +266,7 @@ impl ExternalSession {
             && v.plan.max_in_flight == plan.max_in_flight
         {
             v.delta_seconds = delta_seconds;
-            v.batch = Rc::clone(&batch.0);
+            v.batch = batch.clone();
             return Ok((ReconstructionMode::External(backend), None));
         }
         if busy != 0 {
@@ -297,7 +288,7 @@ impl ExternalSession {
                 backend,
                 instance,
                 plan: plan.clone(),
-                batch: Rc::clone(&batch.0),
+                batch: batch.clone(),
                 delta_seconds,
             },
         );
@@ -377,15 +368,12 @@ impl ExternalSession {
             .get(&b.view)
             .filter(|v| v.backend == backend)
             .ok_or(WgpuRenderError::StaleSubmission)?;
-        let batch = Rc::clone(&view.batch);
+        let batch = view.batch.clone();
         let serial = view.plan.recovery == UpscalerRecovery::SerialReset;
         if s.pending.contains_key(&id)
             || s.pending.values().filter(|p| p.view == b.view).count()
                 >= usize::from(view.plan.max_in_flight)
-            || (serial
-                && s.pending
-                    .values()
-                    .any(|p| s.views[&p.view].backend == backend))
+            || (serial && s.serial.busy(backend))
         {
             return Err(WgpuRenderError::GpuBoundaryBusy);
         }
@@ -415,9 +403,11 @@ impl ExternalSession {
             || !matches(t.depth, resources.depth)
             || !matches(t.motion, resources.motion)
             || !matches(t.reactive, resources.reactive)
-            || t.exposure
-                .display_exposure
-                .is_some_and(|v| !matches(v, resources.exposure))
+            || match (t.exposure.display_exposure, resources.exposure) {
+                (Some(v), Some(spec)) => !matches(v, spec),
+                (None, None) => false,
+                _ => true,
+            }
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "external resources differ from admission",
@@ -443,12 +433,14 @@ impl ExternalSession {
             .native
             .and_then(|n| n.backend(backend))
             .ok_or(WgpuRenderError::DeviceUnavailable)?;
+        let lease = serial.then(|| s.serial.acquire(backend)).transpose()?;
         let result = adapter.encode(view.instance, ctx.encoder, frame);
         match result {
             Ok(attempt) if attempt.instance == view.instance => {
                 s.pending.insert(
                     id,
                     Pending {
+                        _lease: lease,
                         view: b.view,
                         attempt: Some(attempt),
                         ticket: None,
@@ -470,14 +462,7 @@ impl ExternalSession {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("nara.external.replan"),
                     });
-                if error != Error::DeviceLost {
-                    let key = BackendKey {
-                        view: b.view,
-                        backend,
-                        generation: view.plan.backend_generation,
-                    };
-                    batch.borrow_mut().insert(key, error);
-                }
+                batch.record_failure(b.view, backend, view.plan.backend_generation, error);
                 if serial {
                     s.reset.insert(b.view);
                     s.discard(b.view);

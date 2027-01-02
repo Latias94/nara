@@ -81,6 +81,7 @@ struct Attempt {
     stamp: RenderPresentationStamp,
     window: Option<nara_window::WindowId>,
     gpu: Option<GpuSubmission>,
+    retired: bool,
     published: Option<bool>,
     registration: Option<crate::RenderImageRegistration>,
     undo: Option<Undo>,
@@ -111,7 +112,8 @@ impl Journal {
             .iter()
             .rev()
             .find(|a| {
-                a.view == view
+                !a.retired
+                    && a.view == view
                     && self
                         .transactions
                         .get(a.id)
@@ -138,6 +140,7 @@ impl Journal {
             stamp: packet.presentation_stamp(),
             window: packet.presentation_window().map(|w| w.id),
             gpu: None,
+            retired: false,
             published: None,
             registration: packet.image_registration().cloned(),
             undo: None,
@@ -173,9 +176,13 @@ impl Journal {
             .map_or(2, |p| usize::from(p.version_count()))
     }
     pub(super) fn retire_targets(&mut self, predicate: &impl Fn(RenderTarget) -> bool) {
-        self.accepted.retain(|v, _| !predicate(v.target));
+        self.retire_views(&|v| predicate(v.target));
+    }
+    pub(in crate::gpu) fn retire_views(&mut self, predicate: &impl Fn(TemporalViewId) -> bool) {
+        self.accepted.retain(|v, _| !predicate(*v));
         for a in &mut self.live {
-            if predicate(a.view.target) && a.gpu.is_some() {
+            if predicate(a.view) && a.gpu.is_some() {
+                a.retired = true;
                 a.published = Some(false);
                 a.undo = None;
             }
@@ -300,6 +307,7 @@ impl GpuFrameResources {
         for a in &j.live {
             let status = a.gpu.as_ref().map(GpuSubmission::status);
             if lost
+                || a.retired
                 || (cancel_recording && status.is_none())
                 || a.published == Some(false)
                 || a.registration.as_ref().is_some_and(|r| !r.is_live())

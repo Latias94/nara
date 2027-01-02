@@ -10,6 +10,7 @@ use wgpu::{TextureFormat as F, TextureUsages as U};
 
 #[derive(Default)]
 struct Trace {
+    rollback: Cell<bool>,
     failure: Cell<Option<Error>>,
     lost_at: Cell<Option<Stage>>,
     resets: RefCell<Vec<TemporalReset>>,
@@ -57,12 +58,16 @@ impl ExternalUpscalerBackend for Fake {
                 depth: input,
                 motion: input,
                 reactive: input,
-                exposure: input,
+                exposure: None,
                 output: U::RENDER_ATTACHMENT,
             },
             max_private_bytes: 32,
             max_in_flight: 2,
-            recovery: UpscalerRecovery::SerialReset,
+            recovery: if self.0.rollback.get() {
+                UpscalerRecovery::Rollback
+            } else {
+                UpscalerRecovery::SerialReset
+            },
         })
     }
     fn prepare(
@@ -142,7 +147,7 @@ fn plan_for(gpu: &GpuContext) -> ExternalUpscalerPlan {
             motion: hdr,
             depth: spec(F::Depth32Float),
             reactive: spec(F::R8Unorm),
-            exposure: spec(F::R32Float),
+            exposure: None,
             output: hdr,
         },
         motion: MotionVectorConvention::CurrentMinusPreviousUv,
@@ -269,6 +274,26 @@ impl Fixture {
         self.passes.submitted(id, ticket);
         assert!(!self.session.submitted(id, ticket));
     }
+}
+
+#[test]
+fn rollback_abort_keeps_submission_lease_until_physical_retirement() {
+    let mut f = Fixture::new();
+    f.trace.rollback.set(true);
+    f.plan.recovery = UpscalerRecovery::Rollback;
+    f.admit();
+    let id = f.encode(4, TemporalReset::NONE).unwrap();
+    f.submit(id);
+    assert!(f.tx.abort(id, &mut f.passes));
+    assert_eq!(f.trace.count("abort"), 1);
+    assert!(matches!(
+        f.session.retire_view(f.plan.view),
+        Err(WgpuRenderError::GpuBoundaryBusy)
+    ));
+    assert!(f.tx.retire(id, &mut f.passes));
+    assert_eq!(f.trace.count("retire"), 0);
+    f.session.retire_view(f.plan.view).unwrap();
+    assert_eq!(f.trace.count("retire"), 1);
 }
 
 #[test]

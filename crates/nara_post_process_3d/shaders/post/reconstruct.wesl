@@ -184,20 +184,27 @@ fn fs_tier0(@builtin(position) pos: vec4f) -> History {
 fn fs_tier1(@builtin(position) pos: vec4f) -> ExtendedHistory {
     let result = reconstruct(pos.xy);
     let y = log2(1.0 + luminance(result.current.rgb));
-    var moments = vec2f(y, y * y);
+    // Store mean and standard deviation directly. Quantizing E[Y²] separately
+    // would amplify cancellation on bright, low-variance surfaces.
+    var mean = y;
+    var deviation = 0.0;
     var trust = 1.0;
     var lock = 0.0;
     if result.confidence > 0.0 {
         let prior = textureLoad(statistics, result.previous_texel, 0);
         if finite_vector(prior) {
-            let sigma = sqrt(max(0.0, prior.y - prior.x * prior.x));
-            let stable = 1.0 - smoothstep(0.05, 0.5 + sigma, abs(prior.x - y));
+            let old_mean = prior.x * 16.0;
+            let sigma = prior.y * 8.0;
+            let delta = old_mean - y;
+            let stable = 1.0 - smoothstep(0.05, 0.5 + sigma, abs(delta));
             lock = min(1.0, saturate(prior.w) + 0.125) * stable * result.confidence;
             trust = mix(0.5, 1.0, max(lock, stable * saturate(prior.z)));
-            moments = mix(moments, clamp(prior.xy, vec2f(0.0), vec2f(16.0,256.0)), 0.8 * lock);
+            let weight = 0.8 * lock;
+            mean += weight * delta;
+            deviation = sqrt(weight * (sigma * sigma + (1.0 - weight) * delta * delta));
         }
     }
-    return ExtendedHistory(premultiplied(mix(result.current, result.color, trust)), result.z, vec4f(moments, result.confidence, lock));
+    return ExtendedHistory(premultiplied(mix(result.current, result.color, trust)), result.z, vec4f(mean / 16.0, deviation / 8.0, result.confidence, lock));
 }
 
 fn to_ycocg(rgb: vec3f) -> vec3f {

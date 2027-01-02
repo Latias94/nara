@@ -28,6 +28,24 @@ fn interrupted_texture_creation_releases_its_active_slot() {
     assert_eq!(cache.residency().1, 0);
 }
 
+#[test]
+fn graph_slot_reuse_is_independent_of_lease_drop_order() {
+    let mut pool = TexturePool::default();
+    for ordinal in [2, 1, 3] {
+        pool.textures.push_back(CachedTexture {
+            ordinal,
+            handle: (),
+            allocation: OnceLock::new(),
+            descriptor: target(),
+            estimated_bytes: 256,
+            last_used_frame: 7,
+        });
+    }
+    for expected in 1..=3 {
+        assert_eq!(pool.take_matching(target()).unwrap().ordinal, expected);
+    }
+}
+
 fn target() -> PooledTextureDescriptor {
     PooledTextureDescriptor::target(Extent2d::new(8, 8).unwrap(), TextureFormat::Rgba8Unorm)
 }
@@ -480,6 +498,7 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
             let _ = allocation.set(GpuAllocation::default());
             pool.transient.textures.push_back(CachedTexture {
                 handle: DropProbe { id, tx: tx.clone() },
+                ordinal: u64::from(id),
                 allocation,
                 descriptor,
                 estimated_bytes: 100,

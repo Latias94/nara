@@ -141,6 +141,9 @@ impl Gpu3dPass {
                             .view(&capture.scene)
                             .view_fog(camera.id, capture.draws.view(camera.id)?.camera);
                         self.exposures.stage(tx, fog.pre_exposure())?;
+                        for feature in self.features.iter_mut().flatten() {
+                            feature.stage_view_history(tx)?;
+                        }
                     }
                 }
             }

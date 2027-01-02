@@ -58,14 +58,12 @@ impl<T> HistoryHook for HistoryCandidates<T> {
 
 pub struct HistoryTransactions {
     epoch: GpuEpoch,
-    serial: u64,
     live: Vec<HistoryTransaction>,
 }
 impl HistoryTransactions {
     pub fn new(epoch: GpuEpoch) -> Self {
         Self {
             epoch,
-            serial: 0,
             live: Vec::new(),
         }
     }
@@ -79,6 +77,7 @@ impl HistoryTransactions {
                 id,
                 view: t.view,
                 speculative_parent: t.speculative_parent,
+                versions: t.versions,
             },
         )
     }
@@ -119,18 +118,21 @@ impl HistoryTransactions {
                 )
             })
             .map(|t| t.id);
-        self.serial = self
-            .serial
-            .checked_add(1)
-            .ok_or(WgpuRenderError::Capacity("history transactions"))?;
+        // Hooks also receive transactions from explicit plans in this epoch.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| WgpuRenderError::Capacity("history transactions"))?;
         let id = Id {
             epoch: self.epoch,
-            serial: self.serial,
+            serial,
         };
         self.live.push(HistoryTransaction {
             id,
             view,
             speculative_parent,
+            versions: config.version_count(),
             publish_dependencies,
             state: State::Reserved,
         });
@@ -243,6 +245,11 @@ mod tests {
         };
         let cfg = HistoryVersionPoolConfig { max_in_flight: 2 };
         let a = tx.reserve(view, cfg, vec![]).unwrap();
+        let independent = HistoryTransactions::new(epoch)
+            .reserve(view, cfg, vec![])
+            .unwrap();
+        assert_ne!(a, independent);
+        assert!(tx.get(independent).is_none());
         let b = tx.reserve(view, cfg, vec![]).unwrap();
         assert!(tx.reserve(view, cfg, vec![]).is_err());
         let main = tx
@@ -295,7 +302,7 @@ mod tests {
         let current = next
             .reserve(TemporalViewId { epoch, ..view }, cfg, vec![])
             .unwrap();
-        assert_eq!(a.serial, current.serial);
+        assert_ne!(a.serial, current.serial);
         assert!(!next.abort(a, &mut producer));
         assert!(next.record(current));
         assert!(!next.submit(

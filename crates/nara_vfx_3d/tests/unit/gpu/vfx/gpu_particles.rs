@@ -3289,6 +3289,38 @@ mod noop_budget {
     }
 
     #[test]
+    fn invalidated_depth_keeps_the_collision_uniform_for_the_next_sample() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let emitter = scene.bounce;
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticleEmitter3d>(emitter)
+            .unwrap()
+            .collision_camera = Some(scene.views.as_slice()[0].camera_entity);
+        let uniform = |gpu: &DeviceParticles| {
+            gpu.emitters[&emitter]
+                .views
+                .values()
+                .find_map(|v| v.collision_uniform.as_ref()?.0.allocation_id())
+        };
+        for _ in 0..3 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+        }
+        let allocation = harness.inspect(uniform).unwrap();
+        // A new source has no valid previous collision depth.
+        scene.generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        for _ in 0..2 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+            assert_eq!(harness.inspect(uniform), Some(allocation));
+        }
+    }
+
+    #[test]
     fn tight_collision_budget_keeps_base_draws_and_distinct_mask_views() {
         let mut harness = Harness::noop();
         let mut scene = small_scene();

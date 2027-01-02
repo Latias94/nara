@@ -211,7 +211,7 @@ fn finish_camera(pixel: vec2i, color: vec4f) -> vec4f {
         let size = settings.view_rect.zw;
         let uv = (vec2f(pixel) + vec2f(0.5) - settings.view_rect.xy) / size;
         let scale = mix(vec2f(1.0), size / min(size.x, size.y), settings.vignette_roundness);
-        rgb *= vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness);
+        rgb = raster_precision(vec4f(rgb * vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness), color.a)).rgb;
     }
     let faded = settings.fade + vec4f(rgb, color.a) * (1.0 - settings.fade.a);
     return raster_precision(faded);

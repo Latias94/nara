@@ -7,6 +7,8 @@ pub use nara_cook;
 pub use nara_editor_core;
 #[cfg(feature = "scene-cook")]
 pub use nara_manifest;
+#[cfg(any(feature = "desktop-gpu", feature = "video-gpu"))]
+pub use nara_render_host;
 #[cfg(any(feature = "cross-track", feature = "gameplay"))]
 pub use {nara_app, nara_dev_runtime, nara_input, nara_net, nara_save};
 #[cfg(feature = "gameplay")]

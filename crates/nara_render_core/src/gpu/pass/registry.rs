@@ -671,6 +671,7 @@ impl RenderPassRegistry {
                     "duplicate native reconstruction registry",
                 ));
             }
+            self.adapters = std::mem::take(&mut pending.adapters);
             self.native_reconstruction = pending.native_reconstruction.take();
         }
         if let Some(pass) = pending.reconstruction.take() {

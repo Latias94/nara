@@ -186,11 +186,15 @@ pub struct HistoryTransactionId {
 /// Passes only need the candidate identity and the predecessor they can sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HistoryTransactionHandle {
+    pub(super) versions: u16,
     pub(super) id: HistoryTransactionId,
     pub(super) view: TemporalViewId,
     pub(super) speculative_parent: Option<HistoryTransactionId>,
 }
 impl HistoryTransactionHandle {
+    pub fn version_count(self) -> usize {
+        usize::from(self.versions)
+    }
     pub fn id(self) -> HistoryTransactionId {
         self.id
     }
@@ -214,6 +218,7 @@ pub enum HistoryTransactionState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTransaction {
+    pub(super) versions: u16,
     pub id: HistoryTransactionId,
     pub view: TemporalViewId,
     /// A speculative parent must commit first. Abort invalidates all descendants.

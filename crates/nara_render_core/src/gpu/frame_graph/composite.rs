@@ -133,10 +133,15 @@ impl FramePlan {
                 }
             }
             let output = node.writes[0];
-            if output == self.declaration.output && i + 1 == self.graph.passes().len() {
+            // Screen overlays version this same attachment. PresentSrgb reads it later.
+            let format = self
+                .graph
+                .slot(output)
+                .map_or(format, |slot| self.graph.slot_descriptors()[slot].format);
+            if output == self.declaration.composite_target || output == self.declaration.output {
                 if matches!(
-                    format,
-                    wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+                    format.remove_srgb_suffix(),
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
                 ) {
                     ops.push(builtin(Params::Dither {
                         quantization_bits: 8,

@@ -163,6 +163,8 @@ pub struct RenderInput {
     frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     clear: Color,
+    #[cfg(not(target_family = "wasm"))]
+    external_retry: super::external_upscaler::ExternalRetryBatch,
     explicit_plans: HashSet<crate::RenderViewId>,
     plans: HashMap<crate::RenderViewId, super::ResolvedViewPlan>,
     cameras: Vec<CameraPostProcess>,
@@ -217,7 +219,11 @@ impl HostResolution {
         };
         let (requested_scale, maximum_scale) = settings
             .density
-            .filter(|_| matches!(role, PrimaryWindow | MainImage))
+            .filter(|_| {
+                matches!(role, PrimaryWindow | MainImage)
+                    || (role == Auxiliary
+                        && packet.post_process_mode() == PostProcessMode::ReconstructOnly)
+            })
             .unwrap_or((1., 1.));
         crate::ViewResolutionRequest {
             role,
@@ -278,6 +284,8 @@ impl RenderInput {
             grading: HashMap::new(),
             fusion: HashMap::new(),
             resolution_request: HostResolution::capture(world, &packet),
+            #[cfg(not(target_family = "wasm"))]
+            external_retry: Default::default(),
             explicit_plans: HashSet::new(),
             plans: HashMap::new(),
             routes: Vec::new(),

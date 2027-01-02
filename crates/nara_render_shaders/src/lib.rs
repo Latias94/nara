@@ -33,6 +33,22 @@ mod tests {
     // This source-only crate has no compiler dependencies. The consuming renderers
     // lower and validate these modules during their builds.
     #[test]
+    fn vignette_rounds_to_the_attachment_before_fade() {
+        for source in [
+            include_str!("../shaders/post/fused.wesl"),
+            include_str!("../shaders/post/composite.wesl"),
+        ] {
+            let vignette = source
+                .lines()
+                .find(|line| line.contains("* vignette_multiplier("))
+                .unwrap();
+            assert!(vignette.contains("raster_precision("));
+            let tail = source.split_once(vignette).unwrap().1;
+            assert!(tail.contains("fade"));
+        }
+    }
+
+    #[test]
     fn outline_uses_only_sanitized_mask_channels() {
         let outline = include_str!("../shaders/post/outline.wesl");
         let (_, after) = outline

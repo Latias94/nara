@@ -188,9 +188,6 @@ impl Sprite3dFeature {
         else {
             return Err(WgpuRenderError::StaleExtraction);
         };
-        if let Some(handle) = view.plan.transaction {
-            history.prepare_version(&mut self.versions, handle)?;
-        }
         self.resources
             .prepare(gpu, view, items, history, kind, Slot::Camera, None, board)
     }
@@ -222,6 +219,15 @@ impl Sprite3dFeature {
     }
 }
 impl RenderFeature3d for Sprite3dFeature {
+    fn stage_view_history(
+        &mut self,
+        handle: nara_render_core::gpu::HistoryTransactionHandle,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some(history) = self.histories.get_mut(&handle.view().view_id) {
+            history.prepare_version(&mut self.versions, handle)?;
+        }
+        Ok(())
+    }
     fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
         Some(&mut self.versions)
     }

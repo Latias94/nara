@@ -301,11 +301,13 @@ impl Renderer {
         {
             let image = target.image_output.map(|index| &bindings[index].1);
             let packet = &target.packet;
-            crate::gpu::HistoryHook::retire_views(&mut self.passes, &|v| {
+            let retired = |v: crate::gpu::TemporalViewId| {
                 v.target == packet.temporal_target()
                     && (v.source != packet.source_generation()
                         || !packet.views().iter().any(|view| view.id == v.view_id))
-            });
+            };
+            self.resources.journal.retire_views(&retired);
+            crate::gpu::HistoryHook::retire_views(&mut self.passes, &retired);
             self.passes.on_submitted(world, packet, image);
         }
         self.prune_image_presentations(world);

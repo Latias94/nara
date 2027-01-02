@@ -308,7 +308,10 @@ pub fn run_bench(extent: Extent2d, frames: u64, resolution: DynamicResolutionCon
         world.entity_mut(handles.camera).insert(request);
         if let Some(rig) = world.get::<WaterPlanarReflectionRig3d>(handles.reflection_rig) {
             let camera = rig.camera_entity;
-            world.entity_mut(camera).insert(request);
+            world.entity_mut(camera).insert(TemporalUpscaler {
+                backend: UpscalerPreference::Spatial,
+                ..request
+            });
         }
     }
     let mut runner = builder.start()?;

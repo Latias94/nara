@@ -332,7 +332,10 @@ impl FramePlan {
             depth: spec(t.depth)?,
             motion: spec(t.motion)?,
             reactive: spec(t.reactive)?,
-            exposure: spec(t.display?)?,
+            exposure: match t.display {
+                Some(t) => Some(spec(t)?),
+                None => None,
+            },
             output: spec(node.output)?,
         })
     }

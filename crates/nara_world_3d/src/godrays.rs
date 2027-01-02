@@ -420,7 +420,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 extent,
                 scale: rays.resolution_scale,
                 depth,
-                source: cascades.shadow_map,
+                source: (cascades.shadow_map, view.shadow_cascades_residency),
                 sampler: &state.sampler,
                 weather: None,
                 wind_field,

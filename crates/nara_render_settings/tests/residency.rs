@@ -12,6 +12,23 @@ thread_local! {
 static ALLOCATOR: Counter = Counter;
 struct Counter;
 
+#[test]
+fn independent_pool_and_history_rings_reuse_bindings_until_retirement() {
+    let mut cache = ResidencyCache::rotating(12);
+    let pool = [GpuAllocation::default(), GpuAllocation::default()];
+    let history = std::array::from_fn::<_, 3, _>(|_| GpuAllocation::default());
+    let mut misses = 0;
+    for frame in 0..24 {
+        cache.begin_frame();
+        let key = [pool[frame % 2].id(), history[frame % 3].id()];
+        cache.get(key, &key, || misses += 1);
+    }
+    assert_eq!(misses, 6);
+    drop(history);
+    cache.begin_frame();
+    assert!(cache.is_empty());
+}
+
 // SAFETY: All requests and matching deallocations are forwarded to System unchanged.
 unsafe impl GlobalAlloc for Counter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
