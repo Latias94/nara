@@ -18,7 +18,7 @@ fn directional_shadow_single(world: vec3f, light: vec3f, settings: vec3f) -> f32
 fn directional_shadow_filtered(world: vec3f, geometric: vec3f, light: vec3f, rotation: f32,
     settings: vec3f, dx: vec3f, dy: vec3f, taps: u32) -> f32 {
     let csm = DirectionalCascades(view.shadow_matrices, view.shadow_splits, view.shadow_texel_sizes,
-        view.shadow_inverse_depth_spans, view.shadow_depth_axis, vec4f(settings, 0.0));
+        view.shadow_inverse_depth_spans, view.shadow_depth_axis, vec4f(settings, view.camera_world_origin.w));
     return directional_visibility(shadow_map, shadow_sampler, csm, world, geometric, light,
         rotation, dx, dy, taps);
 }

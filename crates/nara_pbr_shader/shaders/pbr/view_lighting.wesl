@@ -56,6 +56,7 @@ struct DirectionalCascades {
     texel_sizes: vec4f,
     inverse_depth_spans: vec4f,
     depth_axis: vec4f,
+    // x = depth_bias, y = normal_bias, z = softness, w = shadow_near_distance.
     bias_radius: vec4f,
 }
 
@@ -131,13 +132,14 @@ fn directional_visibility(
 ) -> f32 {
     let depth = dot(vec4(world, 1.0), csm.depth_axis);
     let splits = csm.splits;
-    if depth >= splits.z {
+    let near_distance = csm.bias_radius.w;
+    if (near_distance > 0.0 && depth < near_distance) || depth >= splits.z {
         return 1.0;
     }
     var cascade = 0u;
     if depth > splits.x { cascade = 1u; }
     if depth > splits.y { cascade = 2u; }
-    let previous = select(0.0, splits[max(cascade, 1u) - 1u], cascade > 0u);
+    let previous = select(near_distance, splits[max(cascade, 1u) - 1u], cascade > 0u);
     let end = splits[cascade];
     let start = mix(end, previous, splits.w);
     // Keep the receiver offset on the visible side at a smooth-shaded terminator.
