@@ -114,6 +114,7 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
         None,
     )
     .unwrap();
+    Gpu3dPass::check_shared_scene_upload(&gpu);
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
@@ -146,6 +147,89 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
         Some(nara_core::Color::BLACK),
     ));
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    #[cfg(feature = "shader-reflect")]
+    {
+        use crate::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, ShaderMaterial3d};
+        let mut batch_world = World::new();
+        let camera = batch_world
+            .spawn((crate::Camera::pbr_3d(), MotionVectors3d::default()))
+            .id();
+        let mut batch_views = ExtractedViews::default();
+        batch_views.push(ExtractedView {
+            camera_entity: camera,
+            ..views.as_slice()[0]
+        });
+        let wind = batch_world.spawn(nara_scene::WorldWind3d::default()).id();
+        let record = MultiMesh3dInstance {
+            transform: nara_core::Affine3A::from_translation(Vec3::NEG_Z * 3.),
+            ..Default::default()
+        };
+        let multi = MultiMesh3d::from_mesh(
+            geometry::quad(nara_core::Vec2::splat(0.03)).unwrap(),
+            MultiMesh3dInstances::new(vec![record; 2_000]).unwrap(),
+        )
+        .with_displacement_margin(0.5);
+        let shader = ShaderMaterial3d::from_wgsl(r"
+            fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+                return VertexDisplacement(vec3f(input.wind_direction_speed.z * 0.01, 0., 0.), input.world_normal, input.world_tangent);
+            }").unwrap();
+        batch_world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
+        let host = batch_world.spawn((multi, shader, Transform::IDENTITY)).id();
+        register_spatial(&mut batch_world);
+        let mut spatial = Schedule::default();
+        spatial.add_systems(propagate_spatial);
+        let mut batch_renderer = Renderer::new(gpu.clone());
+        batch_renderer
+            .passes_mut()
+            .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+            .unwrap();
+        for frame in 1..=12 {
+            batch_world
+                .get_mut::<nara_scene::WorldWind3d>(wind)
+                .unwrap()
+                .speed = frame as f32;
+            if frame == 7 {
+                let mut changed = record;
+                changed.transform.translation.y += 0.25;
+                batch_world
+                    .get_mut::<MultiMesh3d>(host)
+                    .unwrap()
+                    .instances
+                    .set_range(1999, &[changed])
+                    .unwrap();
+            }
+            spatial.run(&mut batch_world);
+            let packet = build_image_render_frame_packet(generation, frame, &batch_views, image)
+                .unwrap()
+                .unwrap();
+            let input = RenderInput::capture(&batch_world, packet);
+            let (_image, report) = batch_renderer
+                .render_to_image(&batch_world, &input)
+                .unwrap();
+            crate::gpu::readback::wait_for_submission(&gpu, report.submission);
+            batch_renderer.poll_gpu().unwrap();
+            let pass = batch_renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+                .unwrap();
+            let snapshot = pass.motion.history.submitted(id).unwrap();
+            assert_eq!(snapshot.poses.len(), 2_000);
+            assert_eq!(snapshot.globals.wind[2], frame as f32);
+            assert!(snapshot.displacement.is_some());
+            if matches!(frame, 5 | 6 | 11 | 12) {
+                assert!(
+                    pass.motion.displaced_run_reuses > 0,
+                    "no displaced reuse at {frame}"
+                );
+                assert_eq!(pass.motion.pose_upload_bytes, 0);
+            } else if frame == 7 {
+                assert_eq!(pass.motion.displaced_run_reuses, 0);
+            } else if frame == 8 {
+                assert_eq!(pass.motion.pose_upload_bytes, size_of::<DrawData>());
+            }
+        }
+        batch_renderer.check_errors().unwrap();
+    }
     // Keep every slot in the motion set, with equal depth and a single opaque batch.
     world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     let mesh = Mesh3d::from_mesh(geometry::quad(nara_core::Vec2::splat(0.03)).unwrap());
@@ -177,7 +261,9 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
             .unwrap()
             .unwrap();
         let input = RenderInput::capture(&world, packet);
-        let (_image, _) = renderer.render_to_image(&world, &input).unwrap();
+        let (_image, report) = renderer.render_to_image(&world, &input).unwrap();
+        crate::gpu::readback::wait_for_submission(&gpu, report.submission);
+        renderer.poll_gpu().unwrap();
         let pass = renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)

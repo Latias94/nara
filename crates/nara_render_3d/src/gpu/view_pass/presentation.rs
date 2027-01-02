@@ -70,6 +70,7 @@ impl Gpu3dPass {
         {
             warm.submitted = true;
         }
+        self.target_captures.commit_fields(frame);
         self.finish_target(frame, true, true);
         if let Some(gpu) = &mut self.gpu {
             gpu.finish_target(frame, true, &mut self.scene.instances);

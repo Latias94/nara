@@ -174,10 +174,12 @@ impl TerrainGpu {
         if submission.is_some() && self.submission != submission {
             self.submission = submission;
 
-            // Both halves of the accumulation ping-pong recur every other submission.
+            // A retained view advances its two coverage pages only on refresh.
+            // Allow each page a full idle window without extending buffer lifetimes.
             self.bindings.retain(|key, binding| {
+                let pages = if key.coverage_id.is_some() { 2 } else { 1 };
                 self.frame - binding.last_used
-                    <= crate::GpuRetentionPolicy::TERRAIN.evict_idle_submissions
+                    <= pages * crate::GpuRetentionPolicy::TERRAIN.evict_idle_submissions
                     && key.textures.ids.iter().flatten().all(|id| id.is_live())
                     && key.coverage_id.is_none_or(GpuAllocationId::is_live)
             });

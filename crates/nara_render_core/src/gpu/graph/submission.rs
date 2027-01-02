@@ -17,6 +17,12 @@ pub struct SubmissionGraph<'a> {
 }
 
 impl SubmissionGraph<'_> {
+    /// Keep a retained target's resident field through pruning without declaring a pass,
+    /// publishing a binding or requiring that the field has already been initialized.
+    pub fn retain_field(&mut self, key: GraphResourceKey) {
+        self.declaration.retained.insert(key);
+    }
+
     /// `step` identifies the pass to this pipeline's `RenderViewPass::record_submission`.
     pub fn add_pass(
         &mut self,
@@ -115,6 +121,7 @@ pub(super) struct SubmissionStep {
 
 #[derive(Default)]
 pub(super) struct SubmissionDeclaration {
+    retained: std::collections::HashSet<GraphResourceKey>,
     graph: RenderGraph<(), SubmissionStep>,
     fields: HashMap<GraphResourceKey, FieldResource>,
 }
@@ -134,6 +141,7 @@ impl SubmissionDeclaration {
 
     pub fn compile(self) -> Result<SubmissionPlan, WgpuRenderError> {
         Ok(SubmissionPlan {
+            retained: self.retained,
             graph: self.graph.compile()?,
             fields: self.fields,
         })
@@ -143,6 +151,7 @@ impl SubmissionDeclaration {
 pub(super) type SubmissionBindings = HashMap<GraphResourceKey, FieldTextureBinding>;
 
 pub(super) struct SubmissionPlan {
+    retained: std::collections::HashSet<GraphResourceKey>,
     pub graph: CompiledRenderGraph<(), SubmissionStep>,
     fields: HashMap<GraphResourceKey, FieldResource>,
 }
@@ -165,7 +174,7 @@ impl SubmissionPlan {
         resources.submission_fields.check_updates(
             world,
             epoch,
-            |key| self.fields.contains_key(&key),
+            |key| self.fields.contains_key(&key) || self.retained.contains(&key),
             self.fields
                 .iter()
                 .filter_map(|(&key, field)| match field.mode {
@@ -189,7 +198,7 @@ impl SubmissionPlan {
     ) -> Result<(), WgpuRenderError> {
         resources
             .submission_fields
-            .prune_scopes(|key| self.fields.contains_key(&key));
+            .prune_scopes(|key| self.fields.contains_key(&key) || self.retained.contains(&key));
         resources
             .submission_fields
             .reserve_updates(

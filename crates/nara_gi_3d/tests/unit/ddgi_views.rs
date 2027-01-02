@@ -1,4 +1,4 @@
-use nara_core::Color;
+use nara_core::{Color, Mat4};
 use nara_render_3d::{Camera, CameraProjection, RenderDebugView3d};
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,

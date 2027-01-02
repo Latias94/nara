@@ -630,6 +630,7 @@ impl Gpu3dPass {
             warm.invalidate_epoch();
         }
         self.target_captures.invalidate_pipelines();
+        self.target_captures.reset_fields();
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.motion = Default::default();

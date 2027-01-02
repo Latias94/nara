@@ -864,6 +864,15 @@ fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() 
                 image,
                 Some(extent()),
             ));
+            let state = world.resource::<RenderImageTargets>().state(image);
+            assert_eq!(
+                state,
+                if observed.last() == Some(&2) {
+                    ImageTargetState::Active
+                } else {
+                    ImageTargetState::Retained
+                }
+            );
             // On skipped frames the reflection resource still holds a live reusable entry.
             assert!(
                 world
@@ -876,6 +885,25 @@ fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() 
             .map(|frame| if frame % interval as usize == 0 { 2 } else { 1 })
             .collect();
         assert_eq!(observed, expected, "interval {interval}");
+        world
+            .entity_mut(camera)
+            .insert(CameraLightingCut3d::default());
+        assert_eq!(
+            extract_with_mock_publish(&mut world, main, image, Some(extent())),
+            2
+        );
+        assert_eq!(
+            world.resource::<RenderImageTargets>().state(image),
+            ImageTargetState::Active
+        );
+        assert_eq!(
+            extract_with_mock_publish(&mut world, main, image, Some(extent())),
+            1
+        );
+        assert_eq!(
+            world.resource::<RenderImageTargets>().state(image),
+            ImageTargetState::Retained
+        );
     }
 }
 

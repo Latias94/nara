@@ -7,7 +7,10 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
 use nara_core::{Color, Mat4, Vec2, Vec3};
-use nara_ecs::{Entity, World};
+use nara_ecs::{
+    Entity, World,
+    bevy_ecs::{change_detection::Tick, world::WorldId},
+};
 use nara_render_core::{
     Extent2d, ExtractedView, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId, ViewLoadOp,
     ViewportRect,
@@ -106,7 +109,19 @@ pub(super) fn scene_viewport(viewport: ViewportRect, extent: Extent2d) -> ([f32;
 }
 
 #[derive(Default)]
+struct WorldSceneCache {
+    stamp: Option<(WorldId, Tick)>,
+    synced: bool,
+    area_layers: Vec<RenderLayers>,
+    shadow_config: Option<ShadowConfig3d>,
+    has_lightmaps: Option<bool>,
+    bindless_limits: Option<Option<(u32, u32)>>,
+    bindless: super::material::BindlessPlan,
+}
+
+#[derive(Default)]
 pub(super) struct SceneWorld {
+    cache: WorldSceneCache,
     pub(super) cpu_visibility: nara_render_data_3d::VisibilityScene3d,
     pub(super) instances: InstanceTable,
 
@@ -566,6 +581,21 @@ impl SceneWorld {
         *self = Self::default();
         self.instances = instances;
         self.reflection_extractor = reflection_extractor;
+        self.begin_extraction();
+    }
+
+    pub(super) fn begin_extraction(&mut self) {
+        // Direct World users can mutate components between submissions without advancing Tick.
+        self.cache.synced = false;
+        self.instances.begin_extraction();
+    }
+
+    pub(super) fn plan_bindless(&mut self, target: &mut CapturedScene, limits: Option<(u32, u32)>) {
+        if self.cache.bindless_limits != Some(limits) {
+            self.cache.bindless.plan(&self.instances.materials, limits);
+            self.cache.bindless_limits = Some(limits);
+        }
+        target.bindless.copy_admission_from(&self.cache.bindless);
     }
 
     pub(super) fn capture(
@@ -705,15 +735,35 @@ impl SceneWorld {
         if target.views.is_empty() {
             return;
         }
-        self.cpu_visibility.capture(world);
+
         let mut target_views = LodViews::default();
         let views = if submission_views.is_empty() {
             target_views.capture(world, &[frame], false);
-            self.instances.begin_extraction();
+            self.begin_extraction();
             &target_views
         } else {
             submission_views
         };
+        let stamp = (world.id(), world.read_change_tick());
+        let cache = &mut self.cache;
+        if !cache.synced || cache.stamp != Some(stamp) {
+            self.cpu_visibility.capture(world);
+            cache.area_layers.clear();
+            cache.area_layers.extend(
+                self.area_lights
+                    .iter(world)
+                    .filter(|(entity, light)| light.visible && super::lighting::visible(entity))
+                    .map(|(entity, light)| {
+                        entity
+                            .get::<RenderLayers>()
+                            .copied()
+                            .unwrap_or(light.layers)
+                    }),
+            );
+            cache.shadow_config = None;
+            cache.stamp = Some(stamp);
+            cache.synced = true;
+        }
         if self
             .instances
             .sync_with_inheritance(world, views, |camera| {
@@ -723,6 +773,8 @@ impl SceneWorld {
             })
         {
             self.outlined = None;
+            cache.has_lightmaps = None;
+            cache.bindless_limits = None;
         }
         if outlines {
             // A later scene clear replaces the entire attachment, including earlier view color.
@@ -745,25 +797,20 @@ impl SceneWorld {
             .copied()
             .unwrap_or_default()
             .resolved();
-        target.has_lightmaps = super::instances::has_lightmaps(world)
-            && self.instances.draws.iter().any(Draw::has_lightmap_request);
-        target.area_layers.extend(
-            self.area_lights
-                .iter(world)
-                .filter(|(entity, light)| light.visible && super::lighting::visible(entity))
-                .map(|(entity, light)| {
-                    entity
-                        .get::<RenderLayers>()
-                        .copied()
-                        .unwrap_or(light.layers)
-                }),
-        );
-        self.light_scene.capture(
-            world,
-            target.shadow_config,
-            nara_app::diagnostics::emit_diagnostic_to_tracing,
-            super::lightmap::shadowmask_key,
-        );
+        target.has_lightmaps = *cache.has_lightmaps.get_or_insert_with(|| {
+            super::instances::has_lightmaps(world)
+                && self.instances.draws.iter().any(Draw::has_lightmap_request)
+        });
+        target.area_layers.clone_from(&cache.area_layers);
+        if cache.shadow_config != Some(target.shadow_config) {
+            self.light_scene.capture(
+                world,
+                target.shadow_config,
+                nara_app::diagnostics::emit_diagnostic_to_tracing,
+                super::lightmap::shadowmask_key,
+            );
+            cache.shadow_config = Some(target.shadow_config);
+        }
         for view in target.views.values() {
             target
                 .lights

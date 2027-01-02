@@ -329,7 +329,8 @@ impl WorldLighting {
             linear_clamp,
             fallback: None,
             screen_fallbacks: None,
-            bindings: ResidencyBindGroupCache::new(16, 3),
+            // Pooled light inputs and retained views rotate independently.
+            bindings: ResidencyBindGroupCache::rotating(16),
             directional_cookies,
             used: false,
         }

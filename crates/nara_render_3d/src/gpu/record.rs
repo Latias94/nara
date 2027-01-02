@@ -175,7 +175,7 @@ impl Gpu3dPass {
                 .probe_specialization;
             return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
-        let capture = self.target_captures.active_mut();
+        let (capture, shared_upload) = self.target_captures.recording_parts();
         let batches = capture.draws.view(view.id)?;
         let settings = capture.scene.views.get(&view.id);
         let active_cascades = batches.shadows.cascades.as_ref();
@@ -596,6 +596,7 @@ impl Gpu3dPass {
                 &mut self.upload_bytes,
                 (
                     instances,
+                    shared_upload,
                     &self.view_jitters,
                     &mut gpu.geometry,
                     wind_noise.view(capture.wind.at_time(temporal.time_seconds)),

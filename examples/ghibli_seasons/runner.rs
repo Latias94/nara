@@ -12,6 +12,7 @@ use std::{
 
 use nara::{
     prelude::*,
+    render_core::ImageTargetState,
     render_wgpu::{
         OffscreenRunnerConfig, RenderFrameOutput, SteadyStateBudget, TextureReadback,
         WgpuImageOutput, wgpu, write_rgba8_png,
@@ -165,7 +166,9 @@ pub fn run_verify(
             &format!("scrub frame {} at {season:.2}", index + 1),
             true,
         )?;
-        verify_reflection(&runner, &output)?;
+        if verify_reflection(&runner, &output)? == Some(false) {
+            return Err("a season snap reused stale reflection history".into());
+        }
         spans += verify_timings(&runner, &output, target, preset)?;
     }
     println!(
@@ -324,8 +327,22 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
     let mut peaks = [0; 5];
     let mut samples = Samples::default();
     let mut measured_extent = extent;
+    let mut intervals = Vec::new();
+    let mut refreshed = Vec::new();
+    let mut retained = Vec::new();
     for index in 0..frames {
-        let output = samples.step(&mut runner, STEP)?;
+        let start = Instant::now();
+        let output = runner.step(STEP)?;
+        let elapsed = start.elapsed();
+        samples.record(elapsed, &output);
+        intervals.push(elapsed);
+        if quality.reflections_enabled() {
+            if reflection(&runner, &output)?.is_some() {
+                refreshed.push(elapsed);
+            } else {
+                retained.push(elapsed);
+            }
+        }
         if quality.dyn_res {
             measured_extent = admission::verify(&runner, target, extent)?;
         }
@@ -343,6 +360,23 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
         }
         if index + 1 == frames && std::env::var("NARA_RENDER_STATS").as_deref() == Ok("1") {
             print_frame_stats(&mut runner, &output);
+        }
+    }
+    for (label, times) in [
+        ("all", intervals),
+        ("refresh", refreshed),
+        ("retained", retained),
+    ] {
+        if let Some(stats) = nara::render_wgpu::OffscreenDurationSummary::from_samples(&times) {
+            println!(
+                "offscreen_step={label} frames={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3}",
+                stats.samples,
+                stats.mean_ms,
+                stats.median.as_secs_f64() * 1000.,
+                stats.p95.as_secs_f64() * 1000.
+            );
+        } else {
+            println!("offscreen_step={label} frames=0");
         }
     }
     for report in runner.renderer().admission_reports() {
@@ -392,6 +426,9 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
     let excluded = runner.frame_index() - frames;
     runner.finish()?;
     let mut ablations = quality.ablations();
+    if quality.reflection_every_frame {
+        ablations.push("reflection-cadence");
+    }
     if raw_pbr {
         ablations.push("raw-pbr");
     }
@@ -613,9 +650,26 @@ fn capture(
     } else {
         (4, Duration::from_millis(200), SETTLE_FRAMES)
     };
-    samples.steps(runner, accum_steps, accum_dt)?;
-    let output = samples.steps(runner, settle_frames, STEP)?;
-    verify_reflection(runner, &output)?;
+    // A snap starts a refresh cycle. Check two complete
+    // cycles even on the shorter CPU path, without holding leases across steps.
+    let quality = *runner.runtime().world().resource::<ShowcaseQuality>();
+    let total = accum_steps + settle_frames;
+    for frame in 0..4 {
+        let dt = if frame < accum_steps { accum_dt } else { STEP };
+        let output = samples.step(runner, dt)?;
+        let refreshed = verify_reflection(runner, &output)?;
+        let expected = quality.reflection_every_frame || frame % 2 == 0;
+        if quality.reflections_enabled() && refreshed != Some(expected) {
+            return Err(format!("unexpected reflection cadence at step {} after snap: expected refresh={expected}, got {refreshed:?}", frame + 1).into());
+        }
+    }
+    let output = samples.steps(runner, total - 4, STEP)?;
+    let refreshed = verify_reflection(runner, &output)?;
+    if quality.reflections_enabled()
+        && refreshed != Some(quality.reflection_every_frame || total % 2 == 1)
+    {
+        return Err("unexpected reflection cadence on the settled frame".into());
+    }
     let pixels = runner.readback_primary(&output)?;
     let spans = verify_timings(runner, &output, target, preset)?;
     verify_pixels(&pixels, name, true)?;
@@ -627,10 +681,19 @@ fn capture(
     Ok((pixels, spans))
 }
 
-fn verify_reflection(runner: &OffscreenRunner, output: &RenderFrameOutput) -> DemoResult<()> {
+impl ShowcaseQuality {
+    fn reflections_enabled(self) -> bool {
+        !self.skip_water && !self.skip_reflection && self.tier.planar_reflection_enabled()
+    }
+}
+
+fn verify_reflection(
+    runner: &OffscreenRunner,
+    output: &RenderFrameOutput,
+) -> DemoResult<Option<bool>> {
     let world = runner.runtime().world();
     let quality = world.resource::<ShowcaseQuality>();
-    if quality.skip_water || quality.skip_reflection {
+    if !quality.reflections_enabled() {
         let rig = world
             .try_query::<&WaterPlanarReflectionRig3d>()
             .is_some_and(|mut rigs| rigs.iter(world).next().is_some());
@@ -649,15 +712,20 @@ fn verify_reflection(runner: &OffscreenRunner, output: &RenderFrameOutput) -> De
         } else if rig || !pond {
             return Err("reflection ablation requires a pond without a reflection rig".into());
         }
-        return Ok(());
+        return Ok(None);
     }
-    verify_finite_reflection(runner, reflection(runner, output)?)
+    if let Some(image) = reflection(runner, output)? {
+        verify_finite_reflection(runner, image)?;
+        Ok(Some(true))
+    } else {
+        Ok(Some(false))
+    }
 }
 
 fn reflection<'a>(
     runner: &OffscreenRunner,
     output: &'a RenderFrameOutput,
-) -> DemoResult<&'a WgpuImageOutput> {
+) -> DemoResult<Option<&'a WgpuImageOutput>> {
     let rig_image = runner
         .runtime()
         .world()
@@ -668,6 +736,22 @@ fn reflection<'a>(
                 .map(|r| r.target.image())
         })
         .ok_or("missing WaterPlanarReflectionRig3d in showcase world")?;
+    let world = runner.runtime().world();
+    let state = world.resource::<RenderImageTargets>().state(rig_image);
+    if state == ImageTargetState::Retained {
+        if world.resource::<ShowcaseQuality>().reflection_every_frame
+            || output
+                .images
+                .iter()
+                .any(|(packet, _)| packet.image() == rig_image)
+        {
+            return Err("unexpected retained reflection or duplicate reflection packet".into());
+        }
+        return Ok(None);
+    }
+    if state != ImageTargetState::Active {
+        return Err("inactive reflection target".into());
+    }
     output
         .images
         .iter()
@@ -678,6 +762,7 @@ fn reflection<'a>(
                 && image.producer()?.ticket() == output.report.ticket.ticket())
             .then_some(image)
         })
+        .map(Some)
         .ok_or_else(|| "the HDR planar reflection is missing from the main submission".into())
 }
 

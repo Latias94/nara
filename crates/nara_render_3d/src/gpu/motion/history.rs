@@ -32,6 +32,8 @@ impl MotionHistory {
 
 #[derive(Default)]
 pub(in crate::gpu) struct MotionFrame {
+    #[cfg(test)]
+    pub(super) displaced_run_reuses: usize,
     pub(in crate::gpu) pose_upload_bytes: usize,
     pub(super) pending_morph_bytes: usize,
     pub(in crate::gpu) history: MotionHistory,
@@ -49,10 +51,13 @@ pub(in crate::gpu) struct Snapshot {
     pub(in crate::gpu) frame: Option<u64>,
     pub(super) poses: Vec<Pose>,
     rigid: Vec<RigidRun>,
+    recycle: Option<Arc<std::sync::Mutex<Option<RetiredPoses>>>>,
     lookup: HashMap<PoseKey, usize>,
     // Pose keys use pointer identity. Pin each distinct allocation until this sample retires.
     meshes: HashMap<usize, MeshKey>,
     materials: HashMap<crate::gpu::instances::MaterialId, Option<MotionMaterial>>,
+    // Each slot is the effective material of one admitted LOD, in distance order.
+    admitted_lods: HashMap<Entity, [Option<crate::gpu::instances::MaterialVariantKey>; 3]>,
     pub(super) skin: SkinUniforms,
     // Only views with custom vertex displacement need a submitted appearance snapshot.
     pub(super) displacement: Option<DisplacementPage>,
@@ -60,6 +65,31 @@ pub(in crate::gpu) struct Snapshot {
     morph_weights: Vec<u32>,
     pub(super) globals: nara_render_data::GlobalShaderParams,
     pub(super) material_origin: Vec3,
+}
+
+// Transactional histories retain snapshots until both publication and physical retirement
+// release them. Keep one spare CPU destination in that chain, without retaining any GPU leases.
+struct RetiredPoses {
+    poses: Vec<Pose>,
+    rigid: Vec<RigidRun>,
+    lookup: HashMap<PoseKey, usize>,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.recycle {
+            let retired = RetiredPoses {
+                poses: std::mem::take(&mut self.poses),
+                rigid: std::mem::take(&mut self.rigid),
+                lookup: std::mem::take(&mut self.lookup),
+            };
+            // Drop any displaced storage after releasing the lock.
+            let _previous = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(retired);
+        }
+    }
 }
 
 /// Packed palettes for one submitted view. `ViewHistory` stages this alongside the previous
@@ -232,6 +262,14 @@ fn compatible_material(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MotionDraws<'a> {
+    pub(super) table: &'a InstanceTable,
+    pub(super) batches: &'a crate::gpu::batch::ViewBatches,
+    pub(super) indices: &'a [u32],
+    pub(super) first: u32,
+}
+
 impl MotionFrame {
     /// Packs previous weights into the same stream as the current mesh before the frame upload.
     pub(in crate::gpu) fn prepare_morphs(
@@ -274,6 +312,9 @@ impl MotionFrame {
                 .enumerate()
             {
                 let draw = &table.draws[index as usize];
+                if draw.mesh.0.morph_targets().is_empty() {
+                    continue;
+                }
                 let key = pose_key(draw);
                 let Some(old) = previous
                     .pose(key, position)
@@ -307,14 +348,33 @@ impl MotionFrame {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         inputs: MotionInputs,
-        draws: Option<(&InstanceTable, &[u32], u32)>,
+        draws: Option<MotionDraws<'_>>,
         appearances: Option<&wgpu::Buffer>,
         pipelines: &Pipelines,
     ) -> GpuResult<MotionUpload> {
+        nara_app::profile_scope!("nara.render3d.motion_upload");
+        #[cfg(test)]
+        {
+            self.displaced_run_reuses = 0;
+        }
         let mut next = self.history.take_recycled(view.id).unwrap_or_default();
+        let transaction = context.view_plan(view.id).and_then(|p| p.transaction);
+        let parent = transaction.and_then(|handle| self.history.parent(handle));
+        let recycle = parent.and_then(|snapshot| snapshot.recycle.clone());
+        if let Some(pool) = &recycle
+            && let Some(retired) = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            next.poses = retired.poses;
+            next.rigid = retired.rigid;
+            next.lookup = retired.lookup;
+        }
         next.frame = self.history.recording;
         next.meshes.clear();
         next.materials.clear();
+        next.admitted_lods.clear();
         next.skin.clear();
         next.morph_weights.clear();
         next.material_origin = inputs.origin;
@@ -322,7 +382,7 @@ impl MotionFrame {
         let previous = self.history.prior(context, view, inputs.temporal);
         let replay = draws
             .filter(|_| !inputs.temporal.reset_geometry)
-            .map_or(0, |(_, slots, _)| slots.len());
+            .map_or(0, |draws| draws.indices.len());
         self.previous_poses
             .try_reserve(replay.saturating_sub(self.previous_poses.len()))
             .map_err(|_| HISTORY_CAPACITY)?;
@@ -333,10 +393,16 @@ impl MotionFrame {
             .payload
             .get_or_insert_with(|| FrameUploadBuilder::new(&context.device.limits()));
         payload.clear();
-        let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
+        let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |draws| draws.first));
         let uniform = payload.push_uniform(&uniform)?.into();
         let mut replay_bytes = 0;
-        let joints = if let Some((table, indices, _)) = draws {
+        let joints = if let Some(MotionDraws {
+            table,
+            indices,
+            batches,
+            ..
+        }) = draws
+        {
             let mut rebuild = next.poses.len() != indices.len();
             next.poses.truncate(indices.len());
             next.poses
@@ -363,7 +429,7 @@ impl MotionFrame {
                         .or_insert_with(|| draw.mesh.clone());
                     last_mesh = Some(key.1);
                 }
-                let entity_key = (&draw.material_id, draw.multi.is_some());
+                let entity_key = (&draw.material_id, draw.multi.map(|_| draw.entity));
                 if last_entity != Some(entity_key) {
                     let material = next
                         .materials
@@ -378,10 +444,19 @@ impl MotionFrame {
                     // All geometry choices share a pose slot. Keep a separate displacement
                     // snapshot for each override and invalidate a stale pose as a unit.
                     if draw.multi.is_some() {
-                        for id in table
-                            .multi_lods(draw.entity)
-                            .filter_map(|level| level.material_id())
+                        // A pending replacement can leave the old shader selected while
+                        // admission truncates the LOD chain. Both replay paths need the
+                        // material choices that were actually available to this view.
+                        let mut admitted = [const { None }; 3];
+                        for (slot, level) in admitted
+                            .iter_mut()
+                            .zip(table.multi_lods(draw.entity).take(batches.lod_limit(draw)))
                         {
+                            *slot =
+                                Some(level.material_id().unwrap_or(&draw.material_id).1.clone());
+                            let Some(id) = level.material_id() else {
+                                continue;
+                            };
                             let current = next
                                 .materials
                                 .entry(id.clone())
@@ -398,12 +473,16 @@ impl MotionFrame {
                                     .insert(id.clone(), Arc::clone(bytes));
                             }
                         }
+                        compatible &= previous.and_then(|s| s.admitted_lods.get(&draw.entity))
+                            == Some(&admitted);
+                        next.admitted_lods.insert(draw.entity, admitted);
                     }
                     last_entity = Some(entity_key);
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
-                } else if data.skin_count == 0
+                }
+                if data.skin_count == 0
                     && draw.multi.is_none_or(|m| !m.skinned)
                     && let Some(history) = multi_history
                     && let Some(run) = table
@@ -411,6 +490,9 @@ impl MotionFrame {
                         .filter(|run| !run.is_empty())
                 {
                     let count = run.len();
+                    if displaced {
+                        appearance_slots = appearance_slots.max(index as usize + count);
+                    }
                     let slots = &indices[position..position + count];
                     let start = index as usize;
                     let revisions = &table.pose_revisions[start..start + count];
@@ -424,7 +506,8 @@ impl MotionFrame {
                     };
                     // Require both the submitted sample and recycled destination to match.
                     // The queue mirror still independently validates writes after an abort.
-                    let reuse = compatible
+                    let reuse = !inputs.temporal.reset_geometry
+                        && compatible
                         && next.rigid.get(runs) == Some(&run)
                         && previous.and_then(|p| p.rigid.get(runs)) == Some(&run);
                     if runs < next.rigid.len() {
@@ -434,8 +517,17 @@ impl MotionFrame {
                     }
                     runs += 1;
                     if reuse {
+                        #[cfg(test)]
+                        if displaced {
+                            self.displaced_run_reuses += 1;
+                        }
+                        if let Some(parameters) = parameters.take() {
+                            self.previous_parameters
+                                .entry(draw.material_id.clone())
+                                .or_insert_with(|| Arc::clone(parameters));
+                        }
                         let range = position..position + count;
-                        if &self.revisions[range.clone()] != revisions {
+                        if &self.revisions[range.clone()] != revisions || revisions.contains(&0) {
                             self.revisions[range.clone()].copy_from_slice(revisions);
                             for (pose, &slot) in self.previous_poses[range].iter_mut().zip(slots) {
                                 *pose = table.data[slot as usize];
@@ -517,15 +609,11 @@ impl MotionFrame {
                     .extend(next.poses.iter().enumerate().map(|(i, p)| (p.key, i)));
             }
             if appearance_slots != 0 {
-                next.displacement_pages = context
-                    .view_plan(view.id)
-                    .and_then(|p| p.transaction)
-                    .map(|handle| {
-                        self.history
-                            .parent(handle)
-                            .and_then(|s| s.displacement_pages.clone())
-                            .unwrap_or_default()
-                    });
+                next.displacement_pages = transaction.map(|_| {
+                    parent
+                        .and_then(|s| s.displacement_pages.clone())
+                        .unwrap_or_default()
+                });
                 self.pose_upload_bytes += next.capture_displacement(
                     context,
                     appearances.ok_or(HISTORY_CAPACITY)?,
@@ -562,6 +650,10 @@ impl MotionFrame {
         let (buffer, residency) =
             context.upload_buffer_with_allocation("3D motion frame", usage, payload.bytes())?;
         self.pose_upload_bytes += replay_bytes;
+        // Never recycle a partially written run if packing or uploading failed.
+        if transaction.is_some() && !next.rigid.is_empty() {
+            next.recycle = Some(recycle.unwrap_or_default());
+        }
         self.history.record(context, view, inputs.temporal, next)?;
         Ok(MotionUpload {
             buffer,
