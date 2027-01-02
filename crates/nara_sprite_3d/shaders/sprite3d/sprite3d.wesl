@@ -368,3 +368,16 @@ fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f) -> vec4f {
     _ = coverage(pixel_uv(v,s),s,front);
     return ReactiveDepthOut(s.surface.w, displaced_frag_depth(relative));
 }
+@if(!DEPTH_MAP)
+@fragment fn fs_bloom_mask(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let s = sprites[v.index];
+    _ = coverage(pixel_uv(v,s),s,front);
+    return saturate(s.depth_params.w);
+}
+@if(DEPTH_MAP)
+@fragment fn fs_bloom_mask(v: Vertex, @builtin(front_facing) front: bool) -> ReactiveDepthOut {
+    let s = sprites[v.index];
+    let relative = v.relative + depth_map_axis(v, s, s.right.xyz, s.up.xyz) * depth_map_offset(v, s);
+    _ = coverage(pixel_uv(v,s),s,front);
+    return ReactiveDepthOut(saturate(s.depth_params.w), displaced_frag_depth(relative));
+}

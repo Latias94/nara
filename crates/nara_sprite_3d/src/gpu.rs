@@ -187,6 +187,7 @@ impl Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         kind: Pass,
+        slot: Slot,
         board: Option<&ViewBlackboard<'_, '_>>,
     ) -> Result<(), WgpuRenderError> {
         let id = view.view.id;
@@ -195,7 +196,7 @@ impl Sprite3dFeature {
             return Err(WgpuRenderError::StaleExtraction);
         };
         self.resources
-            .prepare(gpu, view, items, history, kind, Slot::Camera, None, board)
+            .prepare(gpu, view, items, history, kind, slot, None, board)
     }
     fn prepare_shadow<const LOCAL: bool>(
         &mut self,
@@ -249,7 +250,8 @@ impl RenderFeature3d for Sprite3dFeature {
                 | FeatureFlags::SHADOW_CASCADES
                 | FeatureFlags::WRITE_SURFACE_NORMALS
                 | FeatureFlags::WRITE_SURFACE_VELOCITY
-                | FeatureFlags::WRITE_REACTIVE_MASK,
+                | FeatureFlags::WRITE_REACTIVE_MASK
+                | FeatureFlags::WRITE_BLOOM_MASK,
             shared_reads: &[FeatureTextureRead {
                 key: CLOUD,
                 hook: FeatureHook::Prepare,
@@ -571,6 +573,11 @@ impl RenderFeature3d for Sprite3dFeature {
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.get(&view.id).is_some_and(|v| !v.is_empty())
     }
+    fn writes_bloom_mask_for_view(&self, view: &ExtractedView) -> bool {
+        self.views
+            .get(&view.id)
+            .is_some_and(|v| v.iter().any(|item| item.sprite.bloom_contribution < 1.0))
+    }
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
         for item in self.views.get(&view.id).into_iter().flatten() {
             if let Some(bounds) = item.shadow_bounds() {
@@ -583,7 +590,7 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, board.attachments(), Pass::Depth, None)
+        self.prepare_view(gpu, board.attachments(), Pass::Depth, Slot::Camera, None)
     }
     fn depth_prepass(
         &mut self,
@@ -636,7 +643,7 @@ impl RenderFeature3d for Sprite3dFeature {
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.prepare_view(gpu, view, Pass::Color, Some(board))?;
+        self.prepare_view(gpu, view, Pass::Color, Slot::Camera, Some(board))?;
         if self.silhouettes.is_active_for_view(view.view)
             && let Some(draws) = self.resources.silhouette(gpu, view)
         {
@@ -659,7 +666,12 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, view, output.into(), None)?;
+        let slot = if output == FeatureSurfaceOutputs::BloomMask {
+            Slot::BloomMask
+        } else {
+            Slot::Camera
+        };
+        self.prepare_view(gpu, view, output.into(), slot, None)?;
         self.reactive_outline = if output == FeatureSurfaceOutputs::ReactiveMask {
             self.resources.silhouette(gpu, view)
         } else {
@@ -669,11 +681,16 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn draw_surface_output(
         &mut self,
-        _: FeatureSurfaceOutputs,
+        output: FeatureSurfaceOutputs,
         pass: &mut wgpu::RenderPass<'_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.resources.draw(pass, view.view.id, Slot::Camera);
+        let slot = if output == FeatureSurfaceOutputs::BloomMask {
+            Slot::BloomMask
+        } else {
+            Slot::Camera
+        };
+        self.resources.draw(pass, view.view.id, slot);
         if let Some(outline) = self.reactive_outline.take() {
             outline.draw(pass);
         }

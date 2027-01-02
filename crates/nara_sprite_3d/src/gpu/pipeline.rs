@@ -24,6 +24,7 @@ pub(super) enum Pass {
     Normals,
     Velocity,
     Reactive,
+    BloomMask,
     OccludedSilhouette,
     ReactiveSilhouette,
 }
@@ -33,6 +34,7 @@ impl From<FeatureSurfaceOutputs> for Pass {
             FeatureSurfaceOutputs::Normals => Self::Normals,
             FeatureSurfaceOutputs::Velocity => Self::Velocity,
             FeatureSurfaceOutputs::ReactiveMask => Self::Reactive,
+            FeatureSurfaceOutputs::BloomMask => Self::BloomMask,
         }
     }
 }
@@ -45,6 +47,7 @@ impl Pass {
             Self::Normals => "fs_normals",
             Self::Velocity => "fs_velocity",
             Self::Reactive => "fs_reactive",
+            Self::BloomMask => "fs_bloom_mask",
             Self::ReactiveSilhouette => "fs_silhouette_reactive",
             Self::OccludedSilhouette => "fs_occluded_silhouette",
         }
@@ -276,14 +279,20 @@ impl Pipelines {
                         }),
                         _ => None,
                     },
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if kind == Pass::BloomMask {
+                        wgpu::ColorWrites::RED
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
                 });
                 let count = usize::from(target.is_some());
                 let targets = [target];
                 let depth = depth_state(
                     Format::Depth32Float,
                     matches!(kind, Pass::Depth | Pass::Shadow | Pass::Color),
-                    if matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette) {
+                    if kind == Pass::BloomMask {
+                        wgpu::CompareFunction::Equal
+                    } else if matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette) {
                         wgpu::CompareFunction::Less
                     } else {
                         wgpu::CompareFunction::GreaterEqual
@@ -528,5 +537,9 @@ mod tests {
     #[test]
     fn webgpu_core_reactive_mask() {
         check(Pass::Reactive)
+    }
+    #[test]
+    fn webgpu_core_bloom_mask() {
+        check(Pass::BloomMask)
     }
 }

@@ -1092,3 +1092,90 @@ fn layered_paperdoll_composites_with_unified_outline_flash_lru_reuse_and_cpu_pic
         );
     });
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn sprite3d_bloom_contribution_exempts_bright_sprite_without_affecting_neighbor() {
+    use nara_render_core::gpu::post_process::{BloomMode, BloomSettings, HdrSettings};
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let first = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert((
+            HdrSettings::linear(),
+            BloomSettings {
+                enabled: true,
+                mode: BloomMode::MipChain,
+                threshold: 1.0,
+                soft_knee: 0.0,
+                intensity: 1.5,
+                radius: 12.0,
+            },
+        ));
+        w.spawn((
+            DirectionalLight {
+                intensity: 6.0,
+                shadows_enabled: false,
+                ..Default::default()
+            },
+            Transform::IDENTITY.with_looking_to(Vec3::NEG_Z, Vec3::Y),
+        ));
+        // Left sprite: normal bloom_contribution = 1.0 (should emit a bright bloom halo).
+        {
+            let mut s = w.get_mut::<Sprite3d>(first).unwrap();
+            *s = white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_bloom_contribution(1.0);
+        }
+        *w.get_mut::<Transform>(first).unwrap() = Transform::from_xyz(-1.2, 0.0, 0.0);
+        // Right sprite: identical geometry & lighting, but bloom_contribution = 0.0 (exempt).
+        w.spawn((
+            white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_bloom_contribution(0.0),
+            Transform::from_xyz(1.2, 0.0, 0.0),
+        ));
+    });
+    let frame = scene.render("sprite-selective-bloom");
+    let px = |x: usize, y: usize| {
+        let i = (y * WIDTH as usize + x) * 4;
+        [frame[i], frame[i + 1], frame[i + 2]]
+    };
+    let h = frame.len() / (WIDTH as usize * 4);
+    let mid_y = h / 2;
+    // Locate the left and right bright sprite interiors along the midline.
+    let left_xs: Vec<usize> = (0..WIDTH as usize / 2)
+        .filter(|&x| px(x, mid_y)[0] > 230)
+        .collect();
+    let right_xs: Vec<usize> = (WIDTH as usize / 2..WIDTH as usize)
+        .filter(|&x| px(x, mid_y)[0] > 230)
+        .collect();
+    assert!(!left_xs.is_empty(), "left bright sprite missing");
+    assert!(!right_xs.is_empty(), "right bright sprite missing");
+    // Sample un-bloomed background corner and 6 pixels outside each sprite's outer edge:
+    // left blooms strongly above the background, while right stays bit-identical to background.
+    let bg = px(2, 2);
+    let left_halo = px(left_xs[0].saturating_sub(6), mid_y);
+    let right_halo = px(
+        (right_xs[right_xs.len() - 1] + 6).min(WIDTH as usize - 1),
+        mid_y,
+    );
+    assert!(
+        left_halo[0] > bg[0].saturating_add(20),
+        "expected visible bloom halo beside bloom_contribution=1.0 sprite (bg={bg:?}, left_halo={left_halo:?})"
+    );
+    assert!(
+        right_halo
+            .iter()
+            .zip(bg)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
+        "expected zero bloom halo beside bloom_contribution=0.0 sprite (bg={bg:?}, right_halo={right_halo:?})"
+    );
+}

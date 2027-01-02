@@ -223,8 +223,8 @@ impl BloomSettings {
             enabled: true,
             mode: BloomMode::MipChain,
             threshold: 1.0,
-            soft_knee: 0.0,
-            intensity: 0.15,
+            soft_knee: 0.3,
+            intensity: 0.08,
             radius: 4.0,
         }
     }

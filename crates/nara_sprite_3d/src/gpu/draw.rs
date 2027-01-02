@@ -27,6 +27,7 @@ fn shadow_light(matrix: Mat4, caster_direction: Vec3) -> Vec4 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Slot {
     Camera,
+    BloomMask,
     Cascade(usize),
     Local(usize),
 }
@@ -147,6 +148,9 @@ impl Upload {
             let start = self.instances.len() as u32;
             for item in batch {
                 if matches!(slot, Slot::Local(_)) && !item.sprite.cast_local_shadows {
+                    continue;
+                }
+                if slot == Slot::BloomMask && !(item.sprite.bloom_contribution < 1.0) {
                     continue;
                 }
                 if let Some(packed) = instance(item) {
