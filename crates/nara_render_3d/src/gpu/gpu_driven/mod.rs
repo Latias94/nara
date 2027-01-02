@@ -177,7 +177,7 @@ fn cull_buffer(binding: u32, ty: BufferBindingType, size: u64) -> wgpu::BindGrou
 }
 
 /// Slot offsets for one indirect-culled opaque draw batch.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct IndirectBatch {
     pub(super) argument: u32,
     pub(super) instance_base: u32,
@@ -1052,6 +1052,13 @@ fn fill_views(
             })
             .map(|mesh| {
                 let material = scene.instances.materials.get(draw.material);
+                let bloom_exempt = scene.instances.materials.has_bloom_exempt()
+                    && batch.has_visible_bloom_exempt(
+                        scene,
+                        &batches.cull,
+                        batches.camera.forward,
+                        slots,
+                    );
                 (
                     mesh.page_id(),
                     batch.layer,
@@ -1059,6 +1066,7 @@ fn fill_views(
                     material.uses_tier2,
                     material.binding_key(draw.material, scene.bindless.contains(draw.material)),
                     draw.route.scene_color,
+                    bloom_exempt,
                 )
             });
         let merge = key.is_some() && key == previous;

@@ -154,7 +154,7 @@ pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution,
 pub use {
     binding::{
         UiBindable, UiBindingDiagnostic, UiBindingDiagnostics, UiBindingIssue, UiDataSource,
-        UiProjectionRejection,
+        UiFromValue, UiProjectionRejection,
     },
     document::UiDocument,
     font::FontFaceLoader,
@@ -205,7 +205,7 @@ pub mod prelude {
         VerticalUiNode, WorldBar, WorldHudContent, WorldHudOverlayConfig, WorldHudOverlayMode,
         WorldHudSyncSet, WorldLabel,
         binding::{
-            UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
+            UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase, UiFromValue,
             UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
         },
         extract_glossary_links, mount_ui_asset, solve_tooltip_rect,

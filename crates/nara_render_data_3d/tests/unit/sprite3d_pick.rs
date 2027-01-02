@@ -34,11 +34,13 @@ mod hdr_pick_tests {
             flip_y: false,
             alpha_cutoff: 0.5,
             double_sided: true,
-            sharp_bilinear: true,
+            filter_mode: Sprite3dFilterMode::SharpBilinear,
             outline_alpha: 0.0,
             outline_width_texels: 0.0,
             sort_key: 0.0,
             image: Some(image),
+            layer_images: Vec::new(),
+            depth_map: None,
         };
         let left_ray = Ray3d::new(Vec3::new(-0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
         let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
@@ -123,7 +125,11 @@ mod hdr_pick_tests {
             .unwrap(),
         ));
 
-        for sharp_bilinear in [true, false] {
+        for filter_mode in [
+            Sprite3dFilterMode::Linear,
+            Sprite3dFilterMode::SharpBilinear,
+            Sprite3dFilterMode::Nearest,
+        ] {
             let quad = Sprite3dPickQuad {
                 entity: Entity::PLACEHOLDER,
                 render_layers: RenderLayers::DEFAULT,
@@ -136,11 +142,13 @@ mod hdr_pick_tests {
                 flip_y: false,
                 alpha_cutoff: 0.5,
                 double_sided: true,
-                sharp_bilinear,
+                filter_mode,
                 outline_alpha: 0.0,
                 outline_width_texels: 0.0,
                 sort_key: 0.0,
                 image: Some(Arc::clone(&image)),
+                layer_images: Vec::new(),
+                depth_map: None,
             };
             let mut batch = Sprite3dPickBatch::default();
             batch.push(quad.clone(), Vec3::ZERO, Vec3::ZERO);
@@ -235,11 +243,13 @@ fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.5,
-        sharp_bilinear: false,
+        filter_mode: Sprite3dFilterMode::Linear,
         outline_width_texels: 0.0,
         outline_alpha: 0.0,
         sort_key: 0.0,
         image: None,
+        layer_images: Vec::new(),
+        depth_map: None,
     };
     let ray = Ray3d::new(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z).unwrap();
     assert!(quad.intersect_ray(ray, 10.0).is_some());
@@ -276,11 +286,13 @@ fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.75,
-        sharp_bilinear: true,
+        filter_mode: Sprite3dFilterMode::SharpBilinear,
         outline_width_texels: 1.0,
         outline_alpha: 1.0,
         sort_key: 0.0,
         image: Some(image),
+        layer_images: Vec::new(),
+        depth_map: None,
     };
     // u = 128.9 / 256 => local_x = 2*u - 1. Snaps to 128.5, left neighbor 127.5 is opaque.
     let u = 128.9_f32 / 256.0;
@@ -331,11 +343,13 @@ fn sprite_pick_preserves_f64_precision_and_positive_zero_at_large_coordinates() 
         flip_y: false,
         double_sided: true,
         alpha_cutoff: 0.0,
-        sharp_bilinear: false,
+        filter_mode: Sprite3dFilterMode::Linear,
         outline_width_texels: 0.0,
         outline_alpha: 0.0,
         sort_key: 0.0,
         image: None,
+        layer_images: Vec::new(),
+        depth_map: None,
     };
     let ray = Ray3d::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z).unwrap();
     let (hit, dist_f64) = quad
@@ -358,4 +372,280 @@ fn sprite_pick_preserves_f64_precision_and_positive_zero_at_large_coordinates() 
         .expect("on-plane hit");
     assert_eq!(zero_hit.distance.to_bits(), 0.0_f32.to_bits());
     assert_eq!(zero_f64.to_bits(), 0.0_f64.to_bits());
+}
+
+#[test]
+fn sprite3d_pick_nearest_filter_mode_and_layered_alpha_union() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent};
+    // 2x1: left opaque, right transparent.
+    let img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, 255, 255, 255, 255, 0],
+        )
+        .unwrap(),
+    );
+    let mut quad = Sprite3dPickQuad {
+        entity: Entity::from_bits(55),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::X,
+        up_half: Vec3::Y,
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        alpha_cutoff: 0.375,
+        double_sided: true,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        outline_alpha: 0.0,
+        outline_width_texels: 0.0,
+        sort_key: 0.0,
+        image: Some(Arc::clone(&img)),
+        layer_images: Vec::new(),
+        depth_map: None,
+    };
+    // At x = 0.125 (u = 0.5625), Nearest snaps to right texel (alpha = 0) -> miss,
+    // while Linear interpolates alpha = 0.375 -> hit.
+    let boundary_ray = Ray3d::new(Vec3::new(0.125, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(quad.intersect_ray(boundary_ray, 5.0).is_none());
+    quad.filter_mode = Sprite3dFilterMode::Linear;
+    assert!(quad.intersect_ray(boundary_ray, 5.0).is_some());
+
+    // Multi-layer Porter-Duff alpha union + semi-transparent accumulation + unified outline.
+    let left_layer = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![
+                255, 255, 255, 255, // texel 0: opaque
+                255, 255, 255, 102, // texel 1: ~0.4 alpha
+                0, 0, 0, 0, // texel 2: transparent
+                0, 0, 0, 0, // texel 3: transparent
+            ],
+        )
+        .unwrap(),
+    );
+    let right_layer = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![
+                0, 0, 0, 0, // texel 0: transparent
+                255, 255, 255, 102, // texel 1: ~0.4 alpha -> composite ~0.64 >= 0.5
+                255, 255, 255, 255, // texel 2: opaque
+                0, 0, 0, 0, // texel 3: transparent (1 texel from texel 2 for outline)
+            ],
+        )
+        .unwrap(),
+    );
+    let layered = Sprite3dPickQuad {
+        alpha_cutoff: 0.5,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        image: Some(Arc::clone(&left_layer)),
+        layer_images: vec![(left_layer, 1.0), (right_layer, 1.0)],
+        ..quad
+    };
+    let ray_for_texel = |t: usize| {
+        let u = (t as f32 + 0.5) / 4.0;
+        let x = 2.0 * u - 1.0;
+        Ray3d::new(Vec3::new(x, 0.0, 2.0), Vec3::NEG_Z).unwrap()
+    };
+    assert!(layered.intersect_ray(ray_for_texel(0), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(1), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(2), 5.0).is_some());
+    assert!(layered.intersect_ray(ray_for_texel(3), 5.0).is_none());
+
+    // Enabling outline catches texel 3 adjacent to right_layer's opaque texel 2.
+    let outlined = Sprite3dPickQuad {
+        outline_alpha: 1.0,
+        outline_width_texels: 1.0,
+        ..layered
+    };
+    assert!(outlined.intersect_ray(ray_for_texel(3), 5.0).is_some());
+}
+
+#[test]
+fn sprite3d_pick_depth_map_displaces_hit_distance_and_beats_front_card() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent};
+    // 2x1 depth map: left texel = 0 (near_offset = +1.5), right texel = 255 (far_offset = -1.5).
+    let depth_img = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 0, 0, 255, 255, 255, 255, 255],
+        )
+        .unwrap(),
+    );
+    let rear_card = Sprite3dPickQuad {
+        entity: Entity::from_bits(101),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::X,
+        up_half: Vec3::Y,
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        outline_alpha: 0.0,
+        outline_width_texels: 0.0,
+        sort_key: 0.0,
+        image: None,
+        layer_images: Vec::new(),
+        depth_map: Some(Sprite3dPickDepthMap {
+            image: Arc::clone(&depth_img),
+            near_offset: 1.5,
+            far_offset: -1.5,
+            view_ray_axis: false,
+        }),
+    };
+    let front_card = Sprite3dPickQuad {
+        entity: Entity::from_bits(102),
+        center: Vec3::new(0.0, 0.0, 0.5),
+        depth_map: None,
+        ..rear_card.clone()
+    };
+
+    // Left half (u = 0.25): rear card displaces from z = 0 to z = +1.5 (distance = 4.5),
+    // beating the flat front card at z = +0.5 (distance = 5.5).
+    let left_ray = Ray3d::new(Vec3::new(-0.5, 0.0, 6.0), Vec3::NEG_Z).unwrap();
+    let rear_left = rear_card.intersect_ray(left_ray, 10.0).unwrap();
+    let front_left = front_card.intersect_ray(left_ray, 10.0).unwrap();
+    assert!((rear_left.distance - 4.5).abs() < 1e-5);
+    assert!((front_left.distance - 5.5).abs() < 1e-5);
+    assert!(rear_left.distance < front_left.distance);
+    assert!((rear_left.point.z - 1.5).abs() < 1e-5);
+
+    // Right half (u = 0.75): rear card displaces backward to z = -1.5 (distance = 7.5),
+    // losing to the front card at z = +0.5 (distance = 5.5).
+    let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 6.0), Vec3::NEG_Z).unwrap();
+    let rear_right = rear_card.intersect_ray(right_ray, 10.0).unwrap();
+    let front_right = front_card.intersect_ray(right_ray, 10.0).unwrap();
+    assert!((rear_right.distance - 7.5).abs() < 1e-5);
+    assert!(front_right.distance < rear_right.distance);
+
+    // Displaced hit beyond max_distance or behind ray origin is cleanly rejected;
+    // base plane beyond max_distance pulled within limit by positive offset still hits.
+    assert!(rear_card.intersect_ray(right_ray, 7.0).is_none());
+    assert!(rear_card.intersect_ray(left_ray, 5.0).is_some());
+    let close_ray = Ray3d::new(Vec3::new(-0.5, 0.0, 1.0), Vec3::NEG_Z).unwrap();
+    assert!(rear_card.intersect_ray(close_ray, 5.0).is_none());
+
+    // ViewRay axis displaces directly along -ray.direction even for an oblique ray.
+    let oblique_dir = Vec3::new(0.6, 0.0, -0.8).normalize();
+    let oblique_origin = Vec3::new(-0.5, 0.0, 0.0) - oblique_dir * 5.0;
+    let oblique_ray = Ray3d::new(oblique_origin, oblique_dir).unwrap();
+    let view_ray_card = Sprite3dPickQuad {
+        depth_map: Some(Sprite3dPickDepthMap {
+            image: depth_img,
+            near_offset: 1.5,
+            far_offset: -1.5,
+            view_ray_axis: true,
+        }),
+        ..rear_card
+    };
+    let vr_hit = view_ray_card.intersect_ray(oblique_ray, 10.0).unwrap();
+    assert!((vr_hit.distance - 3.5).abs() < 1e-5);
+}
+
+#[test]
+fn sprite3d_pick_nearest_half_texel_outline_and_linear_complementary_layers() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent};
+    // P2[7]: 4x1 image with [opaque, opaque, transparent, transparent], Nearest + 0.5-texel outline.
+    // At u = 0.51 (just inside texel 2), raw u - 0.5/4 = 0.385 lands in opaque texel 1 -> HIT.
+    // At u = 0.65 (middle of texel 2), raw u - 0.5/4 = 0.525 stays in transparent texel 2 -> MISS.
+    let strip = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![
+                255, 255, 255, 255, // texel 0: opaque
+                255, 255, 255, 255, // texel 1: opaque
+                255, 255, 255, 0, // texel 2: transparent
+                255, 255, 255, 0, // texel 3: transparent
+            ],
+        )
+        .unwrap(),
+    );
+    let outline_quad = Sprite3dPickQuad {
+        entity: Entity::from_bits(201),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::X,
+        up_half: Vec3::Y,
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+        filter_mode: Sprite3dFilterMode::Nearest,
+        outline_alpha: 1.0,
+        outline_width_texels: 0.5,
+        sort_key: 0.0,
+        image: Some(Arc::clone(&strip)),
+        layer_images: Vec::new(),
+        depth_map: None,
+    };
+    let ray_u = |u: f32| Ray3d::new(Vec3::new(2.0 * u - 1.0, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(
+        outline_quad.intersect_ray(ray_u(0.51), 5.0).is_some(),
+        "Nearest 0.5-texel outline must sample from raw u=0.51 into opaque texel 1"
+    );
+    assert!(
+        outline_quad.intersect_ray(ray_u(0.65), 5.0).is_none(),
+        "Nearest 0.5-texel outline at u=0.65 must stay inside transparent texel 2"
+    );
+
+    // Same 0.5-texel Nearest outline behavior for layered sprites.
+    let layered_outline = Sprite3dPickQuad {
+        layer_images: vec![(strip, 1.0)],
+        ..outline_quad.clone()
+    };
+    assert!(layered_outline.intersect_ray(ray_u(0.51), 5.0).is_some());
+    assert!(layered_outline.intersect_ray(ray_u(0.65), 5.0).is_none());
+
+    // P2[8]: 2x1 complementary layers [1, 0] + [0, 1] in Linear mode with alpha_cutoff = 0.9.
+    // GPU composites per texel to [1.0, 1.0] BEFORE bilinear filtering, so u = 0.5 has alpha 1.0 -> HIT.
+    let left_only = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, 255, 0, 0, 0, 0],
+        )
+        .unwrap(),
+    );
+    let right_only = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 0, 0, 0, 255, 255, 255, 255],
+        )
+        .unwrap(),
+    );
+    let complementary = Sprite3dPickQuad {
+        entity: Entity::from_bits(202),
+        alpha_cutoff: 0.9,
+        filter_mode: Sprite3dFilterMode::Linear,
+        outline_alpha: 0.0,
+        outline_width_texels: 0.0,
+        image: Some(Arc::clone(&left_only)),
+        layer_images: vec![(left_only, 1.0), (right_only, 1.0)],
+        ..outline_quad
+    };
+    assert!(
+        complementary.intersect_ray(ray_u(0.5), 5.0).is_some(),
+        "Linear complementary layers must composite per texel before bilinear filtering at u=0.5"
+    );
 }

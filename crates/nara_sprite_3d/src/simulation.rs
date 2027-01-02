@@ -1,6 +1,7 @@
 use crate::{
-    Sprite3d, Sprite3dDirectionalSet, Sprite3dFacingMode, Sprite3dOccludedSilhouette,
-    Sprite3dShadowPolicy, Sprite3dSortMode,
+    MAX_SPRITE3D_LAYERS, Sprite3d, Sprite3dDepthMapAxis, Sprite3dDirectionalSet,
+    Sprite3dFacingMode, Sprite3dLayers, Sprite3dOccludedSilhouette, Sprite3dShadowPolicy,
+    Sprite3dSortMode,
     geometry::{Card, card_scale},
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -8,7 +9,7 @@ use nara_asset::{AssetResolver, AssetServer, AssetStates, Assets, image::ImageAs
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
-use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
+use nara_render_data_3d::{Sprite3dPickDepthMap, Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialConsumerSet, Transform};
 use nara_sprite_anim::SpriteFrameState;
 use std::sync::Arc;
@@ -153,6 +154,11 @@ impl Sprite3d {
         s.rim_color = linear(s.rim_color, LinearRgb::WHITE);
         s.rim_strength = finite(s.rim_strength, 0.).max(0.);
         s.reactive_strength = finite(s.reactive_strength, 0.85).clamp(0., 1.);
+        s.bloom_contribution = finite(s.bloom_contribution, 1.).clamp(0., 1.);
+        if let Some(dm) = &mut s.depth_map {
+            dm.near_offset = finite(dm.near_offset, 0.);
+            dm.far_offset = finite(dm.far_offset, 0.);
+        }
         s.sort_order = finite(s.sort_order, 0.);
         if let Sprite3dSortMode::FootY { bias } = &mut s.sort_mode {
             *bias = finite(*bias, 0.);
@@ -176,6 +182,20 @@ impl Sprite3d {
     }
 }
 
+pub(crate) fn pick_depth_map(
+    sprite: &Sprite3d,
+    resolved: Option<Arc<ImageAsset>>,
+) -> Option<Sprite3dPickDepthMap> {
+    let dm = sprite.depth_map.as_ref()?;
+    let image = resolved.or_else(|| dm.image.inline_asset().cloned())?;
+    Some(Sprite3dPickDepthMap {
+        image,
+        near_offset: dm.near_offset,
+        far_offset: dm.far_offset,
+        view_ray_axis: dm.axis == Sprite3dDepthMapAxis::ViewRay,
+    })
+}
+
 impl Card<'_> {
     /// Uses the resolved local mirror axes and split center, even far from the origin.
     pub fn intersect_ray(
@@ -197,6 +217,18 @@ impl Card<'_> {
         render_layers: RenderLayers,
         image: Option<Arc<ImageAsset>>,
     ) -> Option<Sprite3dPickQuad> {
+        self.pick_quad_with_layers(entity, sprite, render_layers, image, Vec::new())
+    }
+
+    /// World-space pick geometry carrying optional composited multi-layer alpha stacks.
+    pub fn pick_quad_with_layers(
+        &self,
+        entity: Entity,
+        sprite: &Sprite3d,
+        render_layers: RenderLayers,
+        image: Option<Arc<ImageAsset>>,
+        layer_images: Vec<(Arc<ImageAsset>, f32)>,
+    ) -> Option<Sprite3dPickQuad> {
         let pose = self.pose;
         if !self.region.is_valid_uv() || !sprite.tint.a.is_finite() || sprite.tint.a <= 0. {
             return None;
@@ -217,11 +249,13 @@ impl Card<'_> {
             flip_y: self.flip_y,
             alpha_cutoff: (sprite.alpha_cutoff / sprite.tint.a).min(f32::MAX),
             double_sided: sprite.double_sided,
-            sharp_bilinear: sprite.sharp_bilinear,
+            filter_mode: sprite.filter_mode,
             outline_alpha: sprite.outline_color.a,
             outline_width_texels: sprite.outline_width_texels,
             sort_key: finite(sort_key, 0.),
             image,
+            layer_images,
+            depth_map: pick_depth_map(sprite, None),
         })
     }
 }
@@ -233,6 +267,7 @@ type Source<'w> = (
     Option<&'w Transform>,
     Option<&'w Sprite3dDirectionalSet>,
     Option<&'w SpriteFrameState>,
+    Option<&'w Sprite3dLayers>,
     Option<&'w RenderLayers>,
     Option<&'w InheritedVisibility>,
 );
@@ -243,6 +278,27 @@ struct AtlasSnapshots(
         (nara_asset::AssetSlotRevision, Arc<ImageAsset>),
     >,
 );
+fn resolve_slot_image(
+    slot: &nara_asset::AssetSlot<ImageAsset>,
+    server: Option<&AssetServer>,
+    states: Option<&AssetStates>,
+    images: Option<&Assets<ImageAsset>>,
+    cache: &mut AtlasSnapshots,
+) -> Option<Arc<ImageAsset>> {
+    slot.inline_asset().cloned().or_else(|| {
+        let resolved = AssetResolver::resolve_from(Some(slot), server, states, images);
+        let (handle, value) = (resolved.handle?, resolved.value?);
+        let revision = images?.slot_revision(handle);
+        let entry = cache
+            .0
+            .entry(handle)
+            .or_insert_with(|| (revision, Arc::new(value.clone())));
+        if entry.0 != revision {
+            *entry = (revision, Arc::new(value.clone()));
+        }
+        Some(entry.1.clone())
+    })
+}
 fn publish(
     sprites: Query<Source<'_>>,
     poses: Option<Res<CameraPresentationPoses>>,
@@ -253,39 +309,68 @@ fn publish(
     mut snapshot: ResMut<Sprite3dPickSnapshot>,
 ) {
     let batch = snapshot.begin_simulation();
-    for (entity, sprite, global, local, directions, frame, layers, visibility) in &sprites {
+    for (entity, sprite, global, local, directions, frame, sprite_layers, layers, visibility) in
+        &sprites
+    {
         if visibility.is_some_and(|v| !v.get()) {
             continue;
         }
         let transform = poses.as_ref().map_or(*global, |p| {
             GlobalTransform::from_affine(p.resolve(entity, global))
         });
-        let image = sprite.image.inline_asset().cloned().or_else(|| {
-            let resolved = AssetResolver::resolve_from(
-                Some(&sprite.image),
+        let mut layer_images = Vec::new();
+        if let Some(stack) = sprite_layers {
+            for layer in stack
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .take(MAX_SPRITE3D_LAYERS)
+            {
+                let tint_a = finite(layer.tint.a, 1.).clamp(0., 1.);
+                if tint_a <= 0. {
+                    continue;
+                }
+                if let Some(img) = resolve_slot_image(
+                    &layer.image,
+                    server.as_deref(),
+                    states.as_deref(),
+                    images.as_deref(),
+                    &mut cache,
+                ) {
+                    layer_images.push((img, tint_a));
+                }
+            }
+        }
+        let image = if let Some((base, _)) = layer_images.first() {
+            Some(base.clone())
+        } else {
+            resolve_slot_image(
+                &sprite.image,
                 server.as_deref(),
                 states.as_deref(),
                 images.as_deref(),
-            );
-            let (handle, value) = (resolved.handle?, resolved.value?);
-            let revision = images.as_ref()?.slot_revision(handle);
-            let slot = cache
-                .0
-                .entry(handle)
-                .or_insert_with(|| (revision, Arc::new(value.clone())));
-            if slot.0 != revision {
-                *slot = (revision, Arc::new(value.clone()));
-            }
-            Some(slot.1.clone())
+                &mut cache,
+            )
+        };
+        let depth_map_image = sprite.depth_map.as_ref().and_then(|dm| {
+            resolve_slot_image(
+                &dm.image,
+                server.as_deref(),
+                states.as_deref(),
+                images.as_deref(),
+                &mut cache,
+            )
         });
         let sprite = sprite.sanitized();
         let card = sprite.simulation_card(&transform, local, directions, frame);
-        if let Some(q) = card.pick_quad(
+        if let Some(mut q) = card.pick_quad_with_layers(
             entity,
             &sprite,
             layers.copied().unwrap_or(sprite.render_layers),
             image,
+            layer_images,
         ) {
+            q.depth_map = pick_depth_map(&sprite, depth_map_image);
             batch.push(q, card.pose.anchor, card.pose.local_center_offset);
         }
     }

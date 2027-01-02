@@ -86,6 +86,8 @@ pub const DEPTH_LABEL: &str = "3d.depth";
 pub const NORMAL_LABEL: &str = "3d.normal";
 /// Graph label for the motion-vector texture of a 3D view.
 pub const VELOCITY_LABEL: &str = "3d.velocity";
+/// Graph label for the opt-in selective bloom contribution mask (`R8Unorm`) of a 3D view.
+pub const BLOOM_MASK_LABEL: &str = "3d.bloom_mask";
 /// Extraction demand for 3D temporal antialiasing, including camera mip bias.
 pub const TEMPORAL_AA_DEMAND: &str = "nara.post_process.temporal_aa";
 /// Extraction demand for 3D velocity even when the camera has no manual velocity component.
@@ -427,11 +429,19 @@ pub(super) enum PostProcessStep {
 
 #[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BloomStep {
-    Extract { mode: BloomMode, velocity: bool },
+    Extract {
+        mode: BloomMode,
+        velocity: bool,
+        bloom_mask: bool,
+    },
     Horizontal,
     Vertical,
-    Downsample { fine_mip: u32 },
-    Upsample { fine_mip: u32 },
+    Downsample {
+        fine_mip: u32,
+    },
+    Upsample {
+        fine_mip: u32,
+    },
 }
 
 /// Format of the renderer's linear HDR scene attachment.
@@ -461,9 +471,9 @@ impl SceneComposite {
         after: &[PassIndex],
         bloom: (BloomSettings, bool),
         view: Option<usize>,
-        velocity: Option<ResourceId>,
+        aux: (Option<ResourceId>, Option<ResourceId>),
     ) -> ResourceId {
-        bloom::declare(graph, scene, extent, after, bloom, view, velocity)
+        bloom::declare(graph, scene, extent, after, bloom, view, aux)
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -587,9 +597,28 @@ impl SceneComposite {
                 .as_ref()
                 .expect("initialized post-process settings")
                 .1;
-            let velocity = match step {
-                BloomStep::Extract { velocity: true, .. } => Some(pass.read(1)?),
-                _ => None,
+            let (velocity, bloom_mask) = match step {
+                BloomStep::Extract {
+                    velocity,
+                    bloom_mask,
+                    ..
+                } => {
+                    let mut read_index = 1;
+                    let vel = if velocity {
+                        let texture = pass.read(read_index)?;
+                        read_index += 1;
+                        Some(texture)
+                    } else {
+                        None
+                    };
+                    let mask = if bloom_mask {
+                        Some(pass.read(read_index)?)
+                    } else {
+                        None
+                    };
+                    (vel, mask)
+                }
+                _ => (None, None),
             };
             return native.bloom.record(
                 context,
@@ -598,7 +627,7 @@ impl SceneComposite {
                 step,
                 source,
                 output,
-                velocity,
+                (velocity, bloom_mask),
                 settings,
             );
         }
@@ -894,7 +923,7 @@ struct Settings {
     ca_grain_params: [f32; 4],
     grain_size: f32,
     grain_seed: u32,
-    _pad0: u32,
+    has_bloom_mask: u32,
     _pad1: u32,
 }
 
@@ -1000,7 +1029,7 @@ impl Settings {
             ],
             grain_size,
             grain_seed,
-            _pad0: 0,
+            has_bloom_mask: 0,
             _pad1: 0,
         }
     }

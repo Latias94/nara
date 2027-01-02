@@ -34,10 +34,16 @@ const REACTIVE: SurfaceOutput = (
     Render3dShared::REACTIVE_MASK_LABEL,
     wgpu::TextureFormat::R8Unorm,
 );
-pub(super) const SURFACES: [SurfaceOutput; 3] = [
+const BLOOM_MASK: SurfaceOutput = (
+    FeatureSurfaceOutputs::BloomMask,
+    Render3dShared::BLOOM_MASK_LABEL,
+    wgpu::TextureFormat::R8Unorm,
+);
+pub(super) const SURFACES: [SurfaceOutput; 4] = [
     reflectance::FEATURE_NORMALS,
     super::motion::FEATURE_VELOCITY,
     REACTIVE,
+    BLOOM_MASK,
 ];
 
 impl FeatureSurfaceOutputs {
@@ -46,6 +52,7 @@ impl FeatureSurfaceOutputs {
             Self::Normals => FeatureFlags::WRITE_SURFACE_NORMALS,
             Self::Velocity => FeatureFlags::WRITE_SURFACE_VELOCITY,
             Self::ReactiveMask => FeatureFlags::WRITE_REACTIVE_MASK,
+            Self::BloomMask => FeatureFlags::WRITE_BLOOM_MASK,
         }
     }
 }
@@ -95,7 +102,7 @@ pub(super) fn reconstruction_surfaces(
 
 fn surface_passes(
     writes: FeatureFlags,
-    requested: [bool; 3],
+    requested: [bool; 4],
 ) -> impl Iterator<Item = (PassId, SurfaceOutput)> {
     SURFACES
         .into_iter()
@@ -107,6 +114,7 @@ fn surface_passes(
             }
             let id = match output {
                 FeatureSurfaceOutputs::Normals => PassId("3d.feature_normals"),
+                FeatureSurfaceOutputs::BloomMask => PassId("3d.feature_bloom_mask"),
                 _ => PassId(label),
             };
             Some((id, surface))
@@ -114,8 +122,9 @@ fn surface_passes(
 }
 
 use attachments::{
-    depth_descriptor, extend_surfaces, needs_gtao, plan_attachment, plan_depth, plan_depth_resolve,
-    plan_gtao, plan_motion, plan_normals, plan_outline, plan_reflectance, plan_shading_normals,
+    depth_descriptor, extend_surfaces, needs_gtao, plan_attachment, plan_bloom_mask, plan_depth,
+    plan_depth_resolve, plan_gtao, plan_motion, plan_normals, plan_outline, plan_reflectance,
+    plan_shading_normals,
 };
 pub(super) use features::{
     SharedPlan, StageNeeds, feature_active, feature_stage, raster_feature_active,
@@ -268,6 +277,10 @@ pub(super) fn plan(
     let publish_depth =
         temporal || graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+    let publish_bloom_mask = graph.has_shared_transient_consumer(Render3dShared::BLOOM_MASK_LABEL);
+    let mesh_bloom_mask = publish_bloom_mask
+        && batches.shading != crate::CameraShading3d::Wireframe
+        && !batches.bloom_masks.is_empty();
     let reflectance = graph.format() == reflectance::FORMAT
         && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.produces_ssr(admitted.sample_count))
@@ -283,6 +296,7 @@ pub(super) fn plan(
             publish_normal,
             motion,
             temporal || graph.has_shared_transient_consumer(REACTIVE.1),
+            publish_bloom_mask,
         ],
     )
     .peekable();
@@ -684,6 +698,11 @@ pub(super) fn plan(
         && shared_plan
             .surface_writes
             .contains(FeatureFlags::WRITE_SURFACE_NORMALS);
+    let msaa_feature_bloom_mask = multisampled
+        && publish_bloom_mask
+        && shared_plan
+            .surface_writes
+            .contains(FeatureFlags::WRITE_BLOOM_MASK);
     let replay_normal = publish_normal && !mrt.normal;
     let opaque_normal = replay_normal && graph.has_opaque_consumer(Render3dShared::NORMAL_LABEL);
     let velocity_pass =
@@ -883,12 +902,27 @@ pub(super) fn plan(
             cloud,
         );
     }
+    if mesh_bloom_mask || msaa_feature_bloom_mask {
+        plan_bloom_mask(
+            renderer,
+            graph,
+            raster_depth,
+            transparent_scene_color,
+            multisampled,
+            mesh_bloom_mask,
+            msaa_feature_bloom_mask,
+        )?;
+    }
     for (id, (output, label, format)) in surface_passes {
         if msaa_feature_normal && output == FeatureSurfaceOutputs::Normals {
             continue;
         }
         if msaa_feature_velocity && output == FeatureSurfaceOutputs::Velocity {
             // Already recorded at 4× MSAA into `VELOCITY_SAMPLES` before `MOTION_RESOLVE`.
+            continue;
+        }
+        if msaa_feature_bloom_mask && output == FeatureSurfaceOutputs::BloomMask {
+            // Already recorded at 4× MSAA before `3d.bloom_mask_resolve`.
             continue;
         }
         let key = GraphResourceKey::new("nara.3d", label);
@@ -929,6 +963,7 @@ pub(super) fn plan(
         (
             graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
             cloud,
+            mesh_bloom_mask,
         ),
     );
     drop(materials);

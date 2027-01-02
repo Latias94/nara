@@ -15,6 +15,10 @@ pub use nara_render_data_3d::EnvironmentSettings3d;
 /// Immutable linear RGB radiance. Attach it to a 3D camera to supply its sky and image-based lighting.
 /// Each channel must be finite and in `0..=65504`, the nonnegative half-float range. An environment
 /// can contain at most 16,777,216 texels, with each dimension at most 8192. Clones share the texels.
+///
+/// PBR surfaces add `AmbientLight` on top of IBL diffuse irradiance; when lighting a scene with an
+/// `EnvironmentMap`, prefer setting `AmbientLight.intensity` to `0.0` so indirect lighting is not
+/// double-counted.
 #[derive(Clone, Debug, Component)]
 pub struct EnvironmentMap(EnvironmentSource);
 

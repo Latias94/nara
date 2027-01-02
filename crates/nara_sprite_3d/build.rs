@@ -8,13 +8,22 @@ use nara_shader_build::build::{
 #[cfg(feature = "wgpu")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
-        features: &[("PER_SAMPLE", false)],
+        features: &[("PER_SAMPLE", false), ("DEPTH_MAP", false)],
         ..BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")
     },
     BuiltinShader {
-        features: &[("PER_SAMPLE", true)],
+        features: &[("PER_SAMPLE", true), ("DEPTH_MAP", false)],
         ..BuiltinShader::stock("SPRITE_3D_MSAA", "sprite3d::sprite3d")
     },
+    BuiltinShader {
+        features: &[("PER_SAMPLE", false), ("DEPTH_MAP", true)],
+        ..BuiltinShader::stock("SPRITE_3D_DEPTH_MAP", "sprite3d::sprite3d")
+    },
+    BuiltinShader {
+        features: &[("PER_SAMPLE", true), ("DEPTH_MAP", true)],
+        ..BuiltinShader::stock("SPRITE_3D_DEPTH_MAP_MSAA", "sprite3d::sprite3d")
+    },
+    BuiltinShader::stock("SPRITE_3D_LAYER_COMPOSITE", "sprite3d::layer_composite"),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

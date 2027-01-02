@@ -19,11 +19,11 @@ pub use dispatch::UiBindingResult;
 pub use ecs::{UiBindingAppExt, UiBindingSet, UiProjectionRejection};
 pub(crate) use ecs::{is_exact_step, needs_cleanup_projection, project_world_hud, validate_mount};
 #[doc(hidden)]
-pub use field::UiField;
+pub use field::{UiArrayElement, UiField, build_ui_object};
 pub use fret_core::TransactionId;
 pub use fret_data::UiValue;
 pub use live::{UiEditPhase, UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits};
-pub use nara_ui_derive::UiBindable;
+pub use nara_ui_derive::{UiBindable, UiFromValue};
 
 /// Opts gameplay fields into projection and committed UI edits.
 ///
@@ -48,6 +48,42 @@ pub trait UiBindable {
     /// Writable fields must project their canonical value through `ui_field` for change detection.
     fn set_ui_field(&mut self, _field: &str, _value: &UiValue) -> bool {
         false
+    }
+
+    /// Encodes the full binding as a single [`UiValue`] (such as a [`UiValue::Object`] record).
+    fn to_ui_value(&self) -> Option<UiValue> {
+        None
+    }
+
+    /// Reports whether `value` can be applied atomically to `self` without mutating state.
+    ///
+    /// Returning `true` promises that an immediate [`apply_ui_value`](Self::apply_ui_value)
+    /// call with the same `value` will succeed without cross-field side effects.
+    fn can_apply_ui_value(&self, _value: &UiValue) -> bool {
+        false
+    }
+
+    /// Applies a whole [`UiValue`] atomically in place without partial mutation on rejection.
+    fn apply_ui_value(&mut self, _value: &UiValue) -> bool {
+        false
+    }
+}
+
+/// Constructs a bound value from a single [`UiValue`].
+///
+/// Kept separate from [`UiBindable`] so dynamically sized types and structs with
+/// `#[ui(skip)]` fields can still project and update in place without promising
+/// by-value reconstruction. Required for element types stored in `Option<T>` so
+/// live-preview cancellation can always restore cleared values.
+pub trait UiFromValue: Sized {
+    /// Constructs a new instance from a whole [`UiValue`].
+    fn from_ui_value(value: &UiValue) -> Option<Self>;
+
+    /// Constructs a value when its key is omitted from a [`UiValue::Object`].
+    ///
+    /// Returns `Some(None)` for `Option<T>` and `None` for required fields.
+    fn from_missing_ui_value() -> Option<Self> {
+        None
     }
 }
 

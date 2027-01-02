@@ -132,7 +132,10 @@ impl DeviceData {
                 },
             ))
         };
-        let outline_pass = matches!(pass, DrawPass::MToonOutline(..));
+        let outline_pass = matches!(
+            pass,
+            DrawPass::MToonOutline(..) | DrawPass::BloomMask(_, true)
+        );
         let base_active = !outline_pass
             || scene
                 .instances
@@ -430,6 +433,7 @@ pub(super) enum DrawPass {
     Outline(MsaaSamples),
     MToonOutline(wgpu::TextureFormat, MsaaSamples, DrawLayer),
     XRaySilhouette(wgpu::TextureFormat, MsaaSamples),
+    BloomMask(MsaaSamples, bool),
     Shadow,
 }
 

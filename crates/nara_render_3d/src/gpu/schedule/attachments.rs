@@ -473,6 +473,97 @@ pub(super) fn plan_outline(
     Ok(())
 }
 
+pub(super) fn plan_bloom_mask(
+    _renderer: &Gpu3dPass,
+    graph: &mut ViewGraph<'_>,
+    depth: GraphTextureHandle,
+    scene_color: Option<GraphTextureHandle>,
+    multisampled: bool,
+    mesh: bool,
+    features: bool,
+) -> GpuResult {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+    let extent = graph.extent();
+    let (prior, first) = graph.shared_transient(
+        Render3dShared::BLOOM_MASK_LABEL,
+        texture::BLOOM_MASK,
+        PooledTextureDescriptor::target(extent, FORMAT),
+    )?;
+    let mask = if first {
+        prior
+    } else {
+        graph.next_version(prior)
+    };
+    if multisampled {
+        let mut descriptor = multisampled_color_descriptor(extent, FORMAT, 4);
+        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let scratch = graph.transient(texture::BLOOM_MASK, descriptor);
+        if mesh {
+            let mut reads = [depth, depth];
+            let mut read_count = 1;
+            if let Some(scene_color) = scene_color {
+                reads[read_count] = scene_color;
+                read_count += 1;
+            }
+            graph.add_pass(
+                PassId(Render3dShared::BLOOM_MASK_LABEL),
+                BLOOM_MASK_FIRST,
+                &reads[..read_count],
+                &[scratch.with_key(texture::COLOR)],
+            );
+        }
+        let resolved_source = if features {
+            let inputs = [depth, scratch.with_key(texture::BLOOM_MASK)];
+            let (input_count, output) = if mesh {
+                (2, graph.next_version(scratch))
+            } else {
+                (1, scratch)
+            };
+            graph.add_pass(
+                PassId("3d.feature_bloom_mask_samples"),
+                FEATURE_BLOOM_MASK_MSAA,
+                &inputs[..input_count],
+                &[output.with_key(texture::BLOOM_MASK)],
+            );
+            output
+        } else {
+            scratch
+        };
+        let resolve_reads = [
+            resolved_source.with_key(texture::COPY_SOURCE),
+            prior.with_key(texture::COPY_DESTINATION),
+        ];
+        graph.add_pass(
+            PassId("3d.bloom_mask_resolve"),
+            if first {
+                BLOOM_MASK_RESOLVE
+            } else {
+                BLOOM_MASK_RESOLVE_LOAD
+            },
+            &resolve_reads[..1 + usize::from(!first)],
+            &[mask.with_key(texture::BLOOM_MASK)],
+        );
+    } else {
+        let mut reads = [depth, prior, prior];
+        let mut read_count = 1 + usize::from(!first);
+        if let Some(scene_color) = scene_color {
+            reads[read_count] = scene_color;
+            read_count += 1;
+        }
+        graph.add_pass(
+            PassId(Render3dShared::BLOOM_MASK_LABEL),
+            if first {
+                BLOOM_MASK_FIRST
+            } else {
+                BLOOM_MASK_NEXT
+            },
+            &reads[..read_count],
+            &[mask.with_key(texture::COLOR)],
+        );
+    }
+    Ok(())
+}
+
 pub(super) const fn depth_descriptor(
     extent: Extent2d,
     samples: MsaaSamples,

@@ -35,7 +35,7 @@ struct Settings {
     ca_grain_params: vec4f,
     grain_size: f32,
     grain_seed: u32,
-    _pad0: u32,
+    has_bloom_mask: u32,
     _pad1: u32,
 };
 
@@ -44,6 +44,7 @@ struct Settings {
 @group(1) @binding(0) var<uniform> settings: Settings;
 @group(2) @binding(0) var bloom: texture_2d<f32>;
 @group(3) @binding(0) var exposure_or_velocity: texture_2d<f32>;
+@group(3) @binding(1) var bloom_mask: texture_2d<f32>;
 
 
 @vertex
@@ -56,7 +57,7 @@ fn view_pixel(pixel: vec2i) -> vec2i {
     return clamp(pixel, origin, origin + vec2i(settings.view_rect.zw) - 1);
 }
 
-fn highlight(pixel: vec2i) -> vec3f {
+fn highlight_unmasked(pixel: vec2i) -> vec3f {
     let raster = pixel + vec2i(settings.view_rect.xy);
     let rgb = sanitize_post_color(textureLoad(source, view_pixel(raster), 0), 0.0).rgb;
     let peak = max(rgb.r, max(rgb.g, rgb.b));
@@ -67,19 +68,59 @@ fn highlight(pixel: vec2i) -> vec3f {
     return rgb * (max(excess, soft) / max(peak, 0.00001));
 }
 
+fn bloom_mask_weight(pixel: vec2i) -> f32 {
+    if settings.has_bloom_mask == 0u {
+        return 1.0;
+    }
+    let r = settings.motion_region;
+    let size = max(settings.view_rect.zw, vec2f(1.0));
+    let local = clamp(vec2f(pixel) + vec2f(0.5), vec2f(0.0), size);
+    let mask_raster = vec2f(r.active_rect.xy) + (local / size) * vec2f(r.active_rect.zw) + settings.velocity_offset;
+    let raw = textureLoad(bloom_mask, region_clamp_texel(r, vec2i(floor(mask_raster))), 0).r;
+    return clamp(sanitize_post_color(vec4f(raw, 0.0, 0.0, 0.0), 0.0).r, 0.0, 1.0);
+}
+
+fn highlight_masked(pixel: vec2i) -> vec3f {
+    return highlight_unmasked(pixel) * bloom_mask_weight(pixel);
+}
+
 @fragment
 fn fs_extract(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy) * 2;
     // Threshold each source pixel before averaging so single-pixel highlights contribute.
-    let rgb = (highlight(pixel)
-        + highlight(pixel + vec2i(1, 0))
-        + highlight(pixel + vec2i(0, 1))
-        + highlight(pixel + vec2i(1, 1))) * 0.25;
+    let rgb = (highlight_unmasked(pixel)
+        + highlight_unmasked(pixel + vec2i(1, 0))
+        + highlight_unmasked(pixel + vec2i(0, 1))
+        + highlight_unmasked(pixel + vec2i(1, 1))) * 0.25;
     return vec4f(rgb, 0.0);
 }
 
-fn highlight_quad(pixel: vec2i) -> array<vec3f, 4> {
-    return array(highlight(pixel), highlight(pixel + vec2i(1, 0)), highlight(pixel + vec2i(0, 1)), highlight(pixel + vec2i(1, 1)));
+@fragment
+fn fs_extract_masked(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy) * 2;
+    let rgb = (highlight_masked(pixel)
+        + highlight_masked(pixel + vec2i(1, 0))
+        + highlight_masked(pixel + vec2i(0, 1))
+        + highlight_masked(pixel + vec2i(1, 1))) * 0.25;
+    return vec4f(rgb, 0.0);
+}
+
+fn highlight_quad_unmasked(pixel: vec2i) -> array<vec3f, 4> {
+    return array(
+        highlight_unmasked(pixel),
+        highlight_unmasked(pixel + vec2i(1, 0)),
+        highlight_unmasked(pixel + vec2i(0, 1)),
+        highlight_unmasked(pixel + vec2i(1, 1)),
+    );
+}
+
+fn highlight_quad_masked(pixel: vec2i) -> array<vec3f, 4> {
+    return array(
+        highlight_masked(pixel),
+        highlight_masked(pixel + vec2i(1, 0)),
+        highlight_masked(pixel + vec2i(0, 1)),
+        highlight_masked(pixel + vec2i(1, 1)),
+    );
 }
 
 fn karis_weight(color: vec3f) -> f32 {
@@ -99,7 +140,12 @@ fn karis_average(samples: array<vec3f, 4>) -> vec3f {
 
 @fragment
 fn fs_extract_karis(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return vec4f(karis_average(highlight_quad(vec2i(position.xy) * 2)), 0.0);
+    return vec4f(karis_average(highlight_quad_unmasked(vec2i(position.xy) * 2)), 0.0);
+}
+
+@fragment
+fn fs_extract_karis_masked(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return vec4f(karis_average(highlight_quad_masked(vec2i(position.xy) * 2)), 0.0);
 }
 
 struct BloomHistory {
@@ -124,7 +170,7 @@ fn history_at(local: vec2f) -> vec3f {
 @fragment
 fn fs_extract_temporal(@builtin(position) position: vec4f) -> BloomHistory {
     let local = min(position.xy * 2.0, settings.view_rect.zw - 0.5);
-    let samples = highlight_quad(vec2i(position.xy) * 2);
+    let samples = highlight_quad_masked(vec2i(position.xy) * 2);
     var color = karis_average(samples);
     if settings.bloom_history != 0u {
         let size = settings.view_rect.zw;

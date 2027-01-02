@@ -26,7 +26,7 @@ mod gpu_native {
         let fmt = wgpu::TextureFormat::Rgba16Float;
         let pipe = RasterPipeline {
             vertex: (&vertex, "vs_main"),
-            layout: Some(&layouts.composite_exposure),
+            layout: Some(&layouts.bloom_extract),
             ..RasterPipeline::fullscreen(
                 "bloom validity",
                 &vertex,
@@ -105,7 +105,7 @@ mod gpu_native {
             layouts.bind_texture(d, &src),
             layouts.bind_uniform(d, &uniform),
             layouts.bind_texture(d, &prior),
-            bind_unfiltered_texture(&layouts.unfiltered_textures, d, &motion),
+            bind_bloom_extract_aux(&layouts.bloom_extract_aux, d, &motion, &src),
         ];
         let views = [0, 1].map(|_| {
             texture(
@@ -146,6 +146,211 @@ mod gpu_native {
                 .unwrap();
             let red = |i: usize| u16::from_le_bytes([pixels[i], pixels[i + 1]]);
             assert!(red(0) > 0 && red(0) < red(8), "{pixels:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn bloom_mask_scales_and_exempts_highlights_across_all_extract_modes() {
+        let gpu = crate::prepare_tests::gpu::shared_gpu(None);
+        let d = gpu.device();
+        let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bloom mask test"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
+        });
+        let layouts = Layouts::new(d);
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let texture = |width, height, format, usage| {
+            d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bloom mask fixture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                sample_count: 1,
+                mip_level_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        // 6x2 bright HDR source (three 2x2 quads: left=exempt 0.0, middle=half 0.5, right=full 1.0).
+        let src_tex = texture(
+            6,
+            2,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        gpu.queue().write_texture(
+            src_tex.as_image_copy(),
+            &[255u8; 6 * 2 * 4],
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(6 * 4),
+                ..Default::default()
+            },
+            src_tex.size(),
+        );
+        let src = src_tex.create_view(&Default::default());
+        let mask_tex = texture(
+            6,
+            2,
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let mask_bytes: [u8; 12] = [0, 0, 128, 128, 255, 255, 0, 0, 128, 128, 255, 255];
+        gpu.queue().write_texture(
+            mask_tex.as_image_copy(),
+            &mask_bytes,
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(6),
+                ..Default::default()
+            },
+            mask_tex.size(),
+        );
+        let mask = mask_tex.create_view(&Default::default());
+        let extent = crate::Extent2d::new(6, 2).unwrap();
+        let mut values = Settings::new(
+            Default::default(),
+            extent,
+            [0., 0., 6., 2.],
+            crate::ViewportRect::from_extent(extent).unwrap(),
+            fmt,
+            0,
+        );
+        values.bloom_threshold = 0.25;
+        values.has_bloom_mask = 1;
+        values.motion_region = crate::ImageRegion::full(extent)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let uniform = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<Settings>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue()
+            .write_buffer(&uniform, 0, bytemuck::bytes_of(&values));
+        let groups = [
+            layouts.bind_texture(d, &src),
+            layouts.bind_uniform(d, &uniform),
+            layouts.bind_texture(d, &src),
+            bind_bloom_extract_aux(&layouts.bloom_extract_aux, d, &src, &mask),
+        ];
+        for (entry, targets) in [
+            ("fs_extract_masked", 1usize),
+            ("fs_extract_karis_masked", 1),
+            ("fs_extract_temporal", 2),
+        ] {
+            let color_targets = [Some(fmt.into()), Some(fmt.into())];
+            let pipe = RasterPipeline {
+                vertex: (&shader, "vs_main"),
+                layout: Some(&layouts.bloom_extract),
+                ..RasterPipeline::fullscreen(entry, &shader, entry, &color_targets[..targets])
+            }
+            .create(d);
+            let views: Vec<_> = (0..targets)
+                .map(|_| {
+                    texture(
+                        3,
+                        1,
+                        fmt,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    )
+                    .create_view(&Default::default())
+                })
+                .collect();
+            let mut encoder = d.create_command_encoder(&Default::default());
+            {
+                let attachments: Vec<_> = views
+                    .iter()
+                    .map(|view| {
+                        Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })
+                    })
+                    .collect();
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &attachments,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipe);
+                for (i, g) in groups.iter().enumerate() {
+                    pass.set_bind_group(i as u32, g, &[]);
+                }
+                pass.draw(0..3, 0..1);
+            }
+            gpu.submit([encoder.finish()], &[]).unwrap();
+            let pixels = FrameReadback::default()
+                .read_texture(&gpu, views[0].texture(), std::time::Duration::from_secs(10))
+                .unwrap();
+            let red = |x: usize| {
+                let offset = x * 8;
+                u16::from_le_bytes([pixels[offset], pixels[offset + 1]])
+            };
+            assert_eq!(red(0), 0, "{entry}: exempt quad must produce 0 bloom");
+            assert!(
+                red(1) > 0 && red(1) < red(2),
+                "{entry}: half weight ({}) must be strictly between 0 and full ({})",
+                red(1),
+                red(2)
+            );
+        }
+
+        // Unmasked non-temporal extract entrypoints keep the 2-group fast path (`with_settings`).
+        for entry in ["fs_extract", "fs_extract_karis"] {
+            let pipe = RasterPipeline {
+                vertex: (&shader, "vs_main"),
+                layout: Some(&layouts.with_settings),
+                ..RasterPipeline::fullscreen(entry, &shader, entry, &[Some(fmt.into())])
+            }
+            .create(d);
+            let out = texture(
+                3,
+                1,
+                fmt,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            )
+            .create_view(&Default::default());
+            let mut encoder = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &groups[0], &[]);
+                pass.set_bind_group(1, &groups[1], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            gpu.submit([encoder.finish()], &[]).unwrap();
+            let pixels = FrameReadback::default()
+                .read_texture(&gpu, out.texture(), std::time::Duration::from_secs(10))
+                .unwrap();
+            let red = |x: usize| {
+                let offset = x * 8;
+                u16::from_le_bytes([pixels[offset], pixels[offset + 1]])
+            };
+            assert!(red(0) > 0, "{entry}: unmasked quad must produce bloom");
+            assert_eq!(red(0), red(1), "{entry}: unmasked path ignores bloom mask");
+            assert_eq!(red(1), red(2), "{entry}: unmasked path ignores bloom mask");
         }
     }
 }
@@ -202,15 +407,52 @@ pub(super) fn bind_unfiltered_texture(
     )
 }
 
+pub(super) fn bloom_extract_aux_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let unfiltered = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nara_post_bloom_extract_aux_layout"),
+        entries: &[unfiltered(0), unfiltered(1)],
+    })
+}
+
+pub(super) fn bind_bloom_extract_aux(
+    layout: &wgpu::BindGroupLayout,
+    device: &wgpu::Device,
+    velocity: &wgpu::TextureView,
+    bloom_mask: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    crate::gpu::bind_group_with_kind(
+        device,
+        crate::gpu::BindGroupKind::PostProcess,
+        "nara_post_bloom_extract_aux",
+        layout,
+        &[
+            binding(0, wgpu::BindingResource::TextureView(velocity)),
+            binding(1, wgpu::BindingResource::TextureView(bloom_mask)),
+        ],
+    )
+}
+
 pub(super) struct Layouts {
     pub(super) textures: wgpu::BindGroupLayout,
     pub(super) unfiltered_textures: wgpu::BindGroupLayout,
+    pub(super) bloom_extract_aux: wgpu::BindGroupLayout,
     uniforms: wgpu::BindGroupLayout,
     pub(super) linear_sampler: wgpu::Sampler,
     pub(super) sample: wgpu::PipelineLayout,
     pub(super) with_settings: wgpu::PipelineLayout,
     pub(super) composite_bloom: wgpu::PipelineLayout,
     pub(super) composite_exposure: wgpu::PipelineLayout,
+    pub(super) bloom_extract: wgpu::PipelineLayout,
 }
 
 impl Layouts {
@@ -220,6 +462,7 @@ impl Layouts {
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
         let unfiltered_textures = unfiltered_layout(device);
+        let bloom_extract_aux = bloom_extract_aux_layout(device);
         let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_post_settings_layout"),
             entries: &[buffer_layout(
@@ -253,6 +496,15 @@ impl Layouts {
                 Some(&unfiltered_textures),
             ],
         );
+        let bloom_extract = pipeline_layout(
+            "nara_post_bloom_extract",
+            &[
+                Some(&textures),
+                Some(&uniforms),
+                Some(&textures),
+                Some(&bloom_extract_aux),
+            ],
+        );
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_bloom_linear_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -262,12 +514,14 @@ impl Layouts {
         Self {
             textures,
             unfiltered_textures,
+            bloom_extract_aux,
             uniforms,
             linear_sampler,
             sample,
             with_settings,
             composite_bloom,
             composite_exposure,
+            bloom_extract,
         }
     }
 
@@ -305,6 +559,7 @@ pub(super) struct PostProcessBindings {
     pub(super) layouts: Layouts,
     textures: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
     unfiltered_textures: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    bloom_aux: BindingCache<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
     uniforms: BindingCache<wgpu::Buffer, wgpu::BindGroup>,
     mips: BindingCache<wgpu::Texture, Vec<BoundMip>>,
     frame: u64,
@@ -317,6 +572,7 @@ impl PostProcessBindings {
             layouts: Layouts::new(device),
             textures: BindingCache::default(),
             unfiltered_textures: BindingCache::default(),
+            bloom_aux: BindingCache::default(),
             uniforms: BindingCache::default(),
             mips: BindingCache::default(),
             frame: 0,
@@ -327,6 +583,7 @@ impl PostProcessBindings {
         self.frame = self.frame.saturating_add(1);
         self.textures.prune(self.frame);
         self.unfiltered_textures.prune(self.frame);
+        self.bloom_aux.prune(self.frame);
         self.uniforms.prune(self.frame);
         self.mips.prune(self.frame);
     }
@@ -351,6 +608,25 @@ impl PostProcessBindings {
         self.unfiltered_textures
             .get_or_create(view, self.frame, || {
                 bind_unfiltered_texture(&self.layouts.unfiltered_textures, context.device, view)
+            })
+            .clone()
+    }
+
+    pub(super) fn bloom_aux(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        velocity: &wgpu::TextureView,
+        bloom_mask: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let key = (velocity.clone(), bloom_mask.clone());
+        self.bloom_aux
+            .get_or_create(&key, self.frame, || {
+                bind_bloom_extract_aux(
+                    &self.layouts.bloom_extract_aux,
+                    context.device,
+                    velocity,
+                    bloom_mask,
+                )
             })
             .clone()
     }

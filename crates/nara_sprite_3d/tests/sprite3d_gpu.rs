@@ -291,7 +291,7 @@ fn atlas_neighbor_never_bleeds_from_the_opaque_right_frame() {
         let mut s = w.get_mut::<Sprite3d>(id).unwrap();
         s.image = atlas.into();
         s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
-        s.sharp_bilinear = false;
+        s.filter_mode = Sprite3dFilterMode::Linear;
         s.alpha_cutoff = 0.1;
     });
     let plain = scene.render("atlas-plain");
@@ -335,7 +335,7 @@ fn silhouette_follows_a_tightly_cropped_atlas_frame() {
         s.image = atlas.into();
         s.size = Vec2::ONE;
         s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
-        s.sharp_bilinear = false;
+        s.filter_mode = Sprite3dFilterMode::Linear;
         s.alpha_cutoff = 0.1;
         w.spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::new(3., 3., 0.2)).unwrap()),
@@ -509,7 +509,7 @@ fn e12_moving_cutout_partial_samples_own_all_surfaces() {
             .flat_map(|i| [255, 255, 255, if i % 8 >= 4 { 255 } else { 0 }])
             .collect();
         sprite.image = support::image(8, pixels).into();
-        sprite.sharp_bilinear = false;
+        sprite.filter_mode = Sprite3dFilterMode::Linear;
         sprite.alpha_cutoff = 0.5;
         behind = Some(
             world
@@ -602,7 +602,7 @@ fn e14_occluded_silhouette_reacts_only_behind_a_nearer_surface() {
         s.image = atlas.into();
         s.size = Vec2::ONE;
         s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
-        s.sharp_bilinear = false;
+        s.filter_mode = Sprite3dFilterMode::Linear;
         s.alpha_cutoff = 0.1;
         // Position the rim over the single-pixel mask probe.
         w.get_mut::<Transform>(id).unwrap().translation.x = 35.0 / 64.0;
@@ -620,4 +620,595 @@ fn e14_occluded_silhouette_reacts_only_behind_a_nearer_surface() {
     assert!(scene.surface_sample().2 > 0);
     scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation.z = 2.);
     assert_eq!(scene.surface_sample().2, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn nearest_filter_mode_is_bit_exact_with_zero_interpolation_and_zero_atlas_bleed() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let id = scene.sprite;
+    // 4x2 atlas: left 2x2 is pure red/blue checkerboard; right 2x2 neighbor is bright green.
+    let mut pixels = Vec::with_capacity(4 * 2 * 4);
+    for y in 0..2 {
+        for x in 0..4 {
+            let rgba = if x >= 2 {
+                [0, 255, 0, 255]
+            } else if (x + y) % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            pixels.extend_from_slice(&rgba);
+        }
+    }
+    let atlas = ImageAsset::new(
+        ImageExtent::new(4, 2),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    scene.change(|w| {
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.image = atlas.into();
+        s.size = Vec2::splat(2.0);
+        s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.0));
+        s.filter_mode = Sprite3dFilterMode::Nearest;
+        s.receive_shadows = false;
+    });
+    let nearest = scene.render("nearest-checker");
+
+    // Inside the 2x2 world quad (screen x,y in 68..188):
+    // Every single pixel must match one of the exact 2 texel colors (top-left red or top-right blue)
+    // with zero inter-texel interpolation and zero green bleed from the right atlas sub-rect!
+    let red_ref = pixel(&nearest, 96, 96);
+    let blue_ref = pixel(&nearest, 160, 96);
+    assert!(
+        red_ref[0] > red_ref[2].saturating_add(80),
+        "red_ref={red_ref:?}"
+    );
+    assert!(
+        blue_ref[2] > blue_ref[0].saturating_add(80),
+        "blue_ref={blue_ref:?}"
+    );
+    assert!(
+        red_ref[1] < 40 && blue_ref[1] < 40,
+        "green bleed in refs: {red_ref:?} {blue_ref:?}"
+    );
+    let same = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 2);
+    let mut red_count = 0usize;
+    let mut blue_count = 0usize;
+    let mut other_count = 0usize;
+    for y in 68..188 {
+        for x in 68..188 {
+            let p = pixel(&nearest, x, y);
+            if same(p, red_ref) {
+                red_count += 1;
+            } else if same(p, blue_ref) {
+                blue_count += 1;
+            } else {
+                other_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        other_count, 0,
+        "nearest mode must produce bit-exact texel colors with zero interpolation or atlas bleed"
+    );
+    assert!(
+        red_count > 6000 && blue_count > 6000,
+        "red={red_count} blue={blue_count}"
+    );
+
+    // Contrast with Linear mode: must produce a wide interpolated transition band != red_ref/blue_ref.
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().filter_mode = Sprite3dFilterMode::Linear;
+    });
+    let linear = scene.render("linear-checker");
+    let linear_blended = (68..188)
+        .flat_map(|y| (68..188).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = pixel(&linear, x, y);
+            !same(p, red_ref) && !same(p, blue_ref)
+        })
+        .count();
+    assert!(
+        linear_blended > 500,
+        "expected linear transition band, got {linear_blended}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn directional_grid_animates_five_row_mirrored_sheet_on_gpu_without_rebuilds() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let id = scene.sprite;
+    // 4 cols x 10 rows (2x1 texels per cell => 8x10 sheet):
+    // Left texel of cell (r, c) encodes action/row color, right texel is pure white so
+    // flip_x flips left vs right halves cleanly!
+    let cols = 4u32;
+    let rows = 10u32;
+    let cell_w = 2u32;
+    let width = cols * cell_w;
+    let mut pixels = vec![0u8; (width * rows * 4) as usize];
+    let cell_color = |r: u32, c: u32| -> [u8; 4] {
+        match (r, c) {
+            (0, 0) => [255, 0, 0, 255],   // action 0 front frame 0: red
+            (0, 2) => [0, 255, 0, 255],   // action 0 front frame 2: green
+            (2, 2) => [0, 0, 255, 255],   // action 0 right/mirrored-left frame 2: blue
+            (5, 2) => [255, 255, 0, 255], // action 1 (row_offset=5) front frame 2: yellow
+            _ => [120, 120, 120, 255],
+        }
+    };
+    for r in 0..rows {
+        for c in 0..cols {
+            let color = cell_color(r, c);
+            let left_idx = ((r * width + c * cell_w) * 4) as usize;
+            let right_idx = ((r * width + c * cell_w + 1) * 4) as usize;
+            pixels[left_idx..left_idx + 4].copy_from_slice(&color);
+            pixels[right_idx..right_idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let sheet = ImageAsset::new(
+        ImageExtent::new(width, rows),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    scene.change(|w| {
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.image = sheet.into();
+        s.size = Vec2::splat(2.0);
+        s.filter_mode = Sprite3dFilterMode::Nearest;
+        s.receive_shadows = false;
+        w.entity_mut(id).insert((
+            Sprite3dDirectionalSet::eight_way_mirrored_five_rows(cols, rows)
+                .with_logical_facing(Vec3::Z),
+            nara_sprite_anim::SpriteFrameState {
+                region: None,
+                layout: None,
+                frame_index: 0,
+            },
+        ));
+    });
+
+    // 1. Front, frame 0 => left half red, right half gray-white.
+    let f0 = scene.render("dirgrid-front-f0");
+    let left_px = pixel(&f0, 96, 128);
+    assert!(
+        left_px[0] > left_px[1].saturating_add(80) && left_px[0] > left_px[2].saturating_add(80),
+        "{left_px:?}"
+    );
+
+    // 2. Advance frame_index = 2 => left half green (no rebuild).
+    scene.change(|w| {
+        w.get_mut::<nara_sprite_anim::SpriteFrameState>(id)
+            .unwrap()
+            .frame_index = 2;
+    });
+    let f2 = scene.render("dirgrid-front-f2");
+    let left_px = pixel(&f2, 96, 128);
+    assert!(
+        left_px[1] > left_px[0].saturating_add(80) && left_px[1] > left_px[2].saturating_add(80),
+        "{left_px:?}"
+    );
+
+    // 3. Rotate logical_facing to -X so camera (+Z) sees actor's RIGHT side (row 2, unflipped):
+    //    left half blue, right half neutral white.
+    scene.change(|w| {
+        w.get_mut::<Sprite3dDirectionalSet>(id)
+            .unwrap()
+            .logical_facing = Vec3::NEG_X;
+    });
+    let right_view = scene.render("dirgrid-right-f2");
+    let left_px = pixel(&right_view, 96, 128);
+    let right_px = pixel(&right_view, 160, 128);
+    assert!(
+        left_px[2] > left_px[0].saturating_add(80) && left_px[2] > left_px[1].saturating_add(80),
+        "right view left={left_px:?}"
+    );
+    assert!(
+        right_px[0] > 100
+            && right_px[0].abs_diff(right_px[1]) <= 4
+            && right_px[0].abs_diff(right_px[2]) <= 4,
+        "right view right={right_px:?}"
+    );
+
+    // 4. Rotate logical_facing to +X so camera (+Z) sees actor's LEFT side (row 2, flip_x = true!):
+    //    left half neutral white, right half blue!
+    scene.change(|w| {
+        w.get_mut::<Sprite3dDirectionalSet>(id)
+            .unwrap()
+            .logical_facing = Vec3::X;
+    });
+    let left_view = scene.render("dirgrid-left-mirrored-f2");
+    let left_px = pixel(&left_view, 96, 128);
+    let right_px = pixel(&left_view, 160, 128);
+    assert!(
+        left_px[0] > 100
+            && left_px[0].abs_diff(left_px[1]) <= 4
+            && left_px[0].abs_diff(left_px[2]) <= 4,
+        "mirrored left={left_px:?}"
+    );
+    assert!(
+        right_px[2] > right_px[0].saturating_add(80)
+            && right_px[2] > right_px[1].saturating_add(80),
+        "mirrored right={right_px:?}"
+    );
+
+    // 5. Switch action via row_offset = 5, front view => left half yellow!
+    scene.change(|w| {
+        let mut dirs = w.get_mut::<Sprite3dDirectionalSet>(id).unwrap();
+        dirs.logical_facing = Vec3::Z;
+        dirs.grid.as_mut().unwrap().row_offset = 5;
+    });
+    let action1 = scene.render("dirgrid-action1-f2");
+    let left_px = pixel(&action1, 96, 128);
+    assert!(
+        left_px[0] > left_px[2].saturating_add(80) && left_px[1] > left_px[2].saturating_add(80),
+        "{left_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn depth_map_occludes_foreground_and_reveals_background_with_sharp_nearest_edge() {
+    let build_depth_pixels = || {
+        let mut depth_pixels = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                let v = if x < 2 { 0 } else { 255 };
+                depth_pixels.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        depth_pixels
+    };
+    for (axis, name) in [
+        (Sprite3dDepthMapAxis::PlaneNormal, "depthmap-plane-normal"),
+        (Sprite3dDepthMapAxis::ViewRay, "depthmap-view-ray"),
+    ] {
+        let mut scene = Scene::new(MsaaSamples::Off, false, false);
+        let backdrop_id = scene.sprite;
+        let depth_tex = support::image(4, build_depth_pixels());
+        let blue_tex = support::image(4, [0, 0, 255, 255].repeat(16));
+        let red_tex = support::image(4, [255, 0, 0, 255].repeat(16));
+
+        scene.change(|w| {
+            // Backdrop at z = 0: left half pops forward to z = +1.5, right half recedes to z = -1.5.
+            w.entity_mut(backdrop_id).insert((
+                Sprite3d::new(blue_tex)
+                    .with_size(Vec2::splat(2.0))
+                    .with_pivot(Vec2::ZERO)
+                    .with_facing_mode(Sprite3dFacingMode::Fixed)
+                    .with_filter_mode(Sprite3dFilterMode::Nearest)
+                    .with_receive_shadows(false)
+                    .with_depth_map(Sprite3dDepthMap::new(depth_tex, 1.5, -1.5).with_axis(axis)),
+                Transform::from_xyz(0.0, 0.0, 0.0),
+            ));
+            // Foreground test sprite at z = +0.5 (behind left half +1.5, in front of right half -1.5).
+            w.spawn((
+                Sprite3d::new(red_tex)
+                    .with_size(Vec2::splat(2.0))
+                    .with_pivot(Vec2::ZERO)
+                    .with_facing_mode(Sprite3dFacingMode::Fixed)
+                    .with_filter_mode(Sprite3dFilterMode::Nearest)
+                    .with_receive_shadows(false),
+                Transform::from_xyz(0.0, 0.0, 0.5),
+            ));
+        });
+
+        let frame = scene.render(name);
+        let is_blue = |p: &[u8]| p[2] > p[0].saturating_add(80) && p[2] > p[1].saturating_add(80);
+        let is_red = |p: &[u8]| p[0] > p[2].saturating_add(80) && p[0] > p[1].saturating_add(80);
+        // Left side (x = 96): blue backdrop must occlude red sprite!
+        let left_px = pixel(&frame, 96, 128);
+        assert!(
+            is_blue(left_px),
+            "{name} left should be blue backdrop, got {left_px:?}"
+        );
+        // Right side (x = 160): red sprite at z=+0.5 must be in front of blue backdrop at z=-1.5!
+        let right_px = pixel(&frame, 160, 128);
+        assert!(
+            is_red(right_px),
+            "{name} right should be red sprite, got {right_px:?}"
+        );
+        // Seam check (x = 127 vs x = 128): razor-sharp nearest edge, zero bilinear depth bridge!
+        let seam_left = pixel(&frame, 127, 128);
+        let seam_right = pixel(&frame, 128, 128);
+        assert!(
+            is_blue(seam_left),
+            "{name} seam_left should stay crisp blue, got {seam_left:?}"
+        );
+        assert!(
+            is_red(seam_right),
+            "{name} seam_right should stay crisp red, got {seam_right:?}"
+        );
+    }
+
+    // Verify surface passes (depth prepass, normals, velocity, reactive mask) with depth_map.
+    let mut probe_scene = Scene::new(MsaaSamples::Off, true, false);
+    let id = probe_scene.sprite;
+    let uniform_near = support::image(4, [0, 0, 0, 255].repeat(16));
+    probe_scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().depth_map =
+            Some(Sprite3dDepthMap::new(uniform_near, 1.5, -1.5));
+    });
+    let (_, velocity, mask, depth) = probe_scene.surface_sample();
+    // Ortho camera at z = 6, near = 0.1, far = 24 => displaced z = +1.5 is distance 4.5 from eye!
+    let expected_z = 4.5_f32;
+    let measured_z = 24.0 - depth * (24.0 - 0.1);
+    assert!(
+        (measured_z - expected_z).abs() < 0.01,
+        "expected displaced depth z={expected_z}, got {measured_z} (raw={depth})"
+    );
+    assert!(mask > 200, "mask={mask}");
+    assert_eq!([velocity[0], velocity[1]], [0.0, 0.0]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn layered_paperdoll_composites_with_unified_outline_flash_lru_reuse_and_cpu_pick() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let npc_a = scene.sprite;
+
+    // 16x16 layers:
+    // - body: x in 4..10, y in 6..14 (white silhouette, tinted red)
+    // - hat:  x in 6..13, y in 2..8  (overlaps body on x=6..10, y=6..8, tinted green)
+    // - hidden cape: full blue, visible = false (must never render)
+    let make_rect = |x0: u32, x1: u32, y0: u32, y1: u32, rgba: [u8; 4]| {
+        let mut pixels = vec![0u8; 16 * 16 * 4];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * 16 + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&rgba);
+            }
+        }
+        std::sync::Arc::new(support::image(16, pixels))
+    };
+    let body_img = make_rect(4, 10, 6, 14, [255, 255, 255, 255]);
+    let hat_img = make_rect(6, 13, 2, 8, [255, 255, 255, 255]);
+    let hidden_img = make_rect(0, 16, 0, 16, [0, 0, 255, 255]);
+
+    let make_loadout = |hat_tint: Color| {
+        Sprite3dLayers::new(vec![
+            Sprite3dLayer::new(std::sync::Arc::clone(&body_img))
+                .with_tint(Color::rgba(1.0, 0.1, 0.1, 1.0)),
+            Sprite3dLayer::new(std::sync::Arc::clone(&hat_img)).with_tint(hat_tint),
+            Sprite3dLayer::new(std::sync::Arc::clone(&hidden_img)).with_visible(false),
+        ])
+    };
+    let make_sprite = || {
+        Sprite3d::new(std::sync::Arc::clone(&body_img))
+            .with_size(Vec2::splat(1.6))
+            .with_pivot(Vec2::ZERO)
+            .with_facing_mode(Sprite3dFacingMode::Fixed)
+            .with_filter_mode(Sprite3dFilterMode::Nearest)
+            .with_outline(Color::rgba(1.0, 1.0, 0.0, 1.0), 1.0)
+            .with_receive_shadows(false)
+    };
+
+    let mut npc_b = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        w.entity_mut(npc_a).insert((
+            make_sprite(),
+            make_loadout(Color::rgba(0.1, 1.0, 0.1, 1.0)),
+            Transform::from_xyz(-0.9, 0.0, 0.0),
+        ));
+        npc_b = w
+            .spawn((
+                make_sprite(),
+                make_loadout(Color::rgba(0.1, 1.0, 0.1, 1.0)),
+                Transform::from_xyz(0.9, 0.0, 0.0),
+            ))
+            .id();
+    });
+
+    // Warm up cache (first frame composites once for both identical NPCs).
+    let composited = scene.render("paperdoll-composited");
+    // Steady-state zero GPU allocations proves LRU cache reuse across both NPCs and frames.
+    for i in 0..4 {
+        let work = scene.frame().report.work;
+        assert_eq!(
+            (work.created_buffer_calls, work.created_texture_calls),
+            (0, 0),
+            "steady paperdoll frame {i}"
+        );
+    }
+
+    // Helper: map NPC world center X + texel (tx, ty) in 0..16 to screen (sx, sy).
+    // Ortho height = 4.0 across 256px => 64 px/m. Sprite size = 1.6m => 102.4px, 6.4px/texel.
+    let screen_of = |center_x: f32, tx: f32, ty: f32| -> (u32, u32) {
+        let wx = center_x + ((tx + 0.5) / 16.0 - 0.5) * 1.6;
+        let wy = (0.5 - (ty + 0.5) / 16.0) * 1.6;
+        let sx = (128.0 + wx * 64.0).round() as u32;
+        let sy = (128.0 - wy * 64.0).round() as u32;
+        (sx, sy)
+    };
+    for cx in [-0.9_f32, 0.9_f32] {
+        // Body-only texel (5, 11) => red dominant, zero blue from hidden cape.
+        let (bx, by) = screen_of(cx, 5.0, 11.0);
+        let bp = pixel(&composited, bx, by);
+        assert!(
+            bp[0] > bp[1].saturating_add(70) && bp[0] > bp[2].saturating_add(70),
+            "cx={cx} body={bp:?}"
+        );
+
+        // Hat-over-body overlap texel (7, 7) => green dominant (top layer wins, zero interior seam!).
+        let (hx, hy) = screen_of(cx, 7.0, 7.0);
+        let hp = pixel(&composited, hx, hy);
+        assert!(
+            hp[1] > hp[0].saturating_add(70) && hp[1] > hp[2].saturating_add(70),
+            "cx={cx} hat={hp:?}"
+        );
+
+        // Outer yellow outline adjacent to hat at (13, 4) => yellow (r & g dominant over b)!
+        let (ox, oy) = screen_of(cx, 13.0, 4.0);
+        let op = pixel(&composited, ox, oy);
+        assert!(
+            op[0] > op[2].saturating_add(70) && op[1] > op[2].saturating_add(70),
+            "cx={cx} hat outline={op:?}"
+        );
+    }
+
+    // Unified flash_white flashes BOTH body and hat uniformly to white.
+    scene.change(|w| w.get_mut::<Sprite3d>(npc_a).unwrap().flash_white = 1.0);
+    let flashed = scene.render("paperdoll-flash");
+    for (tx, ty) in [(5.0, 11.0), (7.0, 7.0)] {
+        let (sx, sy) = screen_of(-0.9, tx, ty);
+        let fp = pixel(&flashed, sx, sy);
+        assert!(
+            fp[0] > 200 && fp[1] > 200 && fp[2] > 200,
+            "flash at ({tx},{ty})={fp:?}"
+        );
+    }
+
+    // CPU ray picking parity: hits both body-only and hat-only regions on npc_b, misses empty space.
+    scene.change(|w| {
+        let quads = w
+            .resource::<nara_render_data_3d::Sprite3dPickSnapshot>()
+            .quads_for_view(None);
+        let q_b = quads.iter().find(|q| q.entity == npc_b).unwrap();
+        let ray_texel = |tx: f32, ty: f32| {
+            let wx = 0.9 + ((tx + 0.5) / 16.0 - 0.5) * 1.6;
+            let wy = (0.5 - (ty + 0.5) / 16.0) * 1.6;
+            nara_core::Ray3d::new(Vec3::new(wx, wy, 6.0), Vec3::NEG_Z).unwrap()
+        };
+        assert!(
+            q_b.intersect_ray(ray_texel(5.0, 11.0), 10.0).is_some(),
+            "body pick"
+        );
+        assert!(
+            q_b.intersect_ray(ray_texel(11.0, 4.0), 10.0).is_some(),
+            "hat-only pick"
+        );
+        assert!(
+            q_b.intersect_ray(ray_texel(13.0, 4.0), 10.0).is_some(),
+            "hat outline pick"
+        );
+        assert!(
+            q_b.intersect_ray(ray_texel(1.0, 1.0), 10.0).is_none(),
+            "empty background miss"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn sprite3d_bloom_contribution_exempts_bright_sprite_without_affecting_neighbor() {
+    use nara_render_core::gpu::post_process::{BloomMode, BloomSettings, HdrSettings};
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let first = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert((
+            HdrSettings::linear(),
+            BloomSettings {
+                enabled: true,
+                mode: BloomMode::MipChain,
+                threshold: 1.0,
+                soft_knee: 0.0,
+                intensity: 1.5,
+                radius: 12.0,
+            },
+        ));
+        w.spawn((
+            DirectionalLight {
+                intensity: 6.0,
+                shadows_enabled: false,
+                ..Default::default()
+            },
+            Transform::IDENTITY.with_looking_to(Vec3::NEG_Z, Vec3::Y),
+        ));
+        // Left sprite: normal bloom_contribution = 1.0 (should emit a bright bloom halo).
+        {
+            let mut s = w.get_mut::<Sprite3d>(first).unwrap();
+            *s = white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_bloom_contribution(1.0);
+        }
+        *w.get_mut::<Transform>(first).unwrap() = Transform::from_xyz(-1.2, 0.0, 0.0);
+        // Right sprite: identical geometry & lighting, but bloom_contribution = 0.0 (exempt).
+        w.spawn((
+            white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_bloom_contribution(0.0),
+            Transform::from_xyz(1.2, 0.0, 0.0),
+        ));
+    });
+    let frame = scene.render("sprite-selective-bloom");
+    let px = |x: usize, y: usize| {
+        let i = (y * WIDTH as usize + x) * 4;
+        [frame[i], frame[i + 1], frame[i + 2]]
+    };
+    let h = frame.len() / (WIDTH as usize * 4);
+    let mid_y = h / 2;
+    // Locate the left and right bright sprite interiors along the midline.
+    let left_xs: Vec<usize> = (0..WIDTH as usize / 2)
+        .filter(|&x| px(x, mid_y)[0] > 230)
+        .collect();
+    let right_xs: Vec<usize> = (WIDTH as usize / 2..WIDTH as usize)
+        .filter(|&x| px(x, mid_y)[0] > 230)
+        .collect();
+    assert!(!left_xs.is_empty(), "left bright sprite missing");
+    assert!(!right_xs.is_empty(), "right bright sprite missing");
+    // Sample un-bloomed background corner and 6 pixels outside each sprite's outer edge:
+    // left blooms strongly above the background, while right stays bit-identical to background.
+    let bg = px(2, 2);
+    let left_halo = px(left_xs[0].saturating_sub(6), mid_y);
+    let right_halo = px(
+        (right_xs[right_xs.len() - 1] + 6).min(WIDTH as usize - 1),
+        mid_y,
+    );
+    assert!(
+        left_halo[0] > bg[0].saturating_add(20),
+        "expected visible bloom halo beside bloom_contribution=1.0 sprite (bg={bg:?}, left_halo={left_halo:?})"
+    );
+    assert!(
+        right_halo
+            .iter()
+            .zip(bg)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
+        "expected zero bloom halo beside bloom_contribution=0.0 sprite (bg={bg:?}, right_halo={right_halo:?})"
+    );
+
+    // Coplanar higher-sort_order bloom_contribution=1.0 sprite must win both color and bloom mask
+    // over the equal-depth bloom_contribution=0.0 sprite on the right.
+    scene.change(|w| {
+        w.spawn((
+            white()
+                .with_size(Vec2::splat(0.7))
+                .with_pivot(Vec2::ZERO)
+                .with_facing_mode(Sprite3dFacingMode::Fixed)
+                .with_filter_mode(Sprite3dFilterMode::Nearest)
+                .with_sort_order(1.0)
+                .with_bloom_contribution(1.0),
+            Transform::from_xyz(1.2, 0.0, 0.0),
+        ));
+    });
+    let coplanar_frame = scene.render("sprite-selective-bloom-coplanar-winner");
+    let px_coplanar = |x: usize, y: usize| {
+        let i = (y * WIDTH as usize + x) * 4;
+        [
+            coplanar_frame[i],
+            coplanar_frame[i + 1],
+            coplanar_frame[i + 2],
+        ]
+    };
+    let bg_after = px_coplanar(2, 2);
+    let right_halo_after = px_coplanar(
+        (right_xs[right_xs.len() - 1] + 6).min(WIDTH as usize - 1),
+        mid_y,
+    );
+    assert!(
+        right_halo_after[0] > bg_after[0].saturating_add(20),
+        "expected coplanar higher-sort_order bloom=1.0 sprite to overwrite bloom=0.0 mask (bg={bg_after:?}, right_halo={right_halo_after:?})"
+    );
 }

@@ -73,6 +73,7 @@ impl MeshPsoDemand {
             | DrawPass::SurfaceReplay(..)
             | DrawPass::MToonOutline(_, _, DrawLayer::Opaque)
             | DrawPass::XRaySilhouette(..)
+            | DrawPass::BloomMask(..)
             | DrawPass::Shadow => true,
             _ => false,
         };

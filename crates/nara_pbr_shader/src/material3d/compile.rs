@@ -211,7 +211,51 @@ fn compile(
             .and_then(|range| range.start.checked_sub(offset))
             .map_or_else(|| wgsl_location(&source, span), &authored_location)
     };
-    let module = wgsl::parse(&source, assembled_origin).map_err(ShaderCompileError::Invalid)?;
+    let module = match wgsl::parse(&source, assembled_origin) {
+        Ok(module) => module,
+        Err(parse_error) => {
+            // Naga 31 type-checks generated harness call sites during parsing. On failure,
+            // keep all default hook stubs for the harness while parsing the authored hooks
+            // under private probe names so mismatched signatures report crisp authored diagnostics.
+            let mut probe_authored = authored.to_owned();
+            let mut hook_offsets: Vec<usize> = tokens::declarations(authored)
+                .filter_map(|(declaration, name, offset)| {
+                    (declaration == "fn"
+                        && Hook::ALL
+                            .into_iter()
+                            .any(|hook| hooks.contains(hook) && hook.name() == name))
+                    .then_some(offset)
+                })
+                .collect();
+            hook_offsets.sort_unstable_by(|a, b| b.cmp(a));
+            for offset in hook_offsets {
+                probe_authored.insert_str(offset, "nara_sig_probe_");
+            }
+            if hooks.shadow_coverage {
+                probe_authored.push_str(
+                    "\nfn shadow_coverage(input: ShadowCoverageInput) -> f32 { return input.base_color_alpha; }\n",
+                );
+            }
+            let mut probe = String::with_capacity(base.len() + probe_authored.len() + 4096);
+            if write_shader(
+                &mut probe,
+                &probe_authored,
+                &base,
+                layout,
+                options.uses_scene_color && !options.supports_transmission(),
+                Material3dHooks::default(),
+            )
+            .is_ok()
+                && let Ok(probe_module) = wgsl::parse(&probe, assembled_origin)
+            {
+                for hook in Hook::ALL.into_iter().filter(|&hook| hooks.contains(hook)) {
+                    let probe_name = format!("nara_sig_probe_{}", hook.name());
+                    hook.check_signature_named(&probe_module, &probe_name)?;
+                }
+            }
+            return Err(ShaderCompileError::Invalid(parse_error));
+        }
+    };
     let expected = MATERIAL_ENTRY_POINTS
         .as_ref()
         .map_err(|error| ShaderCompileError::Invalid(error.clone()))?;
@@ -410,6 +454,14 @@ impl Hook {
     }
 
     fn check_signature(self, module: &Module) -> Result<Handle<Function>, ShaderCompileError> {
+        self.check_signature_named(module, self.name())
+    }
+
+    fn check_signature_named(
+        self,
+        module: &Module,
+        fn_name: &str,
+    ) -> Result<Handle<Function>, ShaderCompileError> {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
@@ -422,7 +474,7 @@ impl Hook {
         if let Some((handle, function)) = module
             .functions
             .iter()
-            .find(|(_, function)| function.name.as_deref() == Some(self.name()))
+            .find(|(_, function)| function.name.as_deref() == Some(fn_name))
             && let [input] = function.arguments.as_slice()
             && input.binding.is_none()
             && module.types[input.ty].name.as_deref() == Some(input_name)

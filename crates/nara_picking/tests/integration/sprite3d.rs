@@ -6,7 +6,7 @@ use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World, bevy_ecs::system::SystemState};
 use nara_picking::{Pickable3d, RayPick3d, RayPickQuery3d};
 use nara_render_data::RenderLayers;
-use nara_render_data_3d::{Mesh3d, Sprite3dPickQuad, Sprite3dPickSnapshot};
+use nara_render_data_3d::{Mesh3d, Sprite3dFilterMode, Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 use std::sync::Arc;
 fn quad(entity: Entity) -> Sprite3dPickQuad {
@@ -22,7 +22,7 @@ fn quad(entity: Entity) -> Sprite3dPickQuad {
         flip_y: false,
         alpha_cutoff: 0.5,
         double_sided: true,
-        sharp_bilinear: true,
+        filter_mode: Sprite3dFilterMode::SharpBilinear,
         outline_alpha: 0.0,
         outline_width_texels: 0.0,
         sort_key: 0.0,
@@ -35,6 +35,8 @@ fn quad(entity: Entity) -> Sprite3dPickQuad {
             )
             .unwrap(),
         )),
+        layer_images: Vec::new(),
+        depth_map: None,
     }
 }
 fn cast(
@@ -144,7 +146,7 @@ fn bilinear_cutoff_outline_and_atlas_clamp_match_coverage() {
     let entity = world.spawn_empty().id();
     let mut q = quad(entity);
     let mut pick = |q: &Sprite3dPickQuad, x| cast(&mut world, q.clone(), x, 3., RenderLayers::ALL);
-    q.sharp_bilinear = false;
+    q.filter_mode = Sprite3dFilterMode::Linear;
     // At x=0.125 the interpolated alpha is 0.375, while nearest is transparent.
     q.alpha_cutoff = 0.375;
     assert_eq!(pick(&q, 0.125), Some(entity));

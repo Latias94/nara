@@ -156,7 +156,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
         None,
         |_| false,
         extent,
-        None,
+        (None, None),
         None,
     );
     chain.graph.add_pass(
@@ -861,7 +861,7 @@ fn fused_grade_stops_at_fxaa_and_after_bloom_receives_the_merged_color() {
         Some(&grade),
         |_| false,
         extent,
-        None,
+        (None, None),
         Some(target),
     );
     let compiled = graph.compile().unwrap();
@@ -975,7 +975,7 @@ fn uber_tail_fuses_color_grading_and_finish_into_single_graded_pass_with_zero_in
         Some(&grade),
         |_| false,
         extent,
-        None,
+        (None, None),
         Some(output),
     );
     assert_eq!(chain.color, output);
@@ -1079,7 +1079,7 @@ fn fusion_barrier_preserves_fused_head_fuses_finish_tail_and_honors_pre_grading_
             grading.as_ref(),
             |e| e.id == extra_pre,
             extent,
-            None,
+            (None, None),
             Some(output),
         );
         let compiled = graph
@@ -1461,7 +1461,7 @@ fn non_grading_composite_and_history_passes_never_fuse_or_drop() {
         Some(&fake_non_grading),
         |_| false,
         extent,
-        None,
+        (None, None),
         Some(output),
     );
     let compiled = graph

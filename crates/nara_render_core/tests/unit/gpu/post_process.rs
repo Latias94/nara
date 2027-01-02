@@ -35,7 +35,7 @@ fn declare_test_composite(
                 false,
             ),
             None,
-            None,
+            (None, None),
         ));
     }
     graph.add_pass(
@@ -71,7 +71,8 @@ fn classic_bloom_graph_pings_and_pongs_two_slots() {
         steps(&graph).eq([
             Bloom(Extract {
                 mode: BloomMode::Classic,
-                velocity: false
+                velocity: false,
+                bloom_mask: false,
             }),
             Bloom(Horizontal),
             Bloom(Vertical),
@@ -111,7 +112,8 @@ fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
         steps(&local).eq([
             Bloom(Extract {
                 mode: BloomMode::MipChain,
-                velocity: false
+                velocity: false,
+                bloom_mask: false,
             }),
             Composite {
                 bloom: Some(BloomMode::MipChain),
@@ -124,7 +126,8 @@ fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
         steps(&wide).eq([
             Bloom(Extract {
                 mode: BloomMode::MipChain,
-                velocity: false
+                velocity: false,
+                bloom_mask: false,
             }),
             Bloom(Downsample { fine_mip: 0 }),
             Bloom(Downsample { fine_mip: 1 }),

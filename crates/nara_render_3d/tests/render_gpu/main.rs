@@ -29,6 +29,7 @@ mod previsibility_fields;
 mod procedural_geometry;
 mod raster;
 mod reflections;
+mod selective_bloom;
 mod shading_render_tests;
 mod shadows;
 mod skinned_multi_mesh_gpu;

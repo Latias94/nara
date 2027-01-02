@@ -115,6 +115,15 @@ impl StandardMaterial {
         })
     }
 
+    /// Clamps bloom contribution to `[0, 1]` and replaces NaN with `1.0`.
+    /// `0.0` exempts the surface from bloom extraction; `1.0` uses full physical bloom.
+    #[must_use]
+    pub fn bloom_contribution(self, value: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.bloom_contribution = unit_factor(value, 1.0);
+        })
+    }
+
     /// Sets alpha handling. Negative or nonfinite mask cutoffs become zero.
     #[must_use]
     pub fn alpha_mode(self, alpha_mode: AlphaMode) -> Self {
@@ -326,6 +335,12 @@ impl StandardMaterial {
         emissive: impl Into<LinearRgb>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.emissive = emissive.into())
+    }
+
+    /// Sets bloom contribution in `[0, 1]`.
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
+    pub fn with_bloom_contribution(self, value: f32) -> Result<Self, Material3dAssetError> {
+        self.try_with_descriptor(|descriptor| descriptor.bloom_contribution = value)
     }
 
     /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
@@ -599,6 +614,59 @@ mod tests {
             assert_eq!(switched_asset.descriptor().shading_model, target);
             assert!(switched_asset.descriptor().mtoon.is_none());
             Material3dAsset::new(switched_asset.descriptor().clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn bloom_contribution_sanitizes_and_validates() {
+        let extract = |mat: StandardMaterial| -> f32 {
+            let AssetSlot::Inline(asset) = mat.0 else {
+                panic!()
+            };
+            asset.descriptor().bloom_contribution
+        };
+        assert_eq!(extract(StandardMaterial::default()), 1.0);
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(0.0)),
+            0.0
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(0.35)),
+            0.35
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(-2.0)),
+            0.0
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(4.0)),
+            1.0
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(f32::NAN)),
+            1.0
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(f32::INFINITY)),
+            1.0
+        );
+        assert_eq!(
+            extract(StandardMaterial::default().bloom_contribution(f32::NEG_INFINITY)),
+            0.0
+        );
+        assert_eq!(
+            extract(
+                StandardMaterial::default()
+                    .with_bloom_contribution(0.5)
+                    .unwrap()
+            ),
+            0.5
+        );
+        for invalid in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                StandardMaterial::default().with_bloom_contribution(invalid),
+                Err(Material3dAssetError::InvalidFactor("bloom contribution"))
+            ));
         }
     }
 }

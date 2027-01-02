@@ -247,7 +247,7 @@ impl PostChain<'_> {
         grading: Option<&crate::gpu::CompositeInvocation>,
         mut is_extra_pre_finish: impl FnMut(&PlannedEffect) -> bool,
         viewport_extent: Extent2d,
-        velocity: Option<ResourceId>,
+        (velocity, bloom_mask): (Option<ResourceId>, Option<ResourceId>),
         output: Option<ResourceId>,
     ) {
         use super::super::post_process::CameraFinish;
@@ -261,7 +261,7 @@ impl PostChain<'_> {
                 self.last.as_slice(),
                 (bloom, self.compact_bloom),
                 self.view,
-                velocity,
+                (velocity, bloom_mask),
             );
             (bloom.mode, texture)
         });
