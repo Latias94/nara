@@ -64,6 +64,8 @@ struct AccumulationFrame {
     clock: VirtualTime,
     snow_revision: u64,
     full_snow: bool,
+    shoreline_only: bool,
+    hydrology: Option<crate::hydrology::PublishedHydrologyScope>,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,7 @@ impl From<&Terrain3d> for HeightSource {
 #[derive(Default)]
 pub struct SurfaceAccumulationFeature3d {
     heightfields: crate::heightfield::SharedHeightfieldBuffers,
+    hydrology_scopes: crate::hydrology::PublishedHydrologyScopes,
     compute_unavailable: bool,
     backend: Option<wgpu::Backend>,
     queries: SourceQueries,
@@ -120,11 +123,13 @@ struct SurfaceScope {
 }
 
 impl SurfaceAccumulationFeature3d {
-    pub(crate) fn with_heightfield_buffers(
+    pub(crate) fn with_shared_fields(
         heightfields: crate::heightfield::SharedHeightfieldBuffers,
+        hydrology_scopes: crate::hydrology::PublishedHydrologyScopes,
     ) -> Self {
         Self {
             heightfields,
+            hydrology_scopes,
             ..Self::default()
         }
     }
@@ -257,13 +262,31 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                         .then_with(|| a.entity.cmp(&b.entity))
                 });
             let field_exempt = height.map_or(anchor_exempt, |(_, exempt)| *exempt);
+            // P2-18: resolve per-view PublishedHydrologyScope BEFORE deduplicating accumulation
+            // scopes so two cameras with different CameraEntityExclusions3d (e.g. one excluding
+            // a water body) receive distinct scopes instead of sharing the first camera's hydrology.
+            let published_hydrology = self
+                .hydrology_scopes
+                .get(view.id)
+                .filter(|hydro| visibility.layers().intersects(hydro.metadata.render_layers));
+            let hydrology_token = published_hydrology.map(|hydro| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                hydro.key.hash(&mut h);
+                hydro.metadata.render_layers.bits().hash(&mut h);
+                let digest = h.finish();
+                let lo = digest & 0xffff_ffff;
+                let hi = ((digest >> 32) & 0x7fff_ffff).max(1);
+                Entity::from_bits(lo | (hi << 32))
+            });
             let sources = self
                 .surfaces
                 .surfaces
                 .iter()
                 .filter(visible)
                 .map(|s| s.entity)
-                .chain(config.map(|(e, _)| e));
+                .chain(config.map(|(e, _)| e))
+                .chain(hydrology_token);
             let scope = WorldFieldScope::new(sources, visibility.layers())
                 .with_origin_domains(anchor_exempt, field_exempt);
             let field = self.scopes.entry(scope).or_insert_with(|| {
@@ -288,7 +311,29 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 height.metadata.bounds = translate_bounds(height.metadata.bounds, domain_offset);
                 height
             });
-            if let Some((entity, settings)) = config {
+            let effective_config = if let Some((entity, settings)) = config {
+                Some((Some(entity), settings, false))
+            } else if field.height.is_some() && published_hydrology.is_some() {
+                let preset = nara_render_core::gpu::RenderMemoryPressure::budget(world).preset;
+                let resolution = match preset {
+                    nara_render_core::gpu::RenderBudgetPreset::CompactTbdr => 128,
+                    _ => 256,
+                };
+                Some((
+                    None,
+                    SurfaceAccumulation3d {
+                        resolution,
+                        cascade_extents_m: [64.0, 0.0, 0.0],
+                        accumulation_seconds: nara_core::Vec4::new(60.0, 0.25, 60.0, 60.0),
+                        melt_dry_seconds: nara_core::Vec4::new(60.0, 18.0, 60.0, 60.0),
+                        ..Default::default()
+                    },
+                    true,
+                ))
+            } else {
+                None
+            };
+            if let Some((config_entity, settings, shoreline_only)) = effective_config {
                 let clock = frame
                     .captured_time()
                     .map(|time| time.virtual_time())
@@ -301,13 +346,12 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 });
                 let environment =
                     EnvironmentSnapshot3d::capture(world).current(clock.elapsed_seconds());
-                let anchor_layers = if explicit_anchor.is_some() {
-                    world
+                let anchor_layers = match (explicit_anchor, config_entity) {
+                    (Some(_), Some(entity)) => world
                         .get::<RenderLayers>(entity)
                         .copied()
-                        .unwrap_or_default()
-                } else {
-                    visibility.layers()
+                        .unwrap_or_default(),
+                    _ => visibility.layers(),
                 };
                 let layers = field.height.as_ref().map_or(anchor_layers, |height| {
                     anchor_layers.union(height.metadata.render_layers)
@@ -335,6 +379,8 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     clock,
                     snow_revision: self.history.next_revision,
                     full_snow: false,
+                    shoreline_only,
+                    hydrology: published_hydrology,
                 });
             }
         }
@@ -397,6 +443,9 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 }
             }
             if let Some(frame) = &field.accumulation {
+                if let Some(hydro) = frame.hydrology {
+                    plan.read(hydro.key);
+                }
                 let extent =
                     Extent2d::new(frame.settings.resolution, frame.settings.resolution).unwrap();
                 plan.write_texture(
@@ -673,6 +722,7 @@ struct SourceQueries {
     shelters: Positioned<SurfaceAccumulationShelter3d>,
     heat: Positioned<SurfaceAccumulationWarmSource3d>,
     interactors: Positioned<WorldInteractor3d>,
+    waterfalls: nara_ecs::CachedQuery<(Entity, &'static crate::Waterfall3d)>,
 }
 impl SourceQueries {
     fn capture_sources(
@@ -795,6 +845,27 @@ impl SourceQueries {
                 params: [row.params[0].max(0.001), 0.0, unit(bend), 2.0],
             })
         }));
+        // Water-2B: Waterfall plunge-pool shoreline wetness feedback (source kind = 3.0).
+        for (entity, waterfall) in self.waterfalls.iter(world) {
+            if !visible(entity)
+                || !waterfall.enabled
+                || !layers.intersects(waterfall.render_layers)
+                || waterfall.plunge_strength <= 0.0
+            {
+                continue;
+            }
+            let wet_radius = finite(waterfall.plunge_wetness_radius, 4.5).clamp(0.5, 32.0);
+            for impact in waterfall.plunge_impacts(4) {
+                let pos = relative(impact.world_position, local_basis);
+                if pos.is_finite() {
+                    sources.push(Source {
+                        local_from_field: [[0.0; 4]; 4],
+                        shape: pos.extend(wet_radius.max(impact.radius)).to_array(),
+                        params: [0.0, 0.0, unit(impact.strength), 3.0],
+                    });
+                }
+            }
+        }
     }
 }
 fn unit(value: f32) -> f32 {
@@ -833,6 +904,85 @@ fn vista_never_enters_height_export_selection() {
         .is_vista = false;
     producer.extract(&world, &[&packet]);
     assert_eq!(producer.surfaces.surfaces.len(), 1);
+}
+
+#[test]
+fn p2_18_two_cameras_with_different_water_exclusions_keep_distinct_hydrology_scopes() {
+    use nara_render_data_3d::CameraEntityExclusions3d;
+    use nara_scene::spatial::InheritedVisibility;
+
+    let mut world = World::new();
+    let field = crate::Heightfield3dAsset::flat(3, 3, nara_core::Vec2::splat(32.0), 0.0).unwrap();
+    world.spawn((
+        Terrain3d::new(field),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let water = world
+        .spawn((
+            crate::Water3d::default(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let cam_with_water = world.spawn_empty().id();
+    let cam_without_water = world
+        .spawn(CameraEntityExclusions3d([water].into_iter().collect()))
+        .id();
+
+    let packet = crate::gpu::test_frame(
+        &world,
+        [
+            (
+                cam_with_water,
+                nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            ),
+            (
+                cam_without_water,
+                nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            ),
+        ],
+    );
+    let view_with = packet.views()[0].id;
+    let view_without = packet.views()[1].id;
+
+    let shared = crate::hydrology::PublishedHydrologyScopes::default();
+    let mut hydro = crate::hydrology::HydrologyFeature3d::with_published_scopes(shared.clone());
+    let mut accum = SurfaceAccumulationFeature3d::with_shared_fields(
+        crate::heightfield::SharedHeightfieldBuffers::default(),
+        shared,
+    );
+
+    hydro.extract(&world, &[&packet]);
+    accum.extract(&world, &[&packet]);
+
+    // Camera A sees water -> auto-activates a shoreline-only accumulation scope with hydrology.
+    // Camera B excludes water -> gets its OWN distinct scope with NO hydrology (must not inherit Camera A's!).
+    let scope_a = accum
+        .scopes
+        .values()
+        .find(|s| s.consumers.iter().any(|(id, _)| *id == view_with))
+        .expect("camera A scope");
+    let scope_b = accum
+        .scopes
+        .values()
+        .find(|s| s.consumers.iter().any(|(id, _)| *id == view_without))
+        .expect("camera B scope");
+    assert_eq!(
+        accum.scopes.len(),
+        2,
+        "views with differing water exclusions must not share one accumulation scope"
+    );
+    assert!(
+        scope_a
+            .accumulation
+            .is_some_and(|a| a.shoreline_only && a.hydrology.is_some()),
+        "camera A must auto-activate shoreline wetness with hydrology"
+    );
+    assert!(
+        scope_b.accumulation.is_none(),
+        "camera B excluding water must not inherit camera A's hydrology wetness"
+    );
 }
 
 #[cfg(test)]

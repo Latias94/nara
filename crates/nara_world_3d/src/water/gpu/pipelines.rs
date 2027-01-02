@@ -62,6 +62,7 @@ pub(in crate::water) struct WaterPipelineCache {
     pipelines: WaterPipelines<WaterPipelineKey, wgpu::RenderPipeline>,
     pub(in crate::water) lighting: WorldLighting,
     pub(in crate::water) foam: Option<FoamCompute>,
+    pub(in crate::water) wake: Option<crate::water::wake::WakeCompute>,
     pub(in crate::water) ocean_compute: Option<OceanCompute>,
 }
 impl WaterPipelineCache {
@@ -107,6 +108,7 @@ impl WaterPipelineCache {
             pipelines: WaterPipelines::new(),
             lighting,
             foam: None,
+            wake: None,
             ocean_compute: None,
         }
     }
@@ -301,7 +303,8 @@ pub(in crate::water) fn admit_reactive(
     )
 }
 
-fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
+fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
+    let vertex = wgpu::ShaderStages::VERTEX;
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
     [
@@ -323,23 +326,20 @@ fn reactive_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
             },
             count: None,
         },
-        sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
-        texture_layout(5, wgpu::ShaderStages::VERTEX, FILTERED, ARRAY_VIEW),
+        sampler_layout(4, both, wgpu::SamplerBindingType::Filtering),
+        texture_layout(5, vertex, FILTERED, ARRAY_VIEW),
         texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
         sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
-        texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
+        texture_layout(8, both, FILTERED, ARRAY_VIEW),
         wake_layout(9, both),
-        texture_layout(
-            10,
-            wgpu::ShaderStages::VERTEX,
-            FILTERED,
-            wgpu::TextureViewDimension::D2,
-        ),
+        texture_layout(10, vertex, FILTERED, wgpu::TextureViewDimension::D2),
         texture_layout(11, fragment, FILTERED, wgpu::TextureViewDimension::D2),
+        texture_layout(12, vertex, FILTERED, wgpu::TextureViewDimension::D2),
     ]
 }
 
-fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 13] {
+    let vertex = wgpu::ShaderStages::VERTEX;
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
     let texture =
@@ -358,14 +358,15 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
         ),
         texture(2, fragment, wgpu::TextureSampleType::Depth),
         texture(3, fragment, FILTERED),
-        sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
-        texture_layout(5, wgpu::ShaderStages::VERTEX, FILTERED, ARRAY_VIEW),
+        sampler_layout(4, both, wgpu::SamplerBindingType::Filtering),
+        texture_layout(5, vertex, FILTERED, ARRAY_VIEW),
         texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
         sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
-        texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
+        texture_layout(8, both, FILTERED, ARRAY_VIEW),
         wake_layout(9, both),
         texture(10, both, FILTERED),
         texture(11, fragment, FILTERED),
+        texture(12, vertex, FILTERED),
     ]
 }
 
@@ -392,12 +393,12 @@ fn webgpu_core_water_layout() {
             &[],
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
-        [[2, 1, 1, 0, 2], [15, 6, 6, 3, 4]],
+        [[4, 2, 1, 0, 2], [15, 6, 6, 3, 4]],
     );
     crate::gpu::assert_visibility(WATER_REACTIVE(), 0, &reactive_entries());
     crate::shader::audit_surface_layout(
         "nara_water3d_reactive",
         &[&reactive_entries()],
-        [[2, 1, 1, 0, 2], [3, 2, 1, 0, 2]],
+        [[4, 2, 1, 0, 2], [3, 2, 1, 0, 2]],
     );
 }

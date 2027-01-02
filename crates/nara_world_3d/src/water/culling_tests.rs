@@ -40,7 +40,7 @@ fn directed_water_exclusions_move_only_in_render_capture() {
         assert_eq!(feature.exclusions.active[0].2.translation.x, -expected);
         let mut canonical = Exclusions::default();
         let mut query = world.query::<ExclusionQuery>();
-        canonical.capture(query.iter(&world), None);
+        canonical.capture_all(query.iter(&world), None);
         assert_eq!(canonical.active[0].2.translation.x, -100.0);
         assert_eq!(
             world

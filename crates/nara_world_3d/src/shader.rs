@@ -92,8 +92,8 @@ mod tests {
         assert_eq!(counts("grass/fs_velocity"), [0, 0, 0, 0, 1]);
         let reactive = counts("water_reactive/fs_reactive");
         assert_eq!(reactive, [3, 2, 1, 0, 2]);
-        assert_eq!(counts("water_reactive/vs_main"), [2, 1, 1, 0, 2]);
-        assert_eq!(counts("water/vs_main"), [2, 1, 1, 0, 2]);
+        assert_eq!(counts("water_reactive/vs_main"), [4, 2, 1, 0, 2]);
+        assert_eq!(counts("water/vs_main"), [4, 2, 1, 0, 2]);
         let color = counts("water/fs_main");
         assert!(
             reactive[0] < color[0],
@@ -238,6 +238,46 @@ mod tests {
                     (Fragment, "fs_main"),
                     (Fragment, "fs_msaa"),
                 ][..],
+            ),
+            // Water-2B
+            (
+                "WATER_WAKE_SWE",
+                builtin::WATER_WAKE_SWE(),
+                &[
+                    (Compute, "wake_clear_strips"),
+                    (Compute, "wake_swe_flux"),
+                    (Compute, "wake_swe_height"),
+                    (Compute, "wake_pack_readout"),
+                ][..],
+            ),
+            (
+                "SHALLOW_WATER_SWE",
+                builtin::SHALLOW_WATER_SWE(),
+                &[
+                    (Compute, "init_fill"),
+                    (Compute, "reduce_cfl"),
+                    (Compute, "step_swe"),
+                ][..],
+            ),
+            (
+                "SHALLOW_WATER_3D",
+                builtin::SHALLOW_WATER_3D(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "SHALLOW_WATER_REACTIVE",
+                builtin::SHALLOW_WATER_REACTIVE(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_reactive")][..],
+            ),
+            (
+                "WATERFALL_3D",
+                builtin::WATERFALL_3D(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "WATERFALL_REACTIVE",
+                builtin::WATERFALL_REACTIVE(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_reactive")][..],
             ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();

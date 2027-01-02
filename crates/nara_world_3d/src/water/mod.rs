@@ -4,7 +4,10 @@ mod ocean;
 mod reflection;
 mod river;
 mod surface;
-use crate::hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS, exclusion_distance_sq};
+mod wake;
+use crate::hydrology::{
+    ExclusionQuery, Exclusions, HullExclusionQuery, MAX_WATER_EXCLUSIONS, exclusion_distance_sq,
+};
 use nara_render_data_3d::WorldBudgetCount3d;
 pub use surface::{
     WaterSurfaceError, WaterSurfaceHook, WaterSurfaceHookError, WaterSurfaceParams3d,
@@ -83,6 +86,7 @@ struct WaterDraw {
     entity: Entity,
     foam: wgpu::TextureView,
     foam_layer: Option<u32>,
+    wake_layer: Option<u32>,
     bindings: wgpu::BindGroup,
     index: wgpu::Buffer,
     vertices: Option<wgpu::Buffer>,
@@ -141,15 +145,20 @@ struct WaterReactiveView {
 
 struct PendingWater {
     entity: Entity,
+    render_layers: nara_render_data::RenderLayers,
     is_river: bool,
     grid: GridKey,
     uniform: WaterUniform,
     foam: FoamUniform,
     wake_lifetime: f32,
     anchor: [f64; 2],
+    water_y_abs: f64,
+    entity_abs_xz: [f64; 2],
     absolute_foam_region: [f64; 4],
     foam_pose: FoamPose,
     wakes: WorldInteractorSelection,
+    wake_field: Option<crate::WaterWakeField3d>,
+    assigned_wake_layer: Option<u32>,
     reflection: Option<(wgpu::TextureView, GpuAllocationId)>,
     spectrum: Option<OceanSpectrumConfig>,
     time: f32,
@@ -185,9 +194,14 @@ pub struct WaterFeature3d {
     interactors: Vec<WorldInteractorSample>,
     world_id: Option<WorldId>,
     exclusion_query: Option<QueryState<ExclusionQuery<'static>>>,
+    hull_exclusion_query: Option<QueryState<HullExclusionQuery<'static>>>,
+    waterfall_query: Option<QueryState<(Entity, &'static crate::Waterfall3d)>>,
     exclusions: Exclusions,
     exclusion_scratch: Vec<(f64, Entity, usize)>,
     exclusion_stats: WorldBudgetCount3d,
+    wake_sources: Vec<wake::ExtractedWakeSource>,
+    prev_vessel_positions: HashMap<Entity, ([f64; 3], f64)>,
+    wake_vessel_scratch: Vec<wake::GpuWakeVessel>,
     hooks: HashMap<Entity, (surface::Shader, WaterSurfaceParams3d)>,
     bytes: Vec<u8>,
     device: WaterDeviceState,
@@ -208,11 +222,14 @@ struct WaterDeviceState {
 struct ExtractedWater {
     surface: Surface<Water3d>,
     is_river: bool,
+    wake_field: Option<crate::WaterWakeField3d>,
 }
 
 struct VisibleWater {
     surfaces: Vec<usize>,
     foam_layers: u32,
+    wake_layers: u32,
+    foam_resolution: u32,
 }
 
 const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.water");
@@ -260,6 +277,16 @@ impl WaterFeature3d {
             .iter()
             .find(|draw| draw.entity == entity)
             .and_then(|draw| Some((&draw.foam, draw.foam_layer?)))
+    }
+
+    /// 2D SWE wake readout layer `(eta, d_eta_dx, d_eta_dz, swe_foam)` packed into `foam_history`
+    /// when a [`crate::WaterWakeField3d`] is active on `entity`.
+    pub fn wake_readout(&self, entity: Entity) -> Option<(&wgpu::TextureView, u32)> {
+        self.device
+            .draws
+            .iter()
+            .find(|draw| draw.entity == entity)
+            .and_then(|draw| Some((&draw.foam, draw.wake_layer?)))
     }
 }
 
@@ -335,6 +362,11 @@ impl RenderFeature3d for WaterFeature3d {
                     hook: nara_render_3d::FeatureHook::Prepare,
                     optional: true,
                 },
+                nara_render_3d::FeatureTextureRead {
+                    key: WorldFieldShared::TERRAIN_HEIGHT,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: true,
+                },
             ],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::BeforeTransparent,
@@ -351,16 +383,17 @@ impl RenderFeature3d for WaterFeature3d {
         view: &ExtractedView,
         graph: &mut nara_render_core::gpu::ViewGraph<'_>,
     ) {
-        if let Some(water) = self.visible.get(&view.id)
-            && water.foam_layers != 0
-        {
-            graph.history_textures(
-                [(
-                    foam::FOAM_LABEL,
-                    gpu::foam_descriptor(water.foam_layers, self.backend),
-                )],
-                true,
-            );
+        if let Some(water) = self.visible.get(&view.id) {
+            let total_layers = water.foam_layers + water.wake_layers;
+            if total_layers != 0 {
+                graph.history_textures(
+                    [(
+                        foam::FOAM_LABEL,
+                        gpu::foam_descriptor(water.foam_resolution, total_layers, self.backend),
+                    )],
+                    true,
+                );
+            }
         }
     }
 

@@ -333,7 +333,7 @@ jobs:
           - name: World water and ocean (software Vulkan)
             os: ubuntu-latest
             suite: world-gpu
-            world-filter: 'test(/^(water_lighting|water_ocean_10c)::/)'
+            world-filter: 'test(/^(shallow_water_2b|water_lighting|water_ocean_10c|water_shoaling_wetness_2b|water_wake_2b)::/)'
             cache-workspace: . -> target
           - name: World volumetrics (software Vulkan)
             os: ubuntu-latest

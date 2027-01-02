@@ -14,19 +14,74 @@ use nara_scene::{
     },
 };
 
-use crate::{HydrologyField3d, River3d, Water3d, WaterExclusion3d, WaterPhase3d};
+use crate::{HullProfile3d, HydrologyField3d, River3d, Water3d, WaterExclusion3d, WaterPhase3d};
 
 #[cfg(feature = "render")]
 mod feature;
 #[cfg(feature = "render")]
 pub use feature::HydrologyFeature3d;
+#[cfg(feature = "render")]
+pub(crate) use feature::{PublishedHydrologyScope, PublishedHydrologyScopes};
 
 /// Simulation and drawing keep the first 32 valid, visible volumes by entity index.
 pub const MAX_WATER_EXCLUSIONS: usize = 32;
 
+/// Canonical shape fingerprint for [`WaterExclusion3d`] covering every geometric parameter
+/// (including `Hull`'s `wall_inset`, bow/stern powers, transom ratio, and keel/deck bounds).
+/// Shared across hydrology texture caching and shallow-water bed-bake caching (P2-10 / P2-19).
+pub(crate) fn hash_exclusion_shape(
+    shape: &crate::WaterExclusionShape3d,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    std::mem::discriminant(shape).hash(hasher);
+    match *shape {
+        crate::WaterExclusionShape3d::Box { half_extents } => {
+            half_extents.to_array().map(f32::to_bits).hash(hasher);
+        }
+        crate::WaterExclusionShape3d::Cylinder {
+            radius,
+            half_height,
+        } => {
+            [radius.to_bits(), half_height.to_bits()].hash(hasher);
+        }
+        crate::WaterExclusionShape3d::Hull {
+            half_length,
+            half_beam,
+            keel_y,
+            deck_y,
+            bow_power,
+            stern_power,
+            transom_ratio,
+            wall_inset,
+        } => {
+            [
+                half_length,
+                half_beam,
+                keel_y,
+                deck_y,
+                bow_power,
+                stern_power,
+                transom_ratio,
+                wall_inset,
+            ]
+            .map(f32::to_bits)
+            .hash(hasher);
+        }
+    }
+}
+
 pub(crate) type ExclusionQuery<'a> = (
     Entity,
     &'a WaterExclusion3d,
+    &'a GlobalTransform,
+    &'a InheritedVisibility,
+    &'a Visibility,
+);
+
+pub(crate) type HullExclusionQuery<'a> = (
+    Entity,
+    &'a HullProfile3d,
     &'a GlobalTransform,
     &'a InheritedVisibility,
     &'a Visibility,
@@ -78,6 +133,20 @@ pub(crate) fn exclusion_distance_sq(
             };
             local.with_x(cx).with_y(local.y.clamp(-hh, hh)).with_z(cz)
         }
+        crate::WaterExclusionShape3d::Hull {
+            half_length,
+            half_beam,
+            keel_y,
+            deck_y,
+            ..
+        } => local
+            .with_x(local.x.clamp(-f64::from(half_beam), f64::from(half_beam)))
+            .with_y(local.y.clamp(f64::from(keel_y), f64::from(deck_y)))
+            .with_z(
+                local
+                    .z
+                    .clamp(-f64::from(half_length), f64::from(half_length)),
+            ),
     };
     let closest_world = nara_core::Mat4::from(world_from_local)
         .as_dmat4()
@@ -135,14 +204,69 @@ impl Exclusions {
         self.stats = WorldBudgetCount3d::new(self.active.len(), self.active.len());
     }
 
-    pub(crate) fn capture<'a>(
+    /// Appends valid, visible [`HullProfile3d`] interior exclusions into the active pool.
+    pub(crate) fn extend_hulls<'a>(
         &mut self,
-        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        hulls: impl Iterator<Item = HullExclusionQuery<'a>>,
         presentation: Option<&nara_render_data::CameraPresentationPoses>,
     ) {
-        self.capture_prioritized(volumes, presentation, None);
+        self.active.extend(
+            hulls.filter_map(|(entity, hull, transform, inherited, visibility)| {
+                if !inherited.get()
+                    || *visibility == Visibility::Hidden
+                    || hull.render_layers == nara_render_data::RenderLayers::NONE
+                {
+                    return None;
+                }
+                let volume = hull.as_exclusion();
+                volume.half_extents()?;
+                let entity_xform = presentation.map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity, transform),
+                );
+                let transform = hull.world_transform(entity_xform);
+                let det = transform.matrix3.determinant();
+                if !transform.is_finite() || !det.is_finite() || det == 0.0 {
+                    return None;
+                }
+                let inverse = transform.inverse();
+                let det = inverse.matrix3.determinant();
+                (inverse.is_finite() && det.is_finite() && det != 0.0)
+                    .then_some((entity, volume, inverse, transform))
+            }),
+        );
+        self.stats = WorldBudgetCount3d::new(self.active.len(), self.active.len());
     }
 
+    pub(crate) fn capture_all_with_hulls<'a>(
+        &mut self,
+        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        hulls: impl Iterator<Item = HullExclusionQuery<'a>>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses>,
+    ) {
+        self.capture_all(volumes, presentation);
+        self.extend_hulls(hulls, presentation);
+    }
+
+    pub(crate) fn capture_with_hulls<'a>(
+        &mut self,
+        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        hulls: impl Iterator<Item = HullExclusionQuery<'a>>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses>,
+    ) {
+        self.capture_all_with_hulls(volumes, hulls, presentation);
+        let submitted = self.active.len();
+        if submitted > MAX_WATER_EXCLUSIONS {
+            self.active
+                .select_nth_unstable_by_key(MAX_WATER_EXCLUSIONS, |(entity, ..)| entity.index());
+            self.active.truncate(MAX_WATER_EXCLUSIONS);
+            self.active
+                .sort_unstable_by_key(|(entity, ..)| entity.index());
+        }
+        self.stats = WorldBudgetCount3d::new(submitted, self.active.len());
+    }
+
+    #[cfg(test)]
     pub(crate) fn capture_prioritized<'a>(
         &mut self,
         volumes: impl Iterator<Item = ExclusionQuery<'a>>,
@@ -187,11 +311,15 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     })?;
     app.init_resource::<WaterPhase3d>()?;
     app.init_resource::<HydrologyField3d>()?;
+    app.init_resource::<crate::shallow_water::ShallowWaterCpuRegistry>()?;
     app.add_systems(
         CoreStage::FixedUpdate,
         (
             propagate_spatial.in_set(SpatialFixedSet::PropagateTerrain),
             update_water.in_set(SpatialFixedSet::UpdateWater),
+            crate::shallow_water::update_cpu_shallow_water_system
+                .in_set(SpatialFixedSet::UpdateWater)
+                .after(update_water),
         ),
     )?;
     app.add_systems(
@@ -246,6 +374,7 @@ struct HydrologyInputs<'w, 's> {
         ),
     >,
     volumes: Query<'w, 's, (&'static Archetype, ExclusionQuery<'static>)>,
+    hulls: Query<'w, 's, (&'static Archetype, HullExclusionQuery<'static>)>,
     winds: Query<'w, 's, (&'static Archetype, Entity, &'static WorldWind3d)>,
     exclusions: Local<'s, Exclusions>,
 }
@@ -304,11 +433,15 @@ impl HydrologyInputs<'_, '_> {
                 }),
             frame,
         );
-        self.exclusions.capture(
+        self.exclusions.capture_with_hulls(
             self.volumes
                 .iter()
                 .filter(|(archetype, _)| active(archetype))
                 .map(|(_, volume)| volume),
+            self.hulls
+                .iter()
+                .filter(|(archetype, _)| active(archetype))
+                .map(|(_, hull)| hull),
             None,
         );
         self.field.set_exclusions_with_stats(

@@ -404,7 +404,23 @@ fn passenger_ferry(world: &mut World) -> DemoResult<Entity> {
     ] {
         ship.round(Vec3::new(-2.1, h, 0.0), Vec3::new(1.94, 1.0, 1.94), color);
     }
-    ship.spawn(world, "Passenger ferry")
+    let ferry = ship.spawn(world, "Passenger ferry")?;
+    // Water-2B: Unified analytic hull exclusion + 2D SWE Kelvin wake forcing (+X mesh bow -> +FRAC_PI_2 yaw).
+    world.entity_mut(ferry).insert(HullProfile3d {
+        half_length: 8.1,
+        half_beam: 2.9,
+        keel_y: -1.1,
+        deck_y: 2.1,
+        bow_power: 2.2,
+        stern_power: 2.4,
+        transom_ratio: 0.72,
+        wall_inset: 0.22,
+        yaw_offset: FRAC_PI_2,
+        wake_strength: 1.25,
+        propeller_wash: 0.85,
+        ..Default::default()
+    });
+    Ok(ferry)
 }
 
 fn moored_harbor_boat(
@@ -465,7 +481,23 @@ fn moored_harbor_boat(
         Vec3::new(0.22, 0.24, 0.22),
         AMBER,
     );
-    boat.spawn(world, name)
+    let boat_entity = boat.spawn(world, name)?;
+    // Water-2B: Open-hull interior water exclusion + gentle harbor wake coupling.
+    world.entity_mut(boat_entity).insert(HullProfile3d {
+        half_length: 2.6,
+        half_beam: 1.05,
+        keel_y: -0.2,
+        deck_y: 0.72,
+        bow_power: 2.0,
+        stern_power: 2.2,
+        transom_ratio: 0.65,
+        wall_inset: 0.14,
+        yaw_offset: FRAC_PI_2,
+        wake_strength: 0.75,
+        propeller_wash: 0.35,
+        ..Default::default()
+    });
+    Ok(boat_entity)
 }
 
 fn channel_marker_buoy(world: &mut World, body_color: Vec3, name: &str) -> DemoResult<Entity> {
