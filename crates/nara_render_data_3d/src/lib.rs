@@ -522,7 +522,7 @@ mod catalog_tests {
                 "nara.PortalLink3d"
             ]
         );
-        assert_eq!(schemas_2d.len(), 44);
+        assert_eq!(schemas_2d.len(), 47);
         for schema in &schemas_3d {
             assert!(
                 !schemas_2d.iter().any(|other| other.id() == schema.id()),

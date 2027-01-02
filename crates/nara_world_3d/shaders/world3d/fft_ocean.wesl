@@ -13,6 +13,9 @@ struct OceanUniform {
     amplitude_scale: f32,
     foam_threshold: f32,
     displacement_limit: f32,
+    fetch_m: f32,
+    water_depth: f32,
+    swell: vec4f, // Remote crossing swell direction XY, strength, wavenumber.
     bands: array<vec4f, 3>, // Patch size, inclusive k_min, exclusive k_max.
 }
 
@@ -58,6 +61,18 @@ fn index_of(point: vec2u, cascade: u32) -> u32 {
     return (cascade * n + point.y) * n + point.x;
 }
 
+fn tma_attenuation(omega: f32, depth: f32) -> f32 {
+    let omega_h = omega * sqrt(depth / GRAVITY);
+    if omega_h <= 1.0 {
+        return 0.5 * omega_h * omega_h;
+    }
+    if omega_h < 2.0 {
+        let d = 2.0 - omega_h;
+        return 1.0 - 0.5 * d * d;
+    }
+    return 1.0;
+}
+
 fn directional_spreading(ratio: f32, alignment: f32) -> f32 {
     // Donelan's sech-squared distribution with Banner's high-frequency broadening.
     var beta: f32;
@@ -84,28 +99,77 @@ fn init_h0(@builtin(global_invocation_id) id: vec3u) {
     let k = wave_vector(id.xy, spacing);
     let magnitude = length(k);
     let index = index_of(id.xy, id.z);
+    let has_wind = ocean.wind_speed > 0.0;
+    let has_swell = id.z == 0u && ocean.swell.z > 0.0;
     // The radial bands are disjoint. DC and self-aliased Nyquist axes also stay empty.
-    if magnitude == 0.0 || magnitude < band.y || magnitude >= band.z || ocean.wind_speed == 0.0 {
+    if magnitude == 0.0 || magnitude < band.y || magnitude >= band.z || (!has_wind && !has_swell) {
         initial[index] = vec4f(0.0);
         return;
     }
-    let omega = sqrt(GRAVITY * magnitude + SURFACE_TENSION * magnitude * magnitude * magnitude);
-    let wind = max(ocean.wind_speed, 0.05);
-    // Use a common sea state across all bands. Finite fetch keeps the peak resolved on the swell grid.
-    let peak = max(0.877 * GRAVITY / wind, sqrt(1.5 * GRAVITY * TAU / ocean.bands[0].x));
-    let alpha = 0.076 * pow(peak * wind / (22.0 * GRAVITY), 0.66);
-    let ratio = omega / peak;
-    let sigma = select(0.07, 0.09, ratio > 1.0);
-    let peak_offset = (ratio - 1.0) / sigma;
-    let peak_shape = exp(-0.5 * peak_offset * peak_offset);
-    let jonswap = alpha * GRAVITY * GRAVITY * pow(omega, -5.0) *
-        exp(-1.25 * pow(ratio, -4.0)) * pow(3.3, peak_shape);
-    let direction = directional_spreading(ratio, dot(k / magnitude, ocean.wind_direction));
-    let domega_dk = (GRAVITY + 3.0 * SURFACE_TENSION * magnitude * magnitude) / (2.0 * omega);
-    let density = jonswap * direction * domega_dk / magnitude;
+    let depth = max(ocean.water_depth, 0.25);
+    let kd = min(magnitude * depth, 20.0);
+    let th = tanh(kd);
+    let sech2 = select(max(1.0 - th * th, 0.0), 0.0, magnitude * depth >= 20.0);
+    let disp = GRAVITY * magnitude + SURFACE_TENSION * magnitude * magnitude * magnitude;
+    let omega = sqrt(disp * th);
+    let tma = tma_attenuation(omega, depth);
+    let k_dir = k / magnitude;
+    var density = 0.0;
+    if has_wind {
+        let wind = max(ocean.wind_speed, 0.05);
+        let fetch_m = max(ocean.fetch_m, 100.0);
+        let fetch_peak = 22.0 * pow(GRAVITY * GRAVITY / (wind * fetch_m), 1.0 / 3.0);
+        // Use a common sea state across all bands. Finite fetch keeps the peak resolved on the swell grid.
+        let peak = max(max(0.877 * GRAVITY / wind, fetch_peak), sqrt(1.5 * GRAVITY * TAU / ocean.bands[0].x));
+        let alpha = 0.076 * pow(peak * wind / (22.0 * GRAVITY), 0.66);
+        let ratio = omega / peak;
+        let sigma = select(0.07, 0.09, ratio > 1.0);
+        let peak_offset = (ratio - 1.0) / sigma;
+        let peak_shape = exp(-0.5 * peak_offset * peak_offset);
+        let jonswap = alpha * GRAVITY * GRAVITY * pow(omega, -5.0) *
+            exp(-1.25 * pow(ratio, -4.0)) * pow(3.3, peak_shape);
+        let direction = directional_spreading(ratio, dot(k_dir, ocean.wind_direction));
+        let domega_dk = ((GRAVITY + 3.0 * SURFACE_TENSION * magnitude * magnitude) * th
+            + disp * depth * sech2) / max(2.0 * omega, 1e-6);
+        density += jonswap * tma * direction * domega_dk / magnitude;
+
+        // Elfouhaily short-wave curvature tail for capillary sparkle on high-frequency bands.
+        let c_m = 0.23;
+        let k_m = 364.0;
+        let u_star = 0.036 * ocean.wind_speed;
+        let alpha_m = max(
+            0.01 * select(1.0 + 3.0 * log(max(u_star, 1e-4) / c_m), 1.0 + log(max(u_star, 1e-4) / c_m), u_star < c_m),
+            0.001,
+        );
+        let c_phase = omega / max(magnitude, 1e-5);
+        let k_rel = magnitude / k_m - 1.0;
+        let b_h = 0.5 * alpha_m * (c_m / max(c_phase, 1e-4)) * exp(-0.25 * k_rel * k_rel);
+        let short_fade = smoothstep(0.0, 2.0, ocean.wind_speed) * smoothstep(1.5, 6.0, magnitude);
+        let k4 = magnitude * magnitude * magnitude * magnitude;
+        density += b_h * direction * short_fade / max(k4, 1e-6);
+    }
+    if has_swell {
+        let k_s = ocean.swell.w;
+        let dk_rel = (magnitude - k_s) / max(0.22 * k_s, 1e-4);
+        let radial = exp(-0.5 * dk_rel * dk_rel);
+        let angular = pow(max(dot(k_dir, ocean.swell.xy), 0.0), 14.0);
+        let target_var = (0.30 * ocean.swell.z) * (0.30 * ocean.swell.z) * tma;
+        density += target_var * radial * angular / max(0.364 * k_s * k_s, 1e-6);
+    }
+    if density <= 0.0 {
+        // Preserve dispersion frequency omega so conjugate pairs (-k, k) rotate identically.
+        initial[index] = vec4f(0.0, 0.0, omega, 0.0);
+        return;
+    }
     let seed = (index % (n * n)) ^ hash(ocean.seed ^ (id.z * 0x9e3779b9u));
     let phase = TAU * random_open(seed ^ 0x68bc21ebu);
-    let gaussian = sqrt(-2.0 * log(random_open(seed ^ 0x02e5be93u))) * vec2f(cos(phase), sin(phase));
+    // Stratified variance-conserving amplitude draws suppress short-wave outlier spikes.
+    let u_min = select(select(0.0, 0.05, id.z == 1u), 0.12, id.z >= 2u);
+    let u_raw = random_open(seed ^ 0x02e5be93u);
+    let u = u_min + (1.0 - u_min) * u_raw;
+    let safe_u = max(u_min, 1e-6);
+    let mean_factor = select(1.0, 1.0 + u_min * log(safe_u) / (1.0 - u_min), u_min > 0.0);
+    let gaussian = sqrt(-2.0 * log(u) / mean_factor) * vec2f(cos(phase), sin(phase));
     // Convert density per angular frequency and direction to Cartesian k-space, then integrate
     // the frequency cell. Hermitian pairing gives 4x the variance of one Gaussian component.
     let amplitude = 0.5 * sqrt(density) * spacing * f32(n * n);
@@ -131,14 +195,21 @@ fn evolve_spectrum(@builtin(global_invocation_id) id: vec3u) {
     let opposite = (vec2u(n) - point) % vec2u(n);
     let h0 = initial[index];
     let h0_opposite = initial[index_of(opposite, id.z)];
-    let phase = -h0.z * ocean.seconds;
-    let rotation = vec2f(cos(phase), sin(phase));
+    let omega = max(h0.z, h0_opposite.z);
+    let phase = -omega * ocean.seconds;
+    let rotation = normalize(vec2f(cos(phase), sin(phase)));
     // Pair counter-propagating terms so H(-k, t) is the conjugate of H(k, t).
     let h = (complex_product(h0.xy, rotation) +
         complex_product(h0_opposite.xy, rotation) * vec2f(1.0, -1.0)) * ocean.amplitude_scale;
     let ih = vec2f(-h.y, h.x);
     let k = wave_vector(point, TAU / ocean.bands[id.z].x);
-    let chop = k * (ocean.choppiness / max(length(k), 1e-6));
+    let k_len = length(k);
+    let coth_kd = select(
+        1.0,
+        min(1.0 / max(tanh(min(k_len * max(ocean.water_depth, 0.25), 20.0)), 0.1), 2.5),
+        k_len > 0.0,
+    );
+    let chop = k * (ocean.choppiness * coth_kd / max(k_len, 1e-6));
     let height_and_x = pack_pair(h, ih * chop.x);
     let z_and_slope_x = pack_pair(ih * chop.y, ih * k.x);
     let slope_z_and_xx = pack_pair(ih * k.y, -h * (k.x * chop.x));
@@ -149,29 +220,65 @@ fn evolve_spectrum(@builtin(global_invocation_id) id: vec3u) {
     );
 }
 
+fn digit_reverse_mixed(index: u32, n: u32) -> u32 {
+    var x = index;
+    var rem = n;
+    var out = 0u;
+    while rem >= 4u {
+        out = (out << 2u) | (x & 3u);
+        x >>= 2u;
+        rem >>= 2u;
+    }
+    if rem == 2u {
+        out = (out << 1u) | (x & 1u);
+    }
+    return out;
+}
+
+fn twiddle_mul(v: Coefficients, w: vec2f) -> Coefficients {
+    return Coefficients(v.re * w.x - v.im * w.y, v.re * w.y + v.im * w.x);
+}
+
 fn inverse_line(lane: u32, start: u32, stride: u32) {
     let n = ocean.resolution;
-    let shift = 32u - countTrailingZeros(n);
     for (var i = lane; i < n; i += LANES) {
-        let reversed = reverseBits(i) >> shift;
+        let reversed = digit_reverse_mixed(i, n);
         line[i] = coefficients[start + reversed * stride];
     }
-    for (var width = 2u; width <= n; width *= 2u) {
+    var m = 1u;
+    while m * 4u <= n {
         workgroupBarrier();
-        let half_width = width / 2u;
-        for (var i = lane; i < n / 2u; i += LANES) {
-            let j = i % half_width;
-            let even_index = (i / half_width) * width + j;
-            let odd_index = even_index + half_width;
-            let a = line[even_index];
-            let b = line[odd_index];
+        let width = m * 4u;
+        for (var i = lane; i < n / 4u; i += LANES) {
+            let j = i % m;
+            let base = (i / m) * width + j;
             let phase = TAU * f32(j) / f32(width);
-            let c = cos(phase);
-            let s = sin(phase);
-            let re = b.re * c - b.im * s;
-            let im = b.re * s + b.im * c;
-            line[even_index] = Coefficients(a.re + re, a.im + im);
-            line[odd_index] = Coefficients(a.re - re, a.im - im);
+            let w1 = vec2f(cos(phase), sin(phase));
+            let w2 = vec2f(cos(2.0 * phase), sin(2.0 * phase));
+            let w3 = vec2f(cos(3.0 * phase), sin(3.0 * phase));
+            let x0 = line[base];
+            let x1 = twiddle_mul(line[base + m], w1);
+            let x2 = twiddle_mul(line[base + 2u * m], w2);
+            let x3 = twiddle_mul(line[base + 3u * m], w3);
+            let t0 = Coefficients(x0.re + x2.re, x0.im + x2.im);
+            let t1 = Coefficients(x0.re - x2.re, x0.im - x2.im);
+            let t2 = Coefficients(x1.re + x3.re, x1.im + x3.im);
+            let t3 = Coefficients(x1.re - x3.re, x1.im - x3.im);
+            line[base] = Coefficients(t0.re + t2.re, t0.im + t2.im);
+            line[base + m] = Coefficients(t1.re - t3.im, t1.im + t3.re);
+            line[base + 2u * m] = Coefficients(t0.re - t2.re, t0.im - t2.im);
+            line[base + 3u * m] = Coefficients(t1.re + t3.im, t1.im - t3.re);
+        }
+        m = width;
+    }
+    if m < n {
+        workgroupBarrier();
+        for (var i = lane; i < n / 2u; i += LANES) {
+            let phase = TAU * f32(i) / f32(n);
+            let a = line[i];
+            let b = twiddle_mul(line[i + m], vec2f(cos(phase), sin(phase)));
+            line[i] = Coefficients(a.re + b.re, a.im + b.im);
+            line[i + m] = Coefficients(a.re - b.re, a.im - b.im);
         }
     }
     workgroupBarrier();
@@ -203,13 +310,42 @@ fn pack_ocean_maps(@builtin(global_invocation_id) id: vec3u) {
     let xx = 1.0 + value.im.z;
     let zz = 1.0 + value.re.w;
     let xz = value.im.w;
-    let jacobian = xx * zz - xz * xz;
-    let foam = crest_coverage(jacobian, ocean.foam_threshold);
-    let normal = unit(cross(vec3f(xz, slope.y, zz), vec3f(xx, slope.x, xz)), vec3f(0.0, 1.0, 0.0));
+    let lambda_min = 0.5 * (xx + zz - length(vec2f(xx - zz, 2.0 * xz)));
+    let foam = crest_coverage(lambda_min, ocean.foam_threshold);
+    let cross_n = cross(vec3f(xz, slope.y, zz), vec3f(xx, slope.x, xz));
+    let denom = max(abs(cross_n.y), 0.22 * length(cross_n));
+    let s = clamp(
+        cross_n.xz / max(denom, 1e-4) * select(1.0, -1.0, cross_n.y < 0.0),
+        vec2f(-8.0),
+        vec2f(8.0),
+    );
+    let s2 = dot(s, s);
     textureStore(displacement_map, id.xy, id.z,
         vec4f(clamp(displacement, vec3f(-ocean.displacement_limit), vec3f(ocean.displacement_limit)), foam));
     textureStore(normal_map, id.xy, id.z,
-        vec4f(select(-normal, normal, normal.y >= 0.0), clamp(jacobian, -65504.0, 65504.0)));
+        vec4f(s.x, s.y, s2, clamp(lambda_min, -65504.0, 65504.0)));
+}
+
+@group(0) @binding(12) var mip_source: texture_2d_array<f32>;
+@group(0) @binding(13) var mip_dest: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn downsample_ocean_normal(@builtin(global_invocation_id) id: vec3u) {
+    let dst_size = textureDimensions(mip_dest);
+    if any(id.xy >= dst_size) {
+        return;
+    }
+    let src_size = vec2i(textureDimensions(mip_source));
+    let base = vec2i(id.xy) * 2;
+    let last = src_size - vec2i(1);
+    let layer = i32(id.z);
+    let avg = 0.25 * (
+        textureLoad(mip_source, min(base, last), layer, 0) +
+        textureLoad(mip_source, min(base + vec2i(1, 0), last), layer, 0) +
+        textureLoad(mip_source, min(base + vec2i(0, 1), last), layer, 0) +
+        textureLoad(mip_source, min(base + vec2i(1, 1), last), layer, 0)
+    );
+    textureStore(mip_dest, id.xy, id.z, avg);
 }
 
 struct FoamUniform {
@@ -260,20 +396,46 @@ fn update_foam(@builtin(global_invocation_id) id: vec3u) {
         wake = max(wake, kelvin_wake(trail_interactors[i], relative, trail.up.xyz, trail.drift_time.w).foam);
     }
     let delta = trail.drift_time.z;
-    var foam = vec2f(0.0);
+    let prev_had_fft_crests = trail.band_phase[2].z > 0.5;
+    var prev_cap = 0.0;
+    var prev_offset = vec2f(0.0);
+    var prev_air = 0.0;
     if trail.layers.y != 0u {
         let previous_xz = (xz - drift * delta - trail.previous_region.xy) * trail.previous_region.zw;
         if all(previous_xz >= vec2f(0.0)) && all(previous_xz <= vec2f(1.0)) {
-            foam = textureSampleLevel(previous_foam, trail_sampler, previous_xz, trail.layers.y - 1u, 0.0).rg;
-            if !keep_prev_crest {
-                foam.x = 0.0;
+            let prev = textureSampleLevel(previous_foam, trail_sampler, previous_xz, trail.layers.y - 1u, 0.0);
+            // Keep history across FFT<->FFT, Gerstner->FFT (pure wake), Gerstner->Gerstner,
+            // and FFT(no crests)->Gerstner. Drop stale FFT crests when switching FFT->Gerstner.
+            if fft_enabled || !prev_had_fft_crests {
+                prev_cap = prev.r;
+                prev_offset = prev.gb;
+                prev_air = prev.a;
             }
         }
     }
-    // Integrate dF/dt = source * (1 - F) - decay * F, with a constant source over the step.
-    let source = vec2f(crest * 3.5, wake * 5.0);
-    let rate = source + trail.patch_inv.w;
-    let equilibrium = source / max(rate, vec2f(1e-5));
-    foam = mix(equilibrium, foam, exp(-rate * delta));
-    textureStore(current_foam, id.xy, trail.layers.x, vec4f(foam, 0.0, 0.0));
+    // Scale FFT crest source by foam_strength at write time so wakes stay independent of
+    // ocean whitecap toggles and interactor count changes never pop unrelated foam.
+    let scaled_crest = crest * trail.band_phase[0].z;
+    let cap_source = max(scaled_crest * 3.5, wake * 5.0);
+    let air_source = max(scaled_crest * 2.4, wake * 4.2);
+    // Use CPU-accumulated FP16-safe decay steps (band_phase[1].zw) to avoid ULP stalling.
+    let cap_src_step = cap_source * delta;
+    let air_src_step = air_source * delta;
+    let cap_dec_step = trail.band_phase[1].z;
+    let air_dec_step = trail.band_phase[1].w;
+    let cap_total = cap_src_step + cap_dec_step;
+    let air_total = air_src_step + air_dec_step;
+    let cap_eq = cap_src_step / max(cap_total, 1e-6);
+    let air_eq = air_src_step / max(air_total, 1e-6);
+    let fresh_cap = mix(cap_eq, prev_cap, exp(-cap_total));
+    let submerged_air = max(
+        mix(air_eq, prev_air, exp(-air_total)),
+        fresh_cap * 0.55,
+    );
+    var offset = clamp(prev_offset + drift * delta, vec2f(-8.0), vec2f(8.0));
+    offset *= exp(-cap_src_step * 0.5);
+    if max(fresh_cap, submerged_air) <= 1e-4 {
+        offset = vec2f(0.0);
+    }
+    textureStore(current_foam, id.xy, trail.layers.x, vec4f(fresh_cap, offset.x, offset.y, submerged_air));
 }

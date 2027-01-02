@@ -1,4 +1,7 @@
-use super::{GRAVITY, OceanSpectrumConfig, Water3d, ocean::ocean_peak};
+use super::{
+    GRAVITY, OceanSpectrumConfig, Water3d,
+    ocean::{finite_depth_coth, tma_attenuation},
+};
 use crate::sanitize::finite_or as finite;
 use nara_core::{Affine3A, Vec2, Vec3};
 use nara_scene::WorldWind3d;
@@ -138,6 +141,7 @@ struct SwellMode {
     angle: f32,
     amplitude: f32,
     omega: f32,
+    chop: f32,
     cell: (i32, i32),
 }
 
@@ -150,19 +154,19 @@ struct SwellCascade {
 #[derive(Clone, Debug)]
 struct Swell {
     cascades: Vec<SwellCascade>,
-    choppiness: f32,
     foam_threshold: f32,
     foam_strength: f32,
 }
 
 impl Swell {
-    // Reconstruct the most energetic GPU swell modes analytically. Cascade 0 samples both the
-    // lowest frequency lattice around DC and a window around the JONSWAP peak; optional cascade 1
-    // samples the energetic inner ring of its disjoint wave-number band with the exact GPU seed.
+    // Reconstruct the most energetic GPU swell modes analytically. Cascade 0 samples the DC
+    // lattice plus windows around the finite-depth JONSWAP/TMA peak and remote crossing swell;
+    // optional cascade 1 samples the energetic inner ring of its disjoint wave-number band with
+    // the exact GPU seed.
     fn new(config: OceanSpectrumConfig, options: WaterSurfaceEvalOptions) -> Self {
         let config = config.sanitized();
         let bands = config.bands();
-        let (peak, alpha) = ocean_peak(config.wind_speed, TAU / bands[0][0]);
+        let (peak, alpha) = config.peak_and_alpha();
         let mut cascades = Vec::with_capacity(if options.include_cascade_1 { 2 } else { 1 });
         cascades.push(Self::build_cascade(config, 0, bands[0], peak, alpha, 64));
         if options.include_cascade_1 {
@@ -170,7 +174,6 @@ impl Swell {
         }
         Self {
             cascades,
-            choppiness: config.choppiness,
             foam_threshold: config.foam_threshold,
             foam_strength: config.foam_strength,
         }
@@ -184,14 +187,18 @@ impl Swell {
         alpha: f32,
         max_modes: usize,
     ) -> SwellCascade {
+        const RADIUS: i32 = 8;
         let [patch, k_min, k_max, _] = band;
         let spacing = TAU / patch;
+        let has_wind = config.wind_speed > 0.0;
+        let has_swell = config.swell_strength > 0.0;
         let mut modes = Vec::new();
-        if config.wind_speed > 0.0 && config.amplitude_scale > 0.0 {
+        if (has_wind || has_swell) && config.amplitude_scale > 0.0 {
             let n = config.resolution as i32;
             let half = n / 2;
             let seed_base =
                 ocean_hash(config.seed ^ cascade_index.wrapping_mul(CASCADE_SEED_STRIDE));
+            let k_swell_exact = TAU / config.swell_wavelength;
 
             let mut visit_cell = |x: i32, z: i32| {
                 if x.abs() >= half || z.abs() >= half {
@@ -202,14 +209,37 @@ impl Swell {
                 if k == 0.0 || k < k_min || k >= k_max {
                     return;
                 }
-                let omega = (GRAVITY * k + SURFACE_TENSION * k.powi(3)).sqrt();
-                let density = swell_density(
-                    config.wind_direction.dot(wave_vector / k),
-                    k,
-                    omega,
-                    peak,
-                    alpha,
-                );
+                let kd = (k * config.water_depth).min(20.0);
+                let th = kd.tanh();
+                let sech2 = if k * config.water_depth >= 20.0 {
+                    0.0
+                } else {
+                    (1.0 - th * th).max(0.0)
+                };
+                let disp = GRAVITY * k + SURFACE_TENSION * k.powi(3);
+                let omega = (disp * th).sqrt();
+                let tma = tma_attenuation(omega, config.water_depth);
+                let mut density = 0.0;
+                if has_wind {
+                    let domega_dk = ((GRAVITY + 3.0 * SURFACE_TENSION * k * k) * th
+                        + disp * config.water_depth * sech2)
+                        / (2.0 * omega).max(1e-6);
+                    let spread = directional_spread(
+                        omega / peak,
+                        config.wind_direction.dot(wave_vector / k),
+                    );
+                    density += jonswap_density(k, omega, peak, alpha, domega_dk) * tma * spread;
+                    density += elfouhaily_density(config.wind_speed, k, omega, spread);
+                }
+                if has_swell {
+                    density += crossing_swell_density(
+                        config.swell_direction.dot(wave_vector / k),
+                        k,
+                        k_swell_exact,
+                        config.swell_strength,
+                        tma,
+                    );
+                }
                 if density <= 0.0 {
                     return;
                 }
@@ -224,43 +254,61 @@ impl Swell {
                     angle,
                     amplitude,
                     omega,
+                    chop: config.choppiness * finite_depth_coth(kd),
                     cell: (x, z),
                 });
             };
 
+            let mut centers = Vec::with_capacity(3);
             if cascade_index == 0 {
-                const RADIUS: i32 = 6;
-                let k_peak = (peak * peak / GRAVITY).min(k_max * 0.95);
-                let peak_cell = (config.wind_direction * (k_peak / spacing)).round();
-                let centers = [
-                    (0i32, 0i32),
-                    (
+                centers.push((0i32, 0i32));
+                if has_wind {
+                    let k_peak = solve_finite_depth_k(peak, config.water_depth, k_max * 0.95);
+                    let peak_cell = (config.wind_direction * (k_peak / spacing)).round();
+                    centers.push((
                         (peak_cell.x as i32).clamp(-(half - 1), half - 1),
                         (peak_cell.y as i32).clamp(-(half - 1), half - 1),
-                    ),
-                ];
-                for (window, (cx, cz)) in centers.into_iter().enumerate() {
-                    for dz in -RADIUS..=RADIUS {
-                        for dx in -RADIUS..=RADIUS {
-                            let x = cx + dx;
-                            let z = cz + dz;
-                            // The first square already covered the overlap with the peak window.
-                            if window == 1 && x.abs() <= RADIUS && z.abs() <= RADIUS {
-                                continue;
-                            }
-                            visit_cell(x, z);
-                        }
-                    }
+                    ));
+                }
+                if has_swell {
+                    let k_swell = k_swell_exact.min(k_max * 0.95);
+                    let swell_cell = (config.swell_direction * (k_swell / spacing)).round();
+                    centers.push((
+                        (swell_cell.x as i32).clamp(-(half - 1), half - 1),
+                        (swell_cell.y as i32).clamp(-(half - 1), half - 1),
+                    ));
                 }
             } else {
-                const RADIUS: i32 = 8;
-                let k_target = (peak * peak / GRAVITY).clamp(k_min * 1.05, k_max * 0.95);
-                let target_cell = (config.wind_direction * (k_target / spacing)).round();
-                let cx = (target_cell.x as i32).clamp(-(half - 1), half - 1);
-                let cz = (target_cell.y as i32).clamp(-(half - 1), half - 1);
+                if has_wind {
+                    let k_target = solve_finite_depth_k(peak, config.water_depth, k_max * 0.95)
+                        .clamp(k_min * 1.05, k_max * 0.95);
+                    let target_cell = (config.wind_direction * (k_target / spacing)).round();
+                    centers.push((
+                        (target_cell.x as i32).clamp(-(half - 1), half - 1),
+                        (target_cell.y as i32).clamp(-(half - 1), half - 1),
+                    ));
+                }
+                if has_swell {
+                    let k_target = k_swell_exact.clamp(k_min * 1.05, k_max * 0.95);
+                    let target_cell = (config.swell_direction * (k_target / spacing)).round();
+                    centers.push((
+                        (target_cell.x as i32).clamp(-(half - 1), half - 1),
+                        (target_cell.y as i32).clamp(-(half - 1), half - 1),
+                    ));
+                }
+            }
+            for (window, &(cx, cz)) in centers.iter().enumerate() {
                 for dz in -RADIUS..=RADIUS {
                     for dx in -RADIUS..=RADIUS {
-                        visit_cell(cx + dx, cz + dz);
+                        let x = cx + dx;
+                        let z = cz + dz;
+                        if centers[..window]
+                            .iter()
+                            .any(|&(px, pz)| (x - px).abs() <= RADIUS && (z - pz).abs() <= RADIUS)
+                        {
+                            continue;
+                        }
+                        visit_cell(x, z);
                     }
                 }
             }
@@ -287,7 +335,7 @@ impl Swell {
             let phase_position = xz.map(|v| v.rem_euclid(f64::from(cascade.patch)));
             let (mut c_dx, mut c_dz) = (Vec3::X, Vec3::Z);
             for mode in &cascade.modes {
-                let direction = xz_vector(mode.wave_vector.normalize()) * self.choppiness;
+                let direction = xz_vector(mode.wave_vector.normalize()) * mode.chop;
                 let (sin, cos) = ((mode.wave_vector.as_dvec2().dot(phase_position.into())
                     + f64::from(mode.angle)
                     - f64::from(mode.omega) * f64::from(time))
@@ -308,13 +356,29 @@ impl Swell {
     }
 }
 
-fn swell_density(alignment: f32, k: f32, omega: f32, peak: f32, alpha: f32) -> f32 {
-    let ratio = omega / peak;
-    let sigma = if ratio <= 1.0 { 0.07 } else { 0.09 };
-    let peak_shape = (-0.5 * ((ratio - 1.0) / sigma).powi(2)).exp();
-    let jonswap = alpha * GRAVITY.powi(2) / omega.powi(5)
-        * (-1.25 / ratio.powi(4)).exp()
-        * 3.3_f32.powf(peak_shape);
+fn solve_finite_depth_k(target_omega: f32, water_depth: f32, max_k: f32) -> f32 {
+    let target_sq = target_omega * target_omega;
+    let disp_sq = |k: f32| {
+        let kd = (k * water_depth).min(20.0);
+        (GRAVITY * k + SURFACE_TENSION * k.powi(3)) * kd.tanh()
+    };
+    if disp_sq(max_k) <= target_sq {
+        return max_k;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = max_k;
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        if disp_sq(mid) < target_sq {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn directional_spread(ratio: f32, alignment: f32) -> f32 {
     let beta = if ratio < 0.95 {
         2.61 * ratio.max(0.56).powf(1.3)
     } else if ratio < 1.6 {
@@ -323,9 +387,45 @@ fn swell_density(alignment: f32, k: f32, omega: f32, peak: f32, alpha: f32) -> f
         10.0_f32.powf(-0.4 + 0.8393 * ratio.powf(-1.134))
     };
     let theta = alignment.clamp(-1.0, 1.0).acos();
-    let spread = beta / (2.0 * (beta * PI).tanh() * (beta * theta).cosh().powi(2));
-    let dispersion_derivative = (GRAVITY + 3.0 * SURFACE_TENSION * k * k) / (2.0 * omega);
-    jonswap * spread * dispersion_derivative / k
+    beta / (2.0 * (beta * PI).tanh() * (beta * theta).cosh().powi(2))
+}
+
+fn jonswap_density(k: f32, omega: f32, peak: f32, alpha: f32, dispersion_derivative: f32) -> f32 {
+    let ratio = omega / peak;
+    let sigma = if ratio <= 1.0 { 0.07 } else { 0.09 };
+    let peak_shape = (-0.5 * ((ratio - 1.0) / sigma).powi(2)).exp();
+    let jonswap = alpha * GRAVITY.powi(2) / omega.powi(5)
+        * (-1.25 / ratio.powi(4)).exp()
+        * 3.3_f32.powf(peak_shape);
+    jonswap * dispersion_derivative / k
+}
+
+fn elfouhaily_density(wind_speed: f32, k: f32, omega: f32, spread: f32) -> f32 {
+    const C_M: f32 = 0.23;
+    const K_M: f32 = 364.0;
+    let u_star = 0.036 * wind_speed;
+    let ln_ratio = (u_star.max(1e-4) / C_M).ln();
+    let alpha_m = (0.01
+        * if u_star < C_M {
+            1.0 + ln_ratio
+        } else {
+            1.0 + 3.0 * ln_ratio
+        })
+    .max(0.001);
+    let c_phase = omega / k.max(1e-5);
+    let k_rel = k / K_M - 1.0;
+    let b_h = 0.5 * alpha_m * (C_M / c_phase.max(1e-4)) * (-0.25 * k_rel * k_rel).exp();
+    let short_fade = smoothstep(0.0, 2.0, wind_speed) * smoothstep(1.5, 6.0, k);
+    let k4 = k * k * k * k;
+    b_h * spread * short_fade / k4.max(1e-6)
+}
+
+fn crossing_swell_density(alignment: f32, k: f32, k_swell: f32, strength: f32, tma: f32) -> f32 {
+    let dk_rel = (k - k_swell) / (0.22 * k_swell).max(1e-4);
+    let radial = (-0.5 * dk_rel * dk_rel).exp();
+    let angular = alignment.max(0.0).powf(14.0);
+    let target_var = (0.30 * strength).powi(2) * tma;
+    target_var * radial * angular / (0.364 * k_swell * k_swell).max(1e-6)
 }
 
 fn ocean_hash(value: u32) -> u32 {
@@ -776,7 +876,32 @@ impl WaterSurfaceEvaluator {
                     if !done {
                         for (score, seed) in top_residual {
                             if score.is_finite() && try_seed(seed) {
+                                done = true;
                                 break;
+                            }
+                        }
+                    }
+                    if !done {
+                        // Second-level local refinement for narrow folded troughs (< span / COARSE_N).
+                        let half_cell = span / COARSE_N as f64;
+                        let centers = [top_residual[0], top_physical[0]];
+                        'refine: for (score, center) in centers {
+                            if !score.is_finite() {
+                                continue;
+                            }
+                            for iz in -2..=2 {
+                                for ix in -2..=2 {
+                                    if ix == 0 && iz == 0 {
+                                        continue;
+                                    }
+                                    let seed = [
+                                        center[0] + (ix as f64 * 0.5) * half_cell,
+                                        center[1] + (iz as f64 * 0.5) * half_cell,
+                                    ];
+                                    if try_seed(seed) {
+                                        break 'refine;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1011,6 +1136,7 @@ mod tests {
                         angle: 0.0,
                         amplitude: 0.3,
                         omega: 1.0,
+                        chop: 1.0,
                         cell: (1, 0),
                     }],
                     patch: 64.0,
@@ -1021,12 +1147,12 @@ mod tests {
                         angle: 0.0,
                         amplitude: 0.3,
                         omega: 1.0,
+                        chop: 1.0,
                         cell: (0, 1),
                     }],
                     patch: 17.28,
                 },
             ],
-            choppiness: 1.0,
             foam_threshold: 0.45,
             foam_strength: 1.0,
         };
@@ -1064,5 +1190,134 @@ mod tests {
                 "Gerstner surface must keep crest foam at 0.0 matching GPU water.wesl"
             );
         }
+    }
+
+    #[test]
+    fn shallow_large_patch_captures_finite_depth_peak_modes() {
+        let config = OceanSpectrumConfig {
+            resolution: 128,
+            patch_size: 512.0,
+            water_depth: 1.0,
+            wind_speed: 10.0,
+            wind_direction: Vec2::X,
+            fetch_km: 100.0,
+            ..Default::default()
+        }
+        .sanitized();
+        let swell = Swell::new(config, WaterSurfaceEvalOptions::default());
+        let [patch, _, cutoff, _] = config.bands()[0];
+        let spacing = TAU / patch;
+        let (peak, alpha) = config.peak_and_alpha();
+        let n = config.resolution as i32;
+        let half = n / 2;
+        // Brute-force scan of all Cascade 0 bins to find the exact top 64 modes.
+        let mut all_amps = Vec::new();
+        for z in -(half - 1)..half {
+            for x in -(half - 1)..half {
+                let wv = Vec2::new(x as f32, z as f32) * spacing;
+                let k = wv.length();
+                if k == 0.0 || k >= cutoff {
+                    continue;
+                }
+                let kd = (k * config.water_depth).min(20.0);
+                let th = kd.tanh();
+                let sech2 = if k * config.water_depth >= 20.0 {
+                    0.0
+                } else {
+                    (1.0 - th * th).max(0.0)
+                };
+                let disp = GRAVITY * k + SURFACE_TENSION * k.powi(3);
+                let omega = (disp * th).sqrt();
+                let tma = tma_attenuation(omega, config.water_depth);
+                let domega_dk = ((GRAVITY + 3.0 * SURFACE_TENSION * k * k) * th
+                    + disp * config.water_depth * sech2)
+                    / (2.0 * omega).max(1e-6);
+                let spread = directional_spread(omega / peak, config.wind_direction.dot(wv / k));
+                let density = jonswap_density(k, omega, peak, alpha, domega_dk) * tma * spread
+                    + elfouhaily_density(config.wind_speed, k, omega, spread);
+                if density <= 0.0 {
+                    continue;
+                }
+                let index = (z.rem_euclid(n) * n + x.rem_euclid(n)) as u32;
+                let seed = index ^ ocean_hash(config.seed);
+                let gaussian = (-2.0 * random_open(seed ^ 0x02e5be93).ln()).sqrt();
+                let amp = density.sqrt() * spacing * gaussian * config.amplitude_scale;
+                all_amps.push((amp, (x, z)));
+            }
+        }
+        all_amps.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        all_amps.truncate(64);
+        let full_rms = (all_amps.iter().map(|(a, _)| a * a).sum::<f32>() * 0.5).sqrt();
+        let cpu_rms = (swell.cascades[0]
+            .modes
+            .iter()
+            .map(|m| m.amplitude * m.amplitude)
+            .sum::<f32>()
+            * 0.5)
+            .sqrt();
+        assert!(
+            full_rms > 0.05 && cpu_rms > full_rms * 0.95,
+            "shallow finite-depth peak missed: cpu_rms={cpu_rms} full_rms={full_rms}"
+        );
+    }
+
+    #[test]
+    fn cpu_cascade0_includes_elfouhaily_short_wave_tail_for_k_gt_1_5() {
+        let config = OceanSpectrumConfig {
+            resolution: 64,
+            patch_size: 2.0,
+            wind_speed: 1.0,
+            wind_direction: Vec2::X,
+            ..Default::default()
+        }
+        .sanitized();
+        let swell = Swell::new(config, WaterSurfaceEvalOptions::default());
+        let [patch, _, _, _] = config.bands()[0];
+        let spacing = TAU / patch;
+        let (peak, alpha) = config.peak_and_alpha();
+        let n = config.resolution as i32;
+        assert!(!swell.cascades[0].modes.is_empty());
+        let mut checked_high_k = 0usize;
+        for mode in &swell.cascades[0].modes {
+            let k = mode.wave_vector.length();
+            if k <= 1.5 {
+                continue;
+            }
+            let kd = (k * config.water_depth).min(20.0);
+            let th = kd.tanh();
+            let sech2 = if k * config.water_depth >= 20.0 {
+                0.0
+            } else {
+                (1.0 - th * th).max(0.0)
+            };
+            let disp = GRAVITY * k + SURFACE_TENSION * k.powi(3);
+            let omega = (disp * th).sqrt();
+            let tma = tma_attenuation(omega, config.water_depth);
+            let domega_dk = ((GRAVITY + 3.0 * SURFACE_TENSION * k * k) * th
+                + disp * config.water_depth * sech2)
+                / (2.0 * omega).max(1e-6);
+            let spread = directional_spread(
+                omega / peak,
+                config.wind_direction.dot(mode.wave_vector / k),
+            );
+            let jonswap = jonswap_density(k, omega, peak, alpha, domega_dk) * tma * spread;
+            let tail = elfouhaily_density(config.wind_speed, k, omega, spread);
+            let index = (mode.cell.1.rem_euclid(n) * n + mode.cell.0.rem_euclid(n)) as u32;
+            let seed = index ^ ocean_hash(config.seed);
+            let gaussian = (-2.0 * random_open(seed ^ 0x02e5be93).ln()).sqrt();
+            let expected = (jonswap + tail).sqrt() * spacing * gaussian * config.amplitude_scale;
+            assert!(
+                (mode.amplitude - expected).abs() < 1e-6,
+                "k={k}: mode={} expected={expected} (tail={tail})",
+                mode.amplitude
+            );
+            if tail > jonswap * 0.05 {
+                checked_high_k += 1;
+            }
+        }
+        assert!(
+            checked_high_k > 0,
+            "expected high-k Elfouhaily-dominated bins in Cascade 0"
+        );
     }
 }

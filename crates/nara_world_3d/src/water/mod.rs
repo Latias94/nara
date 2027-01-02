@@ -198,6 +198,7 @@ struct WaterDeviceState {
     prepared: Option<gpu::WaterPipelineCache>,
     staged_reflections: Vec<StagedReflection>,
     gpu: Option<WaterGpu>,
+    foam_history_tracker: foam::FoamHistoryTracker,
     lighting: Option<wgpu::BindGroup>,
     pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
@@ -235,9 +236,9 @@ impl WaterFeature3d {
         }
     }
 
-    /// Current prepared FFT displacement and normal/Jacobian views for an entity.
-    /// Layers are ordered swell, mid waves, capillary. XYZ is water-local displacement or
-    /// an upward local normal. Alpha is instantaneous whitecap coverage or the Jacobian.
+    /// Current prepared FFT displacement and LEAN slope/Jacobian views for an entity.
+    /// Layers are ordered swell, mid waves, capillary. Displacement stores water-local XYZ and
+    /// instantaneous whitecap coverage in alpha. Normal stores mipmapped LEAN `(sx, sz, s^2, lambda_min)`.
     pub fn ocean_maps(&self, entity: Entity) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
         let maps = self.device.gpu.as_ref()?.oceans.get(&entity)?;
         maps.has_recorded_update()
@@ -252,7 +253,7 @@ impl WaterFeature3d {
 
     /// Foam history prepared for the active view, when admitted for this surface.
     /// Use during `prepare` or `record` to encode a copy into the same submission.
-    /// Red is crest history and green is wake history.
+    /// Channels are `(fresh_cap, offset_x, offset_z, submerged_air)`.
     pub fn foam_history(&self, entity: Entity) -> Option<(&wgpu::TextureView, u32)> {
         self.device
             .draws
@@ -368,6 +369,9 @@ impl RenderFeature3d for WaterFeature3d {
             gpu.finish_target(frame, submitted);
         }
         let target = (frame.target().logical_id(), frame.presentation_stamp());
+        self.device
+            .foam_history_tracker
+            .finish_target(target, submitted);
         let mut index = 0;
         while index < self.device.staged_reflections.len() {
             if self.device.staged_reflections[index].transaction.is_none()
@@ -391,6 +395,7 @@ impl RenderFeature3d for WaterFeature3d {
             self.device
                 .staged_reflections
                 .retain(|s| s.transaction.is_some());
+            self.device.foam_history_tracker.discard_unsubmitted();
         }
         if let Some(gpu) = &mut self.device.gpu {
             gpu.finish_frame(submitted);

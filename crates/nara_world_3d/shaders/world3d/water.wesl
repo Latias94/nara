@@ -2,8 +2,7 @@ import package::core::region::{ImageRegionUniform, region_clamp_texel, region_cl
 @if(!WATER_REACTIVE) import package::pbr::cluster_grid::cluster_table_start;
 import package::core::math::{PI, unit};
 @if(!WATER_REACTIVE) import package::pbr::bindings::Light;
-import package::pbr::brdf::direct_brdf;
-@if(!WATER_REACTIVE) import package::pbr::brdf::fresnel;
+import package::pbr::brdf::fresnel;
 @if(!WATER_REACTIVE) import package::pbr::cookie_projection::cookie_modulation;
 @if(!WATER_REACTIVE) import package::pbr::fog_profile::{fog_path, fog_scattering};
 import package::pbr::relative_space::relative_eye;
@@ -131,7 +130,7 @@ struct WaterVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) relative: vec3f,
     @location(1) xz: vec2f,
-    @location(2) crest_height: f32,
+    @location(2) crest_shadow: vec3f, // (crest_height, wave_shadow, optical_path)
     @location(3) river_uv: vec2f,
     @location(4) channel: vec4f,
     @location(5) tint: vec4f,
@@ -172,14 +171,79 @@ struct WaterLighting {
 }
 
 @if(!WATER_REACTIVE)
-fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, facing: f32, f0: vec3f, roughness: f32) -> WaterLighting {
+fn water_fresnel_rough(f0: vec3f, nov: f32, roughness: f32) -> vec3f {
+    let max_f = max(vec3f(1.0 - roughness), f0);
+    return f0 + (max_f - f0) * pow(clamp(1.0 - nov, 0.0, 1.0), 5.0);
+}
+
+fn water_tangent_frame(n: vec3f) -> mat2x3<f32> {
+    let local_wind = surface.band_phase[1].zw;
+    var axis_local = vec3f(1.0, 0.0, 0.0);
+    if dot(local_wind, local_wind) > 1e-4 {
+        axis_local = vec3f(local_wind.x, 0.0, local_wind.y);
+    }
+    let wind_world = (surface.relative_from_local * vec4f(axis_local, 0.0)).xyz;
+    var t = wind_world - n * dot(wind_world, n);
+    if dot(t, t) < 1e-6 {
+        let fallback = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(n.x) > 0.9);
+        t = fallback - n * dot(fallback, n);
+    }
+    t = normalize(t);
+    let b = normalize(cross(n, t));
+    return mat2x3<f32>(t, b);
+}
+
+fn water_ggx_aniso(
+    f0: vec3f, ax: f32, ay: f32, n: vec3f, t: vec3f, b: vec3f, v: vec3f, l: vec3f,
+) -> vec3f {
+    let nol = max(dot(n, l), 0.0);
+    if nol <= 0.0 {
+        return vec3f(0.0);
+    }
+    let h = unit(v + l, n);
+    let nov = max(dot(n, v), 0.0001);
+    let noh = max(dot(n, h), 0.0);
+    let toh = dot(t, h);
+    let boh = dot(b, h);
+    let tov = dot(t, v);
+    let bov = dot(b, v);
+    let tol = dot(t, l);
+    let bol = dot(b, l);
+    let a2 = ax * ay;
+    let d_vec = vec3f(ay * toh, ax * boh, a2 * noh);
+    let w = a2 / max(dot(d_vec, d_vec), 1e-12);
+    let d = a2 * w * w / PI;
+    let lambda_v = nol * length(vec3f(ax * tov, ay * bov, nov));
+    let lambda_l = nov * length(vec3f(ax * tol, ay * bol, nol));
+    let vis = 0.5 / max(lambda_v + lambda_l, 0.0001);
+    let f = fresnel(f0, clamp(dot(v, h), 0.0, 1.0));
+    return f * (d * vis * nol);
+}
+
+fn water_foam_glint_mask(foam_layers: vec3f) -> f32 {
+    return (1.0 - foam_layers.x) * (1.0 - 0.45 * foam_layers.y);
+}
+
+@if(!WATER_REACTIVE)
+fn water_direct_lighting(
+    input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, facing: f32, f0: vec3f, roughness: f32,
+    ax: f32, ay: f32,
+) -> WaterLighting {
     let pixel = input.position.xy;
     let relative = input.relative;
     let geometric = up * facing;
     let receiver = scene_lighting_surface(pixel, relative, geometric);
     let footprint = mat3x3f(receiver.dx, receiver.dy, vec3f(0.0));
     let range = scene_local_range(pixel, relative);
-    let crest = smoothstep(0.02, 0.48, input.crest_height) * max(facing, 0.0);
+    let crest = smoothstep(0.02, 0.48, input.crest_shadow.x) * max(facing, 0.0);
+    let frame = water_tangent_frame(n);
+    let t = frame[0];
+    let b = frame[1];
+    let sss_atten = select(
+        vec3f(1.0),
+        exp(-max(0.25, input.crest_shadow.z) * surface.absorption.rgb),
+        (surface.control.x & 3u) == 3u,
+    );
     var result = WaterLighting();
     for (var index = 0u; index < pbr_view.counts.w; index += 1u) {
         let light = lights[index];
@@ -187,16 +251,18 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
         let visibility = water_directional_visibility(light, pbr_view.counts.z == index + 1u,
             relative, geometric, l, receiver.rotation, receiver.dx, receiver.dy);
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
-        let incoming = light.radiance * cookie * visibility;
+        let wave_vis = select(1.0, input.crest_shadow.y, index == 0u);
+        let incoming_base = light.radiance * cookie * visibility;
+        let incoming = incoming_base * wave_vis;
         if facing < 0.0 {
             // Use the same CSM, cloud and cookie visibility as surface lighting.
-            result.downward += incoming * (max(dot(up, l), 0.0) / PI);
+            result.downward += incoming_base * (max(dot(up, l), 0.0) / PI);
             let ray = refract(-v, n, 1.3333);
             let width = 0.00015 + 0.01 * roughness * roughness;
             let disc = smoothstep(1.0 - width, 0.99999, dot(ray, l));
-            result.sun_disc += incoming * (disc * 0.00015 / width);
+            result.sun_disc += incoming_base * (disc * 0.00015 / width);
         }
-        var glint = direct_brdf(vec3f(0.0), f0, 1.0, roughness, n, v, l);
+        var glint = water_ggx_aniso(f0, ax, ay, n, t, b, v, l);
         if surface.specular_steps > 0u {
             // Band the achromatic GGX response before colored light, cookies and shadows.
             let levels = f32(surface.specular_steps);
@@ -205,15 +271,15 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
         result.specular += glint * incoming;
         result.diffuse += incoming * (max(dot(n, l), 0.0) / PI);
         let forward = pow(clamp(dot(v, -l + n * 0.45), 0.0, 1.0), 4.0);
-        result.subsurface += incoming * (forward * smoothstep(0.0, 0.26, dot(l, up)));
+        result.subsurface += incoming_base * (forward * smoothstep(0.0, 0.26, dot(l, up)));
     }
     for (var word = range.x; word < range.y; word += 1u) {
         let incident = scene_local_light(word, receiver);
         let l = incident.direction;
-        result.specular += direct_brdf(vec3f(0.0), f0, 1.0, roughness, n, v, l) * incident.radiance;
+        result.specular += water_ggx_aniso(f0, ax, ay, n, t, b, v, l) * incident.radiance;
         result.diffuse += incident.radiance * (max(dot(n, l), 0.0) / PI);
     }
-    result.subsurface *= surface.subsurface.rgb * (crest / PI);
+    result.subsurface *= surface.subsurface.rgb * sss_atten * (crest / PI);
     return result;
 }
 
@@ -418,14 +484,14 @@ fn mean_rapid_coverage(amplitude: f32) -> f32 {
 
 // Keep absolute material coordinates independent of the raster origin. Only
 // custom water needs the additional interpolant for its world-space input.
-fn water_vertex(local: vec3f, displacement: vec3f, relative: vec3f, crest: f32,
+fn water_vertex(local: vec3f, displacement: vec3f, relative: vec3f, crest_shadow: vec3f,
     uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVertex {
     var out: WaterVertex;
     @if(!WATER_REACTIVE) out.position = pbr_view.world_to_clip * vec4f(relative, 1.0);
     @if(WATER_REACTIVE) out.position = reactive_view.world_to_clip * vec4f(relative, 1.0);
     out.relative = relative;
     out.xz = local.xz;
-    out.crest_height = crest;
+    out.crest_shadow = crest_shadow;
     out.river_uv = uv;
     out.channel = channel;
     out.tint = tint;
@@ -439,9 +505,51 @@ fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVe
     let feather = 1.0 - smoothstep(0.86, 1.0, abs(uv.y));
     let crest = river_ripple(uv, 0.32 + channel.z * 0.68) * surface.geometry.w * feather * (1.0 - ice.y);
     let rise = vec3f(0.0, crest + 0.1 * ice.x, 0.0);
-    var out = water_vertex(local, rise, base + rise, crest, uv, channel, tint);
+    var out = water_vertex(local, rise, base + rise, vec3f(crest, 1.0, 0.0), uv, channel, tint);
     @if(WATER_REACTIVE) out.ice = ice;
     return out;
+}
+
+@if(!WATER_REACTIVE)
+fn vertex_wave_self_shadow(
+    xz: vec2f, h0: f32, distance: f32, spacing: f32, scale: f32,
+) -> vec2f {
+    let sun_local = vec3f(surface.band_phase[2].z, surface.detail_phase.w, surface.band_phase[2].w);
+    let horiz = length(sun_local.xz);
+    if sun_local.y <= 0.01 || sun_local.y >= 0.995 || horiz <= 1e-4 || scale <= 0.0 {
+        return vec2f(1.0, 0.0);
+    }
+    let ray_xz = sun_local.xz / horiz;
+    let ray_slope = sun_local.y / horiz;
+    let w0 = cascade_weight(surface.ocean.xyz, surface.wave.w, 0u, distance, spacing);
+    let w1 = cascade_weight(surface.ocean.xyz, surface.wave.w, 1u, distance, spacing);
+    if w0 + w1 <= 0.0 {
+        return vec2f(1.0, 0.0);
+    }
+    var occluded = 0.0;
+    var optical_path = 0.0;
+    var prev_dist = 0.0;
+    var step_dist = 0.6;
+    for (var step = 0u; step < 14u; step += 1u) {
+        let sample_xz = xz + ray_xz * step_dist;
+        let uv0 = ocean_uv(sample_xz, surface.ocean.x, surface.wave.w, surface.band_phase[0].xy);
+        let uv1 = ocean_uv(sample_xz, surface.ocean.y, surface.wave.w, surface.band_phase[1].xy);
+        let h_c0 = textureSampleLevel(ocean_displacement, ocean_sampler, uv0, 0, 0.0).y * w0;
+        let h_c1 = textureSampleLevel(ocean_displacement, ocean_sampler, uv1, 1, 0.0).y * w1;
+        let sample_h = (h_c0 + h_c1) * scale;
+        let ray_h = h0 + ray_slope * step_dist;
+        let excess = sample_h - ray_h;
+        // Strictly one-sided occlusion and optical path so flat calm waves lose 0% direct light.
+        if excess > 0.0 {
+            let softness = max(0.18 + 0.035 * step_dist, 0.05);
+            occluded = max(occluded, smoothstep(0.0, softness, excess));
+            let ds = step_dist - prev_dist;
+            optical_path += ds * smoothstep(0.0, 0.16, excess);
+        }
+        prev_dist = step_dist;
+        step_dist *= 1.32;
+    }
+    return vec2f(1.0 - occluded, optical_path);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32,
@@ -462,7 +570,7 @@ fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVe
     let distance = ocean_distance(xz);
     let horizon = 1.0 - horizon_fade(distance);
     var displacement = vec3f(0.0);
-    if surface.control.x != 0u {
+    if (surface.control.x & 1u) != 0u {
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
             let weight = cascade_weight(surface.ocean.xyz, surface.wave.w, cascade, distance, spacing);
             if weight > 0.0 {
@@ -484,10 +592,22 @@ fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVe
     let delta = (surface.relative_from_local * vec4f(displacement, 0.0)).xyz + up * wake_height;
     let ice = field_ice(base, 0.0);
     let freeze_coverage = clamp(ice / 0.18, 0.0, 1.0);
-    let animated = delta * horizon * (1.0 - freeze_coverage);
+    let scale = horizon * (1.0 - freeze_coverage);
+    let animated = delta * scale;
     let offset = animated + vec3f(0.0, 0.1 * ice, 0.0);
-    var out = water_vertex(vec3f(xz.x, 0.0, xz.y), offset, base + offset, dot(animated, up),
-        vec2f(0.0), vec4f(0.0), vec4f(0.0));
+    var shadow_path = vec2f(1.0, 0.0);
+    @if(!WATER_REACTIVE) if (surface.control.x & 3u) == 3u {
+        shadow_path = vertex_wave_self_shadow(xz, displacement.y * scale, distance, spacing, scale);
+    }
+    var out = water_vertex(
+        vec3f(xz.x, 0.0, xz.y),
+        offset,
+        base + offset,
+        vec3f(dot(animated, up), shadow_path.x, shadow_path.y),
+        vec2f(0.0),
+        vec4f(0.0),
+        vec4f(0.0),
+    );
     @if(WATER_REACTIVE) out.ice = vec2f(ice, saturate(ice / 0.22));
     return out;
 }
@@ -699,32 +819,54 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
 // Use the same bounded texels for color interpolation and foreground depth tests. Even
 // at viewport edges the bilinear footprint never reads the neighboring view.
 @if(!WATER_REACTIVE)
-fn scene_sample(uv: vec2f, relative: vec3f, n: vec3f) -> vec4f {
+fn scene_sample(uv: vec2f, relative: vec3f, n: vec3f, up_facing: vec3f, column: f32, facing: f32) -> vec4f {
     let p = uv * surface.attachment.xy - 0.5;
     let base = vec2i(floor(p));
     let f = fract(p);
     let taps = array(vec2i(0, 0), vec2i(1, 0), vec2i(0, 1), vec2i(1, 1));
     let weights = array((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     var rgb = vec3f(0.0);
+    var total_w = 0.0;
     for (var i = 0u; i < 4u; i += 1u) {
         if weights[i] > 0.0 {
             let texel = viewport_texel(base + taps[i]);
             let depth = textureLoad(opaque_depth, texel, 0);
+            var tap_conf = 1.0;
             if depth > 0.0 {
                 let pixel = vec2f(texel) + 0.5;
                 let behind = unproject(pixel, depth);
                 let near = unproject(pixel, 1.0);
                 let ray = unit(behind - near, pbr_view.forward.xyz);
-                // Reject color taps above the water tangent plane at their own pixel.
-                // A surface whose plane is behind the near sample also cannot refract here.
-                if dot(ray, n) >= -0.00001 || dot(behind - relative, n) > 0.0 {
-                    return vec4f(0.0);
+                let neg_ray_n = -dot(ray, n);
+                let delta = behind - relative;
+                let up_signed = dot(delta, up_facing);
+                let clearance = clamp(dot(delta, n) - up_signed, -0.11, 0.11);
+                let plane_signed = up_signed + clearance;
+                // Hard-reject taps at or above the water plane before loading foreground HDR color.
+                if neg_ray_n <= 0.0005 || up_signed >= 0.0 || plane_signed >= 0.0 {
+                    continue;
                 }
+                let ray_conf = smoothstep(0.0005, 0.04, neg_ray_n);
+                let sub_conf = smoothstep(0.0, 0.11, -plane_signed);
+                let tap_col = -plane_signed;
+                let depth_jump = abs(tap_col - column) / max(column + tap_col + 0.25, 0.25);
+                let disc_conf = 1.0 - smoothstep(0.55, 0.92, depth_jump);
+                tap_conf = ray_conf * sub_conf * disc_conf;
+            } else if facing > 0.0 && column < 5.0 {
+                continue;
             }
-            rgb += textureLoad(opaque_color, texel, 0).rgb * weights[i];
+            let w = weights[i] * tap_conf;
+            if w <= 0.0 {
+                continue;
+            }
+            rgb += textureLoad(opaque_color, texel, 0).rgb * w;
+            total_w += w;
         }
     }
-    return vec4f(rgb, 1.0);
+    if total_w <= 1e-4 {
+        return vec4f(0.0);
+    }
+    return vec4f(rgb / total_w, saturate(total_w));
 }
 
 // The distance between the two closest refracted cells traces bright caustic ridges.
@@ -823,28 +965,55 @@ fn water_excluded(relative: vec3f) -> bool {
     return false;
 }
 
-// A mirror ray clears the plane when 2 (N.V) (N.Up) >= Up.V. For small
-// slopes at grazing angles, ease N.V toward a floor of 0.6 Up.V with headroom
-// for N.Up < 1; independently enforce a strict visible-hemisphere floor so
-// steep FFT/wake facets can never invert N.V <= 0 while overhead front-facing
-// facets keep their authored tilt unmodified.
+// Smooth C-infinity lee-face redirection: guarantees N'.V > 0 everywhere while
+// preserving overhead front-facing slopes to within O(epsilon^2).
 fn visible_water_normal(n: vec3f, up: vec3f, v: vec3f) -> vec3f {
-    let up_ndv = max(dot(up, v), 0.0);
-    let ndv = dot(n, v);
-    let grazing = 1.0 - smoothstep(0.25, 0.75, up_ndv);
-    let deficit = up_ndv - ndv;
-    let margin = 0.2 * up_ndv;
-    var blend = 0.0;
-    if grazing > 0.0 && deficit > margin {
-        let ease = 1.0 - margin / deficit;
-        blend = grazing * ease * ease;
+    let nv = dot(n, v);
+    return unit(n + v * (sqrt(nv * nv + 0.0064) - nv), up);
+}
+
+fn hex_cell_edge(p: vec2f) -> f32 {
+    let r = vec2f(1.0, 1.7320508);
+    let h = r * 0.5;
+    let a = p - r * floor(p / r) - h;
+    let b = (p - h) - r * floor((p - h) / r) - h;
+    let gv = select(b, a, dot(a, a) < dot(b, b));
+    let q = abs(gv);
+    return clamp((0.5 - max(dot(q, vec2f(0.5, 0.8660254)), q.x)) * 2.0, 0.0, 1.0);
+}
+
+// Two-octave 32 m periodic domain-warped hexagonal bubble rings in world-anchored advected
+// material space (0 texture slots). Guards extreme/non-finite inputs before modulo/trig.
+fn foam_air_rings(advected_xz: vec2f, footprint: f32) -> vec2f {
+    let mean = vec2f(0.42, 0.775);
+    if !(footprint >= 0.0) || footprint >= 0.78
+        || !(abs(advected_xz.x) < 1e12) || !(abs(advected_xz.y) < 1e12)
+    {
+        return mean;
     }
-    let floor_ndv = min(0.05, 0.2 * up_ndv);
-    if ndv < floor_ndv && deficit > 0.0 {
-        blend = max(blend, (floor_ndv - ndv) / deficit);
-    }
-    if blend <= 0.0 { return n; }
-    return unit(mix(n, up, clamp(blend, 0.0, 1.0)), up);
+    let wrapped = advected_xz - 32.0 * floor(advected_xz * (1.0 / 32.0));
+    let ang = wrapped * (2.0 * PI / 32.0);
+    let warp = 0.28 * vec2f(
+        sin(ang.y * 6.0 + 0.7 * cos(ang.x * 4.0)),
+        cos(ang.x * 5.0 - 0.6 * sin(ang.y * 5.0)),
+    );
+    let p_w = wrapped + warp;
+    // Exact integer tile counts over 32 m guarantee seamless wrap without sliding across clipmap rebases.
+    let p1 = p_w * vec2f(52.0 / 32.0, 30.0 * 1.7320508 / 32.0);
+    let v2 = (wrapped - warp * 0.7) * (1.0 / 32.0);
+    let p2 = vec2f(
+        dot(v2, vec2f(96.0, 72.0)),
+        dot(v2, vec2f(-42.0, 55.0)) * 1.7320508,
+    );
+    let ring1 = 1.0 - smoothstep(0.06, 0.36, hex_cell_edge(p1));
+    let ring2 = 1.0 - smoothstep(0.08, 0.40, hex_cell_edge(p2));
+    let fade1 = 1.0 - smoothstep(0.18, 0.78, footprint);
+    let fade2 = 1.0 - smoothstep(0.06, 0.28, footprint);
+    let o1 = mix(0.42, ring1, fade1);
+    let o2 = mix(0.42, ring2, fade2);
+    let lace = saturate(0.62 * o1 + 0.38 * o2);
+    let bubbles = saturate(0.55 + 0.45 * mix(0.5, 1.0 - hex_cell_edge(p1 * 0.5), fade1));
+    return vec2f(lace, bubbles);
 }
 
 // Persistent surface state shared by lit water shading and the persistent-only reactive mask.
@@ -854,11 +1023,13 @@ struct WaterSurfaceState {
     facing: f32,
     normal: vec3f,
     roughness: f32,
+    aniso: vec2f, // Wind-aligned (ax, ay) GGX roughnesses.
     ice: vec2f,
     grain: f32,
     ripple_xz: vec2f,
     footprint: f32,
     foam: f32,
+    foam_layers: vec3f, // (dense_cap, thin_film, subsurface_bubbles)
     fade: f32,
 }
 
@@ -897,7 +1068,9 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
     var n: vec3f;
     var crest_foam = 0.0;
     var foam = 0.0;
+    var foam_layers = vec3f(0.0);
     var roughness = capillary_roughness(input.relative);
+    var slope_var = 0.0;
     if river {
         @if(!WATER_REACTIVE) ice = river_ice(input.relative, input.river_uv.y, input.channel);
         var steps = channel_steps;
@@ -936,20 +1109,33 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
         }
         let mean = 0.5 * input.channel.z * mean_rapid_coverage(amplitude);
         foam = mix(mean, rapids, foam_weight) * (1.0 - ice.y) * 0.72;
-    } else if surface.control.x != 0u {
+        foam_layers = vec3f(foam, 0.0, 0.0);
+    } else if (surface.control.x & 1u) != 0u {
         var slope = vec2f(0.0);
         var jacobian = 1.0;
         var foam_lod = 0.0;
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
+            let inv_patch = surface.ocean[cascade];
             let weight = cascade_weight(surface.ocean.xyz, surface.wave.w, cascade, distance, footprint);
-            if weight > 0.0 {
-                let uv = ocean_uv(ripple_xz, surface.ocean[cascade], surface.wave.w, surface.band_phase[cascade].xy);
-                let sample = textureSampleLevel(ocean_normal, ocean_sampler, uv, cascade, 0.0);
-                slope += sample.xz * (weight / max(0.22, sample.y));
-                jacobian += weight * (sample.w - 1.0);
-                foam_lod = max(foam_lod, weight);
-            }
+            let uv = ocean_uv(ripple_xz, inv_patch, surface.wave.w, surface.band_phase[cascade].xy);
+            let sample = textureSampleGrad(
+                ocean_normal,
+                ocean_sampler,
+                uv,
+                cascade,
+                dx * inv_patch,
+                dy * inv_patch,
+            );
+            let resolved_s2 = dot(sample.xy, sample.xy);
+            let mip_var = max(0.0, sample.z - resolved_s2);
+            slope += sample.xy * weight;
+            slope_var += mip_var + (1.0 - weight * weight) * resolved_s2;
+            jacobian += weight * (sample.w - 1.0);
+            foam_lod = max(foam_lod, weight);
         }
+        // Conserve slope energy removed when macro normals flatten toward the horizon.
+        slope_var += horizon * (2.0 - horizon) * dot(slope, slope);
+        slope_var *= (1.0 - ice.y) * (1.0 - ice.y);
         crest_foam = crest_coverage(jacobian, surface.wave.x) * foam_lod;
         n = unit(surface.normal_from_local * vec3f(slope.x, 1.0, slope.y), up);
     } else {
@@ -960,6 +1146,13 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
         }
         n = wave_normal(ripple_xz, up, detail);
     }
+    let alpha0 = roughness * roughness;
+    let a2_base = alpha0 * alpha0;
+    let aniso = vec2f(
+        sqrt(clamp(a2_base + 1.22 * slope_var, 0.002025 * 0.002025, 1.0)),
+        sqrt(clamp(a2_base + 0.78 * slope_var, 0.002025 * 0.002025, 1.0)),
+    );
+    roughness = clamp(sqrt(sqrt(min(1.0, a2_base + slope_var))), 0.045, 1.0);
     let base = (surface.relative_from_local * vec4f(ripple_xz.x, 0.0, ripple_xz.y, 1.0)).xyz;
     let wake = water_wake(base, up);
     let grain = sin(input.xz.x * 63.0 + sin(input.xz.y * 38.0)) * sin(input.xz.y * 71.0);
@@ -970,17 +1163,31 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
         let history_uv = (ripple_xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
         let tile_fade = smoothstep(0.0, 0.025, min(margin.x, margin.y));
-        let history = textureSampleLevel(foam_history, reflection_sampler, history_uv,
-            surface.control.y, 0.0).rg * tile_fade;
-        let crests = max(0.78 * crest_foam, history.x) * surface.ocean.w;
-        let wake_foam = max(0.72 * wake.foam, history.y);
-        foam = (1.0 - (1.0 - crests) * (1.0 - wake_foam)) * (1.0 - horizon);
+        let raw_history = textureSampleLevel(foam_history, reflection_sampler, history_uv,
+            surface.control.y, 0.0);
+        let hist_cap = raw_history.r * tile_fade;
+        let hist_offset = raw_history.gb * tile_fade;
+        let hist_air = raw_history.a * tile_fade;
+        let foam_anchor = vec2f(surface.shallow.w, surface.deep.w);
+        let rings = foam_air_rings(ripple_xz + foam_anchor - hist_offset, footprint);
+        let cap_signal = max(max(0.78 * crest_foam * surface.ocean.w, 0.72 * wake.foam), hist_cap);
+        let air_signal = max(hist_air, cap_signal * 0.65);
+        var dense_cap = saturate(cap_signal * mix(0.68, 1.15, rings.x)) * (1.0 - horizon);
+        var thin_film = saturate((air_signal * 0.75 + cap_signal * 0.35) * rings.x) * (1.0 - horizon);
+        var subsurface_bubbles = saturate(air_signal * 0.85 * rings.y) * (1.0 - horizon);
         if surface.ripple_density > 0.0 {
-            foam = floor(foam * 3.0 + 0.5) / 3.0;
+            dense_cap = floor(dense_cap * 3.0 + 0.5) / 3.0;
+            thin_film = floor(thin_film * 3.0 + 0.5) / 3.0;
+            subsurface_bubbles = floor(subsurface_bubbles * 3.0 + 0.5) / 3.0;
         }
+        foam_layers = vec3f(dense_cap, thin_film, subsurface_bubbles);
+        foam = saturate(max(dense_cap, max(thin_film * 0.65, subsurface_bubbles * 0.30)));
     }
     let bank = select(0.0, smoothstep(0.94, 1.0, abs(input.river_uv.y)), river);
-    return WaterSurfaceState(up, v, facing, n, roughness, ice, grain, ripple_xz, footprint, foam, max(bank, horizon));
+    return WaterSurfaceState(
+        up, v, facing, n, roughness, aniso, ice, grain, ripple_xz, footprint, foam, foam_layers,
+        max(bank, horizon),
+    );
 }
 
 @if(!WATER_REACTIVE)
@@ -999,6 +1206,7 @@ struct WaterSample {
     path: f32,
     shore: vec2f,
     foam: f32,
+    foam_layers: vec3f,
     fade: f32,
 }
 
@@ -1011,7 +1219,9 @@ fn sample_water(input: WaterVertex) -> WaterSample {
     let behind_water = depth > 0.0 && depth <= input.position.z + 0.000001;
     let f0 = vec3f(mix(surface.optical.y, 0.052, base.ice.y));
     let roughness = base.roughness;
-    let direct = water_direct_lighting(input, base.normal, base.v, base.up, base.facing, f0, roughness);
+    let direct = water_direct_lighting(
+        input, base.normal, base.v, base.up, base.facing, f0, roughness, base.aniso.x, base.aniso.y,
+    );
     var column = 1000.0;
     var path = 1000.0;
     var bottom = input.relative;
@@ -1028,7 +1238,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         shore.x *= 1.0 - base.ice.y;
     }
     return WaterSample(base.up, base.v, base.facing, base.normal, base.ice, base.grain, roughness, direct,
-        behind_water, bottom, column, path, shore, base.foam, base.fade);
+        behind_water, bottom, column, path, shore, base.foam, base.foam_layers, base.fade);
 }
 
 fn discard_uncovered_water(input: WaterVertex) {
@@ -1053,12 +1263,16 @@ fn discard_uncovered_water(input: WaterVertex) {
     let f0 = vec3f(mix(surface.optical.y, 0.052, water.ice.y));
     let l = -reactive_view.sun_direction.xyz;
     let roughness = water.roughness;
-    var brdf = direct_brdf(vec3f(0.0), f0, 1.0, roughness, water.normal, water.v, l);
+    let frame = water_tangent_frame(water.normal);
+    var brdf = water_ggx_aniso(
+        f0, water.aniso.x, water.aniso.y, water.normal, frame[0], frame[1], water.v, l,
+    );
     if surface.specular_steps > 0u {
         let levels = f32(surface.specular_steps);
         brdf = floor(clamp(brdf, vec3f(0.0), vec3f(1.0)) * levels + 0.5) / levels;
     }
-    let specular = brdf * reactive_view.sun_radiance.rgb * reactive_view.forward_exposure.w;
+    let glint_mask = water_foam_glint_mask(water.foam_layers);
+    let specular = brdf * glint_mask * reactive_view.sun_radiance.rgb * reactive_view.forward_exposure.w;
     let glint = max(specular.x, max(specular.y, specular.z));
     // Guard IEEE-754 +Inf / -Inf / NaN explicitly before tone-mapping (Inf / Inf == NaN).
     let glint_bits = bitcast<u32>(glint);
@@ -1077,6 +1291,15 @@ fn discard_uncovered_water(input: WaterVertex) {
     let result_bits = bitcast<u32>(result);
     let result_finite = (result_bits & 0x7f800000u) != 0x7f800000u;
     return select(0.0, clamp(result, 0.0, 1.0), result_finite);
+}
+
+@if(!WATER_REACTIVE)
+fn finite_hdr(rgb: vec3f) -> vec3f {
+    let clamped = clamp(rgb, vec3f(0.0), vec3f(65000.0));
+    let bits = bitcast<vec3u>(rgb);
+    let finite_mask = (bits & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+    let pos_inf = bits == vec3u(0x7f800000u);
+    return select(select(vec3f(0.0), vec3f(65000.0), pos_inf), clamped, finite_mask);
 }
 
 @if(!WATER_REACTIVE)
@@ -1128,13 +1351,14 @@ fn discard_uncovered_water(input: WaterVertex) {
     // scattering before applying water attenuation and coverage to the transmitted light.
     var refracted = select(deep_radiance * radiance_scale, background - front_scattering, behind_water);
     if behind_water && surface.optical.x > 0.0 && shallow_fade > 0.0 {
-        let candidate = scene_sample(refracted_uv, input.relative, n);
+        let candidate = scene_sample(refracted_uv, input.relative, n, up * facing, column, facing);
         refracted = mix(refracted, candidate.rgb - front_scattering, candidate.a);
     }
 
     if facing < 0.0 {
-        // Trace the reciprocal water-to-air ray. The camera leg is integrated
-        // once by the shared medium pass, including total internal reflection.
+        // Trace the reciprocal water-to-air ray. Basic radiance conservation multiplies
+        // transmitted air radiance by n_water^2 = 1.7778 inside Snell's window.
+        let snell_n2 = 1.7778;
         let eta = 1.3333;
         let ci = saturate(dot(n, v));
         let sin2 = eta * eta * max(1.0 - ci * ci, 0.0);
@@ -1151,16 +1375,24 @@ fn discard_uncovered_water(input: WaterVertex) {
                 transmitted = (water_reflection(ray, water.roughness, pixel, input.relative)
                     + direct.sun_disc) * camera_path.w;
             }
-            radiance = mix(transmitted, bed * camera_path.w, reflectance);
+            radiance = mix(transmitted * snell_n2, bed * camera_path.w, reflectance);
         }
         let underside = mix(radiance, bed * camera_path.w, ice.y) * exposure + front_scattering;
-        return vec4f(mix(underside, background, water.fade), 1.0);
+        return vec4f(finite_hdr(mix(underside, background, water.fade)), 1.0);
     }
 
     let clarity = select(1.0, mix(1.65, 0.66, input.tint.w), river);
     let extinction = exp(-min(path, 1000.0) * (surface.absorption.rgb * clarity + 2.0 * ice.x));
     let depth_tint = mix(shallow_radiance, deep_radiance, 1.0 - exp(-column));
-    let transmitted = refracted * extinction + depth_tint * radiance_scale * (vec3f(1.0) - extinction);
+    var transmitted = refracted * extinction + depth_tint * radiance_scale * (vec3f(1.0) - extinction);
+    // Layer 1 (Foam): subsurface bubble plume sits beneath surface Fresnel reflection and glints.
+    let dense_cap = water.foam_layers.x;
+    let thin_film = water.foam_layers.y;
+    let subsurface_bubbles = water.foam_layers.z;
+    if subsurface_bubbles > 0.0 {
+        let plume_color = mix(surface.shallow.rgb, surface.foam.rgb, 0.55) * diffuse * radiance_scale;
+        transmitted = mix(transmitted, plume_color, subsurface_bubbles * 0.72);
+    }
     // Steep cross-slopes can still send a visible facet's ray below the plane.
     // Project it onto the horizon before both environment and screen tracing.
     var reflected_ray = reflect(-v, n);
@@ -1180,7 +1412,7 @@ fn discard_uncovered_water(input: WaterVertex) {
         planar_sample = textureSampleLevel(planar_reflection, reflection_sampler, reflection_uv, 0.0);
     }
     var reflection = water_reflection(reflected_ray, water.roughness, pixel, input.relative);
-    let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
+    let reflectance = water_fresnel_rough(f0, clamp(dot(n, v), 0.0, 1.0), water.roughness);
     if facing > 0.0 && surface.reflection.x > 0.0 && planar_sample.a < 0.98 {
         let ssr = screen_reflection(input.relative, reflected_ray, up, n, water.roughness);
         reflection = mix(reflection, ssr.rgb, ssr.a);
@@ -1188,12 +1420,23 @@ fn discard_uncovered_water(input: WaterVertex) {
     if surface.optical.w != 0.0 {
         reflection = planar_sample.rgb / surface.reflection.y + reflection * (1.0 - planar_sample.a);
     }
+    // Layer 3 dense whitecaps and Layer 2 thin film attenuate wet specular glints.
+    let glint_mask = water_foam_glint_mask(water.foam_layers);
     var color = mix(transmitted, reflection * radiance_scale, reflectance)
-        + (direct.specular + direct.subsurface) * radiance_scale;
+        + (direct.specular * glint_mask + direct.subsurface) * radiance_scale;
     color = mix(color + shallow_radiance * (0.13 * water.shore.y * radiance_scale),
         foam_radiance * radiance_scale, water.shore.x);
     color += caustics * radiance_scale * extinction * (vec3f(1.0) - reflectance);
-    color = mix(color, foam_radiance * radiance_scale, water.foam);
+    // Layer 2 (Foam): translucent backlit thin foam film over surface reflection.
+    if thin_film > 0.0 {
+        let backlit_film = (foam_radiance * 0.92 + direct.subsurface * 0.45) * radiance_scale;
+        color = mix(color, backlit_film, thin_film * 0.58);
+    }
+    // Layer 3 (Foam): relief-shaded opaque dense whitecap.
+    if dense_cap > 0.0 {
+        let relief = 0.88 + 0.12 * saturate(dot(n, up) + 0.15 * grain);
+        color = mix(color, foam_radiance * relief * radiance_scale, dense_cap);
+    }
     @if(WATER_HOOK) let foam_mask = mix(water.shore.x, 1.0, water.foam);
     // River banks and the ocean rim share continuous background coverage.
     let frosting = vec3f(0.48, 0.68, 0.78) * diffuse * (0.66 + 0.16 * grain);
@@ -1201,5 +1444,5 @@ fn discard_uncovered_water(input: WaterVertex) {
     @if(WATER_HOOK) color = water_surface(WaterSurfaceInput(
         surface.origin_count.xyz + input.lattice_offset, input.relative, n, v, column, clamp(foam_mask, 0.0, 1.0),
         reflectance.x, refracted, reflection * radiance_scale, color, surface.wave.y, surface.custom_params));
-    return vec4f(mix(color + front_scattering, background, water.fade), 1.0);
+    return vec4f(finite_hdr(mix(color + front_scattering, background, water.fade)), 1.0);
 }

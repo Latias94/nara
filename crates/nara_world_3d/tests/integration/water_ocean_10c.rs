@@ -98,10 +98,21 @@ mod native {
             image: &wgpu::Texture,
             layers: std::ops::Range<u32>,
         ) -> Self {
+            Self::copy_mip(gpu, image, 0, layers)
+        }
+
+        fn copy_mip(
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            image: &wgpu::Texture,
+            mip_level: u32,
+            layers: std::ops::Range<u32>,
+        ) -> Self {
             assert_eq!(image.format(), wgpu::TextureFormat::Rgba16Float);
+            let base = image.size();
             let size = wgpu::Extent3d {
+                width: (base.width >> mip_level).max(1),
+                height: (base.height >> mip_level).max(1),
                 depth_or_array_layers: layers.len() as u32,
-                ..image.size()
             };
             let stride = (size.width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
@@ -112,6 +123,7 @@ mod native {
             });
             gpu.encoder().copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
+                    mip_level,
                     origin: wgpu::Origin3d {
                         z: layers.start,
                         ..Default::default()
@@ -191,6 +203,8 @@ mod native {
         resident_foam: Vec<Entity>,
         resident_oceans: Vec<Entity>,
         ocean: Option<[HalfReadback; 2]>,
+        normal_mips: Vec<HalfReadback>,
+        normal_mip_count: u32,
         foam: Option<HalfReadback>,
     }
 
@@ -251,6 +265,11 @@ mod native {
                         .push(gpu.frame_packet().logical_target());
                 }
                 capture.ocean = self.water.ocean_maps(entity).map(|(displacement, normal)| {
+                    let normal_tex = normal.texture();
+                    capture.normal_mip_count = normal_tex.mip_level_count();
+                    capture.normal_mips = (0..normal_tex.mip_level_count())
+                        .map(|level| HalfReadback::copy_mip(gpu, normal_tex, level, 0..3))
+                        .collect();
                     [displacement, normal].map(|map| {
                         let texture = map.texture();
                         assert_eq!(texture.depth_or_array_layers(), 3);
@@ -654,10 +673,23 @@ mod native {
                 .iter()
                 .any(|pixel| pixel[1].abs() > 0.02)
         );
+        let normal_layer0 = &normals.read(&test.gpu)[0];
+        assert!(normal_layer0.iter().all(|pixel| {
+            pixel.iter().all(|value| value.is_finite())
+                && pixel[2] >= 0.0
+                && pixel[2] + 2e-3 >= pixel[0] * pixel[0] + pixel[1] * pixel[1]
+                && pixel[3] > -10.0
+                && pixel[3] < 10.0
+        }));
         assert!(
-            normals.read(&test.gpu)[0]
+            normal_layer0.iter().any(|pixel| pixel[2] > 1e-4),
+            "re-encoded LEAN normal map must carry non-zero slope energy"
+        );
+        assert!(
+            normal_layer0
                 .iter()
-                .all(|pixel| pixel[1].is_finite() && pixel[1] > 0.0)
+                .any(|pixel| (pixel[3] - 1.0).abs() > 0.01),
+            "re-encoded LEAN normal map must carry non-trivial lambda_min"
         );
         test.renderer.check_errors().unwrap();
     }
@@ -812,7 +844,7 @@ mod native {
         let before_center = world.get::<GlobalTransform>(water).unwrap().translation();
         test.draw(world, camera, shot, 0.0);
         let before = sample(&mut test, world, shot, 0.35);
-        assert!(before.iter().filter(|texel| texel[1] > 0.1).count() > 32);
+        assert!(before.iter().filter(|texel| texel[3] > 0.1).count() > 32);
 
         world.get_mut::<WorldInteractor3d>(boat).unwrap().enabled = false;
         world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
@@ -837,12 +869,12 @@ mod native {
         shot.eye -= shift;
         shot.target -= shift;
         let after = sample(&mut test, world, shot, 0.35);
-        assert!(
-            before
-                .iter()
-                .zip(&after)
-                .all(|(a, b)| (a[1] - b[1]).abs() < 0.002)
-        );
+        assert!(before.iter().zip(&after).all(|(a, b)| {
+            (a[0] - b[0]).abs() < 0.002
+                && (a[3] - b[3]).abs() < 0.002
+                && b[1].abs() <= 8.0
+                && b[2].abs() <= 8.0
+        }));
 
         // A two-metre camera pan advances the 128 m footprint by four texels.
         shot.eye.x += 2.0;
@@ -858,9 +890,13 @@ mod native {
                 old[4..]
                     .iter()
                     .zip(new)
-                    .all(|(a, b)| (a[1] - b[1]).abs() < 0.002)
+                    .all(|(a, b)| (a[0] - b[0]).abs() < 0.002 && (a[3] - b[3]).abs() < 0.002)
             );
-            assert!(new[252..].iter().all(|texel| texel[1] == 0.0));
+            assert!(
+                new[252..]
+                    .iter()
+                    .all(|texel| texel[0] == 0.0 && texel[3] == 0.0)
+            );
         }
 
         // An edit on the same frame as another rebase still invalidates history.
@@ -934,7 +970,7 @@ mod native {
                 let rgba: Vec<_> = wake
                     .iter()
                     .flat_map(|texel| {
-                        let value = (texel[1] * 255.0).round() as u8;
+                        let value = (texel[3] * 255.0).round() as u8;
                         [value, value, value, 255]
                     })
                     .collect();
@@ -948,7 +984,7 @@ mod native {
         let world = app.world_mut().unwrap();
         test.draw(world, camera, shot, 0.0);
         let before = sample(&mut test, world, Some("exempt-water-before"));
-        assert!(before.iter().filter(|texel| texel[1] > 0.1).count() > 32);
+        assert!(before.iter().filter(|texel| texel[3] > 0.1).count() > 32);
         world.get_mut::<WorldInteractor3d>(boat).unwrap().enabled = false;
         app.step_fixed(step).unwrap();
         for delta in [Vec3::X * 16.125, Vec3::NEG_Z * 7.5] {
@@ -961,19 +997,16 @@ mod native {
         let world = app.world_mut().unwrap();
         assert_eq!(world.resource::<WorldOriginOffset3d>().generation, 2);
         let after = sample(&mut test, world, Some("exempt-water-after"));
-        assert!(
-            before
-                .iter()
-                .zip(&after)
-                .all(|(old, new)| (old[1] - new[1]).abs() < 0.002)
-        );
+        assert!(before.iter().zip(&after).all(|(old, new)| {
+            (old[0] - new[0]).abs() < 0.002
+                && (old[3] - new[3]).abs() < 0.002
+                && (old[1] - new[1]).abs() < 0.002
+                && (old[2] - new[2]).abs() < 0.002
+        }));
         let repeated = sample(&mut test, world, None);
-        assert!(
-            after
-                .iter()
-                .zip(&repeated)
-                .all(|(old, new)| (old[1] - new[1]).abs() < 0.002)
-        );
+        assert!(after.iter().zip(&repeated).all(|(old, new)| {
+            (old[0] - new[0]).abs() < 0.002 && (old[3] - new[3]).abs() < 0.002
+        }));
         world.get_mut::<Transform>(water).unwrap().translation.x += 0.5;
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world_mut().unwrap();
@@ -1084,11 +1117,11 @@ mod native {
             })
             .collect::<Vec<_>>();
         for layer in normal.read(&test.gpu) {
-            assert!(
-                layer
-                    .iter()
-                    .all(|texel| texel.iter().all(|value| value.is_finite()) && texel[1] >= 0.0)
-            );
+            assert!(layer.iter().all(|texel| {
+                texel.iter().all(|value| value.is_finite())
+                    && texel[2] >= 0.0
+                    && texel[2] + 2e-3 >= texel[0] * texel[0] + texel[1] * texel[1]
+            }));
             assert!(
                 layer
                     .iter()
@@ -1224,23 +1257,23 @@ mod native {
                 .read(&test.gpu)
                 .pop()
                 .unwrap();
-            assert!(
-                pixels
-                    .iter()
-                    .all(|texel| texel[0].is_finite() && texel[1] == 0.0)
-            );
-            (
-                pixels.iter().map(|texel| texel[0]).sum::<f32>() / pixels.len() as f32,
-                frame,
-            )
+            assert!(pixels.iter().all(|texel| {
+                texel.iter().all(|value| value.is_finite())
+                    && texel[1].abs() <= 8.0
+                    && texel[2].abs() <= 8.0
+            }));
+            let cap_mean = pixels.iter().map(|texel| texel[0]).sum::<f32>() / pixels.len() as f32;
+            let air_mean = pixels.iter().map(|texel| texel[3]).sum::<f32>() / pixels.len() as f32;
+            (cap_mean, air_mean, frame)
         };
-        let (initial, _) = sample(&mut test, &mut world, 0.0);
-        let (early, _) = sample(&mut test, &mut world, 0.18);
-        let (built, following) = sample(&mut test, &mut world, 0.62);
+        let (initial, initial_air, _) = sample(&mut test, &mut world, 0.0);
+        let (early, early_air, _) = sample(&mut test, &mut world, 0.18);
+        let (built, built_air, following) = sample(&mut test, &mut world, 0.62);
         assert_eq!(initial, 0.0);
+        assert_eq!(initial_air, 0.0);
         assert!(
-            early > 0.01 && built > early * 1.4,
-            "foam {initial}, {early}, {built}"
+            early > 0.01 && built > early && built_air > early_air * 1.8,
+            "foam cap=({initial}, {early}, {built}) air=({initial_air}, {early_air}, {built_air})"
         );
         following.save("crest-foam-accumulated");
         world.get_mut::<Water3d>(water).unwrap().wave_model =
@@ -1248,22 +1281,37 @@ mod native {
                 wind_speed: 0.0,
                 ..spectrum
             });
-        let mut previous = built;
+        let mut prev_cap = built;
+        let mut prev_air = built_air;
         for (time, step) in [(0.82_f32, 0.20_f32), (1.12, 0.30), (1.52, 0.40)] {
-            let (mass, frame) = sample(&mut test, &mut world, time);
+            let (cap, air, frame) = sample(&mut test, &mut world, time);
+            let cap_ratio = cap / prev_cap;
+            let air_ratio = air / prev_air;
             assert!(
-                (mass / previous - (-step).exp()).abs() < 0.004,
-                "{mass} after {previous} over {step}"
+                (cap_ratio - (-3.36 * step).exp()).abs() < 0.004,
+                "fast cap ratio {cap_ratio} vs {} over {step}",
+                (-3.36 * step).exp()
             );
-            previous = mass;
+            assert!(
+                (air_ratio - (-0.49 * step).exp()).abs() < 0.004,
+                "slow submerged_air ratio {air_ratio} vs {} over {step}",
+                (-0.49 * step).exp()
+            );
+            assert!(
+                air_ratio > cap_ratio * 1.3,
+                "submerged_air must outlast fresh_cap: air_ratio={air_ratio} cap_ratio={cap_ratio}"
+            );
+            prev_cap = cap;
+            prev_air = air;
             if time == 1.52 {
                 frame.save("crest-foam-decaying");
             }
         }
-        assert!(previous > 0.005);
+        assert!(prev_air > 0.01 && prev_air > prev_cap * 3.0);
         world.entity_mut(camera).insert(CameraCut3d::default());
-        let (reset, _) = sample(&mut test, &mut world, 1.52);
-        assert_eq!(reset, 0.0);
+        let (reset_cap, reset_air, _) = sample(&mut test, &mut world, 1.52);
+        assert_eq!(reset_cap, 0.0);
+        assert_eq!(reset_air, 0.0);
     }
 
     #[test]
@@ -1396,7 +1444,8 @@ mod native {
             .read(&test.gpu)
             .pop()
             .unwrap();
-        assert!(foam.iter().filter(|texel| texel[1] > 0.15).count() > 120);
+        assert!(foam.iter().filter(|texel| texel[0] > 0.15).count() > 120);
+        assert!(foam.iter().filter(|texel| texel[3] > 0.15).count() > 120);
         assert!(moving.changed(&stationary, 20) > 500);
         moving.save("kelvin-boat-wake");
 
@@ -1431,5 +1480,536 @@ mod native {
         let no_spray = test.draw(app.world_mut().unwrap(), camera, shot, 0.45);
         assert!(with_spray.changed(&no_spray, 9) > 12);
         with_spray.save("gpu-spray-over-wake");
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn lean_ocean_normal_mips_conserve_slope_variance_and_swell_runs_without_wind() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        sun(&mut world, Vec3::new(8.0, 12.0, -10.0), 1.8);
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(32.0),
+                    subdivisions: 64,
+                    use_world_wind: false,
+                    wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                        resolution: 64,
+                        wind_speed: 14.0,
+                        amplitude_scale: 1.8,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(0.0, 10.0, 24.0), Vec3::ZERO);
+        test.measure(water);
+        let frame = test.draw(&mut world, camera, shot, 1.25);
+        frame.save("water1b-lean-ocean");
+        let capture = test.take_capture();
+        assert_eq!(capture.normal_mip_count, 7);
+        assert_eq!(capture.normal_mips.len(), 7);
+        let mips: Vec<Vec<Vec<[f32; 4]>>> = capture
+            .normal_mips
+            .into_iter()
+            .map(|rb| rb.read(&test.gpu))
+            .collect();
+        for cascade in 0..3 {
+            let mip0 = &mips[0][cascade];
+            let mip3 = &mips[3][cascade];
+            let top = &mips[6][cascade];
+            assert_eq!(top.len(), 1);
+            let stats = |layer: &[[f32; 4]]| {
+                let n = layer.len() as f64;
+                let mean_s2: f64 = layer.iter().map(|t| f64::from(t[2])).sum::<f64>() / n;
+                let mean_resolved: f64 = layer
+                    .iter()
+                    .map(|t| f64::from(t[0] * t[0] + t[1] * t[1]))
+                    .sum::<f64>()
+                    / n;
+                let mean_var: f64 = layer
+                    .iter()
+                    .map(|t| f64::from((t[2] - (t[0] * t[0] + t[1] * t[1])).max(0.0)))
+                    .sum::<f64>()
+                    / n;
+                for t in layer {
+                    assert!(t.iter().all(|v| v.is_finite()));
+                    assert!(
+                        t[2] + 3e-3 >= t[0] * t[0] + t[1] * t[1],
+                        "LEAN Jensen violation cascade={cascade}: {t:?}"
+                    );
+                }
+                (mean_s2, mean_resolved, mean_var)
+            };
+            let (s2_0, res_0, var_0) = stats(mip0);
+            let (s2_3, res_3, var_3) = stats(mip3);
+            let (s2_top, res_top, var_top) = stats(top);
+            eprintln!(
+                "LEAN cascade {cascade}: mip0(s2={s2_0:.4}, var={var_0:.4}) mip3(s2={s2_3:.4}, var={var_3:.4}) top(s2={s2_top:.4}, var={var_top:.4})"
+            );
+            assert!(s2_0 > 1e-4, "cascade {cascade} has no slope energy");
+            assert!(
+                (s2_3 - s2_0).abs() <= s2_0 * 0.02 + 1e-3,
+                "LEAN second moment not conserved at mip 3: {s2_0} vs {s2_3}"
+            );
+            assert!(
+                (s2_top - s2_0).abs() <= s2_0 * 0.03 + 1e-3,
+                "LEAN second moment not conserved at top mip: {s2_0} vs {s2_top}"
+            );
+            assert!(
+                var_3 > var_0 + 1e-5 && res_3 < res_0,
+                "coarser mip must transfer resolved slope into LEAN variance"
+            );
+            assert!(var_top >= var_3 * 0.95 && res_top < res_0 * 0.25);
+        }
+
+        // Crossing swell produces Cascade 0 waves even when wind_speed == 0.
+        world.get_mut::<Water3d>(water).unwrap().wave_model =
+            WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                resolution: 64,
+                wind_speed: 0.0,
+                swell_strength: 1.0,
+                swell_wavelength: 32.0,
+                ..Default::default()
+            });
+        test.measure(water);
+        let swell_frame = test.draw(&mut world, camera, shot, 1.25);
+        swell_frame.save("water1b-crossing-swell-only");
+        let [disp, _] = test.take_capture().ocean.unwrap();
+        let layers = disp.read(&test.gpu);
+        let rms = |layer: &[[f32; 4]]| {
+            (layer.iter().map(|t| t[1] * t[1]).sum::<f32>() / layer.len() as f32).sqrt()
+        };
+        assert!(
+            rms(&layers[0]) > 0.05 && rms(&layers[1]) == 0.0 && rms(&layers[2]) == 0.0,
+            "crossing swell RMS {:?}",
+            [rms(&layers[0]), rms(&layers[1]), rms(&layers[2])]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn vertex_wave_self_shadow_darkens_troughs_and_transmits_backlit_crests() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        // Low grazing backlight sun so tall waves cast strong shadows across troughs and glow at crests.
+        sun(&mut world, Vec3::new(0.0, 5.2, -26.0), 2.8);
+        let spectrum = OceanSpectrumConfig {
+            resolution: 128,
+            patch_size: 48.0,
+            wind_speed: 16.0,
+            wind_direction: Vec2::new(0.0, 1.0),
+            choppiness: 1.35,
+            amplitude_scale: 2.2,
+            foam_strength: 0.0,
+            ..Default::default()
+        };
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(48.0),
+                    subdivisions: 128,
+                    use_world_wind: false,
+                    wave_model: WaterWaveModel::FftSpectrum(spectrum),
+                    wave_self_shadow: false,
+                    roughness: 0.14,
+                    foam_depth: 0.0,
+                    ..Default::default()
+                },
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(0.0, 4.5, 22.0), Vec3::new(0.0, 0.0, -4.0));
+        let unshadowed = test.draw(&mut world, camera, shot, 2.4);
+        unshadowed.save("water1b-self-shadow-off");
+        world.get_mut::<Water3d>(water).unwrap().wave_self_shadow = true;
+        let shadowed = test.draw(&mut world, camera, shot, 2.4);
+        shadowed.save("water1b-self-shadow-on");
+
+        // Compare lower water rows (avoiding top sky rows).
+        let start = ((HEIGHT / 3) * WIDTH * 4) as usize;
+        let luma = |px: &[u8]| {
+            0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+        };
+        let mut darker = 0usize;
+        let mut sum_off = 0.0_f64;
+        let mut sum_on = 0.0_f64;
+        for (a, b) in unshadowed.rgba[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(shadowed.rgba[start..].as_chunks::<4>().0.iter())
+        {
+            let la = luma(a);
+            let lb = luma(b);
+            sum_off += f64::from(la);
+            sum_on += f64::from(lb);
+            if lb + 6.0 < la {
+                darker += 1;
+            }
+        }
+        eprintln!(
+            "Self-shadow: darker_px={darker}, mean_luma off={:.2} on={:.2}",
+            sum_off / ((HEIGHT - HEIGHT / 3) * WIDTH) as f64,
+            sum_on / ((HEIGHT - HEIGHT / 3) * WIDTH) as f64,
+        );
+        assert!(
+            darker > 250 && sum_on < sum_off,
+            "vertex self-shadow must darken shadowed troughs: darker={darker} sum_on={sum_on} sum_off={sum_off}"
+        );
+
+        // Verify backlit emerald crest translucency remains active with wave_self_shadow enabled.
+        world.get_mut::<Water3d>(water).unwrap().subsurface_color = Color::BLACK;
+        let no_sss = test.draw(&mut world, camera, shot, 2.4);
+        let emerald = shadowed.rgba[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(no_sss.rgba[start..].as_chunks::<4>().0.iter())
+            .filter(|(lit, base)| lit[1] > base[1].saturating_add(10) && lit[1] > lit[0])
+            .count();
+        assert!(
+            emerald > 100,
+            "Beer-Lambert backlit crests must glow emerald even with self-shadow enabled: {emerald}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn pure_swell_preserves_hermitian_symmetry_and_zero_horizontal_displacement_across_time() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        let spectrum = OceanSpectrumConfig {
+            resolution: 64,
+            wind_speed: 0.0,
+            swell_strength: 1.0,
+            swell_wavelength: 32.0,
+            choppiness: 0.0,
+            ..Default::default()
+        };
+        let water_cfg = Water3d {
+            size: Vec2::splat(32.0),
+            use_world_wind: false,
+            wave_model: WaterWaveModel::FftSpectrum(spectrum),
+            ..Default::default()
+        };
+        let water = world.spawn((water_cfg, GlobalTransform::IDENTITY)).id();
+        let shot = Shot::new(Vec3::new(0.0, 10.0, 22.0), Vec3::ZERO);
+        for t in [0.0_f32, 1.25, 3.7] {
+            test.measure(water);
+            test.draw(&mut world, camera, shot, t);
+            let [disp, _] = test.take_capture().ocean.unwrap();
+            let layer0 = &disp.read(&test.gpu)[0];
+            let max_horiz = layer0
+                .iter()
+                .map(|px| px[0].abs().max(px[2].abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_horiz < 1e-4,
+                "t={t}: Hermitian asymmetry leaked horizontal displacement {max_horiz} at choppiness=0"
+            );
+            let gpu_origin_y = layer0[0][1];
+            let cpu_origin_y = water_cfg.sample_surface(Vec2::ZERO, t).height;
+            assert!(
+                (gpu_origin_y - cpu_origin_y).abs() < 0.02,
+                "t={t}: GPU origin height {gpu_origin_y} diverged from CPU {cpu_origin_y}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn foam_strength_zero_vessel_entry_exit_and_model_switches_keep_wakes_independent() {
+        let mut test = Harness::new();
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        sun(world, Vec3::new(-4.0, 12.0, 8.0), 2.2);
+        let stormy_no_foam = OceanSpectrumConfig {
+            resolution: 64,
+            wind_speed: 14.0,
+            amplitude_scale: 2.5,
+            foam_threshold: 0.65,
+            foam_strength: 0.0,
+            ..Default::default()
+        };
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(64.0),
+                    use_world_wind: false,
+                    wave_speed: 0.0,
+                    wave_model: WaterWaveModel::FftSpectrum(stormy_no_foam),
+                    ..Default::default()
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        let boat = world
+            .spawn((
+                WorldInteractor3d {
+                    shape: InteractorShape3d::Capsule {
+                        half_height: 0.85,
+                        radius: 0.60,
+                        axis: Vec3::Z,
+                    },
+                    wake_strength: 1.4,
+                    velocity_override: Some(Vec3::NEG_Z * 8.0),
+                    enabled: false,
+                    ..Default::default()
+                },
+                Transform::from_xyz(0.0, 0.1, -6.0),
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(3.0, 8.0, 15.0), Vec3::NEG_Z * 3.0);
+        let step = Duration::from_millis(100);
+        let read_foam = |test: &mut Harness, world: &mut World, t: f32| {
+            test.measure(water);
+            let frame = test.draw(world, camera, shot, t);
+            let texels = test
+                .take_capture()
+                .foam
+                .unwrap()
+                .read(&test.gpu)
+                .pop()
+                .unwrap();
+            (texels, frame)
+        };
+
+        // Part A: foam_strength=0 writes zero crest foam even on stormy FFT waves.
+        app.update_with_delta(step).unwrap();
+        let (no_boat, _) = read_foam(&mut test, app.world_mut().unwrap(), 0.2);
+        assert!(
+            no_boat.iter().all(|px| px[0] == 0.0 && px[3] == 0.0),
+            "foam_strength=0 must write zero crest foam"
+        );
+
+        // Boat enters: wake appears near boat, far corner stays zero (no disabled crests pop in).
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WorldInteractor3d>(boat)
+            .unwrap()
+            .enabled = true;
+        app.update_with_delta(step).unwrap();
+        let (with_boat, _) = read_foam(&mut test, app.world_mut().unwrap(), 0.45);
+        assert!(with_boat.iter().filter(|px| px[3] > 0.15).count() > 80);
+        assert_eq!(with_boat[0][0], 0.0);
+        assert_eq!(with_boat[0][3], 0.0);
+
+        // Boat exits: interactor_count drops to 0, wake must persist & decay smoothly without popping out.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WorldInteractor3d>(boat)
+            .unwrap()
+            .enabled = false;
+        app.update_with_delta(step).unwrap();
+        let (after_exit, _) = read_foam(&mut test, app.world_mut().unwrap(), 0.65);
+        assert!(
+            after_exit.iter().filter(|px| px[3] > 0.10).count() > 60,
+            "wake disappeared when last interactor exited"
+        );
+        assert_eq!(after_exit[0][0], 0.0);
+        assert_eq!(after_exit[0][3], 0.0);
+
+        // Part B: Switch FFT(no crests) -> Gerstner while wake is decaying: wake persists.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Water3d>(water)
+            .unwrap()
+            .wave_model = WaterWaveModel::Gerstner;
+        app.update_with_delta(step).unwrap();
+        let (on_gerstner, _) = read_foam(&mut test, app.world_mut().unwrap(), 0.80);
+        assert!(
+            on_gerstner.iter().filter(|px| px[3] > 0.08).count() > 50,
+            "decaying wake dropped on FFT(no crests) -> Gerstner switch"
+        );
+
+        // Switch Gerstner -> FFT while wake is still decaying and boat is still gone: wake persists.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Water3d>(water)
+            .unwrap()
+            .wave_model = WaterWaveModel::FftSpectrum(stormy_no_foam);
+        app.update_with_delta(step).unwrap();
+        let (back_to_fft, _) = read_foam(&mut test, app.world_mut().unwrap(), 0.95);
+        assert!(
+            back_to_fft.iter().filter(|px| px[3] > 0.06).count() > 40,
+            "decaying wake dropped on Gerstner -> FFT switch"
+        );
+
+        // Switch from FFT with strong crests (foam_strength=0.9) -> Gerstner via budget fallback:
+        // stale FFT crests must not leak into Gerstner far from the boat.
+        let stormy_with_foam = OceanSpectrumConfig {
+            foam_strength: 0.9,
+            ..stormy_no_foam
+        };
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Water3d>(water)
+            .unwrap()
+            .wave_model = WaterWaveModel::FftSpectrum(stormy_with_foam);
+        app.update_with_delta(step).unwrap();
+        let (with_crests, _) = read_foam(&mut test, app.world_mut().unwrap(), 1.25);
+        assert!(with_crests.iter().filter(|px| px[0] > 0.1).count() > 1_000);
+        app.world_mut()
+            .unwrap()
+            .insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+                ocean_budget_bytes: Some(0),
+                ..Default::default()
+            });
+        app.update_with_delta(step).unwrap();
+        let (budget_fallback, _) = read_foam(&mut test, app.world_mut().unwrap(), 1.40);
+        assert!(
+            budget_fallback
+                .iter()
+                .all(|px| px[0] == 0.0 && px[3] == 0.0),
+            "stale FFT crests leaked after budget fallback to Gerstner"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn paused_camera_pan_keeps_infinite_ocean_foam_rings_anchored() {
+        let mut test = Harness::new();
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        sun(world, Vec3::new(2.0, 20.0, 4.0), 2.5);
+        world.spawn((
+            Water3d {
+                infinite_ocean: true,
+                use_world_wind: false,
+                wave_amplitude: 0.0,
+                wave_speed: 0.0,
+                foam_depth: 0.0,
+                ssr_strength: 0.0,
+                ..Default::default()
+            },
+            Transform::IDENTITY,
+        ));
+        world.spawn((
+            WorldInteractor3d {
+                shape: InteractorShape3d::Capsule {
+                    half_height: 1.5,
+                    radius: 1.2,
+                    axis: Vec3::Z,
+                },
+                wake_strength: 2.0,
+                velocity_override: Some(Vec3::NEG_Z * 10.0),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 0.1, -4.0),
+        ));
+        let step = Duration::from_millis(100);
+        app.update_with_delta(step).unwrap();
+        // Orthographic overhead camera: 12 m vertical span over 216 px => 18 px/m.
+        // Panning +1.0 m in X shifts fixed world points exactly -18 px in screen X.
+        let ortho = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 12.0,
+            near: 0.1,
+            far: 40.0,
+        };
+        let make_shot = |x: f32| Shot {
+            eye: Vec3::new(x, 12.0, 2.0),
+            target: Vec3::new(x, 0.0, 0.0),
+            projection: ortho,
+            clear: SKY,
+        };
+        let world = app.world_mut().unwrap();
+        // Build foam history at t=0.4s, then pause (delta=0 at same timestamp t=0.4s).
+        let _ = test.draw(world, camera, make_shot(0.0), 0.0);
+        let before = test.draw(world, camera, make_shot(0.0), 0.4);
+        let panned = test.draw(world, camera, make_shot(1.0), 0.4);
+        let shift_px = 18usize;
+        let mut foam_pixels = 0usize;
+        let mut max_delta = 0u16;
+        for y in 20..(HEIGHT as usize - 20) {
+            for x in (shift_px + 20)..(WIDTH as usize - 20) {
+                let a_idx = (y * WIDTH as usize + x) * 4;
+                let b_idx = (y * WIDTH as usize + (x - shift_px)) * 4;
+                let a = &before.rgba[a_idx..a_idx + 4];
+                let b = &panned.rgba[b_idx..b_idx + 4];
+                // Sample pixels inside the bright foam wake region.
+                if a[1] > 120 {
+                    foam_pixels += 1;
+                    max_delta = max_delta.max(rgb_delta(a, b));
+                }
+            }
+        }
+        assert!(
+            foam_pixels > 400 && max_delta <= 9,
+            "foam_air_rings slid across paused camera pan: foam_pixels={foam_pixels} max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn calm_fft_ocean_loses_zero_light_under_low_sun_self_shadow() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        let elev = 5.0_f32.to_radians();
+        sun(
+            &mut world,
+            Vec3::new(0.0, elev.sin() * 40.0, -elev.cos() * 40.0),
+            3.0,
+        );
+        let calm_spec = OceanSpectrumConfig {
+            resolution: 64,
+            wind_speed: 0.0,
+            swell_strength: 0.0,
+            ..Default::default()
+        };
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(32.0),
+                    subdivisions: 64,
+                    use_world_wind: false,
+                    wave_model: WaterWaveModel::FftSpectrum(calm_spec),
+                    wave_self_shadow: false,
+                    foam_depth: 0.0,
+                    ..Default::default()
+                },
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(0.0, 5.0, 18.0), Vec3::ZERO);
+        let off = test.draw(&mut world, camera, shot, 0.5);
+        world.get_mut::<Water3d>(water).unwrap().wave_self_shadow = true;
+        let on = test.draw(&mut world, camera, shot, 0.5);
+        assert_eq!(
+            off.rgba, on.rgba,
+            "calm zero-displacement FFT ocean must lose 0% direct light under wave_self_shadow"
+        );
+
+        // Also exercise the active 14-step shader march on near-flat waves (1e-4 amplitude)
+        // to prove one-sided occlusion never steals light when sample_h <= ray_h.
+        let near_flat = OceanSpectrumConfig {
+            resolution: 64,
+            wind_speed: 1.0,
+            amplitude_scale: 1e-4,
+            ..Default::default()
+        };
+        {
+            let mut w = world.get_mut::<Water3d>(water).unwrap();
+            w.wave_model = WaterWaveModel::FftSpectrum(near_flat);
+            w.wave_self_shadow = false;
+        }
+        let flat_off = test.draw(&mut world, camera, shot, 0.5);
+        world.get_mut::<Water3d>(water).unwrap().wave_self_shadow = true;
+        let flat_on = test.draw(&mut world, camera, shot, 0.5);
+        assert_eq!(
+            flat_off.changed(&flat_on, 2),
+            0,
+            "one-sided self-shadow must not darken near-flat waves at 5 deg sun"
+        );
     }
 }

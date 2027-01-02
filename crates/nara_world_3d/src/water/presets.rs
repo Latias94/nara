@@ -170,6 +170,7 @@ impl WaterPreset3d {
                 foam_strength: 0.90,
                 caustic_strength: 0.28,
                 seed: 7,
+                ..Default::default()
             }),
             Self::StillPond | Self::PixelPond | Self::MountainRiver | Self::CoastalHarbor => None,
         }
@@ -413,22 +414,13 @@ impl WaterSurfaceSampler3d {
         let amplitude = match water.wave_model {
             WaterWaveModel::Gerstner => Gerstner::new(water, 0.0).amplitude,
             WaterWaveModel::FftSpectrum(config) => {
-                let config = config.sanitized();
-                let wind_speed = if water.use_world_wind {
-                    self.wind
-                        .filter(|wind| wind.speed.is_finite())
-                        .map_or(config.wind_speed, |wind| wind.speed.clamp(0.0, 80.0))
-                } else {
-                    config.wind_speed
-                };
-                if wind_speed > 0.0 {
-                    let dk = std::f32::consts::TAU / config.patch_size;
-                    let peak = (0.877 * 9.81 / wind_speed.max(0.05)).max((1.5 * 9.81 * dk).sqrt());
-                    let alpha = 0.076 * (peak * wind_speed.max(0.05) / (22.0 * 9.81)).powf(0.66);
-                    ((alpha * 0.35).sqrt() * 9.81 * config.amplitude_scale / peak.powi(2)).min(8.0)
-                } else {
-                    0.0
+                let mut config = config.sanitized();
+                if water.use_world_wind
+                    && let Some(wind) = self.wind.filter(|wind| wind.speed.is_finite())
+                {
+                    config.wind_speed = wind.speed.clamp(0.0, 80.0);
                 }
+                config.max_crest_bound()
             }
         };
         base_y + amplitude * y_scale
@@ -791,6 +783,75 @@ mod tests {
         assert!(ocean_sample.surface_y.is_finite());
         assert!(ocean_sample.normal.is_normalized() && ocean_sample.normal.y > 0.0);
         assert!(ocean_sample.is_submerged(-2.0));
+    }
+
+    #[test]
+    fn swell_only_and_wind_plus_swell_crest_bounds_and_spray_are_conservative() {
+        let swell_only = Water3d {
+            infinite_ocean: true,
+            use_world_wind: false,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 0.0,
+                swell_strength: 1.0,
+                swell_wavelength: 32.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let swell_sampler = WaterSurfaceSampler3d::from_water(swell_only);
+        let swell_bound = swell_sampler.max_crest_height();
+        assert!(swell_bound > 0.5, "pure swell bound too low: {swell_bound}");
+        for i in 0..40 {
+            let sample = swell_sampler
+                .sample(
+                    i as f32 * 2.1 - 30.0,
+                    0.0,
+                    i as f32 * -1.7 + 15.0,
+                    i as f32 * 0.25,
+                )
+                .unwrap();
+            assert!(
+                (sample.surface_y as f32) <= swell_bound,
+                "pure swell sample {} exceeded max_crest_height {swell_bound}",
+                sample.surface_y
+            );
+        }
+        let mut emitter = swell_only.default_spray_emitter();
+        let spray_crest = swell_only.sync_spray_emitter(
+            &nara_scene::spatial::GlobalTransform::IDENTITY,
+            &WorldWind3d {
+                speed: 0.0,
+                ..Default::default()
+            },
+            &nara_render_data_3d::WorldInteractorState3d::default(),
+            &mut emitter,
+        );
+        assert!(spray_crest > 0.2 && emitter.spawn_rate > 0.0);
+
+        let wind_only = Water3d {
+            infinite_ocean: true,
+            use_world_wind: false,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 10.0,
+                swell_strength: 0.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wind_plus_swell = Water3d {
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 10.0,
+                swell_strength: 1.0,
+                swell_wavelength: 32.0,
+                ..Default::default()
+            }),
+            ..wind_only
+        };
+        let combined_bound = WaterSurfaceSampler3d::from_water(wind_plus_swell).max_crest_height();
+        assert!(
+            combined_bound > WaterSurfaceSampler3d::from_water(wind_only).max_crest_height()
+                && combined_bound > swell_bound
+        );
     }
 }
 
