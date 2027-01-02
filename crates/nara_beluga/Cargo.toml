@@ -17,3 +17,10 @@ nara_ecs.workspace = true
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene_data.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_render_2d = { workspace = true, features = ["sprite-render", "wgpu"] }
+nara_render_core = { workspace = true, features = ["wgpu", "image-runtime", "render-prepare"] }
+nara_render_host = { workspace = true, features = ["offscreen"] }
+nara_scene = { workspace = true, features = ["runtime"] }
+wgpu.workspace = true

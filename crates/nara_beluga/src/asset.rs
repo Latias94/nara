@@ -44,6 +44,8 @@ pub enum BelugaError {
     InvalidSkin(u16),
     #[error("missing DynamicMesh2d for Beluga pose publication")]
     MissingMesh,
+    #[error("BelugaAsset handle is not resident in Assets<BelugaAsset>")]
+    MissingAsset,
 }
 
 /// Texture bindings for a single Beluga atlas page.
@@ -75,6 +77,11 @@ pub struct BelugaAsset {
     data: Arc<RigData>,
     pages: Vec<BelugaPageTextures>,
 }
+
+const _: fn() = || {
+    fn assert_asset<T: nara_asset::Asset>() {}
+    assert_asset::<BelugaAsset>();
+};
 
 impl BelugaAsset {
     /// Binds an already-decoded [`RigData`] to its atlas page textures.
@@ -108,6 +115,11 @@ impl BelugaAsset {
     /// Returns the shared immutable [`RigData`].
     pub fn data(&self) -> &Arc<RigData> {
         &self.data
+    }
+
+    /// Returns `true` when both assets reference the exact same [`RigData`] allocation.
+    pub fn same_rig_data(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
     }
 
     /// Returns all bound atlas page textures.

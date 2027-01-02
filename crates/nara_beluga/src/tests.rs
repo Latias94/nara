@@ -856,3 +856,219 @@ fn end_to_end_app_mesh_blends_sockets_bounds_and_rollback_isolation() {
     assert_eq!(replayed_sim.rig(), &expected_rig);
     assert_eq!(replayed_sim.anim(), &expected_anim);
 }
+
+#[test]
+fn assets_handle_and_hot_reload_rebuilds_sim_and_republishes_mesh() {
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .insert_resource(FixedTime::from_hz(20.0).unwrap());
+
+    let tex_a = make_image_texture();
+    let tex_b = TextureRef::Image(AssetSlot::inline(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![32, 200, 255, 255],
+        )
+        .unwrap(),
+    ));
+    let normal_a = make_normal_slot();
+
+    let rig_v1 = Arc::new(build_rich_rig());
+    let asset_v1 = BelugaAsset::new(
+        Arc::clone(&rig_v1),
+        vec![
+            BelugaPageTextures::new(tex_a.clone()).with_normal(normal_a.clone()),
+            BelugaPageTextures::new(tex_a.clone()),
+        ],
+    )
+    .unwrap();
+
+    let handle = nara_asset::allocate_anonymous_handle::<BelugaAsset>().unwrap();
+    assert!(matches!(
+        BelugaSim::with_handle(
+            handle,
+            app.world().resource::<nara_asset::Assets<BelugaAsset>>()
+        ),
+        Err(BelugaError::MissingAsset)
+    ));
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<BelugaAsset>>()
+        .insert(handle, asset_v1.clone());
+
+    let mut sim = BelugaSim::with_handle(
+        handle,
+        app.world().resource::<nara_asset::Assets<BelugaAsset>>(),
+    )
+    .unwrap();
+    assert_eq!(sim.source_handle(), Some(handle));
+    sim.set_param(0, 0.8);
+    sim.set_clip(0, 0, true, 0.0, MixBlend::First);
+    let pres = BelugaPresentation::from_sim(&sim);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    let rev_v1 = app.world().get::<DynamicMesh2d>(entity).unwrap().revision;
+    assert!(rev_v1 > 0);
+    assert_eq!(
+        app.world().get::<DynamicMesh2d>(entity).unwrap().draws[0].texture,
+        tex_a
+    );
+
+    // 1. Hot-reload page textures only (same Arc<RigData>) -> DynamicMesh2d must republish with tex_b.
+    let asset_v1_retextured = BelugaAsset::new(
+        Arc::clone(&rig_v1),
+        vec![
+            BelugaPageTextures::new(tex_b.clone()).with_normal(normal_a.clone()),
+            BelugaPageTextures::new(tex_b.clone()),
+        ],
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<BelugaAsset>>()
+        .insert(handle, asset_v1_retextured);
+
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    let mesh_retextured = app.world().get::<DynamicMesh2d>(entity).unwrap();
+    assert!(mesh_retextured.revision > rev_v1);
+    assert_eq!(mesh_retextured.draws[0].texture, tex_b);
+    let rev_retextured = mesh_retextured.revision;
+
+    // 2. Hot-reload with a brand new Arc<RigData> (1 slot instead of 4 drawable slots, new param default).
+    let mut rig_v2 = build_rich_rig();
+    rig_v2.slots.truncate(1);
+    rig_v2.params[0].default = 0.25;
+    let rig_v2 = Arc::new(rig_v2);
+    let asset_v2 = BelugaAsset::new(
+        Arc::clone(&rig_v2),
+        vec![
+            BelugaPageTextures::new(tex_b.clone()).with_normal(normal_a),
+            BelugaPageTextures::new(tex_b.clone()),
+        ],
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<BelugaAsset>>()
+        .insert(handle, asset_v2);
+
+    // Queue a stale command before hot-reload to ensure rebuild clears old-rig commands cleanly.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaSim>(entity)
+        .unwrap()
+        .set_param(0, 0.9);
+
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+
+    let sim_v2 = app.world().get::<BelugaSim>(entity).unwrap();
+    assert!(Arc::ptr_eq(&sim_v2.rig().data, &rig_v2));
+    assert_eq!(sim_v2.base_params(), &[0.25]);
+    assert!((sim_v2.rig().params[0] - 0.25).abs() < 1e-6);
+
+    let pres_v2 = app.world().get::<BelugaPresentation>(entity).unwrap();
+    assert!(Arc::ptr_eq(&pres_v2.pres_rig().data, &rig_v2));
+
+    let mesh_v2 = app.world().get::<DynamicMesh2d>(entity).unwrap();
+    assert!(mesh_v2.revision > rev_retextured);
+    assert_eq!(mesh_v2.draws.len(), 1);
+    assert_eq!(mesh_v2.vertices.len(), 4);
+    assert_eq!(mesh_v2.indices.len(), 6);
+}
+
+#[test]
+fn texture_only_hot_reload_preserves_fixed_checkpoint_and_republishes_mesh() {
+    use nara_app::{FixedBytes, FixedCheckpoint};
+
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .insert_resource(FixedTime::from_hz(20.0).unwrap());
+
+    let tex_a = make_image_texture();
+    let tex_b = TextureRef::Image(AssetSlot::inline(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![255, 64, 128, 255],
+        )
+        .unwrap(),
+    ));
+    let normal = make_normal_slot();
+
+    let mut rig = build_rich_rig();
+    rig.spring_chains.clear();
+    let rig = Arc::new(rig);
+
+    let asset_a = BelugaAsset::new(
+        Arc::clone(&rig),
+        vec![
+            BelugaPageTextures::new(tex_a.clone()).with_normal(normal.clone()),
+            BelugaPageTextures::new(tex_a.clone()),
+        ],
+    )
+    .unwrap();
+    let handle = nara_asset::allocate_anonymous_handle::<BelugaAsset>().unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<BelugaAsset>>()
+        .insert(handle, asset_a);
+
+    let sim = BelugaSim::with_handle(
+        handle,
+        app.world().resource::<nara_asset::Assets<BelugaAsset>>(),
+    )
+    .unwrap();
+    let pres = BelugaPresentation::from_sim(&sim);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    // Advance one fixed tick so initial mesh is published.
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+
+    let before_sim = app.world().get::<BelugaSim>(entity).unwrap().clone();
+    let before_pose_rev = before_sim.pose_revision();
+    let before_asset_rev = before_sim.asset_revision();
+    let before_mesh_rev = app.world().get::<DynamicMesh2d>(entity).unwrap().revision;
+    let mut before_encoder = FixedBytes::new(&|_| None);
+    before_sim.encode(app.world(), entity, &mut before_encoder);
+    let before_bytes = before_encoder.try_finish().unwrap();
+
+    // Hot-reload textures only (same Arc<RigData>) and run a zero-dt frame so FixedUpdate does not step.
+    let asset_b = BelugaAsset::new(
+        Arc::clone(&rig),
+        vec![
+            BelugaPageTextures::new(tex_b.clone()).with_normal(normal),
+            BelugaPageTextures::new(tex_b.clone()),
+        ],
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<BelugaAsset>>()
+        .insert(handle, asset_b);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let after_sim = app.world().get::<BelugaSim>(entity).unwrap();
+    let mut after_encoder = FixedBytes::new(&|_| None);
+    after_sim.encode(app.world(), entity, &mut after_encoder);
+    let after_bytes = after_encoder.try_finish().unwrap();
+
+    // Tier 1 checkpoint state and pose_revision are completely untouched by texture-only hot-reload.
+    assert_eq!(after_sim.pose_revision(), before_pose_rev);
+    assert!(after_sim.same_fixed_state(&before_sim));
+    assert_eq!(after_bytes, before_bytes);
+
+    // Tier 2 presentation still detected asset_revision change and republished DynamicMesh2d.
+    assert_eq!(after_sim.asset_revision(), before_asset_rev + 1);
+    let after_mesh = app.world().get::<DynamicMesh2d>(entity).unwrap();
+    assert!(after_mesh.revision > before_mesh_rev);
+    assert_eq!(after_mesh.draws[0].texture, tex_b);
+}

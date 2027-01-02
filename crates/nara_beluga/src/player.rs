@@ -8,6 +8,7 @@ use nara_app::{
     PluginDeclaration, PluginError, PluginGroup, PluginGroupBuilder, PluginId, RealTime,
     RollbackCompatibility,
 };
+use nara_asset::{AssetLoadSet, AssetSlotRevision, Assets, Handle};
 use nara_ecs::{
     Component, Entity, Local, Message, MessageWriter, Query, Res, World,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
@@ -314,6 +315,8 @@ pub struct BelugaFailure {
 #[derive(Component, Debug, Clone)]
 pub struct BelugaSim {
     asset: BelugaAsset,
+    source: Option<(Handle<BelugaAsset>, Option<AssetSlotRevision>)>,
+    asset_revision: u64,
     rig: RigInstance,
     anim: AnimationState,
     bounds: RigBounds,
@@ -334,6 +337,8 @@ impl BelugaSim {
         bounds.update(&rig);
         Self {
             asset,
+            source: None,
+            asset_revision: 1,
             rig,
             anim,
             bounds,
@@ -342,6 +347,57 @@ impl BelugaSim {
             events: Vec::new(),
             lifecycle: Vec::new(),
             pose_revision: 1,
+        }
+    }
+
+    /// Creates a new authoritative Beluga simulation from a resident [`Handle<BelugaAsset>`]
+    /// and automatically tracks hot-reloads published into [`Assets<BelugaAsset>`].
+    pub fn with_handle(
+        handle: Handle<BelugaAsset>,
+        assets: &Assets<BelugaAsset>,
+    ) -> Result<Self, BelugaError> {
+        let asset = assets.get(handle).ok_or(BelugaError::MissingAsset)?.clone();
+        let revision = assets.slot_revision(handle);
+        let mut sim = Self::new(asset);
+        sim.source = Some((handle, Some(revision)));
+        Ok(sim)
+    }
+
+    /// Follows a [`Handle<BelugaAsset>`] slot in [`Assets<BelugaAsset>`] for automatic hot-reload.
+    ///
+    /// While the handle is pending or removed, the simulation continues playing its last loaded rig.
+    /// Hot-reloads are polled in [`CoreStage::TaskUpdate`] on live frames only and never mutate
+    /// state mid-rollback replay.
+    pub fn with_source_handle(mut self, handle: Handle<BelugaAsset>) -> Self {
+        self.source = Some((handle, None));
+        self
+    }
+
+    /// Returns the tracked [`Handle<BelugaAsset>`], if this simulation follows an asset slot.
+    pub fn source_handle(&self) -> Option<Handle<BelugaAsset>> {
+        self.source.map(|(handle, _)| handle)
+    }
+
+    /// Returns the presentation-side asset revision, incremented whenever the bound [`BelugaAsset`]
+    /// (rig data or page textures) is hot-reloaded. Excluded from Tier 1 rollback checkpoints.
+    pub fn asset_revision(&self) -> u64 {
+        self.asset_revision
+    }
+
+    fn apply_hot_reload(&mut self, updated: BelugaAsset) {
+        let rig_changed = !self.asset.same_rig_data(&updated);
+        self.asset = updated;
+        self.asset_revision = self.asset_revision.wrapping_add(1);
+        if rig_changed {
+            self.rig = RigInstance::new(Arc::clone(self.asset.data()));
+            self.anim = AnimationState::with_capacity(8, 32);
+            self.base_params = self.rig.params.clone();
+            self.bounds = RigBounds::new();
+            self.bounds.update(&self.rig);
+            self.commands.clear();
+            self.events.clear();
+            self.lifecycle.clear();
+            self.pose_revision = self.pose_revision.wrapping_add(1);
         }
     }
 
@@ -682,8 +738,13 @@ impl FixedCheckpoint for BelugaSim {
             // Exact timeline restore must match `saved.anim` (including `next_generation`)
             // so `same_fixed_state` and canonical `FixedBytes` digests match on replay.
             self.anim.clone_from(&saved.anim);
+            if self.source.map(|(h, _)| h) != saved.source.map(|(h, _)| h) {
+                self.source = saved.source;
+            }
         } else {
+            let live_asset_revision = self.asset_revision;
             self.clone_from(saved);
+            self.asset_revision = live_asset_revision.wrapping_add(1);
             self.bounds.update(&self.rig);
         }
     }
@@ -724,6 +785,7 @@ pub struct BelugaPresentation {
     springs: SpringRigState,
     pres_rig: RigInstance,
     published_revision: u64,
+    published_asset_revision: u64,
     publication: Option<MeshPublication>,
     pub wind: [f32; 2],
     pub gravity: [f32; 2],
@@ -738,6 +800,7 @@ impl BelugaPresentation {
             springs,
             pres_rig,
             published_revision: 0,
+            published_asset_revision: 0,
             publication: None,
             wind: [0.0, 0.0],
             gravity: [0.0, 0.0],
@@ -811,7 +874,8 @@ impl Plugin for BelugaSimPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.add_rollback_message::<BelugaEvent>()?
+        app.init_resource::<Assets<BelugaAsset>>()?
+            .add_rollback_message::<BelugaEvent>()?
             .add_rollback_message::<BelugaLifecycle>()?
             .add_rollback_message::<BelugaFailure>()?
             .register_fixed_checkpoint_for_plugin::<BelugaSim>(BELUGA_SIM_PLUGIN_ID)
@@ -819,6 +883,10 @@ impl Plugin for BelugaSimPlugin {
                 plugin: BELUGA_SIM_PLUGIN_ID,
                 message: error.to_string(),
             })?
+            .add_systems(
+                CoreStage::TaskUpdate,
+                sync_beluga_sources.after(AssetLoadSet::Publish),
+            )?
             .add_systems(
                 CoreStage::FixedUpdate,
                 advance_beluga_sim.in_set(BelugaSimSet),
@@ -858,6 +926,23 @@ impl PluginGroup for BelugaPlugins {
         PluginGroupBuilder::new()
             .add(BelugaSimPlugin)
             .add(BelugaPresentationPlugin)
+    }
+}
+
+fn sync_beluga_sources(assets: Res<Assets<BelugaAsset>>, mut sims: Query<&mut BelugaSim>) {
+    for mut sim in &mut sims {
+        let Some((handle, previous)) = sim.source else {
+            continue;
+        };
+        let revision = assets.slot_revision(handle);
+        if previous == Some(revision) {
+            continue;
+        }
+        let Some(updated) = assets.get(handle).cloned() else {
+            continue;
+        };
+        sim.apply_hot_reload(updated);
+        sim.source = Some((handle, Some(revision)));
     }
 }
 
@@ -907,6 +992,7 @@ fn sync_beluga_presentation(
             pres.pres_rig = RigInstance::new(Arc::clone(&sim.rig.data));
             pres.springs = SpringRigState::new(&pres.pres_rig);
             pres.published_revision = 0;
+            pres.published_asset_revision = 0;
         }
 
         let has_springs = !sim.rig.data.spring_chains.is_empty();
@@ -917,6 +1003,7 @@ fn sync_beluga_presentation(
         let needs_sync = asset_swapped
             || has_springs
             || pres.published_revision != sim.pose_revision
+            || pres.published_asset_revision != sim.asset_revision
             || mesh_replaced;
         if !needs_sync {
             continue;
@@ -944,6 +1031,7 @@ fn sync_beluga_presentation(
         match scratch.sync(&pres.pres_rig, sim.asset(), &mut mesh) {
             Ok(()) => {
                 pres.published_revision = sim.pose_revision;
+                pres.published_asset_revision = sim.asset_revision;
                 let published = mesh.snapshot();
                 if let Some(previous) = previous {
                     pres.publication = Some(MeshPublication {
