@@ -34,6 +34,13 @@ impl WorldFieldShared {
 
     /// Fraction of `ice_thickness` rising above mean water surface (shared by water, buoyancy, and VFX).
     pub const ICE_FREEBOARD_RATIO: f32 = 0.1;
+
+    // Water-2A
+    /// Wave-coupled 4-depth logarithmic underwater caustics `D2` (`Rgba16Float`):
+    /// channels encode focusing intensity at depth slices `[0.75, 2.25, 6.75, 20.25] m`
+    /// anchored to a world-snapped periodic tile.
+    pub const WATER_CAUSTICS: GraphResourceKey =
+        GraphResourceKey::new("nara.world_3d", "water_caustics");
 }
 
 /// World-space horizontal bounds mapping XZ positions into `[0, 1]^2` UV coordinates for a
@@ -99,6 +106,47 @@ pub struct WorldHydrologyFieldMetadata {
     pub bounds: WorldFieldBounds3d,
     /// Render layers of the water/river sources represented by this field.
     pub render_layers: RenderLayers,
+}
+
+// Water-2A
+/// Published in [`crate::ViewMetadata`] when [`WorldFieldShared::WATER_CAUSTICS`] is active for a view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterCausticsMetadata3d {
+    /// Owning `Water3d` entity whose wave field produced this caustics map.
+    pub water_entity: nara_ecs::Entity,
+    /// World-snapped periodic horizontal tile bounds and reference water surface Y.
+    pub bounds: WorldFieldBounds3d,
+    /// Four logarithmic sample depths in meters (default `[0.75, 2.25, 6.75, 20.25]`).
+    pub slice_depths: [f32; 4],
+    /// Global caustic projection strength multiplier.
+    pub strength: f32,
+    /// Volumetric caustic godray modulation strength in underwater froxel lighting.
+    pub shaft_strength: f32,
+    /// Chromatic dispersion scale (`1.0` on Desktop/BalancedUma, `0.0` on CompactTbdr).
+    pub dispersion_scale: f32,
+    /// Refracted downward light travel direction inside water (`refract(light_dir, +Y, 0.75)`).
+    pub refracted_light_dir: [f32; 3],
+    /// Travel direction of the source directional light that generated these caustics.
+    pub light_direction: [f32; 3],
+    /// Tile resolution in texels (`256` on Desktop/BalancedUma, `128` on CompactTbdr).
+    pub resolution: u32,
+}
+
+/// Owned FFT ocean wave source published by `WaterFeature3d` in `FeatureHook::Compute`
+/// on `ViewBlackboard` for `WaterCausticsFeature3d` without cross-module coupling.
+#[derive(Clone)]
+pub struct ActiveWaterCausticSource3d {
+    pub entity: nara_ecs::Entity,
+    pub water: nara_render_data_3d::Water3d,
+    pub world_from_local: nara_core::Affine3A,
+    pub local_from_world: nara_core::Affine3A,
+    pub origin_exempt: bool,
+    pub elapsed: f64,
+    pub time: f32,
+    pub spectrum: Option<nara_render_data_3d::OceanSpectrumConfig>,
+    pub displacement: Option<wgpu::TextureView>,
+    pub normal: Option<wgpu::TextureView>,
+    pub ocean_allocation_id: Option<nara_render_core::gpu::GpuAllocationId>,
 }
 
 /// Stable identity of the contributing sources, independent of camera iteration order.

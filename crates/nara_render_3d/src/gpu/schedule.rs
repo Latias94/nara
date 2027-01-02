@@ -117,10 +117,10 @@ use attachments::{
     depth_descriptor, extend_surfaces, needs_gtao, plan_attachment, plan_depth, plan_depth_resolve,
     plan_gtao, plan_motion, plan_normals, plan_outline, plan_reflectance, plan_shading_normals,
 };
-use features::with_feature_scratch;
 pub(super) use features::{
     SharedPlan, StageNeeds, feature_active, feature_stage, raster_feature_active,
 };
+use features::{with_feature_scratch, with_feature_scratch_filtered};
 
 /// Private depth cleared and discarded within each physical pass.
 pub(super) fn scratch_depth(
@@ -253,11 +253,13 @@ pub(super) fn plan(
     let sorted = batches.has_sorted() || transparency_effects;
     let weighted = !batches.oit().is_empty();
 
-    let after_opaque = opaque.active;
+    let after_opaque = opaque.opaque_depth_writers;
+    let opaque_project = opaque.opaque_depth;
     let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
     let feature_needs_scene_color = before.scene_color || after.scene_color;
-    let feature_needs_opaque_depth = before.opaque_depth || after.opaque_depth;
+    let feature_needs_opaque_depth =
+        opaque.opaque_depth || before.opaque_depth || after.opaque_depth;
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
     let transmission_depth = batches.transmission_writes_depth();
@@ -310,6 +312,7 @@ pub(super) fn plan(
         && background.is_none()
         && !transparency_effects
         && !after_opaque
+        && !opaque_project
         && !before_transparent
         && !after_transparent
         && !opaque_history
@@ -351,6 +354,7 @@ pub(super) fn plan(
             sorted,
             transparency_effects,
             after_opaque,
+            opaque_project,
             transmission_depth,
             composite: composite.active,
             motion,

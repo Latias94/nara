@@ -40,3 +40,6 @@ mod shallow_water_2b;
 mod water_shoaling_wetness_2b;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod water_wake_2b;
+// Water-2A
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod water_underwater_2a;

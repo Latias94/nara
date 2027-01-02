@@ -60,8 +60,9 @@ mod world_fields;
 pub use wind::WindField3d;
 #[cfg(feature = "wgpu")]
 pub use world_fields::{
-    WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldScope, WorldFieldShared,
-    WorldHydrologyFieldMetadata, WorldTerrainHeightFieldMetadata,
+    ActiveWaterCausticSource3d, WaterCausticsMetadata3d, WorldAccumulationFieldMetadata,
+    WorldFieldBounds3d, WorldFieldScope, WorldFieldShared, WorldHydrologyFieldMetadata,
+    WorldTerrainHeightFieldMetadata,
 };
 
 #[cfg(feature = "wgpu")]

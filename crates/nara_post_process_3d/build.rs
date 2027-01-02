@@ -20,6 +20,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
         BuiltinShader::stock("SSR", "post::ssr"),
         BuiltinShader::stock("STYLIZED", "post::stylized"),
+        // Water-2A
+        BuiltinShader::stock("WATER_LENS", "post::water_lens"),
     ];
     if env::var("CARGO_CFG_TARGET_FAMILY")? != "wasm" {
         builtins.extend([BuiltinShader {

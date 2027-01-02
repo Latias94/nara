@@ -333,7 +333,7 @@ jobs:
           - name: World water and ocean (software Vulkan)
             os: ubuntu-latest
             suite: world-gpu
-            world-filter: 'test(/^(shallow_water_2b|water_lighting|water_ocean_10c|water_shoaling_wetness_2b|water_wake_2b)::/)'
+            world-filter: 'test(/^(shallow_water_2b|water_lighting|water_ocean_10c|water_shoaling_wetness_2b|water_underwater_2a|water_wake_2b)::/)'
             cache-workspace: . -> target
           - name: World volumetrics (software Vulkan)
             os: ubuntu-latest
@@ -573,6 +573,14 @@ jobs:
         run: >-
           cargo nextest run --locked --profile ci-sw-gpu -p nara_post_process_3d
           --test temporal_post_process --run-ignored only --no-tests fail
+      - name: Test water lens post-process on software Vulkan
+        if: matrix.suite == 'temporal-gpu'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: >-
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_post_process_3d
+          --test water_lens --run-ignored only --no-tests fail
       - name: Test WebGPU-core GI on software Vulkan
         if: matrix.suite == 'gi-gpu'
         env:

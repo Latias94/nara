@@ -94,6 +94,19 @@ fn nara_surface_grid(size: vec3u, medium: nara_surface_Atmosphere) -> vec3u {
     return vec3u(size.xy, size.z - min(size.z, u32(medium.horizon.w)));
 }
 
+// Water-2A (P1-9): Apply per-column RGB extinction + wet-column flag encoded in plane `size.z + 1`
+// when Straddling (`medium.horizon.w > 1.5`) so transparent PBR, VFX, and GPU particles match
+// the opaque underwater/air Beer-Lambert transport.
+fn nara_surface_column_medium(
+    medium: nara_surface_Atmosphere,
+    column_extinction: vec4f,
+) -> nara_surface_Atmosphere {
+    var out = medium;
+    out.extinction = vec4f(column_extinction.rgb, 0.0);
+    out.water.w = select(0.0, max(medium.water.w, 0.01), column_extinction.a > 0.5);
+    return out;
+}
+
 // Reconstruct the homogeneous solution analytically at the actual endpoint.
 // Only the local residual saturates at the grid boundary. This avoids both
 // quantization of weak Rayleigh extinction in FP16 and a change of slope there.

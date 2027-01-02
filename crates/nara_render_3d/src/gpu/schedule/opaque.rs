@@ -47,8 +47,10 @@ impl ViewPlanner<'_> {
         });
         let snapshot_resolve = scene_color_copy.filter(|_| multisampled);
         let opaque_resolves_final = color_chain.opaque_resolves_final;
-        let snapshot_from_opaque =
-            snapshot_resolve.is_some() && !steps.needs_decals && !steps.has_mtoon_outline;
+        let snapshot_from_opaque = snapshot_resolve.is_some()
+            && !steps.needs_decals
+            && !steps.has_mtoon_outline
+            && !steps.opaque_project;
         let mut scene_color = if opaque_resolves_final {
             graph.next_version(prior_scene)
         } else {
@@ -140,8 +142,14 @@ impl ViewPlanner<'_> {
         opaque_writes.push(opaque_color.with_key(texture::COLOR));
         opaque_writes.extend(opaque_resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
         opaque_writes.extend(steps.after_opaque.then_some(raster_depth));
-        let opaque_reads =
-            with_feature_scratch(graph, view, feature_stages[0], has_csm, &opaque_inputs);
+        let opaque_reads = with_feature_scratch_filtered(
+            graph,
+            view,
+            feature_stages[0],
+            has_csm,
+            &opaque_inputs,
+            Some(false),
+        );
         graph.add_pass(
             PassId("3d.opaque_sky"),
             OPAQUE,
@@ -190,7 +198,7 @@ impl ViewPlanner<'_> {
             };
             let decal_resolve = decal_resolves_final
                 .then_some(scene_color)
-                .or(snapshot_resolve.filter(|_| !steps.has_mtoon_outline));
+                .or(snapshot_resolve.filter(|_| !steps.has_mtoon_outline && !steps.opaque_project));
             graph.add_pass(
                 PassId("3d.decals"),
                 DECALS,
@@ -206,7 +214,10 @@ impl ViewPlanner<'_> {
         }
         if steps.has_mtoon_outline {
             surfaces.before_feature(graph, raster_depth, None);
-            let later = steps.scene_color_opaque || steps.reflectance || continues_after_opaque;
+            let later = steps.opaque_project
+                || steps.scene_color_opaque
+                || steps.reflectance
+                || continues_after_opaque;
             let Layer {
                 color,
                 depth: next_depth,
@@ -218,12 +229,67 @@ impl ViewPlanner<'_> {
                 MTOON_OUTLINE,
                 (mesh_color, raster_depth),
                 later,
-                snapshot_resolve,
+                snapshot_resolve.filter(|_| !steps.opaque_project),
             );
             scene_color = scene;
             graph.add_pass(PassId("3d.mtoon_outline"), MTOON_OUTLINE, &inputs, &writes);
             mesh_color = color;
             raster_depth = next_depth;
+        }
+        if steps.opaque_project {
+            // Water-2A: Project pre-water depth-reading features (e.g. wave-coupled caustics)
+            // onto opaque seabed color BEFORE 3d.scene_color_copy so refractive water automatically
+            // refracts, Beer-Lambert attenuates, and masks them.
+            let snapshot_depth = graph.transient(
+                texture::DEPTH_SNAPSHOT,
+                depth_descriptor(extent, MsaaSamples::Off, true),
+            );
+            let (d_name, d_step) = if multisampled {
+                renderer.plan_step(Auxiliary::DepthResolve);
+                ("3d.opaque_project_depth_resolve", DEPTH_RESOLVE)
+            } else {
+                ("3d.opaque_project_depth_copy", DEPTH_COPY)
+            };
+            graph.add_pass(
+                PassId(d_name),
+                d_step,
+                &[raster_depth],
+                &[snapshot_depth.with_key(texture::DEPTH)],
+            );
+            let next_color = graph.next_version(mesh_color);
+            let later = steps.scene_color_opaque || steps.reflectance || continues_after_opaque;
+            let resolve = if multisampled && !later {
+                scene_color = graph.next_version(prior_scene);
+                Some(scene_color)
+            } else if multisampled {
+                snapshot_resolve
+            } else {
+                None
+            };
+            let (shared_reads, mut writes) = shared_plan.bindings(OPAQUE_PROJECT, shared);
+            let mut inputs = vec![raster_depth, mesh_color, snapshot_depth];
+            inputs.extend(lighting_inputs.into_iter().flatten());
+            inputs.extend(shared_reads);
+            let reads = with_feature_scratch_filtered(
+                graph,
+                view,
+                feature_stages[0],
+                has_csm,
+                &inputs,
+                Some(true),
+            );
+            writes.push(next_color.with_key(texture::COLOR));
+            writes.extend(resolve.map(|t| t.with_key(texture::RESOLVE_COLOR)));
+            graph.add_pass(
+                PassId("3d.after_opaque_project"),
+                OPAQUE_PROJECT,
+                &reads,
+                &writes,
+            );
+            mesh_color = next_color;
+            if !multisampled {
+                scene_color = next_color;
+            }
         }
         if let Some(copy) = scene_color_copy {
             self.copy_snapshot(graph, "3d.scene_color_copy", mesh_color, copy);

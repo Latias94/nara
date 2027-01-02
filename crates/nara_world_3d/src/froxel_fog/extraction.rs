@@ -9,10 +9,14 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{AtmosphereLut, TemporalJitter3d};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_render_data::RenderLayers;
+#[cfg(test)]
+use nara_scene::WorldOriginOffset3d;
+use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
-use nara_scene::{WorldOriginOffset3d, spatial::wind3d::EnvironmentSnapshot3d};
 
-use nara_render_data_3d::{FogNoiseSpace3d, FogVolumeNoise3d, WorldBudgetCount3d};
+use nara_render_data_3d::{
+    FogNoiseSpace3d, FogVolumeNoise3d, SubmersionState3d, WaterlineProfile3d, WorldBudgetCount3d,
+};
 
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
 use crate::gpu::{Surface, SurfaceExtraction};
@@ -37,6 +41,8 @@ pub(super) struct FogExtraction {
 
 pub(super) struct FogView {
     pub medium: AtmosphereLut,
+    pub waterline: WaterlineProfile3d,
+    pub air_aerial_enabled: bool,
     pub sky: Option<nara_render_data_3d::atmosphere3d::AtmosphereParams>,
     pub environment_intensity: f32,
     pub has_image_skybox: bool,
@@ -127,38 +133,72 @@ mod columns;
 fn medium(
     settings: VolumetricFog3d,
     range: [f32; 4],
-    submerged: Option<(crate::Water3d, f32)>,
+    waterline: &WaterlineProfile3d,
 ) -> AtmosphereLut {
     let mut lut = AtmosphereLut {
         range,
         ..Default::default()
     };
-    if let Some((water, depth)) = submerged {
-        let sigma = water
-            .absorption
-            .map(|x| crate::gpu::finite(x, 0.).clamp(0., 65504.));
-        let shallow = crate::gpu::rgb(water.shallow_color).min(Vec3::ONE);
-        let deep = crate::gpu::rgb(water.deep_color).min(Vec3::ONE);
-        // The camera column attenuates downward illumination independently of
-        // the segment from the object to the eye. Lighting is resolved per view.
-        let downward = (-sigma * depth).exp();
-        let tint = (deep + (shallow - deep) * downward) * downward;
-        lut.extinction = sigma.extend(0.).to_array();
-        lut.water = tint.extend(depth).to_array();
-        lut.horizon = [0., 1., 0., 1.];
-    } else if settings.aerial_perspective.enabled {
-        let a = settings.aerial_perspective;
-        lut.extinction = a
-            .rayleigh_extinction_per_meter
-            .to_vec3()
-            .extend(a.mie_extinction_per_meter)
-            .to_array();
-        lut.horizon = [
-            a.horizon_blend_start,
-            a.horizon_blend_end,
-            a.horizon_blend_strength,
-            1.,
-        ];
+    let sigma = waterline
+        .optics
+        .absorption
+        .map(|x| crate::gpu::finite(x, 0.).clamp(0., 65504.));
+    let depth = match waterline.state {
+        SubmersionState3d::FullySubmerged => waterline.camera_depth.max(0.01),
+        SubmersionState3d::Straddling => waterline.max_submersion_depth.max(0.01),
+        SubmersionState3d::Dry => 0.0,
+    };
+    let downward = (-sigma * depth).exp();
+    let shallow = waterline.optics.shallow_color;
+    let deep = waterline.optics.deep_color;
+    let tint = (deep + (shallow - deep) * downward) * downward;
+
+    match waterline.state {
+        SubmersionState3d::FullySubmerged => {
+            lut.extinction = sigma.extend(0.).to_array();
+            lut.water = tint.extend(depth).to_array();
+            lut.horizon = [0., 1., 0., 1.];
+        }
+        SubmersionState3d::Straddling => {
+            // Water-2A (P1-1 & P1-9): Keep air-side aerial perspective extinction intact in
+            // `lut.extinction`, store underwater tint in `lut.water`, and allocate 2 extra Z planes
+            // (`horizon[3] = 2.0`): plane `slices` = directional source, plane `slices + 1` =
+            // per-column RGB extinction + `is_wet` flag so transparent PBR, VFX, and GPU particles
+            // reconstruct underwater Beer-Lambert extinction accurately during Straddling.
+            if settings.aerial_perspective.enabled {
+                let a = settings.aerial_perspective;
+                lut.extinction = a
+                    .rayleigh_extinction_per_meter
+                    .to_vec3()
+                    .extend(a.mie_extinction_per_meter)
+                    .to_array();
+                lut.horizon = [
+                    a.horizon_blend_start,
+                    a.horizon_blend_end,
+                    a.horizon_blend_strength,
+                    2.,
+                ];
+            } else {
+                lut.horizon = [0., 1., 0., 2.];
+            }
+            lut.water = tint.extend(depth).to_array();
+        }
+        SubmersionState3d::Dry => {
+            if settings.aerial_perspective.enabled {
+                let a = settings.aerial_perspective;
+                lut.extinction = a
+                    .rayleigh_extinction_per_meter
+                    .to_vec3()
+                    .extend(a.mie_extinction_per_meter)
+                    .to_array();
+                lut.horizon = [
+                    a.horizon_blend_start,
+                    a.horizon_blend_end,
+                    a.horizon_blend_strength,
+                    1.,
+                ];
+            }
+        }
     }
     lut
 }
@@ -207,7 +247,10 @@ impl FogExtraction {
         self.volume_stats = WorldBudgetCount3d::default();
         self.surfaces.capture(world, frames);
         let environment = EnvironmentSnapshot3d::capture(world);
-        let elapsed = crate::gpu::virtual_elapsed(world, frames);
+        let elapsed = nara_render_core::water_elapsed_from_time(
+            world,
+            frames.first().and_then(|frame| frame.captured_time()),
+        );
         self.columns.capture(world, frames, environment, elapsed);
         self.views
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
@@ -249,19 +292,23 @@ impl FogExtraction {
                 self.views.remove(&view.id);
                 continue;
             };
-            let submerged = self.columns.submerged(
-                world,
-                view,
-                bounds.origin,
-                visibility,
-                environment,
-                elapsed,
-            );
-            if submerged.is_some() {
-                settings.aerial_perspective.enabled = false;
-                settings.near_plane = bounds.near.max(0.01);
-            } else {
-                settings.near_plane = settings.near_plane.max(bounds.near);
+            let waterline =
+                self.columns
+                    .probe(world, view, bounds.origin, bounds.forward, visibility);
+            let air_aerial_enabled = settings.aerial_perspective.enabled
+                && waterline.state != SubmersionState3d::FullySubmerged;
+            match waterline.state {
+                SubmersionState3d::FullySubmerged => {
+                    settings.aerial_perspective.enabled = false;
+                    settings.near_plane = bounds.near.max(0.01);
+                }
+                SubmersionState3d::Straddling => {
+                    // Water-2A (P1-1): Keep air-side aerial perspective enabled during Straddling!
+                    settings.near_plane = bounds.near.max(0.01);
+                }
+                SubmersionState3d::Dry => {
+                    settings.near_plane = settings.near_plane.max(bounds.near);
+                }
             }
             settings.max_distance = settings.max_distance.min(bounds.far);
             if settings.near_plane >= settings.max_distance {
@@ -306,7 +353,7 @@ impl FogExtraction {
                             .iter()
                             .any(|channel| *channel > 0.0))
             });
-            if submerged.is_none()
+            if !waterline.state.is_wet()
                 && !has_global_fog
                 && !has_local_fog
                 && !settings.aerial_perspective.enabled
@@ -333,6 +380,8 @@ impl FogExtraction {
             }
             let captured = self.views.entry(view.id).or_insert_with(|| FogView {
                 medium: AtmosphereLut::default(),
+                waterline: WaterlineProfile3d::default(),
+                air_aerial_enabled: false,
                 sky: None,
                 environment_intensity: 1.0,
                 has_image_skybox: false,
@@ -365,7 +414,9 @@ impl FogExtraction {
             captured.volumes.clear();
             captured.volumes.append(&mut self.volume_candidates);
             captured.noise_revision = noise_revision(&captured.volumes);
-            captured.medium = medium(settings, captured.range(), submerged);
+            captured.waterline = waterline;
+            captured.air_aerial_enabled = air_aerial_enabled;
+            captured.medium = medium(settings, captured.range(), &waterline);
             captured.elapsed = elapsed;
         }
     }

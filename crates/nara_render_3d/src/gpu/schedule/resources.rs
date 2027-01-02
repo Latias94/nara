@@ -102,6 +102,8 @@ pub(in crate::gpu) const REFLECTANCE: ViewStepId = ViewStepId::new("reflectance"
 pub(in crate::gpu) const SSR_DELTA: ViewStepId = ViewStepId::new("ssr_delta");
 pub(in crate::gpu) const SSR_RESOLVE: ViewStepId = ViewStepId::new("ssr_resolve");
 pub(in crate::gpu) const OPAQUE_COMPOSITE: ViewStepId = ViewStepId::new("opaque_composite");
+// Water-2A: AfterOpaque features declaring OPAQUE_DEPTH run right before 3d.scene_color_copy.
+pub(in crate::gpu) const OPAQUE_PROJECT: ViewStepId = ViewStepId::new("opaque_project");
 pub(in crate::gpu) const PROBE_CAPTURE: ViewStepId = ViewStepId::new("probe_capture");
 pub(in crate::gpu) const SHADING_NORMALS: ViewStepId = ViewStepId::new("shading_normals");
 pub(in crate::gpu) const FINAL_SHADING_NORMALS: ViewStepId =

@@ -3220,6 +3220,7 @@ dependencies = [
  "nara_render_data",
  "nara_render_data_3d",
  "nara_render_shaders",
+ "nara_scene",
  "nara_shader_build",
  "thiserror 2.0.27",
  "wgpu",

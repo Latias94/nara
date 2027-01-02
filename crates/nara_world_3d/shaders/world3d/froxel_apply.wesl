@@ -5,7 +5,10 @@ import package::pbr::froxel_lut::{
     nara_surface_skip_froxel,
 };
 import package::post::fullscreen::fullscreen_position;
-import package::world3d::froxel_grid::{FogParameters, HALF_FLOAT_MAX, ndc_from_uv};
+import package::world3d::froxel_grid::{
+    FogParameters, HALF_FLOAT_MAX, evaluate_waterline_grad, evaluate_waterline_phi, ndc_from_uv,
+    submersion_mode,
+};
 
 @group(0) @binding(0) var<uniform> fog: FogParameters;
 @group(0) @binding(1) var opaque_depth_msaa: texture_depth_multisampled_2d;
@@ -39,18 +42,43 @@ fn composite(position: vec4f, depth: f32) -> nara_surface_Medium {
         }
     }
     if nara_surface_skip_froxel(fog.medium.range, unclamped_depth) { return nara_surface_vacuum(); }
-    let coords = nara_surface_froxel_coords(fog.grid.xyz, uv, unclamped_depth, fog.medium.range);
+
+    let mode = submersion_mode(fog);
+    var sample_uv = uv;
+    var pixel_medium = fog.medium;
+    if mode == 1u {
+        // Water-2A (P1-1): Branch per pixel on phi(uv) with anti-bleed guard so wet
+        // froxels never leak into air and air froxels never leak into water across phi == 0.
+        let phi = evaluate_waterline_phi(fog, uv);
+        let grad = evaluate_waterline_grad(fog, uv);
+        let grad_len = length(grad);
+        let grad_dir = select(vec2f(0.0, -1.0), grad / grad_len, grad_len > 1e-5);
+        let guard = fog.waterline_flags.z;
+        let near_line = 1.0 - smoothstep(0.0, 0.35, abs(phi));
+        if phi < 0.0 {
+            sample_uv = clamp(uv - grad_dir * (guard * near_line), vec2f(0.0), vec2f(1.0));
+            pixel_medium.extinction = vec4f(fog.origin_exposure.xyz, 0.0);
+            pixel_medium.water.w = max(fog.water_optics.w, 0.01);
+            pixel_medium.horizon.w = 1.0;
+        } else {
+            sample_uv = clamp(uv + grad_dir * (guard * near_line), vec2f(0.0), vec2f(1.0));
+            pixel_medium.water.w = 0.0;
+            pixel_medium.horizon.w = fog.waterline_flags.w;
+        }
+    }
+
+    let coords = nara_surface_froxel_coords(fog.grid.xyz, sample_uv, unclamped_depth, pixel_medium.range);
     let planes = f32(textureDimensions(integrated).z);
-    let back = froxel_apply_boundary(uv, coords.slice, planes);
+    let back = froxel_apply_boundary(sample_uv, coords.slice, planes);
     var front = vec4f(0.0);
-    if coords.slice > 0 && unclamped_depth < fog.medium.range.y {
-        front = froxel_apply_boundary(uv, coords.slice - 1, planes);
+    if coords.slice > 0 && unclamped_depth < pixel_medium.range.y {
+        front = froxel_apply_boundary(sample_uv, coords.slice - 1, planes);
     }
     var source = vec4f(0.0);
-    if fog.medium.horizon.w > 0.0 {
-        source = froxel_apply_boundary(uv, i32(fog.grid.z), planes);
+    if pixel_medium.horizon.w > 0.0 {
+        source = froxel_apply_boundary(sample_uv, i32(fog.grid.z), planes);
     }
-    return nara_surface_aerial_extend(fog.medium, unclamped_depth, coords, front, back, source, depth <= 0.0);
+    return nara_surface_aerial_extend(pixel_medium, unclamped_depth, coords, front, back, source, depth <= 0.0);
 }
 
 // Core blending has no dual-source RGB factors. Multiply the destination by

@@ -918,6 +918,12 @@ impl HydrologyField3d {
         (self.resolution != 0).then_some([self.min, self.max])
     }
 
+    /// True when the field contains any indexed river channels or prepared water bodies.
+    #[must_use]
+    pub fn has_water(&self) -> bool {
+        self.resolution != 0 || !self.bodies.is_empty()
+    }
+
     pub fn river_render_layers(&self) -> nara_render_data::RenderLayers {
         self.river_layers
     }

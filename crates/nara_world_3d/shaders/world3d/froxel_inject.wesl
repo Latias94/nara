@@ -1,5 +1,5 @@
 import package::world3d::froxel_grid::{
-    FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_position, froxel_uv,
+    FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_position, froxel_uv, is_underwater_cell,
 };
 
 struct LocalVolume {
@@ -66,14 +66,23 @@ fn cs_main(@builtin(global_invocation_id) cell: vec3u) {
     if any(cell >= fog.grid.xyz) {
         return;
     }
-    let ray = fog_ray(fog, froxel_uv(fog, cell.xy));
+    let uv = froxel_uv(fog, cell.xy);
+    let ray = fog_ray(fog, uv);
     let relative = froxel_position(fog, ray, cell.z);
-    let height = clamp(relative.y - fog.density.z, 0.0, 1.0e20);
-    // The global air layer terminates at the water surface. Local volumes
-    // remain available for underwater emitters and suspended particulates.
-    let air_density = fog.density.x * exp(-height * fog.density.y);
-    let density = select(air_density, 0.0, fog.medium.water.w > 0.0);
-    var combined = make_medium(density, fog.albedo_phase.xyz, fog.emissive.xyz, fog.albedo_phase.w);
+    // Water-2A (P1-1 & P1-8): Unified medium classification across inject, light, integrate, apply.
+    let below_water = is_underwater_cell(fog, uv, relative.y);
+    var combined: Medium;
+    if below_water {
+        let sigma_s = fog.water_optics.y;
+        let g_water = fog.water_optics.z;
+        let peak = max(max(fog.medium.water.r, fog.medium.water.g), max(fog.medium.water.b, 0.02));
+        let water_albedo = clamp(fog.medium.water.rgb / peak, vec3f(0.20), vec3f(1.0));
+        combined = make_medium(sigma_s, water_albedo, vec3f(0.0), g_water);
+    } else {
+        let height = clamp(relative.y - fog.density.z, 0.0, 1.0e20);
+        let air_density = fog.density.x * exp(-height * fog.density.y);
+        combined = make_medium(air_density, fog.albedo_phase.xyz, fog.emissive.xyz, fog.albedo_phase.w);
+    }
 
     // Extraction keeps the closest volumes. Evaluate the farthest first so a nearby
     // override takes precedence where they overlap.
@@ -130,7 +139,8 @@ fn cs_main(@builtin(global_invocation_id) cell: vec3u) {
 
     // Store the scattering-weighted first angular moment of overlapping media.
     let phase = combined.phase_moment / max(dot(combined.scattering, LUMA), 1.0e-12);
-    let scatter_extinction = min(vec4f(combined.scattering, combined.density) * fog.density.w,
+    let ext_scale = select(fog.density.w, max(fog.density.w, 1.0), below_water);
+    let scatter_extinction = min(vec4f(combined.scattering, combined.density) * ext_scale,
         vec4f(HALF_FLOAT_MAX));
     textureStore(medium, cell, scatter_extinction);
     textureStore(medium, cell + vec3u(0u, 0u, fog.grid.z),

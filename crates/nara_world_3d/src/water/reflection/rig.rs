@@ -8,9 +8,8 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct AlwaysRenderPlanarReflection;
 
-/// Marks an auxiliary camera at reflection depth one.
-#[derive(Clone, Copy, Debug, Default, Component)]
-pub struct PlanarReflectionGuard;
+// Water-2A (P0-2): Shared across nara_world_3d and nara_post_process_3d via nara_render_data_3d.
+pub use nara_render_data_3d::PlanarReflectionGuard;
 
 #[derive(Debug, Component)]
 #[component(clone_behavior = Ignore)]

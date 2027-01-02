@@ -421,7 +421,14 @@ impl Gpu3dPass {
             );
             feature_view.opaque_depth_residency = depth.and_then(|read| read.allocation_id);
             super::screen_lighting::feature_inputs(&mut feature_view, pass)?;
-            let mut gpu = feature_prepare(context);
+            let mut gpu_prepare = crate::RenderFeature3dPrepare {
+                context,
+                scratch: None,
+                scene_lighting_layout: Some(
+                    gpu.pipelines
+                        .view_layout(super::pipeline::PbrViewLayoutKey::LIT),
+                ),
+            };
             for &(stage, index) in &shared_plan.order {
                 let feature = &mut self.features[stage][index];
                 let mut board = ViewBlackboard::new(
@@ -432,7 +439,7 @@ impl Gpu3dPass {
                     index,
                     FeatureHook::Compute,
                 );
-                gpu.record_scope(feature.name(), |gpu| feature.compute(gpu, &mut board))?;
+                gpu_prepare.record_scope(feature.name(), |gpu| feature.compute(gpu, &mut board))?;
             }
             if let Some(status) = self.gi.pending.get_mut(&view.id) {
                 status.contact_shadows_active = pass.has_write(Render3dShared::CONTACT_SHADOWS);
@@ -454,6 +461,7 @@ impl Gpu3dPass {
             return Ok(());
         }
         let late_stage = match step {
+            schedule::OPAQUE_PROJECT => Some(("nara_3d_after_opaque_project", opaque)),
             schedule::BEFORE_TRANSPARENT => Some(("nara_3d_before_transparent", before)),
             schedule::OPAQUE_COMPOSITE => Some(("nara_3d_opaque_composite", composite)),
             schedule::AFTER_TRANSPARENT => Some(("nara_3d_after_transparent", after)),
@@ -486,7 +494,13 @@ impl Gpu3dPass {
             } else {
                 None
             };
-            raster::record_feature_stage(
+            let is_opaque_project = step == schedule::OPAQUE_PROJECT;
+            let preserve_msaa = !pass.write_is_discardable(texture::COLOR)
+                || (is_opaque_project
+                    && (topology.steps.scene_color_opaque
+                        || topology.steps.reflectance
+                        || topology.color.continues_after_opaque));
+            raster::record_feature_stage_filtered(
                 context,
                 pass,
                 raster::FeatureStageRecord {
@@ -496,14 +510,20 @@ impl Gpu3dPass {
                         .staged(view.id)
                         .filter(|_| needs.cascades || needs.scene_lighting)
                         .map(|cache| &*cache.depth),
-                    resolves: topology.feature_resolves(step),
-                    read_only_depth: step == schedule::OPAQUE_COMPOSITE,
+                    resolves: if is_opaque_project {
+                        pass.has_write(texture::RESOLVE_COLOR)
+                    } else {
+                        topology.feature_resolves(step)
+                    },
+                    resolve_store: raster::resolve_store(preserve_msaa),
+                    read_only_depth: step == schedule::OPAQUE_COMPOSITE || is_opaque_project,
                     scene_lighting,
                     light_cookies,
                 },
                 feature_base,
                 features,
                 &mut shared_plan.metadata,
+                is_opaque_project.then_some(true),
             )?;
             // Prepare only after the producing pass is closed. Later consumers may have
             // no mesh batches of their own to trigger a material layout change.

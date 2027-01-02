@@ -15,7 +15,7 @@ const COLOR_STEPS: [ViewStepId; 4] = [
 
 pub(in crate::gpu) fn feature_stage(step: ViewStepId) -> Option<RenderFeature3dStage> {
     match step {
-        OPAQUE => Some(RenderFeature3dStage::AfterOpaque),
+        OPAQUE | OPAQUE_PROJECT => Some(RenderFeature3dStage::AfterOpaque),
         BEFORE_TRANSPARENT => Some(RenderFeature3dStage::BeforeTransparent),
         OPAQUE_COMPOSITE => Some(RenderFeature3dStage::OpaqueComposite),
         AFTER_TRANSPARENT => Some(RenderFeature3dStage::AfterTransparent),
@@ -24,12 +24,18 @@ pub(in crate::gpu) fn feature_stage(step: ViewStepId) -> Option<RenderFeature3dS
 }
 
 impl FeatureLocation {
-    fn step(self) -> ViewStepId {
+    fn step(self, opaque_project: bool) -> ViewStepId {
         match self.hook {
             FeatureHook::ShadowPrepare | FeatureHook::ShadowDraw => CSM,
             FeatureHook::DepthPrepare | FeatureHook::DepthDraw => DEPTH,
             FeatureHook::Compute => SHARED_PREPARE,
-            FeatureHook::Prepare | FeatureHook::Draw => COLOR_STEPS[self.stage as usize],
+            FeatureHook::Prepare | FeatureHook::Draw => {
+                if self.stage == RenderFeature3dStage::AfterOpaque && opaque_project {
+                    OPAQUE_PROJECT
+                } else {
+                    COLOR_STEPS[self.stage as usize]
+                }
+            }
             FeatureHook::LocalShadow => ATLAS,
             FeatureHook::Cull => CULL_MAIN,
             FeatureHook::Motion => MOTION,
@@ -37,19 +43,23 @@ impl FeatureLocation {
         }
     }
 
-    fn execution_order(self) -> (usize, FeatureHook, RenderFeature3dStage, usize) {
-        let phase = match self.step() {
+    fn execution_order(
+        self,
+        opaque_project: bool,
+    ) -> (usize, FeatureHook, RenderFeature3dStage, usize) {
+        let phase = match self.step(opaque_project) {
             CSM => 0,
             ATLAS => 1,
             CULL_MAIN => 2,
             DEPTH => 3,
             SHARED_PREPARE => 4,
             OPAQUE => 5,
-            BEFORE_TRANSPARENT => 6,
-            OPAQUE_COMPOSITE => 7,
-            TRANSPARENT => 8,
-            AFTER_TRANSPARENT => 9,
-            _ => 10,
+            OPAQUE_PROJECT => 6,
+            BEFORE_TRANSPARENT => 7,
+            OPAQUE_COMPOSITE => 8,
+            TRANSPARENT => 9,
+            AFTER_TRANSPARENT => 10,
+            _ => 11,
         };
         (phase, self.hook, self.stage, self.index)
     }
@@ -68,6 +78,7 @@ pub(in crate::gpu) struct SharedPlan {
     pub(in crate::gpu) stages: [StageNeeds; 4],
     pub(in crate::gpu) screen_depth: bool,
     pub(in crate::gpu) opaque_history: bool,
+    opaque_project_indices: Vec<usize>,
 }
 
 impl SharedPlan {
@@ -107,6 +118,12 @@ impl SharedPlan {
                         | FeatureFlags::WRITE_REACTIVE_MASK);
                 plan.screen_depth |= declared.flags.contains(FeatureFlags::SCREEN_DEPTH);
                 plan.opaque_history |= declared.flags.contains(FeatureFlags::OPAQUE_HISTORY);
+                if declared.stage == RenderFeature3dStage::AfterOpaque
+                    && declared.flags.contains(FeatureFlags::OPAQUE_DEPTH)
+                    && !declared.flags.contains(FeatureFlags::COMPUTE_ONLY)
+                {
+                    plan.opaque_project_indices.push(index);
+                }
                 let location = |hook| FeatureLocation {
                     feature: feature.name(),
                     stage: declared.stage,
@@ -169,6 +186,8 @@ impl SharedPlan {
         }
         let mut compute_dependencies = Vec::new();
         for (input, consumer, simulation) in inputs {
+            let consumer_is_project = consumer.stage == RenderFeature3dStage::AfterOpaque
+                && plan.opaque_project_indices.contains(&consumer.index);
             let Some(&producer) = plan.metadata.producers.get(&input.key) else {
                 let local = [plan.metadata.field_key(input.key)];
                 let keys = plan
@@ -182,7 +201,7 @@ impl SharedPlan {
                     if !plan.submission_textures.contains(&key) {
                         plan.submission_textures.push(key);
                     }
-                    plan.reads.push((consumer.step(), key));
+                    plan.reads.push((consumer.step(consumer_is_project), key));
                     found = true;
                 }
                 if found {
@@ -196,15 +215,20 @@ impl SharedPlan {
                     .texture_error(input.key, consumer, ErrorKind::MissingProducer)
                     .into());
             };
+            let producer_is_project = producer.stage == RenderFeature3dStage::AfterOpaque
+                && plan.opaque_project_indices.contains(&producer.index);
             if producer.hook == FeatureHook::Compute && consumer.hook == FeatureHook::Compute {
                 compute_dependencies.push((input.key, producer, consumer));
-            } else if producer.execution_order() >= consumer.execution_order() {
+            } else if producer.execution_order(producer_is_project)
+                >= consumer.execution_order(consumer_is_project)
+            {
                 return Err(plan
                     .metadata
                     .texture_error(input.key, consumer, ErrorKind::PrematureRead)
                     .into());
             }
-            plan.reads.push((consumer.step(), input.key));
+            plan.reads
+                .push((consumer.step(consumer_is_project), input.key));
         }
         while !compute.is_empty() {
             let next = compute.iter().position(|feature| {
@@ -268,7 +292,7 @@ impl SharedPlan {
             .find(|entry| entry.0 == crate::AtmosphereLut::TEXTURE)
         {
             let producer = self.metadata.producers[&key];
-            if producer.step() != OPAQUE_COMPOSITE
+            if producer.step(false) != OPAQUE_COMPOSITE
                 || producer.hook != FeatureHook::Prepare
                 || descriptor.dimension != wgpu::TextureDimension::D3
                 || descriptor.format != wgpu::TextureFormat::Rgba16Float
@@ -312,7 +336,11 @@ impl SharedPlan {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for &(key, handle) in shared {
             let producer = self.metadata.producers.get(&key);
-            if producer.is_some_and(|producer| producer.step() == step) {
+            let producer_is_project = producer.is_some_and(|p| {
+                p.stage == RenderFeature3dStage::AfterOpaque
+                    && self.opaque_project_indices.contains(&p.index)
+            });
+            if producer.is_some_and(|producer| producer.step(producer_is_project) == step) {
                 writes.push(handle);
             } else if self.reads.contains(&(step, key))
                 || producer.is_some() && self.stock_reads(step, key)
@@ -337,7 +365,8 @@ impl SharedPlan {
             && (COLOR_STEPS.contains(&step)
                 || matches!(
                     step,
-                    MTOON_OUTLINE
+                    OPAQUE_PROJECT
+                        | MTOON_OUTLINE
                         | SCENE_COLOR_OPAQUE
                         | TRANSPARENT_Z_WRITE
                         | TRANSPARENT_PRE_OIT
@@ -503,6 +532,7 @@ pub(in crate::gpu) struct StageNeeds {
     pub active: bool,
     pub scene_color: bool,
     pub opaque_depth: bool,
+    pub opaque_depth_writers: bool,
     pub scene_lighting: bool,
     pub cascades: bool,
     pub depth_prepass: bool,
@@ -516,18 +546,24 @@ impl StageNeeds {
     ) -> Self {
         let mut active = false;
         let mut scene_lighting = false;
+        let mut opaque_depth_writers = false;
         let flags = features
             .iter()
             .filter(|feature| raster_feature_active(feature.as_ref(), view, has_csm))
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
                 scene_lighting |= feature.needs_scene_lighting_for_view(view);
-                flags | feature.descriptor().flags
+                let f = feature.descriptor().flags;
+                if !f.contains(FeatureFlags::OPAQUE_DEPTH) {
+                    opaque_depth_writers = true;
+                }
+                flags | f
             });
         Self {
             active,
             scene_color: flags.contains(FeatureFlags::SCENE_COLOR),
             opaque_depth: flags.contains(FeatureFlags::OPAQUE_DEPTH),
+            opaque_depth_writers,
             scene_lighting,
             cascades: has_csm
                 && flags.intersects(
@@ -545,6 +581,17 @@ pub(super) fn with_feature_scratch(
     has_csm: bool,
     inputs: &[GraphTextureHandle],
 ) -> Vec<GraphTextureHandle> {
+    with_feature_scratch_filtered(graph, view, features, has_csm, inputs, None)
+}
+
+pub(super) fn with_feature_scratch_filtered(
+    graph: &mut ViewGraph<'_>,
+    view: &ExtractedView,
+    features: &[Box<dyn RenderFeature3d>],
+    has_csm: bool,
+    inputs: &[GraphTextureHandle],
+    opaque_depth_filter: Option<bool>,
+) -> Vec<GraphTextureHandle> {
     let capacity = ExtractedView {
         viewport: nara_render_core::ViewportRect::from_extent(graph.render_region().allocation)
             .expect("validated allocation"),
@@ -555,7 +602,16 @@ pub(super) fn with_feature_scratch(
         features
             .iter()
             .enumerate()
-            .filter(|(_, feature)| raster_feature_active(feature.as_ref(), view, has_csm))
+            .filter(|(_, feature)| {
+                raster_feature_active(feature.as_ref(), view, has_csm)
+                    && opaque_depth_filter.is_none_or(|want| {
+                        feature
+                            .descriptor()
+                            .flags
+                            .contains(FeatureFlags::OPAQUE_DEPTH)
+                            == want
+                    })
+            })
             .filter_map(|(index, feature)| {
                 feature.scratch_texture(&capacity).map(|descriptor| {
                     graph.transient(texture::FEATURE_SCRATCH.indexed(index), descriptor)
