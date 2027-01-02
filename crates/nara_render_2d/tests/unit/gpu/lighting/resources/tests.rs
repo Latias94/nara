@@ -283,3 +283,182 @@ fn contour_arena_and_view_data_capture_into_preserve_capacities_across_frames() 
     assert_eq!(staging.contours.vertices.as_ptr(), stored_contour_ptr);
     assert!(stored == staging);
 }
+
+#[test]
+fn view_data_clear_retained_handles_drops_arc_payloads_while_preserving_capacities() {
+    use std::sync::Arc;
+
+    use nara_asset::{
+        Assets, allocate_anonymous_handle,
+        image::{
+            ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageFormat,
+            ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+        },
+    };
+    use nara_core::Mat3;
+    use nara_ecs::{Schedule, World};
+    use nara_render_core::{RenderTarget, RenderViewId, ViewMapping2d};
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
+
+    struct TrackedMipProvider {
+        _token: Arc<()>,
+    }
+
+    impl ImageMipProvider for TrackedMipProvider {
+        fn load_mip(&self, _level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            Ok(vec![255; 16 * 16 * 4])
+        }
+    }
+
+    let cookie_token = Arc::new(());
+    let cookie_weak = Arc::downgrade(&cookie_token);
+    let extent = ImageExtent::new(16, 16);
+    let cookie_image = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            2,
+            1,
+            ImageContentHash::for_streamable(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                2,
+                *blake3::hash(b"staging-clear-cookie").as_bytes(),
+                b"staging-clear-cookie",
+            ),
+            vec![255; 8 * 8 * 4],
+            Arc::new(TrackedMipProvider {
+                _token: cookie_token,
+            }),
+        )
+        .unwrap(),
+    );
+
+    let mut staging = ViewData::default();
+    let mut scratch = ViewCaptureScratch::default();
+    let (gi_weak, arena_weak) = {
+        let mut world = World::new();
+        let mut images = Assets::<ImageAsset>::default();
+        let cookie_handle = allocate_anonymous_handle().unwrap();
+        images.insert(cookie_handle, cookie_image);
+        world.insert_resource(images);
+
+        let camera = world
+            .spawn(crate::Gi2dSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .id();
+        world.spawn((
+            crate::sprite::Sprite::default(),
+            crate::lighting::Emissive2d {
+                gi_strength: 2.0,
+                ..Default::default()
+            },
+            Transform::default(),
+        ));
+        world.spawn((
+            crate::lighting::PointLight2d::default().with_radius(20.0),
+            crate::lighting::LocalLightOptics2d {
+                cookie: Some(nara_asset::AssetSlot::Handle(cookie_handle)),
+                ..Default::default()
+            },
+            Transform::from_xy(-2.0, 0.0),
+        ));
+        let pentagon = crate::lighting::LightOccluderShape2d::polygon(
+            (0..5)
+                .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 5.0))
+                .collect(),
+        )
+        .unwrap();
+        world.spawn((
+            crate::lighting::LightOccluder2d::default(),
+            pentagon,
+            Transform::from_xy(0.5, 0.0),
+        ));
+        register_spatial(&mut world);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(propagate_spatial);
+        schedule.run(&mut world);
+
+        let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
+        let view = ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            nara_core::RenderLayerMask::DEFAULT,
+            RenderTarget::PrimaryWindow,
+            viewport,
+            ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, viewport).unwrap(),
+            0,
+            None,
+        );
+        let mut snapshot = crate::lighting::capture_view_lighting_2d(&world, &view).unwrap();
+        snapshot.set_gi_outcome(crate::lighting::Gi2dViewDiagnostics {
+            status: crate::Gi2dViewStatus {
+                solver: crate::Gi2dSolver::RadianceCascades,
+                fallback: None,
+            },
+            cascade_count: 1,
+            probe_extent: [8, 8],
+        });
+        let grid = ShadowGrid::for_view(&view, &snapshot).unwrap();
+        ViewData::capture_into(
+            &mut staging,
+            &mut scratch,
+            &view,
+            &snapshot,
+            Some(grid),
+            LightingTier::Tiled,
+            8192,
+        )
+        .unwrap();
+
+        let gi_weak = Arc::downgrade(&staging.gi.as_ref().expect("captured GI emitters").1);
+        let arena_weak = Arc::downgrade(
+            staging
+                .casters
+                .iter()
+                .find_map(ExtractedLightOccluder2d::arena_arc)
+                .expect("captured polygon arena caster"),
+        );
+        (gi_weak, arena_weak)
+    };
+
+    // World and LightingSnapshot2d are dropped; staging is now the sole owner of all three payloads.
+    assert_eq!(gi_weak.strong_count(), 1);
+    assert_eq!(arena_weak.strong_count(), 1);
+    assert_eq!(cookie_weak.strong_count(), 1);
+
+    let lights_cap = staging.lights.capacity();
+    let casters_cap = staging.casters.capacity();
+    let contour_caps = staging.contours.capacities();
+    let cookie_caps = staging.cookies.capacities();
+    let lights_ptr = staging.lights.as_ptr();
+    let casters_ptr = staging.casters.as_ptr();
+    let cookie_tiles_ptr = staging.cookies.tiles_ptr();
+    assert!(casters_cap > 0);
+    assert!(cookie_caps.0 > 0 && cookie_caps.1 > 0);
+
+    staging.clear_retained_handles();
+
+    assert_eq!(gi_weak.strong_count(), 0);
+    assert_eq!(arena_weak.strong_count(), 0);
+    assert_eq!(cookie_weak.strong_count(), 0);
+    assert!(staging.gi.is_none());
+    assert!(staging.casters.is_empty());
+    assert_eq!(
+        staging.cookies.budget(),
+        crate::lighting::LightingBudgetCount2d::default()
+    );
+    assert_eq!(staging.lights.capacity(), lights_cap);
+    assert_eq!(staging.casters.capacity(), casters_cap);
+    assert_eq!(staging.contours.capacities(), contour_caps);
+    assert_eq!(staging.cookies.capacities(), cookie_caps);
+    assert_eq!(staging.lights.as_ptr(), lights_ptr);
+    assert_eq!(staging.casters.as_ptr(), casters_ptr);
+    assert_eq!(staging.cookies.tiles_ptr(), cookie_tiles_ptr);
+}

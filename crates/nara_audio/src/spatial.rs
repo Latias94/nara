@@ -291,7 +291,15 @@ impl AudioOcclusion3d {
 }
 
 fn interpolate_cutoff_hz(clear_hz: f64, occluded_hz: f64, factor: f32) -> f64 {
-    if factor <= 0.0 || clear_hz <= occluded_hz {
+    if !clear_hz.is_finite() || clear_hz <= 0.0 {
+        return OcclusionLowPass::BYPASSED.cutoff_hz;
+    }
+    if !factor.is_finite()
+        || factor <= 0.0
+        || !occluded_hz.is_finite()
+        || occluded_hz <= 0.0
+        || clear_hz <= occluded_hz
+    {
         clear_hz
     } else if factor >= 1.0 {
         occluded_hz
@@ -828,5 +836,49 @@ mod tests {
             );
             assert_eq!(mix.pitch_ratio, 1.0);
         }
+    }
+
+    #[test]
+    fn interpolate_cutoff_hz_guards_non_finite_and_non_positive_inputs() {
+        for bad_clear in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -500.0,
+        ] {
+            for factor in [0.0, 0.5, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    interpolate_cutoff_hz(bad_clear, 1_000.0, factor),
+                    OcclusionLowPass::BYPASSED.cutoff_hz,
+                    "clear={bad_clear}, factor={factor}"
+                );
+            }
+        }
+        for bad_occluded in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -250.0,
+        ] {
+            for factor in [0.0, 0.5, 1.0, 2.0] {
+                assert_eq!(
+                    interpolate_cutoff_hz(20_000.0, bad_occluded, factor),
+                    20_000.0,
+                    "occluded={bad_occluded}, factor={factor}"
+                );
+            }
+        }
+        for bad_factor in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -0.5] {
+            assert_eq!(
+                interpolate_cutoff_hz(20_000.0, 1_000.0, bad_factor),
+                20_000.0,
+                "factor={bad_factor}"
+            );
+        }
+        assert_eq!(interpolate_cutoff_hz(20_000.0, 1_000.0, 2.0), 1_000.0);
     }
 }

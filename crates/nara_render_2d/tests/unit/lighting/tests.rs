@@ -1699,3 +1699,30 @@ fn gi_emitter_rejects_sheared_basis_whose_2x2_inverse_overflows() {
     );
     assert!(emitters.is_none());
 }
+
+#[test]
+fn pending_vertices_arena_guards_reject_empty_slices_and_u32_overflow() {
+    let mut arena = Vec::new();
+    assert!(PendingVertices::push_arena(&mut arena, &[]).is_none());
+    assert!(arena.is_empty());
+
+    let triangle = [Vec2::ZERO, Vec2::X, Vec2::Y];
+    let pushed = PendingVertices::push_arena(&mut arena, &triangle);
+    assert!(matches!(
+        pushed,
+        Some(PendingVertices::Arena { start: 0, len: 3 })
+    ));
+    assert_eq!(arena, triangle);
+
+    assert_eq!(PendingVertices::arena_range(0, 0), None);
+    assert_eq!(PendingVertices::arena_range(u32::MAX as usize, 1), None);
+    assert_eq!(PendingVertices::arena_range(u32::MAX as usize - 2, 3), None);
+    assert_eq!(
+        PendingVertices::arena_range(u32::MAX as usize - 2, 2),
+        Some((u32::MAX - 2, 2))
+    );
+    if let Some(over_max) = (u32::MAX as usize).checked_add(1) {
+        assert_eq!(PendingVertices::arena_range(over_max, 1), None);
+        assert_eq!(PendingVertices::arena_range(0, over_max), None);
+    }
+}

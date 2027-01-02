@@ -802,3 +802,136 @@ fn rollback_finalize_evicts_stale_acoustic_cache_high_for_restored_entities() {
     assert!(!cache.high.contains_key(&probe));
     assert_eq!(cache.high.get(&realtime), Some(&0.8));
 }
+
+#[test]
+fn rollback_finalize_retains_only_live_untouched_realtime_acoustic_cache_entries() {
+    use nara_ecs::bevy_ecs::change_detection::DetectChanges;
+
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(clip, impulse());
+
+    let gameplay = world
+        .spawn((
+            AudioPlayer::new(clip).with_looping(true),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let checkpoint_probe = world
+        .spawn((SpatialAudio3d::default(), AudioOcclusion3d::default()))
+        .id();
+    let probe_turned_realtime = world
+        .spawn((SpatialAudio3d::default(), AudioOcclusion3d::default()))
+        .id();
+    let realtime_turned_gameplay = world
+        .spawn((
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_clock_mode(AudioClockMode::Realtime),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let untouched_realtime = world
+        .spawn((
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_clock_mode(AudioClockMode::Realtime),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+
+    let world = app.world_mut().unwrap();
+    let post_sfx = world
+        .spawn((
+            AudioPlayer::new(clip),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let post_kill = world
+        .spawn((
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_virtualization(VoiceVirtualization::Kill),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    let post_probe = world
+        .spawn((SpatialAudio3d::default(), AudioOcclusion3d::default()))
+        .id();
+    let despawned = world
+        .spawn((
+            AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+        ))
+        .id();
+    assert!(world.despawn(despawned));
+    world
+        .entity_mut(probe_turned_realtime)
+        .insert(AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime));
+    world
+        .get_mut::<AudioPlayer>(realtime_turned_gameplay)
+        .unwrap()
+        .clock_mode = AudioClockMode::Gameplay;
+
+    {
+        let mut cache = world.resource_mut::<crate::acoustics::AcousticCache>();
+        for (entity, value) in [
+            (gameplay, 0.7),
+            (checkpoint_probe, 0.6),
+            (probe_turned_realtime, 0.55),
+            (realtime_turned_gameplay, 0.5),
+            (post_sfx, 0.45),
+            (post_kill, 0.4),
+            (post_probe, 0.35),
+            (despawned, 0.3),
+            (untouched_realtime, 0.8),
+        ] {
+            cache.high.insert(entity, value);
+        }
+    }
+
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let world = app.world();
+    assert!(world.get::<AudioOcclusion3d>(post_probe).is_none());
+    let cache = world.resource::<crate::acoustics::AcousticCache>();
+    assert_eq!(cache.high.len(), 1);
+    assert_eq!(cache.high.get(&untouched_realtime), Some(&0.8));
+    for evicted in [
+        gameplay,
+        checkpoint_probe,
+        probe_turned_realtime,
+        realtime_turned_gameplay,
+        post_sfx,
+        post_kill,
+        post_probe,
+        despawned,
+    ] {
+        assert!(
+            !cache.high.contains_key(&evicted),
+            "expected {evicted:?} to be evicted from AcousticCache::high"
+        );
+    }
+
+    // Restoring again when only live untouched Realtime entries remain does not dirty AcousticCache.
+    let before = world
+        .resource_ref::<crate::acoustics::AcousticCache>()
+        .last_changed();
+    app.world_mut().unwrap().increment_change_tick();
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let after = app
+        .world()
+        .resource_ref::<crate::acoustics::AcousticCache>()
+        .last_changed();
+    assert_eq!(after, before);
+}
