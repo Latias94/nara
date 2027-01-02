@@ -105,11 +105,18 @@ impl IntraVideoDecoder {
             270 => Rotation::R270,
             _ => return Err(err()),
         };
+        validate_frame_geometry(c.coded_size, visible_rect, display_size)?;
         b = &b[56..];
+        let min_payload_bytes = min_encoded_payload_bytes(&layout).ok_or_else(err)?;
+        if b.len() < min_payload_bytes {
+            return Err(err());
+        }
         let mut planes = Vec::with_capacity(layout.len());
         for (w, h) in layout {
             let capacity = plane_capacity(w, h)?;
-            let mut data = Vec::with_capacity(capacity);
+            let mut data = Vec::new();
+            data.try_reserve_exact(capacity)
+                .map_err(|_| VideoError::Budget)?;
             for _ in 0..h {
                 if let Some(tail) = b.strip_prefix(&[0, 0]) {
                     let (row, rest) = tail.split_at_checked(w).ok_or_else(err)?;
@@ -299,6 +306,13 @@ fn plane_capacity(w: usize, h: usize) -> Result<usize, VideoError> {
     w.checked_mul(h).ok_or(VideoError::InvalidPacket)
 }
 
+fn min_encoded_payload_bytes(layout: &[(usize, usize)]) -> Option<usize> {
+    layout.iter().try_fold(0usize, |acc, &(w, h)| {
+        let row_min = w.div_ceil(usize::from(u16::MAX)).checked_mul(3)?;
+        acc.checked_add(row_min.checked_mul(h)?)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +384,167 @@ mod tests {
         bad_dims.resize(56, 0);
         assert_eq!(
             IntraVideoDecoder::decode(&valid, StreamGeneration(1), &bad_dims).unwrap_err(),
+            VideoError::InvalidPacket
+        );
+    }
+
+    fn build_header(
+        format: PixelFormat,
+        coded_size: [u32; 2],
+        visible_rect: VisibleRect,
+        display_size: [u32; 2],
+    ) -> Vec<u8> {
+        let planes = format.layout(coded_size).unwrap().len() as u8;
+        let mut out = HEADER.to_vec();
+        out.extend([format as u8, planes]);
+        for d in coded_size {
+            out.extend(d.to_le_bytes());
+        }
+        out.extend(0i64.to_le_bytes()); // pts
+        out.extend(0u32.to_le_bytes()); // duration
+        for value in [
+            visible_rect.x,
+            visible_rect.y,
+            visible_rect.width,
+            visible_rect.height,
+            display_size[0],
+            display_size[1],
+            Rotation::R0 as u32,
+        ] {
+            out.extend(value.to_le_bytes());
+        }
+        assert_eq!(out.len(), 56);
+        out
+    }
+
+    #[test]
+    fn decode_rejects_truncated_and_invalid_geometry_96mib_packets_before_allocating() {
+        // 4096x6144 RGBA8 = 96 MiB exact; 16384x1536 RGBA8 = 96 MiB with row_bytes = 65536 (> u16::MAX).
+        for coded_size in [[4096, 6144], [16384, 1536]] {
+            let config = stream_config(PixelFormat::Rgba8, coded_size);
+            let layout = config.format.layout(coded_size).unwrap();
+            assert_eq!(expanded_bytes(&layout), MAX);
+            let min_payload = min_encoded_payload_bytes(&layout).unwrap();
+
+            // Truncated 56-byte header-only packet rejects before any plane allocation.
+            let header = build_header(
+                PixelFormat::Rgba8,
+                coded_size,
+                VisibleRect::full(coded_size),
+                coded_size,
+            );
+            for _ in 0..256 {
+                assert_eq!(
+                    IntraVideoDecoder::decode(&config, StreamGeneration(1), &header).unwrap_err(),
+                    VideoError::InvalidPacket
+                );
+            }
+
+            // Partial payload one byte shy of the mathematical minimum also rejects immediately.
+            let mut short_payload = header.clone();
+            short_payload.resize(56 + min_payload - 1, 0);
+            assert_eq!(
+                IntraVideoDecoder::decode(&config, StreamGeneration(1), &short_payload)
+                    .unwrap_err(),
+                VideoError::InvalidPacket
+            );
+
+            // Invalid visible_rect and display_size reject with InvalidFrame before allocating planes.
+            let invalid_geometries = [
+                (
+                    VisibleRect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: coded_size[1],
+                    },
+                    coded_size,
+                ),
+                (
+                    VisibleRect {
+                        x: 0,
+                        y: 0,
+                        width: coded_size[0],
+                        height: 0,
+                    },
+                    coded_size,
+                ),
+                (
+                    VisibleRect {
+                        x: 1,
+                        y: 0,
+                        width: coded_size[0],
+                        height: coded_size[1],
+                    },
+                    coded_size,
+                ),
+                (
+                    VisibleRect {
+                        x: u32::MAX,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                    coded_size,
+                ),
+                (
+                    VisibleRect {
+                        x: 0,
+                        y: 1,
+                        width: coded_size[0],
+                        height: coded_size[1],
+                    },
+                    coded_size,
+                ),
+                (VisibleRect::full(coded_size), [0, coded_size[1]]),
+                (VisibleRect::full(coded_size), [coded_size[0], 0]),
+            ];
+            for (visible_rect, display_size) in invalid_geometries {
+                let bad_geom =
+                    build_header(PixelFormat::Rgba8, coded_size, visible_rect, display_size);
+                assert_eq!(
+                    IntraVideoDecoder::decode(&config, StreamGeneration(1), &bad_geom).unwrap_err(),
+                    VideoError::InvalidFrame
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_accepts_exact_minimum_two_run_rle_row_at_65536_row_bytes() {
+        // 16384x1 RGBA8 has w = 65536 = u16::MAX + 1, requiring 2 RLE runs (6 bytes) minimum.
+        let config = stream_config(PixelFormat::Rgba8, [16384, 1]);
+        let layout = config.format.layout(config.coded_size).unwrap();
+        assert_eq!(min_encoded_payload_bytes(&layout), Some(6));
+        let frame = DecodedVideoFrame {
+            stream_generation: StreamGeneration(1),
+            pts: MediaTime(0),
+            duration: Duration::from_micros(16_667),
+            coded_size: config.coded_size,
+            display_size: config.coded_size,
+            visible_rect: VisibleRect::full(config.coded_size),
+            rotation: Rotation::R0,
+            pixel_format: PixelFormat::Rgba8,
+            color: config.color,
+            storage: FrameStorage::Cpu(CpuPlanes(vec![Plane {
+                bytes: vec![0x5a; 65536].into(),
+                offset: 0,
+                stride: 65536,
+                row_bytes: 65536,
+                rows: 1,
+            }])),
+        };
+        let encoded = IntraVideoDecoder::encode(&frame).unwrap();
+        assert_eq!(encoded.len(), 56 + 6);
+        let decoded = IntraVideoDecoder::decode(&config, StreamGeneration(2), &encoded).unwrap();
+        let FrameStorage::Cpu(planes) = decoded.storage else {
+            panic!("expected CPU planes");
+        };
+        assert_eq!(planes.0[0].bytes.len(), 65536);
+        assert!(planes.0[0].bytes.iter().all(|&byte| byte == 0x5a));
+        assert_eq!(
+            IntraVideoDecoder::decode(&config, StreamGeneration(2), &encoded[..56 + 5])
+                .unwrap_err(),
             VideoError::InvalidPacket
         );
     }

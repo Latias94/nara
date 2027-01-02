@@ -131,6 +131,7 @@ pub(super) struct WindowInput {
     keyboards: HeldKeys<DeviceId>,
     aggregate_keyboard: bool,
     pub(super) lifecycle: WindowInputLifecycle,
+    pub(super) published_focused: Option<bool>,
     mouse: Option<CapturedMouse>,
     touches: BTreeMap<(DeviceId, u64), CapturedTouch>,
     native_ime: Option<ImeFocusToken>,
@@ -219,6 +220,7 @@ impl WinitApp {
             lifecycle.set_focused(true);
             WindowInput {
                 lifecycle,
+                published_focused: None,
                 keyboards: Default::default(),
                 aggregate_keyboard: cfg!(any(target_os = "windows", target_arch = "wasm32")),
                 mouse: None,

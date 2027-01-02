@@ -1418,57 +1418,164 @@ fn canceled_close_requested_clears_held_keys_without_dead_keys() {
 #[test]
 fn set_activity_resume_probes_platform_focus_without_spurious_blur_or_ime_loss() {
     use nara_input::InputWindowEvent;
-    let mut app = resumed_input_app();
     let window = WindowId::PRIMARY;
-    app.apply_focus_driver_event(window, true).unwrap();
+    let mut app = resumed_input_app();
+    let window_focused = |app: &WinitApp| {
+        super::super::configured_primary_window(&app.runtime)
+            .unwrap()
+            .focused
+    };
+    let lifecycle_focused = |app: &WinitApp| {
+        app.runtime
+            .world()
+            .resource::<crate::LifecycleStateMachine>()
+            .window(window)
+            .unwrap()
+            .focused
+    };
+    let focus_edges_since = |app: &WinitApp, start: usize| -> Vec<bool> {
+        messages::<InputEdge>(app)[start..]
+            .iter()
+            .filter_map(|edge| match edge.kind {
+                InputEdgeKind::Window(InputWindowEvent::Focused(focused)) => Some(focused),
+                _ => None,
+            })
+            .collect()
+    };
 
-    // Suspend -> unfocused at OS/DOM level -> resume must NOT emit spurious Focused(false).
+    // 1. Unfocused before suspend -> unfocused on resume: zero spurious blur.
+    app.apply_focus_driver_event(window, false).unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!window_focused(&app));
+    assert!(!lifecycle_focused(&app));
     app.update_suspended_input().unwrap();
     assert!(!app.is_window_focused(window));
     app.test_platform_focus.insert(window, false);
     let edge_start = messages::<InputEdge>(&app).len();
     app.set_activity(true).unwrap();
     assert!(!app.is_window_focused(window));
-    let resumed_edges = &messages::<InputEdge>(&app)[edge_start..];
-    assert!(!resumed_edges.iter().any(|edge| matches!(
-        edge.kind,
-        InputEdgeKind::Window(InputWindowEvent::Focused(_))
-    )));
+    assert!(focus_edges_since(&app, edge_start).is_empty());
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!window_focused(&app));
+    assert!(!lifecycle_focused(&app));
 
-    // Suspend -> focused at OS/DOM level -> resume emits exactly one Focused(true) and no blur.
+    // 2. Focused before suspend -> unfocused on resume: reconciles Window.focused,
+    //    LifecycleStateMachine, and PhysicalInput.blurred cleanly once.
+    app.apply_focus_driver_event(window, true).unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert!(window_focused(&app));
+    assert!(lifecycle_focused(&app));
+    app.update_suspended_input().unwrap();
+    assert!(!app.is_window_focused(window));
+    app.test_platform_focus.insert(window, false);
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.set_activity(true).unwrap();
+    assert!(!app.is_window_focused(window));
+    assert_eq!(focus_edges_since(&app, edge_start), [false]);
+    app.run_frame_transition(Duration::ZERO);
+    assert!(!window_focused(&app));
+    assert!(!lifecycle_focused(&app));
+    // Directly submit a raw key edge to verify PhysicalInput.blurred rejects it.
+    app.submit_input(
+        window,
+        InputEdgeKind::Key {
+            key: KeyCode::KeyW,
+            phase: ButtonTransitionPhase::Pressed,
+        },
+    )
+    .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert!(
+        !app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
+    // A subsequent suspend -> unfocused resume does not emit another blur.
+    app.update_suspended_input().unwrap();
+    let edge_start = messages::<InputEdge>(&app).len();
+    app.set_activity(true).unwrap();
+    assert!(focus_edges_since(&app, edge_start).is_empty());
+
+    // 3. Focused before suspend -> focused on resume: reconciles to true once without blur bounce.
+    app.apply_focus_driver_event(window, true).unwrap();
+    app.run_frame_transition(Duration::ZERO);
     app.update_suspended_input().unwrap();
     app.test_platform_focus.insert(window, true);
     let edge_start = messages::<InputEdge>(&app).len();
     app.set_activity(true).unwrap();
     assert!(app.is_window_focused(window));
-    let focus_edges: Vec<_> = messages::<InputEdge>(&app)[edge_start..]
-        .iter()
-        .filter_map(|edge| match edge.kind {
-            InputEdgeKind::Window(InputWindowEvent::Focused(focused)) => Some(focused),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(focus_edges, [true]);
+    assert_eq!(focus_edges_since(&app, edge_start), [true]);
+    assert!(
+        !messages::<InputEdge>(&app)[edge_start..]
+            .iter()
+            .any(|edge| matches!(edge.kind, InputEdgeKind::Ime(ImeEventKind::Disabled)))
+    );
+    app.run_frame_transition(Duration::ZERO);
+    assert!(window_focused(&app));
+    assert!(lifecycle_focused(&app));
+    app.submit_input(
+        window,
+        InputEdgeKind::Key {
+            key: KeyCode::KeyW,
+            phase: ButtonTransitionPhase::Pressed,
+        },
+    )
+    .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert!(
+        app.runtime
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .pressed(KeyCode::KeyW)
+    );
 
-    // Active IME composition survives redundant resume probes when focus is unchanged.
+    // 4. Active IME composition survives an actual `set_activity(true)` transition
+    //    (native_resumed: false -> true) without phantom blur or IME cancellation.
+    let mut config = App::new();
+    config.add_plugin(WindowPlugin::default()).unwrap();
+    config.add_plugin(InputPlugin).unwrap();
+    let mut ime_app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    assert!(!ime_app.native_resumed);
+    ime_app.apply_focus_driver_event(window, true).unwrap();
     let client = WindowImeClient::allocate();
-    app.sync_ime_client(window, client).unwrap();
-    app.apply_winit_ime(window, Ime::Enabled).unwrap();
-    app.apply_winit_ime(window, Ime::Preedit("かな".into(), None))
+    ime_app.sync_ime_client(window, client).unwrap();
+    ime_app.apply_winit_ime(window, Ime::Enabled).unwrap();
+    ime_app
+        .apply_winit_ime(window, Ime::Preedit("かな".into(), None))
         .unwrap();
-    let composition = app
+    let composition = ime_app
         .window_input_state(window)
         .lifecycle
         .composition()
         .unwrap();
-    let edge_start = messages::<InputEdge>(&app).len();
-    app.set_activity(true).unwrap();
+    ime_app.test_platform_focus.insert(window, true);
+    let edge_start = messages::<InputEdge>(&ime_app).len();
+    ime_app.set_activity(true).unwrap();
+    assert!(ime_app.native_resumed);
     assert!(
-        app.window_input_state(window)
+        ime_app
+            .window_input_state(window)
             .lifecycle
             .accepts_preedit(composition)
     );
-    assert!(messages::<InputEdge>(&app)[edge_start..].is_empty());
+    assert!(messages::<InputEdge>(&ime_app)[edge_start..].is_empty());
+    ime_app
+        .apply_winit_ime(window, Ime::Commit("かな".into()))
+        .unwrap();
+    ime_app.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        messages::<TextInput>(&ime_app)
+            .into_iter()
+            .map(|event| event.text)
+            .collect::<Vec<_>>(),
+        ["かな"]
+    );
 }
 
 #[test]

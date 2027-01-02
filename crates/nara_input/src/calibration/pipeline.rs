@@ -441,7 +441,7 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
         let edge = &frame.edges()[index];
         let seat = edge.seat;
         if frame.navigation_sample(index).is_some()
-            && maps.consumes(seat, crate::NAVIGATION_CONTEXT)
+            && maps.consumes_str(seat, crate::NAVIGATION_CONTEXT)
         {
             frame.consume_by(index, crate::InputConsumptionOwner::Ui);
         } else if maps
@@ -665,7 +665,7 @@ mod tests {
         let map = builder.build().unwrap();
         let def = map.definition();
 
-        // binding_slot parity across &BindingId and &str.
+        // binding_slot parity between strongly typed &BindingId and internal &str helper.
         for name in [
             "gameplay.jump",
             "ui.confirm.gamepad.primary",
@@ -673,19 +673,24 @@ mod tests {
             "nonexistent.slot",
         ] {
             let owned = BindingId::new(name).unwrap();
-            assert_eq!(def.binding_slot(&owned), def.binding_slot(name));
+            assert_eq!(def.binding_slot(&owned), def.binding_slot_str(name));
         }
 
-        // is_context_enabled parity across &ActionContext and &str.
+        // context_index, is_context_enabled, and pause_policy parity between strongly typed
+        // &ActionContext and internal &str helpers.
         for ctx in [&gameplay, &navigation, &menu] {
+            assert_eq!(def.context_index(ctx), def.context_index_str(ctx.as_str()));
             assert_eq!(
                 map.is_context_enabled(ctx),
-                map.is_context_enabled(ctx.as_str())
+                map.is_context_enabled_str(ctx.as_str())
             );
+            assert_eq!(map.pause_policy(ctx), map.pause_policy_str(ctx.as_str()));
         }
-        assert!(!map.is_context_enabled("unknown.context"));
+        assert_eq!(def.context_index_str("unknown.context"), None);
+        assert!(!map.is_context_enabled_str("unknown.context"));
+        assert_eq!(map.pause_policy_str("unknown.context"), None);
 
-        // confirm_convention, blocked, and consumes parity across &ActionContext and &str.
+        // confirm_convention, blocked, and consumes parity between &ActionContext and &str helpers.
         let mut maps = ActionMaps::new(map);
         assert_eq!(
             maps.confirm_convention(seat),
@@ -712,11 +717,11 @@ mod tests {
             ))
             .unwrap();
         assert!(maps.consumes(seat, &navigation));
-        assert!(maps.consumes(seat, NAVIGATION_CONTEXT));
+        assert!(maps.consumes_str(seat, NAVIGATION_CONTEXT));
         assert!(!maps.consumes(seat, &gameplay));
-        assert!(!maps.consumes(seat, ActionContext::GAMEPLAY_NAME));
+        assert!(!maps.consumes_str(seat, ActionContext::GAMEPLAY_NAME));
         assert!(!maps.blocked(seat, &gameplay));
-        assert!(!maps.blocked(seat, ActionContext::GAMEPLAY_NAME));
+        assert!(!maps.blocked_str(seat, ActionContext::GAMEPLAY_NAME));
         maps.pop_context(token);
 
         let modal = maps
@@ -727,9 +732,9 @@ mod tests {
             ))
             .unwrap();
         assert!(maps.blocked(seat, &gameplay));
-        assert!(maps.blocked(seat, ActionContext::GAMEPLAY_NAME));
+        assert!(maps.blocked_str(seat, ActionContext::GAMEPLAY_NAME));
         assert!(!maps.blocked(seat, &navigation));
-        assert!(!maps.blocked(seat, NAVIGATION_CONTEXT));
+        assert!(!maps.blocked_str(seat, NAVIGATION_CONTEXT));
         maps.pop_context(modal);
 
         // Steady-state empty-frame calibration clears prior edges and short-circuits

@@ -5,7 +5,7 @@ use crate::{
     PausePolicy,
 };
 use nara_core::{ByteLimit, ItemLimit};
-use std::{any::Any, borrow::Borrow, fmt, sync::Arc};
+use std::{any::Any, fmt, sync::Arc};
 
 mod builder;
 mod error;
@@ -198,8 +198,11 @@ impl ActionMapDefinition {
     }
 
     #[must_use]
-    pub fn binding_slot(&self, id: &(impl Borrow<str> + ?Sized)) -> Option<usize> {
-        let id = id.borrow();
+    pub fn binding_slot(&self, id: &BindingId) -> Option<usize> {
+        self.binding_slot_str(id.as_str())
+    }
+
+    pub(crate) fn binding_slot_str(&self, id: &str) -> Option<usize> {
         self.data.slots.iter().position(|slot| {
             slot.id
                 .as_ref()
@@ -238,8 +241,11 @@ impl ActionMapDefinition {
         }
     }
 
-    pub(crate) fn context_index(&self, context: &(impl Borrow<str> + ?Sized)) -> Option<usize> {
-        let context = context.borrow();
+    pub(crate) fn context_index(&self, context: &ActionContext) -> Option<usize> {
+        self.context_index_str(context.as_str())
+    }
+
+    pub(crate) fn context_index_str(&self, context: &str) -> Option<usize> {
         self.data
             .contexts
             .iter()

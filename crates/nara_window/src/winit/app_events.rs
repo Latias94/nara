@@ -155,7 +155,12 @@ impl WinitApp {
                 .copied()
                 .filter_map(|id| {
                     let focused = self.platform_window_has_focus(id)?;
-                    (self.is_window_focused(id) != focused).then_some((id, focused))
+                    let needs_reconcile = self.is_window_focused(id) != focused
+                        || self
+                            .input_windows
+                            .get(&id)
+                            .is_some_and(|input| input.published_focused != Some(focused));
+                    needs_reconcile.then_some((id, focused))
                 })
                 .collect();
             for (id, focused) in focus {
@@ -447,9 +452,9 @@ impl WinitApp {
                 crate::InputRevocation::new(crate::InputRevocationReason::WindowBlur, false),
             )?;
         }
-        self.window_input_state(window_id)
-            .lifecycle
-            .set_focused(focused);
+        let input = self.window_input_state(window_id);
+        input.lifecycle.set_focused(focused);
+        input.published_focused = Some(focused);
         if !focused || !self.window_close_pending(window_id) {
             self.submit_input(
                 window_id,

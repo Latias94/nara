@@ -463,7 +463,7 @@ impl InputSettingsModel {
         let button = self.definition().bindings()[index].input.is_button();
         let d = self.definition();
         let mut policy = self.capture_policy.clone();
-        if d.context_index(crate::NAVIGATION_CONTEXT).is_some() {
+        if d.context_index_str(crate::NAVIGATION_CONTEXT).is_some() {
             policy = CapturePolicy::new(
                 d.bindings()
                     .iter()
