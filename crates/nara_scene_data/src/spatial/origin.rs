@@ -346,8 +346,11 @@ impl SpatialRoots<'_, '_> {
                 return false;
             }
             cursor = parent;
+            if cursor.is_none() {
+                return true;
+            }
             ahead = ahead.and_then(parent_of).and_then(parent_of);
-            if cursor.is_some() && cursor == ahead {
+            if cursor == ahead {
                 return false;
             }
         }
@@ -777,4 +780,26 @@ fn spatial_roots_contains_in_handles_relays_exemptions_cycles_and_dangling_paren
             "contains mismatch for {label}"
         );
     }
+}
+
+#[test]
+fn spatial_roots_is_root_skips_extra_lookup_when_cursor_reaches_none() {
+    let mut world = World::new();
+    let relay_top = world.spawn_empty().id();
+    let child_root = world.spawn((ChildOf(relay_top), Transform::IDENTITY)).id();
+
+    let lookups = std::cell::Cell::new(0usize);
+    let is_root = SpatialRoots::is_root(child_root, |node| {
+        lookups.set(lookups.get() + 1);
+        let entity = world.get_entity(node).ok()?;
+        Some((
+            entity.get::<ChildOf>().map(ChildOf::parent),
+            entity.contains::<Transform>(),
+            entity.contains::<OriginExempt>(),
+        ))
+    });
+    assert!(is_root);
+    // One lookup for `child_root` and one for `relay_top`; no redundant `ahead` probe after
+    // `cursor` becomes `None`.
+    assert_eq!(lookups.get(), 2);
 }
