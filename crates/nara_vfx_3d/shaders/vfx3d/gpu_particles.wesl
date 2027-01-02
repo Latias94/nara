@@ -120,7 +120,8 @@ fn cs_begin() {
     // Fresh storage inherits committed consumption. Resizes copy the exact GPU cursor
     // before this pass and supply a zero CPU baseline.
     if !initialized && args.emitted == 0u { args.emitted = p.counts.z; }
-    let births = select(0u, p.counts.y - args.emitted, p.counts.y >= args.emitted);
+    let delta = p.counts.y - args.emitted;
+    let births = select(0u, delta, delta <= 0x7fffffffu);
     args.ordinary_births = min(births, p.counts.x);
     args.total_spawn_request = args.ordinary_births;
     outgoing.capacity = p.stream.w;
@@ -260,7 +261,10 @@ fn prefix_groups(groups: u32, lane: u32) -> u32 {
     for (var base = 0u; base < groups; base += PREFIX_GROUP_SIZE) {
         let group = base + lane;
         let index = p.counts.x + group;
-        let count = select(0u, ranks[index], group < groups);
+        var count = 0u;
+        if group < groups {
+            count = ranks[index];
+        }
         prefix_scan[lane] = count;
         for (var stride = 1u; stride < PREFIX_GROUP_SIZE; stride <<= 1u) {
             workgroupBarrier();

@@ -605,7 +605,8 @@ fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
     }
 
     let live = GpuAllocation::default();
-    let retired = GpuAllocation::default();
+    let mut retired = Some(GpuAllocation::default());
+    let retired_id = retired.as_ref().unwrap().id();
     let mut rtt_builds = 0u32;
     for slot in 0..6 {
         let cache = views.get_mut(&(rtt_target, rtt_view)).unwrap();
@@ -617,8 +618,15 @@ fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
     views
         .get_mut(&(rtt_target, rtt_view))
         .unwrap()
-        .get(99, &[retired.id()], || 99);
+        .get(99, &[retired_id], || 99);
     assert_eq!(rtt_builds, 6);
+    assert_eq!(views.get(&(rtt_target, rtt_view)).unwrap().len(), 7);
+    assert!(
+        views
+            .get(&(rtt_target, rtt_view))
+            .unwrap()
+            .binds(retired_id)
+    );
 
     // 20 unrelated main-window submissions must not burn the idle RTT target's TTL.
     let mut main_views = ExtractedViews::default();
@@ -639,9 +647,23 @@ fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
 
     let mut main_builds = 0u32;
     for step in 0..20u32 {
-        prune_active_targets(&mut views, ViewTarget::Temporal, &[&main_frame], |cache| {
-            cache.begin_frame();
-        });
+        if step == 5 {
+            // Dropping a retired allocation must evict from the idle retained RTT on the
+            // very next unrelated submission, without waiting for the RTT to render again.
+            retired.take();
+        }
+        prune_targets(
+            &mut views,
+            ViewTarget::Temporal,
+            &[&main_frame],
+            |cache| cache.begin_frame(),
+            |cache| cache.prune_retired(),
+        );
+        if step == 5 {
+            let rtt_cache = views.get(&(rtt_target, rtt_view)).unwrap();
+            assert!(!rtt_cache.binds(retired_id));
+            assert_eq!(rtt_cache.len(), 6);
+        }
         let slot = step % 6;
         views
             .get_mut(&(main_target, main_view))
@@ -654,8 +676,7 @@ fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
     // Rotating(12) absorbs a 6-slot working set with zero rebuilds after warm-up.
     assert_eq!(main_builds, 6);
 
-    // Dropping a retired allocation still evicts immediately on the RTT target's next lookup.
-    drop(retired);
+    // All 6 live RTT entries survived >12 unrelated submissions with zero TTL eviction.
     let rtt_cache = views.get_mut(&(rtt_target, rtt_view)).unwrap();
     for slot in 0..6 {
         assert_eq!(
@@ -663,12 +684,12 @@ fn rotating_bind_groups_and_idle_retained_targets_avoid_ttl_churn() {
             slot
         );
     }
-    assert!(!rtt_cache.binds(nara_render_core::gpu::GpuAllocationId::UNTRACKED));
+    assert!(!rtt_cache.binds(retired_id));
     assert_eq!(rtt_cache.len(), 6);
 }
 
 #[test]
-fn reset_lighting_short_circuits_scene_history_and_interior_proxies_clamp_distance() {
+fn reset_lighting_short_circuits_scene_history_and_interior_proxies_preserve_visibility() {
     assert!(!should_read_scene_history(
         true,
         GiDebugViewMode::Off,
@@ -690,23 +711,88 @@ fn reset_lighting_short_circuits_scene_history_and_interior_proxies_clamp_distan
         Some(GiDebugViewMode::FallbackOnly)
     ));
 
-    // Mirror the WGSL interior emissive proxy distance clamp for both box and sphere hits.
-    let clamp_interior = |enter: f32, leave: f32| -> f32 {
-        if leave <= 0.0 {
-            -1.0
-        } else if enter <= 0.0 {
-            leave.min(0.01)
-        } else {
-            enter
+    // Mirror closest_hit: separate interior radiance ordering from Chebyshev visibility distance.
+    let evaluate_proxy = |enter: f32,
+                          leave: f32,
+                          range: f32,
+                          geom_hit: Option<f32>,
+                          max_distance: f32|
+     -> (bool, f32) {
+        let geom_vis = geom_hit.unwrap_or(max_distance).min(max_distance);
+        let mut closest_order = geom_hit.unwrap_or(-1.0);
+        let mut closest_vis = geom_vis;
+        let mut proxy_hit = false;
+        if leave > 0.0 {
+            let interior = enter <= 0.0;
+            let t_order = if interior {
+                leave.min(0.01f32.min(range))
+            } else {
+                enter
+            };
+            if t_order > 0.0
+                && t_order <= range
+                && t_order <= max_distance
+                && (closest_order < 0.0 || t_order < closest_order)
+            {
+                closest_order = t_order;
+                closest_vis = if interior {
+                    leave.min(geom_vis)
+                } else {
+                    t_order
+                };
+                proxy_hit = true;
+            }
         }
+        let _ = closest_order;
+        (proxy_hit, (closest_vis / max_distance).clamp(0.001, 1.0))
     };
-    assert_eq!(clamp_interior(-5.0, 5.0), 0.01);
-    assert_eq!(clamp_interior(-1.0, 0.004), 0.004);
-    assert_eq!(clamp_interior(0.0, 2.0), 0.01);
-    assert_eq!(clamp_interior(1.5, 3.5), 1.5);
-    assert_eq!(clamp_interior(-3.0, -0.5), -1.0);
-    let source = shader::DDGI_UPDATE();
-    assert!(source.contains("return min(leave, 0.01);"));
+
+    // Interior hit with no surrounding geometry: proxy wins radiance, visibility uses exit (not 0.01).
+    let (hit, vis) = evaluate_proxy(-2.0, 4.0, 10.0, None, 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.4);
+    assert!(vis > 0.01 / 10.0);
+
+    // Interior hit with a real wall at 1.5 m: proxy wins radiance, wall still occludes at 1.5 m.
+    let (hit, vis) = evaluate_proxy(-2.0, 4.0, 10.0, Some(1.5), 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.15);
+
+    // Interior proxy with tiny range (< 0.01) still registers when probe is inside.
+    let (hit, vis) = evaluate_proxy(-1.0, 2.0, 0.004, None, 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.2);
+
+    // Interior proxy with zero range is rejected.
+    let (hit, vis) = evaluate_proxy(-1.0, 2.0, 0.0, None, 10.0);
+    assert!(!hit);
+    assert_eq!(vis, 1.0);
+
+    // Exterior proxy records its entry surface for both ordering and visibility.
+    let (hit, vis) = evaluate_proxy(1.5, 3.5, 10.0, Some(5.0), 10.0);
+    assert!(hit);
+    assert_eq!(vis, 0.15);
+
+    // Proxy wholly behind probe misses cleanly.
+    let (hit, vis) = evaluate_proxy(-3.0, -0.5, 10.0, None, 10.0);
+    assert!(!hit);
+    assert_eq!(vis, 1.0);
+
+    for source in [
+        shader::DDGI_UPDATE(),
+        #[cfg(not(target_family = "wasm"))]
+        shader::DDGI_UPDATE_RT(),
+    ] {
+        assert!(source.contains("min(span.y, min(0.01, proxy.parameters.w))"));
+        assert!(source.contains("select(t_order, min(span.y, geom_vis), interior)"));
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
 }
 
 #[test]

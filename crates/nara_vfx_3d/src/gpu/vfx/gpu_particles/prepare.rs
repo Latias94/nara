@@ -129,6 +129,7 @@ impl GpuParticles {
                 && (state.capacity != emitter.settings.capacity()
                     || !Arc::ptr_eq(&state.identity, &emitter.identity)
                     || state.pending_reset.is_some()
+                    || state.previous.is_some()
                     || state.needs_rewind_reset(&emitter.clock))
             {
                 gpu.resetting.insert(family.stream);
@@ -212,15 +213,17 @@ impl GpuParticles {
             let simulate = sim_dt > 0.0;
             if simulate {
                 state.pending_total = emitter.clock.total;
+            } else if state.rewind_reset && state.clock.pending.is_none() {
+                state.pending_total = emitter.clock.total.wrapping_sub(emitter.clock.current);
             }
             let baseline = if state.rewind_reset {
-                emitter.clock.total.saturating_sub(emitter.clock.current)
+                emitter.clock.total.wrapping_sub(emitter.clock.current)
             } else if state.previous_indirect.is_none() && state.clock.committed.is_none() {
                 let stored = self.world.map_or(0, |id| {
                     self.cursors.baseline(id, emitter.entity, &emitter.identity)
                 });
-                if stored > emitter.clock.total {
-                    emitter.clock.total.saturating_sub(emitter.clock.current)
+                if emitter.clock.total.wrapping_sub(stored) > u32::MAX / 2 {
+                    emitter.clock.total.wrapping_sub(emitter.clock.current)
                 } else {
                     stored
                 }
