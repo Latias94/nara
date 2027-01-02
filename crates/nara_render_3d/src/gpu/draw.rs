@@ -430,6 +430,7 @@ pub(super) enum DrawPass {
     Outline(MsaaSamples),
     MToonOutline(wgpu::TextureFormat, MsaaSamples, DrawLayer),
     XRaySilhouette(wgpu::TextureFormat, MsaaSamples),
+    BloomMask(MsaaSamples),
     Shadow,
 }
 

@@ -28,6 +28,7 @@ impl DrawPass {
                 | Self::SurfaceReplay(..)
                 | Self::MToonOutline(_, _, DrawLayer::Opaque)
                 | Self::XRaySilhouette(..)
+                | Self::BloomMask(..)
         ) && supports_cpu_lod(scene.instances, draw)
     }
 }

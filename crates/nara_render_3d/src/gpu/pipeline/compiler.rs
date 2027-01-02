@@ -131,6 +131,7 @@ impl PipelineCompiler {
         let compare = match kind {
             Sky(..) | Outline(_, _, true) => Always,
             Mesh(_, _, _, DrawLayer::Opaque, ..) | Motion(_, _, false) => Equal,
+            BloomMask(key, _) if key.alpha.blend().is_none() => Equal,
             SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) => GreaterEqual,
             SurfaceReplay(..) if !write => Equal,
             _ => GreaterEqual,
@@ -442,6 +443,7 @@ impl PassPipeline {
             | Outline(k, ..)
             | MToonOutline(k, ..)
             | XRaySilhouette(k, ..)
+            | BloomMask(k, ..)
             | Shadow(k) => Some(k),
         }
     }
@@ -530,6 +532,11 @@ impl PassPipeline {
             Outline(..) => ["fs_outline", "fs_outline_lod"][lod],
             XRaySilhouette(..) if mask => ["fs_xray_mask", "fs_xray_mask_lod"][lod],
             XRaySilhouette(..) => ["fs_xray", "fs_xray_lod"][lod],
+            BloomMask(..) if mask => ["fs_bloom_mask_mask", "fs_bloom_mask_mask_lod"][lod],
+            BloomMask(..) if key.alpha.blend().is_some() => {
+                ["fs_bloom_mask_blend", "fs_bloom_mask_blend_lod"][lod]
+            }
+            BloomMask(..) => ["fs_bloom_mask", "fs_bloom_mask_lod"][lod],
             SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) if mask => {
                 ["fs_reactive_mask", "fs_reactive_mask_lod"][lod]
             }
@@ -612,6 +619,27 @@ impl PassPipeline {
                 },
             ),
             XRaySilhouette(_, f, s) => (s, f.into()),
+            BloomMask(key, s) => {
+                let blend = key.alpha.blend().map(|_| {
+                    let min = wgpu::BlendComponent {
+                        operation: wgpu::BlendOperation::Min,
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                    };
+                    wgpu::BlendState {
+                        color: min,
+                        alpha: min,
+                    }
+                });
+                (
+                    s,
+                    wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend,
+                        write_mask: wgpu::ColorWrites::RED,
+                    },
+                )
+            }
         };
         targets[0] = Some(first);
         if mrt.normal {

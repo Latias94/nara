@@ -188,4 +188,47 @@ impl DeviceData {
         self.finish_replay(context, draws);
         Ok(())
     }
+
+    pub(in crate::gpu) fn record_bloom_mask(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+        first: bool,
+    ) -> GpuResult {
+        let batches = &record.batches.bloom_masks;
+        let load = if first {
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let attachments =
+            ColorAttachments::new(graph, false, load, false, super::OpaqueMrt::COLOR)?;
+        debug_assert_eq!(
+            attachments
+                .color
+                .view
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            graph.attachment_eligible_for_memoryless(texture::COLOR),
+        );
+        let scene_color = graph.read(super::texture::OPAQUE_COLOR).ok();
+        let views = self.prepare_camera_replay(
+            context,
+            record,
+            batches,
+            DrawPass::BloomMask(record.samples),
+            (scene_color, None),
+        )?;
+
+        let mut pass = attachments.begin(context, "nara_3d_bloom_mask");
+        let executor = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views);
+        let draws = executor.draw_with(&mut pass, batches, |command, state, pass, batch| {
+            Ok(command.draw(state, pass, record.scene, batch.instances.clone()))
+        })?;
+        drop(pass);
+        self.finish_replay(context, draws);
+        Ok(())
+    }
 }

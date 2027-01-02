@@ -473,6 +473,76 @@ pub(super) fn plan_outline(
     Ok(())
 }
 
+pub(super) fn plan_bloom_mask(
+    _renderer: &Gpu3dPass,
+    graph: &mut ViewGraph<'_>,
+    depth: GraphTextureHandle,
+    scene_color: Option<GraphTextureHandle>,
+    multisampled: bool,
+) -> GpuResult {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+    let extent = graph.extent();
+    let (prior, first) = graph.shared_transient(
+        Render3dShared::BLOOM_MASK_LABEL,
+        texture::BLOOM_MASK,
+        PooledTextureDescriptor::target(extent, FORMAT),
+    )?;
+    let mask = if first {
+        prior
+    } else {
+        graph.next_version(prior)
+    };
+    if multisampled {
+        let mut descriptor = multisampled_color_descriptor(extent, FORMAT, 4);
+        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let scratch = graph.transient(texture::BLOOM_MASK, descriptor);
+        let mut reads = [depth, depth];
+        let mut read_count = 1;
+        if let Some(scene_color) = scene_color {
+            reads[read_count] = scene_color;
+            read_count += 1;
+        }
+        graph.add_pass(
+            PassId(Render3dShared::BLOOM_MASK_LABEL),
+            BLOOM_MASK_FIRST,
+            &reads[..read_count],
+            &[scratch.with_key(texture::COLOR)],
+        );
+        let resolve_reads = [
+            scratch.with_key(texture::COPY_SOURCE),
+            prior.with_key(texture::COPY_DESTINATION),
+        ];
+        graph.add_pass(
+            PassId("3d.bloom_mask_resolve"),
+            if first {
+                BLOOM_MASK_RESOLVE
+            } else {
+                BLOOM_MASK_RESOLVE_LOAD
+            },
+            &resolve_reads[..1 + usize::from(!first)],
+            &[mask.with_key(texture::BLOOM_MASK)],
+        );
+    } else {
+        let mut reads = [depth, prior, prior];
+        let mut read_count = 1 + usize::from(!first);
+        if let Some(scene_color) = scene_color {
+            reads[read_count] = scene_color;
+            read_count += 1;
+        }
+        graph.add_pass(
+            PassId(Render3dShared::BLOOM_MASK_LABEL),
+            if first {
+                BLOOM_MASK_FIRST
+            } else {
+                BLOOM_MASK_NEXT
+            },
+            &reads[..read_count],
+            &[mask.with_key(texture::COLOR)],
+        );
+    }
+    Ok(())
+}
+
 pub(super) const fn depth_descriptor(
     extent: Extent2d,
     samples: MsaaSamples,

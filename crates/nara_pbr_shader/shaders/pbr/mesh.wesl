@@ -791,6 +791,47 @@ fn fs_xray_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @loc
     return xray_silhouette_color(input, front);
 }
 
+fn bloom_mask_value(input: Varyings) -> f32 {
+    return saturate(surfaces[input.draw_surface.y & SURFACE_MASK].attenuation.w);
+}
+
+@fragment
+fn fs_bloom_mask(input: Varyings) -> @location(0) f32 {
+    return bloom_mask_value(input);
+}
+
+@fragment
+fn fs_bloom_mask_lod(input: Varyings) -> @location(0) f32 {
+    clip_lod(input);
+    return bloom_mask_value(input);
+}
+
+@fragment
+fn fs_bloom_mask_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    clip_alpha(coverage_surface(input, front));
+    return bloom_mask_value(input);
+}
+
+@fragment
+fn fs_bloom_mask_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    clip_alpha(coverage_surface(input, front));
+    clip_lod(input);
+    return bloom_mask_value(input);
+}
+
+@fragment
+fn fs_bloom_mask_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let alpha = saturate(coverage_surface(input, front).base_color.a);
+    return mix(1.0, bloom_mask_value(input), alpha);
+}
+
+@fragment
+fn fs_bloom_mask_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let alpha = saturate(coverage_surface(input, front).base_color.a);
+    clip_lod(input);
+    return mix(1.0, bloom_mask_value(input), alpha);
+}
+
 @if(!CUSTOM_MATERIAL)
 struct SkyVertex {
     @builtin(position) position: vec4<f32>,

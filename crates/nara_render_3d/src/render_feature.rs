@@ -91,11 +91,15 @@ impl Render3dShared {
     pub const VELOCITY_LABEL: &str = nara_render_core::gpu::post_process::VELOCITY_LABEL;
     /// On-demand 1× `R8Unorm`. Zero is stable and one is fully reactive.
     pub const REACTIVE_MASK_LABEL: &str = "3d.reactive_mask";
+    /// On-demand 1× `R8Unorm` selective bloom weight (`0.0` = exempt, `1.0` = full bloom).
+    /// Cleared to `1.0` and allocated only when a view has bloom enabled and at least one
+    /// material or feature opts in with `bloom_contribution < 1.0`.
+    pub const BLOOM_MASK_LABEL: &str = nara_render_core::gpu::post_process::BLOOM_MASK_LABEL;
 }
 
 /// Auxiliary surface outputs drawn against read-only reverse-Z depth.
 /// Normals and velocity replay at the raster sample count before nearest-depth resolve.
-/// Reactive coverage uses the resolved depth. Pipelines must
+/// Reactive coverage and selective bloom masks use the resolved depth. Pipelines must
 /// specialize on `view.color_format` and `view.sample_count`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureSurfaceOutputs {
@@ -103,6 +107,8 @@ pub enum FeatureSurfaceOutputs {
     Velocity,
     /// Write reactivity in the red channel. Use max blending for overlapping contributions.
     ReactiveMask,
+    /// Write selective bloom contribution (`0.0..=1.0`) in the red channel. Cleared to `1.0`.
+    BloomMask,
 }
 
 /// An insertion point for submission work or view draws.
@@ -241,6 +247,7 @@ bitflags::bitflags! {
         const WRITE_SURFACE_NORMALS = 1 << 14;
         const WRITE_SURFACE_VELOCITY = 1 << 16;
         const WRITE_REACTIVE_MASK = 1 << 17;
+        const WRITE_BLOOM_MASK = 1 << 18;
         /// Request all source scopes for a simulation shared by multiple cameras.
         const SHARED_SIMULATION = 1 << 15;
     }
@@ -1015,6 +1022,18 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         self.descriptor()
             .flags
             .contains(FeatureFlags::SCENE_LIGHTING)
+            && self.is_active_for_view(view)
+    }
+
+    /// Whether this feature has selective bloom-mask writes (`bloom_contribution < 1.0`) for
+    /// `view`. Defaults to `true` whenever [`FeatureFlags::WRITE_BLOOM_MASK`] is declared and
+    /// the feature is active; dynamic features (such as 3D sprites) can override this to return
+    /// `false` on views where every visible instance uses default `bloom_contribution == 1.0`,
+    /// keeping `3d.bloom_mask` unallocated.
+    fn writes_bloom_mask_for_view(&self, view: &ExtractedView) -> bool {
+        self.descriptor()
+            .flags
+            .contains(FeatureFlags::WRITE_BLOOM_MASK)
             && self.is_active_for_view(view)
     }
 

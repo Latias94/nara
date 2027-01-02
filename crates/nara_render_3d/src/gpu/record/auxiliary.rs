@@ -346,6 +346,16 @@ impl AuxiliaryPass<'_> {
                 );
                 return Ok(true);
             }
+            schedule::BLOOM_MASK_RESOLVE | schedule::BLOOM_MASK_RESOLVE_LOAD => {
+                gpu.raster_msaa(context.device).resolve_min_mask(
+                    context,
+                    pass.read(texture::COPY_SOURCE)?,
+                    pass.write(texture::BLOOM_MASK)?.target,
+                    step == schedule::BLOOM_MASK_RESOLVE_LOAD,
+                    view.viewport,
+                );
+                return Ok(true);
+            }
             _ => return Ok(false),
         }
         Ok(true)

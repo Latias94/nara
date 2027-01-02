@@ -229,6 +229,7 @@ pub(in crate::gpu) struct Material {
     pub(in crate::gpu) custom: Option<ShaderMaterial3d>,
     pub(in crate::gpu) mtoon: Option<MToonMaterial>,
     pub(super) double_sided: bool,
+    pub(in crate::gpu) bloom_contribution: f32,
     pub(in crate::gpu) source: Option<Arc<Material3dAsset>>,
     pub(super) key: MaterialKey,
     image_delta: u16,
@@ -243,6 +244,7 @@ pub(in crate::gpu) struct MaterialTable {
     pub(super) free: BTreeSet<usize>,
     default: Material3dAsset,
     images: Option<AssetSlotRevision>,
+    bloom_exempt_count: usize,
     pub(super) reported: HashSet<DetailLayerIssue>,
 }
 
@@ -352,6 +354,10 @@ impl MaterialTable {
         self.entries[slot].as_ref().expect("referenced material")
     }
 
+    pub(in crate::gpu) fn has_bloom_exempt(&self) -> bool {
+        self.bloom_exempt_count > 0
+    }
+
     pub(super) fn acquire(
         &mut self,
         world: &World,
@@ -385,12 +391,14 @@ impl MaterialTable {
             material.capture_textures(world);
             material
         });
+        let bloom_contribution = surface.bloom_contribution();
         let material = Some(Material {
             uses_tier2: mtoon.is_none()
                 && (images.has_detail()
                     || nara_render_data_3d::surface_packing::uses_tier2_layers(descriptor)),
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
+            bloom_contribution,
             images,
             custom,
             mtoon,
@@ -412,6 +420,9 @@ impl MaterialTable {
             self.surfaces.push(surface);
             slot
         };
+        if bloom_contribution < 1.0 {
+            self.bloom_exempt_count += 1;
+        }
         self.keys.insert(key, slot);
         Ok(slot)
     }
@@ -427,6 +438,9 @@ impl MaterialTable {
         let material = self.entries[slot].as_mut().expect("referenced material");
         material.references -= 1;
         if material.references == 0 {
+            if material.bloom_contribution < 1.0 {
+                self.bloom_exempt_count = self.bloom_exempt_count.saturating_sub(1);
+            }
             self.keys.remove(&material.key);
             self.entries[slot] = None;
             self.free.insert(slot);

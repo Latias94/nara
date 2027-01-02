@@ -898,7 +898,11 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             | "fs_outline_blend"
             | "fs_outline_blend_lod"
             | "fs_xray_mask"
-            | "fs_xray_mask_lod" => &[0],
+            | "fs_xray_mask_lod"
+            | "fs_bloom_mask_mask"
+            | "fs_bloom_mask_mask_lod"
+            | "fs_bloom_mask_blend"
+            | "fs_bloom_mask_blend_lod" => &[0],
             _ => &[],
         };
         assert_eq!(used, expected, "{}", entry.name);

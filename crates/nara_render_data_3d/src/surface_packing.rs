@@ -674,7 +674,15 @@ impl MaterialImages {
                 material.thickness_factor,
                 material.attenuation_distance.recip(),
             ],
-            attenuation: material.attenuation_color.to_vec3().extend(0.0).to_array(),
+            attenuation: material
+                .attenuation_color
+                .to_vec3()
+                .extend(if material.bloom_contribution.is_finite() {
+                    material.bloom_contribution.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                })
+                .to_array(),
             subsurface: material
                 .subsurface_color
                 .to_vec3()
@@ -743,6 +751,12 @@ pub fn pack_surface(mut surface: SurfaceData, fields: [u32; 6]) -> SurfaceData {
 }
 
 impl SurfaceData {
+    /// Bloom contribution factor in `[0, 1]` packed in `attenuation.w`.
+    #[must_use]
+    pub const fn bloom_contribution(&self) -> f32 {
+        self.attenuation[3]
+    }
+
     /// Match fragment.wesl's perceptual roughness floor. The stock metallic-roughness
     /// texture multiplies the authored value by a normalized channel.
     pub fn transmission_lod_fraction(&self) -> f32 {

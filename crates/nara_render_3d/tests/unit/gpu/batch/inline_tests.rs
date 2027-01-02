@@ -721,7 +721,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
                     samples,
                     crate::gpu::pipeline::OpaqueMrt::COLOR,
                 ),
-                (false, false),
+                (false, false, false),
             );
             assert_eq!(requests.insertions, 5);
             eprintln!(
@@ -948,7 +948,7 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
             crate::MsaaSamples::Off,
             crate::gpu::pipeline::OpaqueMrt::COLOR,
         ),
-        (true, false),
+        (true, false, false),
     );
     assert_eq!(requests.insertions, 5);
 }
@@ -1274,7 +1274,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
                 MsaaSamples::Off,
                 OpaqueMrt::COLOR,
             ),
-            (outlines, cloud),
+            (outlines, cloud, false),
         );
         (requests.finish(&scene), requests.capacities(entity))
     };
@@ -1359,7 +1359,7 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
                     MsaaSamples::Off,
                     OpaqueMrt::COLOR,
                 ),
-                (false, main),
+                (false, main, false),
             );
             assert_eq!(
                 cache.finish(&pass.scene.view(&pass.target_captures.active().scene)),
@@ -1463,7 +1463,7 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
         &scene,
         view,
         (wgpu::TextureFormat::Rgba16Float, samples, OpaqueMrt::COLOR),
-        (false, false),
+        (false, false, false),
     );
     for output in [SurfaceReplay::Normals, SurfaceReplay::Reflectance] {
         requests.capture_opaque_replay(
@@ -1728,7 +1728,7 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
             MsaaSamples::Off,
             OpaqueMrt::COLOR,
         ),
-        (false, false),
+        (false, false, false),
     );
     let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
     requests

@@ -340,6 +340,7 @@ pub(super) enum PassPipeline {
         bool,
     ),
     XRaySilhouette(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
+    BloomMask(MeshPipeline, MsaaSamples),
     Shadow(MeshPipeline),
 }
 
@@ -405,6 +406,7 @@ impl PassPipeline {
                 false,
             ),
             DrawPass::XRaySilhouette(format, samples) => Self::XRaySilhouette(key, format, samples),
+            DrawPass::BloomMask(samples) => Self::BloomMask(key, samples),
             DrawPass::Shadow => Self::Shadow(key),
         }
     }
@@ -456,7 +458,7 @@ impl PassPipeline {
             | Self::Motion(key, ..)
             | Self::Shadow(key)
             | Self::XRaySilhouette(key, ..) => key.alpha == PsoAlphaMode::Mask,
-            Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
+            Self::Outline(key, ..) | Self::BloomMask(key, ..) => key.alpha != PsoAlphaMode::Opaque,
             Self::Wireframe(..) | Self::Sky(..) => false,
         }
     }
@@ -511,7 +513,7 @@ impl PassPipeline {
                 Self::Motion(key, ..) | Self::XRaySilhouette(key, ..) => {
                     hooks.surface_override && key.alpha == PsoAlphaMode::Mask
                 }
-                Self::Outline(key, ..) => {
+                Self::Outline(key, ..) | Self::BloomMask(key, ..) => {
                     hooks.surface_override && key.alpha != PsoAlphaMode::Opaque
                 }
                 _ => false,

@@ -23,11 +23,13 @@ const FLAG_SHARP_BILINEAR: u8 = 1 << 1;
 const FLAG_HAS_CUSTOM_SHADER: u8 = 1 << 2;
 const FLAG_VERTEX_ALPHA_AS_AO: u8 = 1 << 3;
 const FLAG_INSTANCE_CUSTOM_X_AS_AO: u8 = 1 << 4;
+const FLAG_HAS_BLOOM_CONTRIBUTION: u8 = 1 << 5;
 const ALLOWED_MATERIAL_FLAGS: u8 = FLAG_HAS_CUSTOM_SHADER
     | FLAG_USE_VERTEX_COLORS
     | FLAG_SHARP_BILINEAR
     | FLAG_VERTEX_ALPHA_AS_AO
-    | FLAG_INSTANCE_CUSTOM_X_AS_AO;
+    | FLAG_INSTANCE_CUSTOM_X_AS_AO
+    | FLAG_HAS_BLOOM_CONTRIBUTION;
 
 impl Material3dAsset {
     /// Encodes NMAT v1 with a six-byte header (`NMAT` and a little-endian `u16` version)
@@ -46,6 +48,7 @@ impl Material3dAsset {
     /// wire bytes bit-identical. Bit 2 appends the custom shader product, optional interface
     /// digest, sorted parameters and texture bindings after the native material sections.
     /// Bits 3 and 4 reserve vertex alpha and instance custom X for indirect occlusion.
+    /// Bit 5 appends a trailing `f32` `bloom_contribution` factor when different from `1.0`.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
@@ -90,11 +93,13 @@ impl Material3dAsset {
                 descriptor.height_scale,
             ],
         );
+        let has_bloom_contribution = descriptor.bloom_contribution != 1.0;
         let material_flags = (u8::from(descriptor.use_vertex_colors) * FLAG_USE_VERTEX_COLORS)
             | (u8::from(descriptor.vertex_alpha_as_ao) * FLAG_VERTEX_ALPHA_AS_AO)
             | (u8::from(descriptor.instance_custom_x_as_ao) * FLAG_INSTANCE_CUSTOM_X_AS_AO)
             | (u8::from(descriptor.sharp_bilinear) * FLAG_SHARP_BILINEAR)
-            | (u8::from(descriptor.custom_shader.is_some()) * FLAG_HAS_CUSTOM_SHADER);
+            | (u8::from(descriptor.custom_shader.is_some()) * FLAG_HAS_CUSTOM_SHADER)
+            | (u8::from(has_bloom_contribution) * FLAG_HAS_BLOOM_CONTRIBUTION);
         bytes.push(material_flags);
         match descriptor.alpha_mode {
             AlphaMode::Opaque => bytes.push(0),
@@ -127,6 +132,9 @@ impl Material3dAsset {
         }
         if let Some(binding) = descriptor.custom_shader.as_deref() {
             write_custom(&mut bytes, binding)?;
+        }
+        if has_bloom_contribution {
+            write_floats(&mut bytes, [descriptor.bloom_contribution]);
         }
         Ok(bytes)
     }
@@ -203,6 +211,16 @@ impl Material3dAsset {
         } else {
             None
         };
+        let custom_shader = if material_flags & FLAG_HAS_CUSTOM_SHADER != 0 {
+            Some(Box::new(read_custom(&mut reader)?))
+        } else {
+            None
+        };
+        let bloom_contribution = if material_flags & FLAG_HAS_BLOOM_CONTRIBUTION != 0 {
+            reader.float()?
+        } else {
+            1.0
+        };
         let descriptor = Material3dDescriptor {
             shading_model,
             base_color: Color::rgba(r, g, b, a),
@@ -233,6 +251,7 @@ impl Material3dAsset {
             vertex_alpha_as_ao: material_flags & FLAG_VERTEX_ALPHA_AS_AO != 0,
             instance_custom_x_as_ao: material_flags & FLAG_INSTANCE_CUSTOM_X_AS_AO != 0,
             sharp_bilinear,
+            bloom_contribution,
             base_color_texture,
             metallic_roughness_texture,
             normal_texture,
@@ -249,11 +268,7 @@ impl Material3dAsset {
             anisotropy_texture,
             height_texture,
             mtoon,
-            custom_shader: if material_flags & FLAG_HAS_CUSTOM_SHADER != 0 {
-                Some(Box::new(read_custom(&mut reader)?))
-            } else {
-                None
-            },
+            custom_shader,
         };
         reader.finish()?;
         Ok(Self::new(descriptor)?)

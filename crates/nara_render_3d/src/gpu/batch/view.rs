@@ -85,6 +85,7 @@ pub(in crate::gpu) struct ViewBatches {
     pub(in crate::gpu) shadow_materials: Vec<usize>,
     pub(in crate::gpu) outline_materials: HashMap<(Entity, MeshPipeline), usize>,
     pub(in crate::gpu) xray_materials: HashMap<(Entity, MeshPipeline), usize>,
+    pub(in crate::gpu) bloom_mask_materials: HashMap<(Entity, MeshPipeline), usize>,
     pub(in crate::gpu) viewport: nara_render_core::ViewportRect,
     pub(in crate::gpu) min_screen_pixels: f32,
     pub(in crate::gpu) camera: ViewGeometry,
@@ -105,6 +106,7 @@ pub(in crate::gpu) struct ViewBatches {
     pub(in crate::gpu) outlines: Vec<DrawBatch>,
     pub(in crate::gpu) mtoon_outlines: Vec<DrawBatch>,
     pub(in crate::gpu) xray_silhouettes: Vec<DrawBatch>,
+    pub(in crate::gpu) bloom_masks: Vec<DrawBatch>,
     pub(super) scene_color_opaque: usize,
     pub(super) transmission_opaque: usize,
     pub(super) transparent_z_write: usize,
@@ -285,6 +287,8 @@ impl ViewBatches {
         self.outline_materials.clear();
         self.xray_silhouettes.clear();
         self.xray_materials.clear();
+        self.bloom_masks.clear();
+        self.bloom_mask_materials.clear();
         if outline {
             outline_batches(
                 scene,
@@ -304,6 +308,18 @@ impl ViewBatches {
                 indices,
                 &mut self.xray_silhouettes,
                 &mut self.xray_materials,
+            )?;
+        }
+        if scene.instances.materials.has_bloom_exempt()
+            && self.shading != CameraShading3d::Wireframe
+        {
+            bloom_mask_batches(
+                scene,
+                &self.cull,
+                &self.batches,
+                indices,
+                &mut self.bloom_masks,
+                &mut self.bloom_mask_materials,
             )?;
         }
         self.partition_layers(scene);

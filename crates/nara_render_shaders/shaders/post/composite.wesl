@@ -35,7 +35,7 @@ struct Settings {
     ca_grain_params: vec4f,
     grain_size: f32,
     grain_seed: u32,
-    _pad0: u32,
+    has_bloom_mask: u32,
     _pad1: u32,
 };
 
@@ -44,6 +44,7 @@ struct Settings {
 @group(1) @binding(0) var<uniform> settings: Settings;
 @group(2) @binding(0) var bloom: texture_2d<f32>;
 @group(3) @binding(0) var exposure_or_velocity: texture_2d<f32>;
+@group(3) @binding(1) var bloom_mask: texture_2d<f32>;
 
 
 @vertex
@@ -64,7 +65,16 @@ fn highlight(pixel: vec2i) -> vec3f {
     let knee = settings.bloom_soft_knee;
     let transition = clamp(excess + knee, 0.0, 2.0 * knee);
     let soft = transition * transition / max(4.0 * knee, 0.00001);
-    return rgb * (max(excess, soft) / max(peak, 0.00001));
+    var weight = 1.0;
+    if settings.has_bloom_mask != 0u {
+        let r = settings.motion_region;
+        let size = max(settings.view_rect.zw, vec2f(1.0));
+        let local = clamp(vec2f(pixel) + vec2f(0.5), vec2f(0.0), size);
+        let mask_raster = vec2f(r.active_rect.xy) + (local / size) * vec2f(r.active_rect.zw) + settings.velocity_offset;
+        let raw = textureLoad(bloom_mask, region_clamp_texel(r, vec2i(floor(mask_raster))), 0).r;
+        weight = clamp(sanitize_post_color(vec4f(raw, 0.0, 0.0, 0.0), 0.0).r, 0.0, 1.0);
+    }
+    return rgb * (max(excess, soft) / max(peak, 0.00001)) * weight;
 }
 
 @fragment

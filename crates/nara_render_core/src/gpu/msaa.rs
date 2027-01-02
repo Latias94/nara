@@ -26,7 +26,9 @@ pub struct MsaaPipelines {
     clear_groups: super::ResidencyBindGroupCache<(wgpu::RenderPipeline, wgpu::Buffer)>,
     color_sources: super::ResidencyBindGroupCache<(wgpu::RenderPipeline, wgpu::TextureView)>,
     depth_sources: super::ResidencyBindGroupCache<wgpu::TextureView>,
+    mask_sources: super::ResidencyBindGroupCache<wgpu::TextureView>,
     resolve_depth: Option<wgpu::RenderPipeline>,
+    resolve_min_mask: Option<wgpu::RenderPipeline>,
     clear_depth: Option<wgpu::RenderPipeline>,
     clear_outline: Option<wgpu::RenderPipeline>,
 }
@@ -44,7 +46,9 @@ impl MsaaPipelines {
             clear_groups: Default::default(),
             color_sources: Default::default(),
             depth_sources: Default::default(),
+            mask_sources: Default::default(),
             resolve_depth: None,
+            resolve_min_mask: None,
             clear_depth: None,
             clear_outline: None,
         }
@@ -55,6 +59,7 @@ impl MsaaPipelines {
         self.clear_groups.begin_frame();
         self.color_sources.begin_frame();
         self.depth_sources.begin_frame();
+        self.mask_sources.begin_frame();
     }
 
     /// None copies a color source. Some selects a viewport clear, with or without depth.
@@ -277,6 +282,48 @@ impl MsaaPipelines {
         };
         let mut pass =
             begin_depth_pass_with_load(context, "nara_3d_msaa_resolve_depth", target.view, load);
+        set_viewport(&mut pass, viewport);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+    }
+
+    /// Conservatively resolves a multisampled `R8Unorm` mask by taking the minimum across samples.
+    /// This prevents bright bloom-exempt silhouettes from leaking fractional background mask values.
+    pub fn resolve_min_mask(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: super::GraphTexture<'_>,
+        target: RenderTargetView<'_>,
+        preserve: bool,
+        viewport: ViewportRect,
+    ) {
+        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
+        let pipeline = self.resolve_min_mask.get_or_insert_with(|| {
+            create_pipeline(
+                context.device,
+                &self.shader,
+                ("nara_3d_msaa_resolve_min_mask", "fs_resolve_min_mask"),
+                Some(wgpu::TextureFormat::R8Unorm),
+                1,
+                None,
+                cache,
+            )
+        });
+        let binding =
+            self.mask_sources
+                .optional(source.target.view.clone(), [source.allocation_id], || {
+                    source_binding(context.device, pipeline, 3, source.target.view)
+                });
+        let load = if preserve {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE)
+        };
+        let mut pass =
+            begin_color_pass(context, target.view, "nara_3d_msaa_resolve_min_mask", load);
         set_viewport(&mut pass, viewport);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);

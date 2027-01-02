@@ -116,6 +116,9 @@ impl SharedPlan {
                     & (FeatureFlags::WRITE_SURFACE_NORMALS
                         | FeatureFlags::WRITE_SURFACE_VELOCITY
                         | FeatureFlags::WRITE_REACTIVE_MASK);
+                if feature.writes_bloom_mask_for_view(view) {
+                    plan.surface_writes |= FeatureFlags::WRITE_BLOOM_MASK;
+                }
                 plan.screen_depth |= declared.flags.contains(FeatureFlags::SCREEN_DEPTH);
                 plan.opaque_history |= declared.flags.contains(FeatureFlags::OPAQUE_HISTORY);
                 if declared.stage == RenderFeature3dStage::AfterOpaque
@@ -472,6 +475,7 @@ fn validate_compute_only(
             | FeatureFlags::WRITE_SURFACE_NORMALS
             | FeatureFlags::WRITE_SURFACE_VELOCITY
             | FeatureFlags::WRITE_REACTIVE_MASK
+            | FeatureFlags::WRITE_BLOOM_MASK
             | FeatureFlags::LATE_DRAW);
     let hook = descriptor
         .shared_reads
