@@ -34,7 +34,7 @@ fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
     next[1500] =
         DrawData::from_transform(nara_core::Affine3A::from_translation(Vec3::X), Vec3::ZERO)
             .unwrap();
-    assert_eq!(upload(&next), (1500, 224));
+    assert_eq!(upload(&next), (1500, size_of::<DrawData>()));
     assert_eq!(pose_changes(&next, &next, None).len(), 0);
     next[42].skin_offset = INVALID_POSE;
     assert_eq!(pose_changes(&resident, &next, None), [42..43, 1500..1501]);
@@ -46,10 +46,11 @@ fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
 
 #[test]
 fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
+    const STRIDE: usize = size_of::<DrawData>();
     let mut mirror = PoseMirror::default();
     let mut data = vec![DrawData::zeroed(); 50_000];
     let mut revisions: Vec<_> = (1..=50_000).collect();
-    let mut gpu = vec![0xff; 11_200_000];
+    let mut gpu = vec![0xff; 50_000 * STRIDE];
     let mut upload = |data: &[DrawData], hints: &[u64], bytes, calls| {
         let mut writes = Vec::new();
         mirror
@@ -70,31 +71,31 @@ fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
         assert!(gpu[..std::mem::size_of_val(data)] == *bytemuck::cast_slice::<_, u8>(data));
         writes
     };
-    upload(&data, &revisions, 11_200_000, 1);
+    upload(&data, &revisions, 50_000 * STRIDE, 1);
     upload(&data, &revisions, 0, 0);
     for i in [0, 49_999] {
         data[i].skin_offset = 1;
         revisions[i] += 50_000;
     }
     assert_eq!(
-        upload(&data, &revisions, 448, 2),
-        [(0, 224), (49_999 * 224, 224)]
+        upload(&data, &revisions, 2 * STRIDE, 2),
+        [(0, STRIDE), (49_999 * STRIDE, STRIDE)]
     );
     for i in [0, 1] {
         data[i].skin_offset = 2;
         revisions[i] += 100_000;
     }
-    assert_eq!(upload(&data, &revisions, 448, 1), [(0, 448)]);
+    assert_eq!(upload(&data, &revisions, 2 * STRIDE, 1), [(0, 2 * STRIDE)]);
     data.swap(0, 49_999);
     revisions.swap(0, 49_999);
-    upload(&data, &revisions, 448, 2);
+    upload(&data, &revisions, 2 * STRIDE, 2);
     upload(&data[..40_000], &revisions[..40_000], 0, 0);
-    upload(&data, &revisions, 2_240_000, 1);
+    upload(&data, &revisions, 10_000 * STRIDE, 1);
     for i in (0..170).step_by(10) {
         data[i].skin_offset = INVALID_POSE;
         revisions[i] = 0;
     }
-    upload(&data, &revisions, 11_200_000, 1);
+    upload(&data, &revisions, 50_000 * STRIDE, 1);
 }
 
 #[cfg(not(target_family = "wasm"))]

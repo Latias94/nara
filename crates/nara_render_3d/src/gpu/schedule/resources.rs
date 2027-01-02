@@ -33,6 +33,8 @@ pub(in crate::gpu) mod texture {
         OPAQUE_COLOR => "3d.scene_color_copy",
         OIT_ACCUM => "3d.oit_accum",
         OIT_REVEAL => "3d.oit_reveal",
+        XRAY_COLOR => "3d.xray_color",
+        XRAY_DEPTH => "3d.xray_depth",
         DECAL_EXCLUSIONS => "3d.decal_exclusions",
         SSR_SURFACE => crate::Render3dShared::SSR_SURFACE_LABEL,
         SSR_F0 => crate::Render3dShared::SSR_F0_LABEL,
@@ -51,6 +53,8 @@ pub(in crate::gpu) const ATLAS: ViewStepId = ViewStepId::new("atlas");
 pub(in crate::gpu) const DEPTH: ViewStepId = ViewStepId::new("depth");
 pub(in crate::gpu) const OPAQUE: ViewStepId = ViewStepId::new("opaque");
 pub(in crate::gpu) const MTOON_OUTLINE: ViewStepId = ViewStepId::new("mtoon_outline");
+pub(in crate::gpu) const XRAY_SILHOUETTE: ViewStepId = ViewStepId::new("xray_silhouette");
+pub(in crate::gpu) const XRAY_COMPOSITE: ViewStepId = ViewStepId::new("xray_composite");
 pub(in crate::gpu) const TRANSPARENT_Z_WRITE: ViewStepId = ViewStepId::new("transparent_z_write");
 pub(in crate::gpu) const TRANSPARENT_PRE_OIT: ViewStepId = ViewStepId::new("transparent_pre_oit");
 pub(in crate::gpu) const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");

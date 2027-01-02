@@ -121,9 +121,10 @@ impl PipelineCompiler {
                 DrawLayer::SceneColorOpaque | DrawLayer::TransparentWithZWrite
             ),
             MToonOutline(_, _, _, layer, _) => layer < DrawLayer::Transparent,
-            Depth(..) | Shadow(_) | SurfaceReplay(_, _, reflectance::SurfaceReplay::Center, _) => {
-                true
-            }
+            Depth(..)
+            | Shadow(_)
+            | SurfaceReplay(_, _, reflectance::SurfaceReplay::Center, _)
+            | XRaySilhouette(..) => true,
             _ => false,
         };
         use wgpu::CompareFunction::*;
@@ -440,6 +441,7 @@ impl PassPipeline {
             | SurfaceReplay(k, ..)
             | Outline(k, ..)
             | MToonOutline(k, ..)
+            | XRaySilhouette(k, ..)
             | Shadow(k) => Some(k),
         }
     }
@@ -518,13 +520,16 @@ impl PassPipeline {
             Sky(..) => unreachable!(),
             Wireframe(..) => ["fs_wireframe", "fs_wireframe_lod"][lod],
             Shadow(_) if mask => "fs_shadow_mask",
+            Shadow(_) => return key.dithered.then_some("fs_shadow_lod"),
             Depth(..) if mask => ["fs_depth_mask", "fs_depth_mask_lod"][lod],
-            Depth(..) | Shadow(_) => return key.dithered.then_some("fs_depth_lod"),
+            Depth(..) => return key.dithered.then_some("fs_depth_lod"),
             Outline(..) if mask => ["fs_outline_mask", "fs_outline_mask_lod"][lod],
             Outline(..) if key.alpha.blend().is_some() => {
                 ["fs_outline_blend", "fs_outline_blend_lod"][lod]
             }
             Outline(..) => ["fs_outline", "fs_outline_lod"][lod],
+            XRaySilhouette(..) if mask => ["fs_xray_mask", "fs_xray_mask_lod"][lod],
+            XRaySilhouette(..) => ["fs_xray", "fs_xray_lod"][lod],
             SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) if mask => {
                 ["fs_reactive_mask", "fs_reactive_mask_lod"][lod]
             }
@@ -606,6 +611,7 @@ impl PassPipeline {
                     ..OUTLINE_FORMAT.into()
                 },
             ),
+            XRaySilhouette(_, f, s) => (s, f.into()),
         };
         targets[0] = Some(first);
         if mrt.normal {

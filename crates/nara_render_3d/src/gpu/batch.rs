@@ -233,10 +233,12 @@ impl ViewDraws {
                     replacements: HashSet::new(),
                     shadow_materials: Vec::new(),
                     outline_materials: HashMap::new(),
+                    xray_materials: HashMap::new(),
                     viewport: view.viewport,
                     min_screen_pixels,
                     outlines: Vec::new(),
                     mtoon_outlines: Vec::new(),
+                    xray_silhouettes: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
                     transparent_z_write: 0,
@@ -324,7 +326,10 @@ impl ViewDraws {
                             clip,
                             settings.is_some_and(|s| s.portals),
                             &mut self.cpu_visibility,
-                            |id, layers| batches.visibility.sees(id, layers),
+                            |id, layers| {
+                                batches.visibility.sees(id, layers)
+                                    && !scene.instances.is_cutaway_active(view.id, id)
+                            },
                         )
                         .expect("nonempty visibility scene");
                     self.scratch.append_view(
@@ -335,6 +340,15 @@ impl ViewDraws {
                             let Some(bounds) = draw.world_bounds(&cull, camera.forward) else {
                                 return true;
                             };
+                            if scene.has_xrays
+                                && shading != CameraShading3d::Wireframe
+                                && material.alpha.blend().is_none()
+                                && scene.xray_entity(draw.entity)
+                            {
+                                // Keep occluded X-Ray units past software depth culling while
+                                // still honoring portal rooms, frustum, layers, and exclusions.
+                                return cpu.is_room_visible(draw.entity, &bounds);
+                            }
                             if !cpu.is_visible(draw.entity, &bounds) {
                                 return false;
                             }
@@ -900,6 +914,93 @@ fn mtoon_outline_batches(
             .try_reserve(1)
             .map_err(|_| "3D MToon outline batches")?;
         outlines.push(batch.clone());
+    }
+    Ok(())
+}
+
+fn xray_silhouette_batches(
+    scene: &Scene,
+    cull: &RelativeViewCull,
+    forward: Vec3,
+    batches: &[DrawBatch],
+    instances: &[u32],
+    xrays: &mut Vec<DrawBatch>,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
+) -> Result<(), &'static str> {
+    for batch in batches {
+        let batch_draw = &scene.instances.draws[batch.draw];
+        if scene
+            .instances
+            .materials
+            .get(batch_draw.material)
+            .alpha
+            .blend()
+            .is_some()
+        {
+            continue;
+        }
+        let mut start = batch.instances.start;
+        let indices = &instances[start as usize..batch.instances.end as usize];
+        if !scene.xray(batch.draw)
+            && scene
+                .instances
+                .dense_run(batch.draw as u32, indices)
+                .is_some_and(|run| run.len() == indices.len())
+        {
+            continue;
+        }
+        let active = |index: u32| {
+            let draw = &scene.instances.draws[index as usize];
+            scene.xray(index as usize)
+                && scene
+                    .instances
+                    .materials
+                    .get(draw.material)
+                    .alpha
+                    .blend()
+                    .is_none()
+                && draw
+                    .effective_bounds(cull, forward)
+                    .is_none_or(|bounds| cull.frustum.intersects_aabb(bounds))
+        };
+        for run in indices.chunk_by(|&first, &second| active(first) == active(second)) {
+            let end = start + run.len() as u32;
+            if active(run[0]) {
+                let entity = |index: u32| scene.instances.draws[index as usize].entity;
+                for host in run.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    let index = host[0] as usize;
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    let lod_custom = draw.multi.is_some()
+                        && scene.instances.multi_lods(draw.entity).any(|lod| {
+                            scene
+                                .instances
+                                .materials
+                                .get(lod.draw(draw).material)
+                                .custom
+                                .is_some()
+                        });
+                    if material.custom.is_some() || lod_custom {
+                        materials
+                            .try_reserve(1)
+                            .map_err(|_| "3D X-Ray silhouette materials")?;
+                        materials
+                            .entry((draw.entity, MeshPipeline::for_draw(draw, material.alpha)))
+                            .or_insert(index);
+                    }
+                }
+                xrays
+                    .try_reserve(1)
+                    .map_err(|_| "3D X-Ray silhouette batches")?;
+                xrays.push(DrawBatch {
+                    draw: run[0] as usize,
+                    instances: start..end,
+                    indirect: None,
+                    layer: batch.layer,
+                });
+            }
+            start = end;
+        }
     }
     Ok(())
 }

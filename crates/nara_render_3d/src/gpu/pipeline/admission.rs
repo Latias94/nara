@@ -308,6 +308,25 @@ impl Auxiliary {
                     ],
                 )
             }
+            XRayComposite(format, s) => {
+                samples = s;
+                let msaa = s == 4;
+                let base = if msaa { 3 } else { 0 };
+                (
+                    "xray_composite",
+                    if msaa {
+                        "fs_composite_msaa"
+                    } else {
+                        "fs_composite"
+                    },
+                    vec![format],
+                    vec![
+                        sample(base, msaa),
+                        depth(base + 1, msaa),
+                        depth(base + 2, msaa),
+                    ],
+                )
+            }
             SsrDelta => {
                 samples = 4;
                 ("ssr_delta", "fs_color", vec![Hdr], vec![sample(0, false)])
@@ -454,6 +473,9 @@ impl Auxiliary {
             });
         } else if matches!(self, Self::OitComposite(..)) {
             targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        } else if matches!(self, Self::XRayComposite(..)) {
+            targets[0].as_mut().unwrap().blend =
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         }
         if let Self::MrtClear(format, mrt) = self {
             targets = mrt.background_targets(format)[..mrt.count()].to_vec();
@@ -511,7 +533,7 @@ impl Auxiliary {
                     if spec.depth {
                         attachment(gpu, DEPTH_FORMAT, spec.samples, false)?;
                     }
-                    let blend = matches!(self, OitComposite(..) | SsrDelta);
+                    let blend = matches!(self, OitComposite(..) | XRayComposite(..) | SsrDelta);
                     spec.colors
                         .iter()
                         .try_for_each(|&f| attachment(gpu, f, spec.samples, blend))

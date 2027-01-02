@@ -81,6 +81,8 @@ pub(super) struct ViewData {
     pub(super) cloud_shadow_bounds: [f32; 4],
     pub(super) cloud_shadow_direction: [f32; 4],
     pub decal_view: [u32; 4],
+    pub(super) cutaway_floor: [f32; 4],
+    pub(super) cutaway_sightline: [f32; 4],
 }
 
 impl ViewData {
@@ -127,6 +129,8 @@ pub(super) struct SceneWorld {
 
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
     outlined: Option<HashMap<Entity, Outline3d>>,
+    xray_markers: CachedQuery<(Entity, &'static crate::OccludedSilhouette3d)>,
+    xrays: Option<HashMap<Entity, crate::OccludedSilhouette3d>>,
     light_scene: SceneLights,
     area_lights: CachedQuery<(nara_ecs::EntityRef<'static>, &'static crate::AreaLight3d)>,
     pub(super) reflection_extractor: ReflectionExtractor,
@@ -138,6 +142,7 @@ pub(super) struct SceneWorld {
 pub(super) struct CapturedScene {
     pub(super) bindless: super::material::BindlessPlan,
     pub(super) has_outlines: bool,
+    pub(super) has_xrays: bool,
     pub(super) first_outline_view: usize,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     debug_views: HashMap<RenderViewId, RenderDebugView3d>,
@@ -180,6 +185,7 @@ impl CapturedScene {
 
     pub(super) fn clear(&mut self) {
         self.has_outlines = false;
+        self.has_xrays = false;
         self.views.clear();
         self.debug_views.clear();
         self.view_order.clear();
@@ -346,6 +352,7 @@ pub(super) struct ViewSettings {
     pub(super) ssr: bool,
     ssr_with_msaa: bool,
     pub(super) outline: crate::OutlineSettings3d,
+    pub(super) tactical_cutaway: Option<crate::TacticalCutawaySettings3d>,
     pub(super) taa: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
     pub(super) fog: Option<Fog3d>,
@@ -702,6 +709,10 @@ impl SceneWorld {
                         .get::<crate::OutlineSettings3d>(view.camera_entity)
                         .copied()
                         .unwrap_or_default(),
+                    tactical_cutaway: world
+                        .get::<crate::TacticalCutawaySettings3d>(view.camera_entity)
+                        .copied()
+                        .filter(crate::TacticalCutawaySettings3d::is_active),
                     ssr: false,
                     ssr_with_msaa: false,
                     auto_exposure: world
@@ -773,6 +784,7 @@ impl SceneWorld {
             })
         {
             self.outlined = None;
+            self.xrays = None;
             cache.has_lightmaps = None;
             cache.bindless_limits = None;
         }
@@ -789,6 +801,10 @@ impl SceneWorld {
             target.has_outlines =
                 !outlined.is_empty() && self.instances.set_outline_colors(outlined);
         }
+        let xrays = self
+            .xrays
+            .get_or_insert_with(|| capture_xrays(world, self.xray_markers.iter(world)));
+        target.has_xrays = !xrays.is_empty() && self.instances.set_xray_params(xrays);
         target.quality = nara_render_settings::ResolvedRenderConfig::for_world(world).quality;
         target.shadow_filter = world.get_resource().copied().unwrap_or_default();
         target.transparency = world.get_resource().copied().unwrap_or_default();
@@ -888,6 +904,20 @@ impl Scene<'_> {
             .get(&self.instances.draws[slot].entity)
             .map(|outline| outline.occluded)
             .filter(|_| self.has_outlines)
+    }
+
+    pub(super) fn xray_entity(&self, entity: Entity) -> bool {
+        self.has_xrays
+            && self
+                .world
+                .xrays
+                .as_ref()
+                .and_then(|map| map.get(&entity))
+                .is_some_and(crate::OccludedSilhouette3d::is_active)
+    }
+
+    pub(super) fn xray(&self, slot: usize) -> bool {
+        self.xray_entity(self.instances.draws[slot].entity)
     }
 }
 
@@ -1142,6 +1172,40 @@ fn capture_outlines<'a>(
         }
     }
     outlined
+}
+
+fn capture_xrays<'a>(
+    world: &World,
+    markers: impl Iterator<Item = (Entity, &'a crate::OccludedSilhouette3d)>,
+) -> HashMap<Entity, crate::OccludedSilhouette3d> {
+    let mut xrays = HashMap::new();
+    let mut scopes = HashMap::new();
+    for (entity, marker) in markers {
+        if !marker.is_active() {
+            continue;
+        }
+        xrays.insert(entity, *marker);
+        if world.get::<ModelScene3d>(entity).is_some() || world.get::<ModelNode3d>(entity).is_some()
+        {
+            scopes.insert(entity, *marker);
+        }
+    }
+    let mut pending = Vec::new();
+    let mut visited = HashSet::new();
+    for (&root, &silhouette) in &scopes {
+        if let Some(children) = world.get::<Children>(root) {
+            pending.extend(children.iter().copied());
+        }
+        while let Some(entity) = pending.pop() {
+            if !scopes.contains_key(&entity) && visited.insert(entity) {
+                xrays.entry(entity).or_insert(silhouette);
+                if let Some(children) = world.get::<Children>(entity) {
+                    pending.extend(children.iter().copied());
+                }
+            }
+        }
+    }
+    xrays
 }
 
 fn color_array(color: Color) -> [f32; 4] {

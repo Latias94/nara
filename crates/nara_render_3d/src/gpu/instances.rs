@@ -245,6 +245,40 @@ impl InstanceTable {
         found
     }
 
+    pub(super) fn set_xray_params(
+        &mut self,
+        xrays: &HashMap<Entity, nara_render_data_3d::OccludedSilhouette3d>,
+    ) -> bool {
+        let mut found = false;
+        let mut order = self.order.as_slice();
+        while let Some(&slot) = order.first() {
+            let draw = &self.draws[slot];
+            let (slots, rest) = order.split_at(self.host_len(draw));
+            order = rest;
+            if let Some(&silhouette) = xrays.get(&draw.entity)
+                && silhouette.is_active()
+            {
+                found = true;
+                let packed = pod::pack_xray_params(silhouette);
+                for &slot in slots {
+                    if self.data[slot].xray_params != packed {
+                        self.data[slot].xray_params = packed;
+                        self.dirty.insert(slot);
+                    }
+                }
+            }
+        }
+        for slot in self.order.len()..self.draws.len() {
+            let source = self.order[self.draws[slot].order];
+            let params = self.data[source].xray_params;
+            if self.data[slot].xray_params != params {
+                self.data[slot].xray_params = params;
+                self.dirty.insert(slot);
+            }
+        }
+        found
+    }
+
     /// Returns a copy of the latest instance work counters.
     #[must_use]
     pub(super) fn metrics_snapshot(&self) -> MultiMesh3dUpdateMetrics {
@@ -689,6 +723,7 @@ impl InstanceTable {
             data.lightmap_meta = previous.lightmap_meta;
             data.shadowmask_lights = previous.shadowmask_lights;
             data.outline_color = previous.outline_color;
+            data.xray_params = previous.xray_params;
         }
         let mesh = MeshKey(Arc::clone(mesh));
         let (local_bounds, uncertain_winding) = if deformed {

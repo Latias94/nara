@@ -366,6 +366,7 @@ struct PreparedTick {
     delta: Duration,
     effective_delta: Duration,
     uro_accumulated_delta: Duration,
+    #[cfg(feature = "skeletal-3d")]
     cut_halflife: Option<f32>,
     pending_inertialize_cut: Option<f32>,
     installing: bool,
@@ -654,6 +655,7 @@ fn prepare(
         delta,
         effective_delta: if skip_pose_eval { delta } else { accumulated },
         uro_accumulated_delta: if skipped { accumulated } else { Duration::ZERO },
+        #[cfg(feature = "skeletal-3d")]
         cut_halflife,
         pending_inertialize_cut: cut_halflife.filter(|_| skipped),
         installing,

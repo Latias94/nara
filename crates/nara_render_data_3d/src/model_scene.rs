@@ -584,7 +584,7 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
         (
             auto_spring::sync_channels
                 .in_set(nara_scene::spatial::SpatialSet::PosePostProcess)
-                .after(nara_animation::PosePostProcessSet::SolveIk)
+                .before(nara_animation::PosePostProcessSet::Prepare)
                 .before(nara_animation::PosePostProcessSet::SecondaryMotion),
             sync_render_properties
                 .in_set(nara_scene::spatial::SpatialConsumerSet::SyncRenderProperties),

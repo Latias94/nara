@@ -323,6 +323,7 @@ impl<T> Spring<T> {
         }
     }
 
+    #[cfg(any(feature = "skeletal-3d", test))]
     fn advance(&mut self, locals: &mut [afterpose::Transform], dt: f32, cut: Option<f32>) -> bool {
         self.advance_with_velocities(locals, None, dt, cut)
     }

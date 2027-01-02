@@ -247,6 +247,7 @@ pub(super) fn plan(
     let needs_screen_depth = needs_gtao || shared_plan.screen_depth;
     let needs_decals = renderer.has_decals(batches, opaque.active);
     let has_mtoon_outline = !batches.mtoon_outlines.is_empty();
+    let has_xray_silhouette = !batches.xray_silhouettes.is_empty();
     let has_transparent_z_write = !batches.transparent_z_write().is_empty();
     let has_pre_oit_transparent = batches.has_pre_oit_transparent();
     let transparency_effects = renderer.has_transparency_effects(batches);
@@ -343,6 +344,7 @@ pub(super) fn plan(
             }),
             needs_decals,
             has_mtoon_outline,
+            has_xray_silhouette,
             scene_color_opaque,
             reflectance,
             before_transparent,

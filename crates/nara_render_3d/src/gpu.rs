@@ -132,6 +132,7 @@ mod shadow_pass;
 mod shadows;
 pub mod skinning;
 mod view_pass;
+mod xray;
 
 use batch::{ViewBatches, ViewDraws};
 use clusters::ClusterLists;
@@ -746,6 +747,7 @@ struct DeviceData {
     sky_groups: bindings::PassBindings,
     msaa: Option<MsaaPipelines>,
     oit: oit::OitComposite,
+    xray: xray::XRayComposite,
     motion: motion::MotionPipelines,
     pre_skin: skinning::PreSkinRuntime,
 }
@@ -826,6 +828,7 @@ impl DeviceData {
             sky_groups: Default::default(),
             msaa: None,
             oit: oit::OitComposite::default(),
+            xray: xray::XRayComposite::default(),
             motion: motion::MotionPipelines::default(),
             pre_skin: Default::default(),
         })

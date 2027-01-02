@@ -181,6 +181,17 @@ impl DeviceData {
                 {
                     continue;
                 }
+                if matches!(pass, DrawPass::XRaySilhouette(..))
+                    && scene
+                        .instances
+                        .materials
+                        .get(level_draw.material)
+                        .alpha
+                        .blend()
+                        .is_some()
+                {
+                    continue;
+                }
                 let surface = lod.surface_override();
                 let has_override = lod.material_id().is_some();
                 let (_, bindings) = prepare(context, &level_draw, indirect || has_override)?;
@@ -418,6 +429,7 @@ pub(super) enum DrawPass {
     SurfaceReplay(MsaaSamples, super::reflectance::SurfaceReplay),
     Outline(MsaaSamples),
     MToonOutline(wgpu::TextureFormat, MsaaSamples, DrawLayer),
+    XRaySilhouette(wgpu::TextureFormat, MsaaSamples),
     Shadow,
 }
 

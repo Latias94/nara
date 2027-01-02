@@ -36,6 +36,10 @@ struct ViewData {
     cloud_shadow_bounds: vec4<f32>,
     cloud_shadow_direction: vec4f,
     decal_view: vec4<u32>,
+    // Tactical cutaway: (rebased_floor_y, inv_band, max_loss, sightline_depth_cutoff)
+    cutaway_floor: vec4<f32>,
+    // Tactical sightline peephole: (target_px.x, target_px.y, radius_px, softness_px)
+    cutaway_sightline: vec4<f32>,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.
@@ -115,6 +119,8 @@ struct DrawData {
     lightmap_meta: vec3u,
     outline_color: u32,
     shadowmask_lights: array<vec4u, 4>,
+    // Occluded X-Ray silhouette: x = packed RGBA8 tint, y = rim_power(low16) | fill_opacity(high16).
+    xray_params: vec4u,
 };
 
 struct DrawAppearance {
@@ -264,6 +270,8 @@ const REFLECTED_TRANSFORM: u32 = 2u;
 const REFLECTED_SKIN: u32 = 8u;
 const NO_SHADOW_RECEIVER: u32 = 16u;
 const USES_SCENE_COLOR: u32 = 32u;
+const CUTAWAY_FLOOR_RECEIVER: u32 = 1u << 10u;
+const CUTAWAY_SIGHTLINE_RECEIVER: u32 = 1u << 11u;
 
 struct Vertex {
     @location(0) position: vec3<f32>,

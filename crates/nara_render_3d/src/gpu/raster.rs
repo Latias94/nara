@@ -241,6 +241,7 @@ impl DeviceData {
         bindings.retain_for_replay(
             record,
             has_mtoon_outline
+                || record.plan.steps.has_xray_silhouette
                 || record.plan.steps.opaque_project
                 || post_snapshot
                 || record.plan.first_transparent.is_some(),
@@ -257,9 +258,10 @@ impl DeviceData {
     ) -> GpuResult {
         use schedule::{
             MTOON_OUTLINE, OIT_ACCUM, SCENE_COLOR_OPAQUE, TRANSPARENT_PRE_OIT, TRANSPARENT_Z_WRITE,
+            XRAY_SILHOUETTE,
         };
         let plan = record.plan;
-        let opaque = matches!(step, MTOON_OUTLINE | SCENE_COLOR_OPAQUE);
+        let opaque = matches!(step, MTOON_OUTLINE | SCENE_COLOR_OPAQUE | XRAY_SILHOUETTE);
         let mut bindings = if opaque {
             Self::take_color(record)?
         } else {
@@ -273,6 +275,17 @@ impl DeviceData {
                 resolve: None,
                 depth: graph.read(texture::DEPTH)?.target.view,
                 depth_write: false,
+                depth_store: wgpu::StoreOp::Store,
+                resolve_store: wgpu::StoreOp::Store,
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            }
+        } else if step == XRAY_SILHOUETTE {
+            ColorAttachments {
+                surfaces: Default::default(),
+                color: graph.write(texture::XRAY_COLOR)?.target,
+                resolve: None,
+                depth: graph.write(texture::XRAY_DEPTH)?.target.view,
+                depth_write: true,
                 depth_store: wgpu::StoreOp::Store,
                 resolve_store: wgpu::StoreOp::Store,
                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -295,14 +308,20 @@ impl DeviceData {
         let layer = match step {
             MTOON_OUTLINE | SCENE_COLOR_OPAQUE => {
                 let snapshot = step == MTOON_OUTLINE && plan.steps.scene_color_opaque;
-                keep = snapshot || plan.first_transparent.is_some();
-                attachments.resolve_store =
-                    resolve_store(snapshot || plan.color.continues_after_opaque);
+                keep =
+                    snapshot || plan.steps.has_xray_silhouette || plan.first_transparent.is_some();
+                attachments.resolve_store = resolve_store(
+                    snapshot || plan.steps.has_xray_silhouette || plan.color.continues_after_opaque,
+                );
                 if step == MTOON_OUTLINE {
                     ColorLayer::MToonOutline
                 } else {
                     ColorLayer::SceneColorOpaque((Some(graph.read(texture::OPAQUE_COLOR)?), None))
                 }
+            }
+            XRAY_SILHOUETTE => {
+                keep = plan.first_transparent.is_some();
+                ColorLayer::XRaySilhouette
             }
             TRANSPARENT_Z_WRITE => {
                 keep = plan.later_transparent;
@@ -424,6 +443,11 @@ impl DeviceData {
                 "nara_3d_mtoon_outline",
                 (None, None),
             ),
+            ColorLayer::XRaySilhouette => (
+                record.batches.xray_silhouettes.as_slice(),
+                "nara_3d_xray_silhouette",
+                (None, None),
+            ),
             ColorLayer::SceneColorOpaque(scene_color) => (
                 record.batches.scene_color_opaque(),
                 "nara_3d_scene_color_opaque",
@@ -448,6 +472,7 @@ impl DeviceData {
         let draw_pass = match layer {
             ColorLayer::Oit(_) => DrawPass::Oit,
             ColorLayer::MToonOutline => outline(DrawLayer::Opaque),
+            ColorLayer::XRaySilhouette => DrawPass::XRaySilhouette(format, samples),
             _ if record.batches.shading == CameraShading3d::Wireframe => {
                 DrawPass::Wireframe(format, samples)
             }
@@ -512,6 +537,21 @@ impl DeviceData {
                     wgpu::StoreOp::Store,
                 )),
             )
+        } else if matches!(layer, ColorLayer::XRaySilhouette) {
+            begin_raster_pass(
+                context,
+                label,
+                &[color_attachment(
+                    attachments.color.view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    None,
+                )],
+                Some(depth_attachment(
+                    attachments.depth,
+                    Some(wgpu::LoadOp::Clear(0.0)),
+                    wgpu::StoreOp::Store,
+                )),
+            )
         } else {
             let first = ColorAttachments {
                 depth_store: physical_depth_store(
@@ -548,6 +588,8 @@ impl DeviceData {
         );
         if matches!(layer, ColorLayer::MToonOutline) {
             pass.insert_debug_marker("3d.mtoon_outline.draw");
+        } else if matches!(layer, ColorLayer::XRaySilhouette) {
+            pass.insert_debug_marker("3d.xray_silhouette.draw");
         } else if matches!(layer, ColorLayer::TransparentWithZWrite) {
             pass.insert_debug_marker("3d.transparent_z_write.draw");
         } else if matches!(layer, ColorLayer::Oit(_)) {
@@ -658,6 +700,7 @@ enum ColorLayer<'a> {
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
     },
     MToonOutline,
+    XRaySilhouette,
     SceneColorOpaque(SceneColorViews<'a>),
     TransparentWithZWrite,
     Oit(&'a wgpu::TextureView),
