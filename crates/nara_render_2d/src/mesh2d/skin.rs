@@ -43,16 +43,24 @@ pub fn world_palette(
     let entities = world.try_query_filtered::<EntityRef, RigFilter>();
     let scenes = world.get_resource();
     move |owner, host, mesh| {
-        palette(owner, host, mesh, scenes, |entity| {
-            let entity = entities.as_ref()?.get_manual(world, entity).ok()?;
-            Some((
-                entity.get(),
-                entity.get(),
-                entity.get(),
-                entity.get(),
-                entity.get(),
-            ))
-        })
+        let mut scratch = Vec::new();
+        palette_into(
+            owner,
+            host,
+            mesh,
+            scenes,
+            |entity| {
+                let entity = entities.as_ref()?.get_manual(world, entity).ok()?;
+                Some((
+                    entity.get(),
+                    entity.get(),
+                    entity.get(),
+                    entity.get(),
+                    entity.get(),
+                ))
+            },
+            &mut scratch,
+        )
         .ok()
     }
 }
@@ -70,18 +78,35 @@ impl SkinScene<'_, '_> {
         host: Affine2,
         mesh: &Mesh2dAsset,
     ) -> Result<SkinPalette, SkinError> {
-        palette(owner, host, mesh, self.scenes.as_deref(), |entity| {
-            self.entities.get(entity).ok()
-        })
+        let mut scratch = Vec::new();
+        self.palette_into(owner, host, mesh, &mut scratch)
+    }
+
+    pub(crate) fn palette_into(
+        &self,
+        owner: Entity,
+        host: Affine2,
+        mesh: &Mesh2dAsset,
+        scratch: &mut Vec<Affine2>,
+    ) -> Result<SkinPalette, SkinError> {
+        palette_into(
+            owner,
+            host,
+            mesh,
+            self.scenes.as_deref(),
+            |entity| self.entities.get(entity).ok(),
+            scratch,
+        )
     }
 }
 
-fn palette<'w>(
+fn palette_into<'w>(
     owner: Entity,
     host: Affine2,
     mesh: &Mesh2dAsset,
     scenes: Option<&SceneManager>,
     entity: impl Fn(Entity) -> Option<RigComponents<'w>>,
+    scratch: &mut Vec<Affine2>,
 ) -> Result<SkinPalette, SkinError> {
     let host = host.as_daffine2();
     if !host.is_finite() || host.matrix2.determinant() == 0.0 {
@@ -104,7 +129,8 @@ fn palette<'w>(
     let rig = root.1.ok_or(SkinError::MissingSkeleton)?;
     let joint_count = mesh.required_joint_count();
     let mesh_from_world = host.inverse();
-    let mut palette = vec![Affine2::IDENTITY; joint_count];
+    scratch.clear();
+    scratch.resize(joint_count, Affine2::IDENTITY);
     for &joint in mesh.required_joints() {
         let index = usize::from(joint);
         let (_, _, bone, pose, _) = rig
@@ -119,7 +145,7 @@ fn palette<'w>(
         if !transform.is_finite() {
             return Err(SkinError::InvalidBoneTransform(joint));
         }
-        palette[index] = transform;
+        scratch[index] = transform;
     }
-    Ok(palette.into())
+    Ok(Arc::from(scratch.as_slice()))
 }

@@ -9,7 +9,9 @@ use nara_app::{
     PluginError, PluginId, RealTime,
 };
 use nara_core::Vec3;
-use nara_ecs::{Allow, Disabled, Entity, Has, IntoScheduleConfigs, Query, Res, SystemParam, With};
+use nara_ecs::{
+    Allow, Disabled, Entity, Has, IntoScheduleConfigs, Local, Query, Res, SystemParam, With,
+};
 use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, CollisionGroups3d, CollisionLayerMask,
     PHYSICS_3D_PLUGIN_ID, PhysicsBodyOwner3d, PhysicsQueryFilter3d, PhysicsWorld3d,
@@ -90,6 +92,7 @@ struct OcclusionUpdate<'w, 's> {
     listeners: Query<'w, 's, (Entity, &'static GlobalTransform), With<AudioListener3d>>,
     listener_poses: Option<Res<'w, AudioListenerPoses3d>>,
     emitters: Emitters<'w, 's>,
+    order: Local<'s, Vec<(nara_scene::EntityOrderKey, Entity)>>,
 }
 
 fn update_gameplay_occlusion(time: Res<FixedTime>, mut update: OcclusionUpdate) {
@@ -122,26 +125,33 @@ impl OcclusionUpdate<'_, '_> {
         };
         let mut remaining = budget;
         let mut deferred = 0;
-        let mut order: Vec<_> = self
-            .emitters
-            .iter()
-            .filter(|(_, _, _, _, p)| p.map_or(AudioClockMode::Gameplay, |p| p.clock_mode) == clock)
-            .map(|(e, _, _, _, _)| e)
-            .collect();
-        order.sort_unstable_by_key(|e| {
-            nara_scene::EntityOrderKey::new(*e, self.identities.get(*e).ok())
-        });
+        self.order.clear();
+        self.order.extend(
+            self.emitters
+                .iter()
+                .filter(|(_, _, _, _, p)| {
+                    p.map_or(AudioClockMode::Gameplay, |p| p.clock_mode) == clock
+                })
+                .map(|(e, _, _, _, _)| {
+                    (
+                        nara_scene::EntityOrderKey::new(e, self.identities.get(e).ok()),
+                        e,
+                    )
+                }),
+        );
+        self.order.sort_unstable_by_key(|&(key, _)| key);
         // Reconstruct rotation from the tick so checkpoint restore needs no host cache.
-        let count = order.len();
+        let count = self.order.len();
         let stride = (count.div_ceil(self.budget.max_stale_ticks.max(1) as usize))
             .min(budget as usize)
             .min(self.budget.max_active_probes as usize);
         if count > 0 {
-            order.rotate_left(((tick as u128 * stride as u128) % count as u128) as usize);
+            self.order
+                .rotate_left(((tick as u128 * stride as u128) % count as u128) as usize);
         }
         let ceiling = if fixed { Quality::High } else { *self.quality };
         let mut active = 0;
-        for (index, entity) in order.into_iter().enumerate() {
+        for (index, &(_, entity)) in self.order.iter().enumerate() {
             let Ok((_, mut occlusion, global, probe, _)) = self.emitters.get_mut(entity) else {
                 continue;
             };

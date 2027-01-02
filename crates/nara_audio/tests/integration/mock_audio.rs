@@ -1047,9 +1047,10 @@ fn spatial_occlusion_filters_only_one_voice_on_a_shared_bus_and_recovers_clear_a
         max_gain_attenuation_db: 0.0,
         ..Default::default()
     };
+    let quarter_cutoff = (20_000.0_f64 * (1_000.0_f64 / 20_000.0_f64).powf(0.25)) as f32;
     for (factor, cutoff, expected_ratio) in [
         (0.0, 20_000.0, 1.0..=1.0),
-        (0.25, 15_250.0, 0.80..=0.98),
+        (0.25, quarter_cutoff, 0.60..=0.85),
         (1.0, 1_000.0, 0.0..=0.04),
     ] {
         world.entity_mut(emitter).insert(AudioOcclusion3d {

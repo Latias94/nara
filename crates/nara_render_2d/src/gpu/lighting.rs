@@ -20,7 +20,7 @@ pub(super) use pipelines::normal_entries;
 pub(super) use pipelines::normal_lighting_layout;
 pub(super) use resources::ShadowGrid;
 use resources::ShadowViews;
-use resources::{GpuView, ViewData};
+use resources::{GpuView, ViewCaptureScratch, ViewData};
 
 mod cookies;
 mod pipelines;
@@ -170,6 +170,8 @@ pub struct LightPass2d {
     unlit: Option<pipelines::UnlitComposite>,
     cookies: Option<cookies::CookiePipelines>,
     views: HashMap<ViewKey, Vec<GpuView>>,
+    staging_data: ViewData,
+    capture_scratch: ViewCaptureScratch,
     frame: u64,
     diagnostics_frame: Option<Arc<()>>,
     overflowing_views: HashMap<ViewKey, LightingOverflow>,
@@ -359,7 +361,9 @@ impl LightPass2d {
         let grid = (tier == LightingTier::Tiled)
             .then(|| ShadowGrid::for_view_with_limits(view, lighting, Some(&device_limits)))
             .flatten();
-        let data = ViewData::capture(
+        ViewData::capture_into(
+            &mut self.staging_data,
+            &mut self.capture_scratch,
             view,
             lighting,
             grid,
@@ -373,7 +377,7 @@ impl LightPass2d {
         // same view can reuse a slot with identical data, or a slot from an earlier submission.
         let slot = captures
             .iter()
-            .position(|entry| entry.data.as_ref() == Some(&data))
+            .position(|entry| entry.data.as_ref() == Some(&self.staging_data))
             .or_else(|| {
                 captures
                     .iter()
@@ -384,8 +388,13 @@ impl LightPass2d {
             captures.len() - 1
         });
         let capture = &mut captures[slot];
-        let cookie_budget = data.cookies.budget();
-        capture.update(context, self.frame, data, &mut self.cookies)?;
+        let cookie_budget = self.staging_data.cookies.budget();
+        capture.update(
+            context,
+            self.frame,
+            &mut self.staging_data,
+            &mut self.cookies,
+        )?;
         let shadow = grid.map(|grid| (grid, capture.shadow(context, grid, shadow_views)));
         let pipelines = self
             .pipelines

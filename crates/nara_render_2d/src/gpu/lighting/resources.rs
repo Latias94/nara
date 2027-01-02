@@ -19,7 +19,7 @@ use crate::lighting::{
 
 use super::{
     LightingTier,
-    cookies::{CookieAtlas, CookiePipelines, CookiePlan},
+    cookies::{CookieAtlas, CookiePackScratch, CookiePipelines, CookiePlan},
     shadow_geometry::ShadowGeometry,
 };
 use super::{RenderPassContext, WgpuRenderError};
@@ -170,6 +170,12 @@ struct LightingUniform {
     snap: [f32; 4],
 }
 
+impl Default for LightingUniform {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct GpuLight {
@@ -228,7 +234,78 @@ impl GpuLight {
     }
 }
 
-#[derive(PartialEq)]
+/// Flat contour storage for JFA seed rasterization.
+/// `offsets.len() == N_contours + 1` whenever non-empty, with contour `i` occupying
+/// `&vertices[offsets[i]..offsets[i + 1]]`.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct ContourArena {
+    vertices: Vec<Vec2>,
+    offsets: Vec<u32>,
+}
+
+impl ContourArena {
+    pub(super) fn clear(&mut self) {
+        self.vertices.clear();
+        self.offsets.clear();
+    }
+
+    pub(super) fn fill_from_occluders(&mut self, occluders: &[ExtractedLightOccluder2d]) {
+        self.clear();
+        if occluders.is_empty() {
+            return;
+        }
+        self.offsets.push(0);
+        for blocker in occluders {
+            self.vertices.extend(blocker.vertices());
+            self.offsets.push(
+                u32::try_from(self.vertices.len())
+                    .expect("2D shadow contour arena exceeded u32::MAX"),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn push(&mut self, vertices: impl IntoIterator<Item = Vec2>) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.vertices.extend(vertices);
+        self.offsets.push(
+            u32::try_from(self.vertices.len()).expect("2D shadow contour arena exceeded u32::MAX"),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_contours(contours: &[&[Vec2]]) -> Self {
+        let mut arena = Self::default();
+        for &contour in contours {
+            arena.push(contour.iter().copied());
+        }
+        arena
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[Vec2]> {
+        self.offsets.windows(2).map(|range| {
+            let start = range[0] as usize;
+            let end = range[1] as usize;
+            &self.vertices[start..end]
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.vertices.capacity(), self.offsets.capacity())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ViewCaptureScratch {
+    ordered: Vec<((i32, u64, u8), GpuLight, bool)>,
+    directionals: Vec<GpuLight>,
+    cookies: CookiePackScratch,
+}
+
+#[derive(Default, PartialEq)]
 pub(super) struct ViewData {
     gi: Option<(
         crate::Gi2dSettings,
@@ -236,7 +313,7 @@ pub(super) struct ViewData {
     )>,
     uniform: LightingUniform,
     lights: Vec<GpuLight>,
-    contours: Vec<Vec<Vec2>>,
+    contours: ContourArena,
     tile_bytes: u64,
     pub(super) tier: LightingTier,
     casters: Vec<ExtractedLightOccluder2d>,
@@ -260,6 +337,8 @@ impl ViewData {
             && self.uniform.field_extent == other.uniform.field_extent
             && self.contours == other.contours
     }
+
+    #[cfg(test)]
     pub(super) fn capture(
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
@@ -267,6 +346,29 @@ impl ViewData {
         tier: LightingTier,
         max_atlas_axis: u32,
     ) -> Result<Self, WgpuRenderError> {
+        let mut data = Self::default();
+        let mut scratch = ViewCaptureScratch::default();
+        Self::capture_into(
+            &mut data,
+            &mut scratch,
+            view,
+            lighting,
+            grid,
+            tier,
+            max_atlas_axis,
+        )?;
+        Ok(data)
+    }
+
+    pub(super) fn capture_into(
+        out: &mut Self,
+        scratch: &mut ViewCaptureScratch,
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+        grid: Option<ShadowGrid>,
+        tier: LightingTier,
+        max_atlas_axis: u32,
+    ) -> Result<(), WgpuRenderError> {
         let mapping = view.mapping_2d().ok_or(WgpuRenderError::InvalidTarget(
             "2D lighting requires a 2D view",
         ))?;
@@ -280,14 +382,17 @@ impl ViewData {
         };
         let selected = lighting.selected_lights(max_lights, max_directional);
         let casters = lighting.selected_occluders(raster);
-        let cookies = CookiePlan::pack(
-            selected
-                .locals
-                .iter()
-                .filter_map(|light| light.cookie.as_ref()),
+        out.cookies.pack_into(
+            &mut scratch.cookies,
+            selected.locals.len(),
+            |index| selected.locals[index].cookie.as_ref(),
             max_atlas_axis,
         );
-        let mut ordered = Vec::with_capacity(selected.locals.len() + selected.directionals.len());
+        scratch.ordered.clear();
+        let total_lights = selected.locals.len() + selected.directionals.len();
+        if scratch.ordered.capacity() < total_lights {
+            scratch.ordered.reserve(total_lights);
+        }
         for source in selected.locals {
             let point = source.light.influence();
             let (cone, kind) = match source.light {
@@ -313,7 +418,7 @@ impl ViewData {
             let mut gpu = GpuLight::new(point, cone, has_blocker);
             gpu.height = source.optics.height.unwrap_or(point.radius * 0.2);
             gpu.falloff[2] = source.optics.falloff_exponent;
-            gpu.cookie_rect = cookies.region(source.cookie.as_ref());
+            gpu.cookie_rect = out.cookies.region(source.cookie.as_ref());
             gpu.cookie_uv = [
                 source.optics.cookie_uv_scale.x,
                 source.optics.cookie_uv_scale.y,
@@ -322,7 +427,7 @@ impl ViewData {
             ];
             gpu.cookie_basis = source.cookie_basis;
             gpu.apply_influence(source.metadata.influence, use_field);
-            ordered.push((
+            scratch.ordered.push((
                 (
                     source.metadata.influence.order,
                     source.metadata.entity.to_bits(),
@@ -358,7 +463,7 @@ impl ViewData {
                 source.metadata.influence,
                 grid.is_some() && source.uses_shadow_field,
             );
-            ordered.push((
+            scratch.ordered.push((
                 (
                     source.metadata.influence.order,
                     source.metadata.entity.to_bits(),
@@ -368,28 +473,25 @@ impl ViewData {
                 true,
             ));
         }
-        ordered.sort_unstable_by_key(|&(order, _, _)| order);
-        let (mut lights, mut directionals) = (Vec::new(), Vec::new());
-        for (index, (_, mut gpu, directional)) in ordered.into_iter().enumerate() {
+        scratch.ordered.sort_unstable_by_key(|&(order, _, _)| order);
+        out.lights.clear();
+        scratch.directionals.clear();
+        for (index, (_, mut gpu, directional)) in scratch.ordered.drain(..).enumerate() {
             gpu.influence[2] = index as u32;
             if directional {
-                directionals.push(gpu);
+                scratch.directionals.push(gpu);
             } else {
-                lights.push(gpu);
+                out.lights.push(gpu);
             }
         }
-        let light_count = lights.len() as u32;
-        let directional_count = directionals.len() as u32;
-        lights.extend(directionals);
-        let contours = if grid.is_some() {
-            lighting
-                .occluders()
-                .iter()
-                .map(|blocker| blocker.vertices().collect())
-                .collect()
+        let light_count = out.lights.len() as u32;
+        let directional_count = scratch.directionals.len() as u32;
+        out.lights.extend_from_slice(&scratch.directionals);
+        if grid.is_some() {
+            out.contours.fill_from_occluders(lighting.occluders());
         } else {
-            Vec::new()
-        };
+            out.contours.clear();
+        }
         let mut uniform = LightingUniform {
             clip_to_world: matrix(mapping.clip_to_world_matrix()),
             world_to_clip: matrix(mapping.world_to_clip_matrix()),
@@ -419,18 +521,14 @@ impl ViewData {
         if uniform.gi_intensity > 0. && lighting.gi().settings.use_normal_direction {
             uniform.snap[3] = 1.;
         }
-        let tile_bytes = tile_mask_bytes(rect, light_count != 0);
-        Ok(Self {
-            gi: (lighting.gi().active() && !raster)
-                .then(|| (lighting.gi().settings, lighting.gi().emitters.clone())),
-            uniform,
-            lights,
-            contours,
-            tile_bytes,
-            tier,
-            casters: casters.to_vec(),
-            cookies,
-        })
+        out.gi = (lighting.gi().active() && !raster)
+            .then(|| (lighting.gi().settings, lighting.gi().emitters.clone()));
+        out.uniform = uniform;
+        out.tile_bytes = tile_mask_bytes(rect, light_count != 0);
+        out.tier = tier;
+        out.casters.clear();
+        out.casters.extend_from_slice(casters);
+        Ok(())
     }
 }
 
@@ -448,6 +546,7 @@ pub(super) struct GpuView {
     pub(super) geometry_records: RecordTexture,
     pub(super) cookies: CookieAtlas,
     pub(super) seeds: ViewBuffer,
+    geometry_scratch: ShadowGeometry,
     scratch: super::seed_raster::SeedRasterScratch,
     standalone_seeds: Option<[wgpu::TextureView; 2]>,
     distance: Option<(Extent2d, wgpu::TextureView, GpuAllocation)>,
@@ -486,20 +585,19 @@ impl GpuView {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         frame: u64,
-        data: ViewData,
+        data: &mut ViewData,
         cookie_pipelines: &mut Option<CookiePipelines>,
     ) -> Result<(), WgpuRenderError> {
-        let reusable = self.data.as_ref() == Some(&data)
+        let reusable = self.data.as_ref() == Some(&*data)
             && (self.last_used == frame || self.cookies.complete(&data.cookies));
         self.last_used = frame;
         if reusable {
             return Ok(());
         }
         let old = self.data.take();
-        let old = old.as_ref();
         // Compare the full geometry key to avoid hash collisions. Light radiance,
         // cone and position changes do not invalidate an unchanged world grid.
-        let same_field = old.is_some_and(|old| old.same_field(&data));
+        let same_field = old.as_ref().is_some_and(|old| old.same_field(data));
         self.shadow_valid &= same_field;
         if data.gi.is_none() {
             self.gi = None;
@@ -511,7 +609,7 @@ impl GpuView {
         } else if let Some(cache) = &mut self.gi {
             // A broken wall invalidates visibility alone. Intensity and normal
             // response are receiver uniforms and never invalidate radiance.
-            cache.emission_valid &= old.is_some_and(|old| {
+            cache.emission_valid &= old.as_ref().is_some_and(|old| {
                 old.uniform.field == data.uniform.field
                     && old.gi.as_ref().zip(data.gi.as_ref()).is_some_and(
                         |((a, sources), (b, next))| {
@@ -521,7 +619,7 @@ impl GpuView {
             });
             cache.valid &= same_field && cache.emission_valid;
         }
-        if old.is_none_or(|old| old.cookies != data.cookies) {
+        if old.as_ref().is_none_or(|old| old.cookies != data.cookies) {
             self.cookies.invalidate();
         }
         self.cookies
@@ -531,7 +629,7 @@ impl GpuView {
             "nara_2d_light_view",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&data.uniform),
-            old.map(|old| bytemuck::bytes_of(&old.uniform)),
+            old.as_ref().map(|old| bytemuck::bytes_of(&old.uniform)),
         )?;
         let storage = wgpu::BufferUsages::STORAGE;
         // The binding remains valid when the shader's loop is empty.
@@ -542,7 +640,7 @@ impl GpuView {
         } else {
             ready.as_ref()
         };
-        let same_tier = old.is_some_and(|old| old.tier == data.tier);
+        let same_tier = old.as_ref().is_some_and(|old| old.tier == data.tier);
         if !same_tier {
             if data.tier == LightingTier::Raster {
                 self.lights = ViewBuffer::default();
@@ -554,7 +652,8 @@ impl GpuView {
             }
         }
         let previous_lights = same_tier.then(|| bytemuck::cast_slice(&self.uploaded_lights));
-        let geometry_changed = !same_tier || old.is_none_or(|old| old.casters != data.casters);
+        let geometry_changed =
+            !same_tier || old.as_ref().is_none_or(|old| old.casters != data.casters);
         if data.tier == LightingTier::Tiled {
             self.lights.upload(
                 ctx,
@@ -566,12 +665,12 @@ impl GpuView {
             self.tiles
                 .reserve(ctx, "nara_2d_tile_masks", storage, data.tile_bytes)?;
             if geometry_changed {
-                let geometry = ShadowGeometry::build(&data.casters);
+                self.geometry_scratch.build_into(&data.casters);
                 self.geometry.upload(
                     ctx,
                     "nara_2d_shadow_geometry",
                     storage,
-                    bytemuck::cast_slice(geometry.words()),
+                    bytemuck::cast_slice(self.geometry_scratch.words()),
                     None,
                 )?;
             }
@@ -584,12 +683,12 @@ impl GpuView {
                 previous_lights,
             )?;
             if geometry_changed {
-                let geometry = ShadowGeometry::build(&data.casters);
+                self.geometry_scratch.build_into(&data.casters);
                 self.geometry_records.upload(
                     ctx,
                     "nara_2d_geometry_records",
                     GEOMETRY_RECORD_WIDTH,
-                    bytemuck::cast_slice(geometry.words()),
+                    bytemuck::cast_slice(self.geometry_scratch.words()),
                     None,
                 )?;
             }
@@ -613,7 +712,16 @@ impl GpuView {
             )?;
         }
         drop(ready);
-        self.data = Some(data);
+        match old {
+            Some(mut previous) => {
+                // Recycle the evicted ViewData buffers back into the caller's staging slot.
+                std::mem::swap(&mut previous, data);
+                self.data = Some(previous);
+            }
+            None => {
+                self.data = Some(std::mem::take(data));
+            }
+        }
         Ok(())
     }
 
@@ -674,6 +782,7 @@ pub(super) struct RecordTexture {
     allocation: Option<GpuAllocation>,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
+    padded: Vec<u8>,
 }
 
 impl RecordTexture {
@@ -710,14 +819,14 @@ impl RecordTexture {
             self.allocation = Some(GpuAllocation::default());
         }
         if replaced || previous != Some(bytes) {
-            let mut padded = Vec::new();
             let required = (width * rows * 16) as usize;
             let pixels = if bytes.len() == required {
                 bytes
             } else {
-                padded.extend_from_slice(bytes);
-                padded.resize(required, 0);
-                &padded
+                self.padded.clear();
+                self.padded.extend_from_slice(bytes);
+                self.padded.resize(required, 0);
+                &self.padded
             };
             ctx.write_texture(
                 wgpu::TexelCopyTextureInfo {

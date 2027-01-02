@@ -1306,10 +1306,9 @@ fn tilemap_source_hydrates_and_retires_only_generated_caches() {
 
 fn assert_rotated_rect(world: &World, entity: Entity, half: Vec2) {
     let blocker = ExtractedLightOccluder2d::for_entity(world, entity).unwrap();
-    let points = blocker
-        .polygon
-        .as_deref()
-        .expect("rotated rectangle contour");
+    assert!(blocker.is_quad(), "rotated rectangle contour");
+    assert!(blocker.arena_arc().is_none());
+    let points: Vec<_> = blocker.vertices().collect();
     let affine = crate::projected_affine(world.get::<GlobalTransform>(entity).unwrap()).unwrap();
     let corners = [
         -half,
@@ -1461,7 +1460,8 @@ fn extreme_negative_determinant_shear_occluder_keeps_ccw_winding() {
     let [occluder] = snapshot.occluders() else {
         panic!("expected one sheared occluder");
     };
-    let polygon = occluder.polygon.as_deref().expect("polygon occluder");
+    assert!(occluder.is_quad(), "sheared box should use inline Quad");
+    let polygon: Vec<_> = occluder.vertices().collect();
     let origin = polygon[0].as_dvec2();
     let signed_area: f64 = polygon
         .windows(2)
@@ -1471,6 +1471,198 @@ fn extreme_negative_determinant_shear_occluder_keeps_ccw_winding() {
         signed_area > 0.0,
         "expected CCW winding, got area {signed_area}"
     );
+}
+
+#[test]
+fn rotated_rect_and_iso_tile_use_inline_quads_while_polygons_share_one_frame_arena() {
+    use crate::tilemap::{
+        TileCell, TileCoord, TileDefinition, TileGridProjection2d, TileIndex, TileStaggerIndex,
+        Tilemap,
+    };
+
+    let regular_polygon = |sides: usize| {
+        let vertices = (0..sides)
+            .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / sides as f32))
+            .collect();
+        LightOccluderShape2d::polygon(vertices).unwrap()
+    };
+
+    let mut world = World::new();
+    world.spawn(PointLight2d::default().with_radius(200.0));
+
+    let rotated_rect = world
+        .spawn((
+            LightOccluder2d::rect(Vec2::new(4.0, 2.0)),
+            Transform::from_xy(2.0, 0.0).with_rotation_z(0.4),
+        ))
+        .id();
+
+    let mut iso_map =
+        Tilemap::new(Vec2::new(16.0, 8.0)).with_projection(TileGridProjection2d::IsometricDiamond);
+    iso_map.set_tile_definitions(&[TileDefinition {
+        solid: true,
+        ..Default::default()
+    }]);
+    iso_map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
+    iso_map.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex::new(0)));
+    let iso_entity = world
+        .spawn((iso_map, TilemapOccluder2d::new(), Transform::default()))
+        .id();
+
+    let pentagon = world
+        .spawn((
+            LightOccluder2d::default(),
+            regular_polygon(5),
+            Transform::from_xy(-5.0, 1.0),
+        ))
+        .id();
+    let hexagon = world
+        .spawn((
+            LightOccluder2d::default(),
+            regular_polygon(6),
+            Transform::from_xy(5.0, 1.0),
+        ))
+        .id();
+
+    let mut hex_map =
+        Tilemap::new(Vec2::new(16.0, 12.0)).with_projection(TileGridProjection2d::HexPointy {
+            stagger_index: TileStaggerIndex::Odd,
+            hex_side_length: 4.0,
+        });
+    hex_map.set_tile_definitions(&[TileDefinition {
+        solid: true,
+        ..Default::default()
+    }]);
+    hex_map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
+    hex_map.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex::new(0)));
+    let hex_entity = world
+        .spawn((hex_map, TilemapOccluder2d::new(), Transform::default()))
+        .id();
+
+    spatial_schedule(&mut world).run(&mut world);
+    let snapshot = capture_lighting_2d(&world).unwrap();
+
+    let by_owner = |owner: Entity| -> Vec<&ExtractedLightOccluder2d> {
+        snapshot
+            .occluders()
+            .iter()
+            .filter(|blocker| blocker.metadata.owner == Some(owner))
+            .collect()
+    };
+
+    let &[rot] = by_owner(rotated_rect).as_slice() else {
+        panic!("expected rotated rect occluder")
+    };
+    assert!(rot.is_quad());
+    assert!(rot.arena_arc().is_none());
+
+    let iso_tiles = by_owner(iso_entity);
+    assert_eq!(iso_tiles.len(), 2);
+    for tile in iso_tiles {
+        assert!(tile.is_quad());
+        assert!(tile.arena_arc().is_none());
+    }
+
+    let &[pent] = by_owner(pentagon).as_slice() else {
+        panic!("expected pentagon occluder")
+    };
+    let &[hex] = by_owner(hexagon).as_slice() else {
+        panic!("expected hexagon occluder")
+    };
+    let hex_tiles = by_owner(hex_entity);
+    assert_eq!(hex_tiles.len(), 2);
+
+    let shared_arc = pent.arena_arc().expect("pentagon must use shared arena");
+    assert!(Arc::ptr_eq(
+        shared_arc,
+        hex.arena_arc().expect("hexagon must use shared arena")
+    ));
+    for tile in hex_tiles {
+        assert!(Arc::ptr_eq(
+            shared_arc,
+            tile.arena_arc().expect("hex tile must use shared arena")
+        ));
+    }
+}
+
+#[test]
+fn occluder_equality_ignores_arena_offsets_pointers_and_translation_split() {
+    // Use exact integer coordinates so `(v + offset_c) + delta == v + offset_a` bit-for-bit.
+    let pentagon_points = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(5.0, 2.0),
+        Vec2::new(2.0, 4.0),
+        Vec2::new(-1.0, 2.0),
+    ];
+    let hex_points: Vec<_> = (0..6)
+        .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 6.0))
+        .collect();
+    let pentagon = LightOccluderShape2d::polygon(pentagon_points).unwrap();
+    let hexagon = LightOccluderShape2d::polygon(hex_points).unwrap();
+
+    let mut world_a = World::new();
+    world_a.spawn(PointLight2d::default().with_radius(100.0));
+    let entity_a = world_a
+        .spawn((
+            LightOccluder2d::default(),
+            pentagon.clone(),
+            Transform::from_xy(3.0, -2.0),
+        ))
+        .id();
+    spatial_schedule(&mut world_a).run(&mut world_a);
+    let mut blocker_a = capture_lighting_2d(&world_a).unwrap().occluders()[0].clone();
+
+    let mut world_b = World::new();
+    world_b.spawn(PointLight2d::default().with_radius(100.0));
+    world_b.spawn((
+        LightOccluder2d::default(),
+        hexagon,
+        Transform::from_xy(-10.0, 4.0),
+    ));
+    let entity_b = world_b
+        .spawn((
+            LightOccluder2d::default(),
+            pentagon.clone(),
+            Transform::from_xy(3.0, -2.0),
+        ))
+        .id();
+    spatial_schedule(&mut world_b).run(&mut world_b);
+    let snapshot_b = capture_lighting_2d(&world_b).unwrap();
+    let mut blocker_b = snapshot_b
+        .occluders()
+        .iter()
+        .find(|blocker| blocker.metadata.owner == Some(entity_b))
+        .unwrap()
+        .clone();
+
+    // Normalize owner so metadata matches while arena pointer & start offset differ.
+    blocker_a.metadata.owner = Some(entity_a);
+    blocker_b.metadata.owner = Some(entity_a);
+    assert!(!Arc::ptr_eq(
+        blocker_a.arena_arc().unwrap(),
+        blocker_b.arena_arc().unwrap()
+    ));
+    assert_eq!(blocker_a, blocker_b);
+
+    // Capture the same pentagon at a shifted origin and apply `translated(...)` to match.
+    let mut world_c = World::new();
+    world_c.spawn(PointLight2d::default().with_radius(100.0));
+    world_c.spawn((
+        LightOccluder2d::default(),
+        pentagon,
+        Transform::from_xy(-5.0, 4.0),
+    ));
+    spatial_schedule(&mut world_c).run(&mut world_c);
+    let mut blocker_c = capture_lighting_2d(&world_c).unwrap().occluders()[0]
+        .translated(blocker_a.min, blocker_a.max);
+    blocker_c.metadata.owner = Some(entity_a);
+    assert_ne!(blocker_c.translation, Vec2::ZERO);
+    assert_eq!(blocker_a, blocker_c);
+
+    // Moving the translated occluder changes world vertices and breaks equality.
+    let moved = blocker_c.translated(blocker_a.min + Vec2::X, blocker_a.max + Vec2::X);
+    assert_ne!(blocker_a, moved);
 }
 
 #[cfg(feature = "wgpu")]

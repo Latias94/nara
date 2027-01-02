@@ -73,7 +73,7 @@ fn field_identity_ignores_lighting_but_tracks_geometry_bounds_and_resolution() {
         gi: None,
         uniform: LightingUniform::zeroed(),
         lights: vec![],
-        contours: vec![vec![Vec2::ZERO, Vec2::X, Vec2::Y]],
+        contours: ContourArena::from_contours(&[&[Vec2::ZERO, Vec2::X, Vec2::Y]]),
         tile_bytes: 4,
         tier: LightingTier::Tiled,
         casters: vec![],
@@ -84,7 +84,7 @@ fn field_identity_ignores_lighting_but_tracks_geometry_bounds_and_resolution() {
     other.uniform.ambient = [0.5; 3];
     other.lights.push(GpuLight::zeroed());
     assert!(base.same_field(&other));
-    other.contours[0][1].x += 1.;
+    other.contours.vertices[1].x += 1.;
     assert!(!base.same_field(&other));
     let mut moved = data();
     moved.uniform.field[0] = 1.;
@@ -154,4 +154,132 @@ fn raster_record_rows_reuse_the_high_water_allocation() {
     assert!(!RecordTexture::needs_growth(Some(extent(2)), extent(1)));
     assert!(!RecordTexture::needs_growth(Some(extent(2)), extent(2)));
     assert!(RecordTexture::needs_growth(Some(extent(2)), extent(3)));
+}
+
+#[test]
+fn contour_arena_and_view_data_capture_into_preserve_capacities_across_frames() {
+    use nara_core::Mat3;
+    use nara_ecs::{Schedule, World};
+    use nara_render_core::{RenderTarget, RenderViewId, ViewMapping2d};
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
+
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    world.spawn((
+        crate::lighting::PointLight2d::default().with_radius(20.0),
+        Transform::from_xy(-2.0, 0.0),
+    ));
+    world.spawn((
+        crate::lighting::DirectionalLight2d::default(),
+        Transform::default(),
+    ));
+    let pentagon = crate::lighting::LightOccluderShape2d::polygon(
+        (0..5)
+            .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 5.0))
+            .collect(),
+    )
+    .unwrap();
+    world.spawn((
+        crate::lighting::LightOccluder2d::default(),
+        pentagon,
+        Transform::from_xy(0.5, 0.0),
+    ));
+    world.spawn((
+        crate::lighting::LightOccluder2d::rect(Vec2::splat(1.0)),
+        Transform::from_xy(1.5, 0.5).with_rotation_z(0.5),
+    ));
+    register_spatial(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+
+    let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        nara_core::RenderLayerMask::DEFAULT,
+        RenderTarget::PrimaryWindow,
+        viewport,
+        ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, viewport).unwrap(),
+        0,
+        None,
+    );
+    let snapshot = crate::lighting::capture_view_lighting_2d(&world, &view).unwrap();
+    let grid = ShadowGrid::for_view(&view, &snapshot).unwrap();
+
+    let mut staging = ViewData::default();
+    let mut scratch = ViewCaptureScratch::default();
+    ViewData::capture_into(
+        &mut staging,
+        &mut scratch,
+        &view,
+        &snapshot,
+        Some(grid),
+        LightingTier::Tiled,
+        8192,
+    )
+    .unwrap();
+
+    assert_eq!(staging.contours.iter().count(), 2);
+    assert_eq!(staging.contours.offsets.len(), 3);
+    assert_eq!(staging.contours.vertices.len(), 9);
+    let warmed_lights_cap = staging.lights.capacity();
+    let warmed_casters_cap = staging.casters.capacity();
+    let warmed_contour_caps = staging.contours.capacities();
+    let warmed_ordered_cap = scratch.ordered.capacity();
+    let warmed_dir_cap = scratch.directionals.capacity();
+    let lights_ptr = staging.lights.as_ptr();
+    let casters_ptr = staging.casters.as_ptr();
+    let contour_verts_ptr = staging.contours.vertices.as_ptr();
+    let contour_offs_ptr = staging.contours.offsets.as_ptr();
+
+    // Steady-state recaptures reuse every backing buffer with zero reallocations.
+    for _ in 0..4 {
+        ViewData::capture_into(
+            &mut staging,
+            &mut scratch,
+            &view,
+            &snapshot,
+            Some(grid),
+            LightingTier::Tiled,
+            8192,
+        )
+        .unwrap();
+        assert_eq!(staging.lights.capacity(), warmed_lights_cap);
+        assert_eq!(staging.casters.capacity(), warmed_casters_cap);
+        assert_eq!(staging.contours.capacities(), warmed_contour_caps);
+        assert_eq!(scratch.ordered.capacity(), warmed_ordered_cap);
+        assert_eq!(scratch.directionals.capacity(), warmed_dir_cap);
+        assert_eq!(staging.lights.as_ptr(), lights_ptr);
+        assert_eq!(staging.casters.as_ptr(), casters_ptr);
+        assert_eq!(staging.contours.vertices.as_ptr(), contour_verts_ptr);
+        assert_eq!(staging.contours.offsets.as_ptr(), contour_offs_ptr);
+    }
+
+    // Swapping between stored and staging ViewData recycles both slots' buffers across dirty frames.
+    let mut stored = ViewData::default();
+    ViewData::capture_into(
+        &mut stored,
+        &mut scratch,
+        &view,
+        &snapshot,
+        Some(grid),
+        LightingTier::Tiled,
+        8192,
+    )
+    .unwrap();
+    let stored_contour_ptr = stored.contours.vertices.as_ptr();
+    std::mem::swap(&mut stored, &mut staging);
+    ViewData::capture_into(
+        &mut staging,
+        &mut scratch,
+        &view,
+        &snapshot,
+        Some(grid),
+        LightingTier::Tiled,
+        8192,
+    )
+    .unwrap();
+    assert_eq!(staging.contours.vertices.as_ptr(), stored_contour_ptr);
+    assert!(stored == staging);
 }

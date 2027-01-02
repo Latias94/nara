@@ -133,24 +133,63 @@ impl CookieTile {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CookiePackScratch {
+    unique: HashSet<ImageContentHash>,
+    order: Vec<(std::cmp::Reverse<u32>, usize, usize)>,
+}
+
 impl CookiePlan {
+    #[cfg(test)]
     pub(super) fn pack<'a>(images: impl Iterator<Item = &'a ImageAsset>, max_axis: u32) -> Self {
+        let images: Vec<_> = images.collect();
+        let mut plan = Self::default();
+        let mut scratch = CookiePackScratch::default();
+        plan.pack_into(
+            &mut scratch,
+            images.len(),
+            |index| Some(images[index]),
+            max_axis,
+        );
+        plan
+    }
+
+    pub(super) fn pack_into<'a>(
+        &mut self,
+        scratch: &mut CookiePackScratch,
+        count: usize,
+        get: impl Fn(usize) -> Option<&'a ImageAsset>,
+        max_axis: u32,
+    ) {
+        self.size = [0, 0];
+        self.tiles.clear();
+        self.regions.clear();
+        scratch.unique.clear();
+        scratch.order.clear();
         let limit = max_axis.min(MAX_ATLAS_AXIS);
-        let mut unique = HashSet::new();
-        let mut images: Vec<_> = images
-            .filter(|image| unique.insert(image.content_hash()))
-            .enumerate()
-            .collect();
+        let mut rank = 0usize;
+        for index in 0..count {
+            let Some(image) = get(index) else {
+                continue;
+            };
+            if scratch.unique.insert(image.content_hash()) {
+                scratch
+                    .order
+                    .push((std::cmp::Reverse(image.extent().height), rank, index));
+                rank += 1;
+            }
+        }
+        self.submitted = scratch.order.len();
+        if scratch.order.is_empty() {
+            return;
+        }
         // Preserve light priority for equal-height tiles when the atlas fills.
-        images.sort_unstable_by_key(|&(rank, image)| {
-            (std::cmp::Reverse(image.extent().height), rank)
-        });
-        let mut plan = Self {
-            submitted: images.len(),
-            ..Self::default()
-        };
+        scratch
+            .order
+            .sort_unstable_by_key(|&(height, rank, _)| (height, rank));
         let (mut x, mut y, mut row_height) = (0, 0, 0);
-        for (_, image) in images {
+        for &(_, _, index) in &scratch.order {
+            let image = get(index).expect("indexed cookie image");
             let extent = image.extent();
             let Some(source) = CookieSource::select(image, max_axis) else {
                 continue;
@@ -170,18 +209,17 @@ impl CookiePlan {
                 continue;
             }
             let rect = [x + 1, y + 1, tile_width, tile_height];
-            plan.regions.insert(image.content_hash(), rect);
-            plan.tiles.push(CookieTile {
+            self.regions.insert(image.content_hash(), rect);
+            self.tiles.push(CookieTile {
                 image: image.clone(),
                 rect,
                 source,
             });
-            plan.size[0] = plan.size[0].max(x + width);
-            plan.size[1] = plan.size[1].max(y + height);
+            self.size[0] = self.size[0].max(x + width);
+            self.size[1] = self.size[1].max(y + height);
             row_height = row_height.max(height);
             x += width;
         }
-        plan
     }
 
     pub(super) fn region(&self, image: Option<&ImageAsset>) -> [u32; 4] {

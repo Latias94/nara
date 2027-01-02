@@ -1,3 +1,4 @@
+use super::resources::ContourArena;
 use nara_core::Vec2;
 
 #[derive(Default)]
@@ -17,7 +18,7 @@ impl SeedRasterScratch {
         &mut self,
         extent: [u32; 2],
         field: [f32; 4],
-        contours: &[Vec<Vec2>],
+        contours: &ContourArena,
     ) -> &[[f32; 4]] {
         let [width, height] = extent.map(|axis| axis as usize);
         let texel = Vec2::new(field[2], field[3]).as_dvec2();
@@ -37,7 +38,7 @@ impl SeedRasterScratch {
         // including the sentinel column, even when the next frame uses another stride.
         coverage.resize((width + 1) * height, 0);
         touched.resize(height, false);
-        for contour in contours {
+        for contour in contours.iter() {
             let (mut min_y, mut end_y) = (height, 0);
             for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
                 let mut a = (a.as_dvec2() - origin) / texel;

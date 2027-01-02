@@ -3,8 +3,9 @@ use std::{f32::consts::TAU, time::Duration};
 use nara_app::{App, CoreStage, FixedTime, RuntimeTimeSettings};
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_audio::{
-    AudioBusId, AudioClip, AudioClockMode, AudioListener3d, AudioMixer, AudioOcclusion3d,
-    AudioPlayback, AudioPlayer, AudioPlugin, SpatialAudio3d,
+    AudioAcousticBudget, AudioAcousticMaterial3d, AudioBusId, AudioClip, AudioClockMode,
+    AudioListener3d, AudioMixer, AudioOcclusion3d, AudioPlayback, AudioPlayer, AudioPlugin,
+    SpatialAudio3d,
 };
 use nara_audio::{AudioOcclusion3dPlugin, AudioOcclusionProbe3d};
 #[cfg(feature = "integration-tests")]
@@ -92,7 +93,11 @@ fn assert_blocked_response(app: &App, emitter: Entity, initial: f32, delta: Dura
     let actual = factor(app, emitter);
     assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
     let cutoff = playback(app, emitter).1;
-    assert!((cutoff - (20_000.0 - 19_000.0 * expected)).abs() < 0.01);
+    let expected_cutoff = 20_000.0_f64 * (1_000.0_f64 / 20_000.0_f64).powf(f64::from(expected));
+    assert!(
+        (f64::from(cutoff) - expected_cutoff).abs() < 0.01,
+        "{cutoff} != {expected_cutoff}"
+    );
 }
 
 #[cfg(feature = "integration-tests")]
@@ -703,4 +708,72 @@ fn occlusion_keeps_rigs_under_a_shared_static_body_separate() {
     ));
     app.step_fixed(STEP).unwrap();
     assert_eq!(factor(&app, emitter), 1.0);
+}
+
+#[test]
+fn rollback_to_clear_tick_evicts_stale_high_frequency_occlusion_cache() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world);
+    world.spawn((AudioListener3d, Transform::IDENTITY));
+    let wall = world
+        .spawn((
+            AudioAcousticMaterial3d::GLASS,
+            Transform::from_xyz(8.0, 0.0, -3.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(2.0, 2.0, 0.2),
+            },
+        ))
+        .id();
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip).with_looping(true),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d {
+                smoothing_speed: 0.0,
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 0.0, -6.0),
+        ))
+        .id();
+
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(factor(&app, emitter), 0.0);
+    assert_eq!(playback(&app, emitter).1, 20_000.0);
+    let clear_checkpoint = app.capture_fixed_timeline().unwrap();
+
+    // Move a frequency-selective glass wall (transmission=0.65, high_frequency_transmission=0.35)
+    // between listener and emitter so AcousticCache::high diverges from occlusion_factor.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(wall)
+        .unwrap()
+        .translation
+        .x = 0.0;
+    app.step_fixed(STEP).unwrap();
+    let low_factor = 1.0 - AudioAcousticMaterial3d::GLASS.transmission();
+    let high_factor = 1.0 - AudioAcousticMaterial3d::GLASS.high_frequency_transmission();
+    assert!((factor(&app, emitter) - low_factor).abs() < 1e-6);
+    let expected_high_cutoff =
+        20_000.0_f64 * (1_000.0_f64 / 20_000.0_f64).powf(f64::from(high_factor));
+    let expected_low_cutoff =
+        20_000.0_f64 * (1_000.0_f64 / 20_000.0_f64).powf(f64::from(low_factor));
+    let occluded_cutoff = playback(&app, emitter).1;
+    assert!(
+        (f64::from(occluded_cutoff) - expected_high_cutoff).abs() < 0.05,
+        "occluded cutoff {occluded_cutoff} != {expected_high_cutoff}"
+    );
+    assert!(f64::from(occluded_cutoff) < expected_low_cutoff - 1_000.0);
+
+    // Roll back to the clear tick and exhaust the fixed ray budget so the emitter is deferred:
+    // if AcousticCache::high was not evicted on rollback, stale high-frequency muffling would persist.
+    app.restore_fixed_timeline(&clear_checkpoint).unwrap();
+    assert_eq!(factor(&app, emitter), 0.0);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AudioAcousticBudget>()
+        .gameplay_rays_per_tick = 0;
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(factor(&app, emitter), 0.0);
+    assert_eq!(playback(&app, emitter).1, 20_000.0);
 }

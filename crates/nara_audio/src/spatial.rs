@@ -183,11 +183,17 @@ impl Default for AudioOcclusion {
 }
 
 impl AudioOcclusion {
+    const OCCLUDED_CUTOFF_HZ: f64 = 600.0;
+
     pub(super) fn mix(self) -> (f32, Option<OcclusionLowPass>) {
         let factor = unit_or(self.factor, 0.0);
         let gain = 1.0 + (unit_or(self.min_gain, 1.0) - 1.0) * factor;
         let filter = (factor > 0.0).then(|| OcclusionLowPass {
-            cutoff_hz: OcclusionLowPass::BYPASSED.cutoff_hz * 0.05_f64.powf(f64::from(factor)),
+            cutoff_hz: interpolate_cutoff_hz(
+                OcclusionLowPass::BYPASSED.cutoff_hz,
+                Self::OCCLUDED_CUTOFF_HZ,
+                factor,
+            ),
             enabled: true,
         });
         (gain, filter)
@@ -196,9 +202,10 @@ impl AudioOcclusion {
 
 /// Per-voice obstruction response for a [`SpatialAudio3d`] emitter.
 ///
-/// The mixer interpolates cutoff in Hz and attenuation in decibels as obstruction rises. The
-/// response applies before the voice feeds its bus and reverb sends. If [`AudioOcclusion`] is
-/// also present, the gains multiply and the lower active cutoff wins.
+/// The mixer interpolates cutoff exponentially across octaves
+/// (`clear * (occluded / clear)^factor`) and attenuation linearly in decibels as obstruction
+/// rises. The response applies before the voice feeds its bus and reverb sends. If
+/// [`AudioOcclusion`] is also present, the gains multiply and the lower active cutoff wins.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[schema(
     id = "nara.AudioOcclusion3d",
@@ -271,7 +278,7 @@ impl AudioOcclusion3d {
         };
         let factor = unit_or(self.occlusion_factor, 0.0);
         let (clear, occluded) = (f64::from(clear), f64::from(occluded));
-        let cutoff_hz = clear + (occluded - clear) * f64::from(factor);
+        let cutoff_hz = interpolate_cutoff_hz(clear, occluded, factor);
         let gain = Decibels(-attenuation * factor).as_amplitude();
         (
             gain,
@@ -283,7 +290,17 @@ impl AudioOcclusion3d {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+fn interpolate_cutoff_hz(clear_hz: f64, occluded_hz: f64, factor: f32) -> f64 {
+    if factor <= 0.0 || clear_hz <= occluded_hz {
+        clear_hz
+    } else if factor >= 1.0 {
+        occluded_hz
+    } else {
+        clear_hz * (occluded_hz / clear_hz).powf(f64::from(factor))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct OcclusionLowPass {
     pub(super) cutoff_hz: f64,
     pub(super) enabled: bool,
@@ -294,6 +311,21 @@ impl OcclusionLowPass {
         cutoff_hz: 12_000.0,
         enabled: false,
     };
+
+    /// Combines an optional manual occlusion filter with a 3D spatial occlusion filter.
+    /// An active manual filter wins whenever spatial filtering is disabled or the manual
+    /// cutoff is at or below the spatial cutoff.
+    pub(super) fn combine(manual: Option<Self>, spatial: Self) -> Self {
+        match manual {
+            Some(manual)
+                if manual.enabled
+                    && (!spatial.enabled || manual.cutoff_hz <= spatial.cutoff_hz) =>
+            {
+                manual
+            }
+            _ => spatial,
+        }
+    }
 }
 
 fn unit_or(value: f32, default: f32) -> f32 {
@@ -653,6 +685,124 @@ mod tests {
         .mix();
         assert_eq!(gain, 1.0);
         assert_eq!(filter.cutoff_hz, 20.0);
+    }
+
+    #[test]
+    fn occlusion_cutoff_interpolates_exponentially_across_octaves_with_exact_endpoints() {
+        let base = AudioOcclusion3d {
+            clear_cutoff_hz: 20_000.0,
+            occluded_cutoff_hz: 1_000.0,
+            ..Default::default()
+        };
+        let (_, clear) = AudioOcclusion3d {
+            occlusion_factor: 0.0,
+            ..base
+        }
+        .mix();
+        assert_eq!(clear.cutoff_hz, 20_000.0);
+        assert!(!clear.enabled);
+
+        let (_, full) = AudioOcclusion3d {
+            occlusion_factor: 1.0,
+            ..base
+        }
+        .mix();
+        assert_eq!(full.cutoff_hz, 1_000.0);
+        assert!(full.enabled);
+
+        let (_, mid) = AudioOcclusion3d {
+            occlusion_factor: 0.5,
+            ..base
+        }
+        .mix();
+        let expected_mid = (20_000.0_f64 * 1_000.0_f64).sqrt();
+        assert!((mid.cutoff_hz - expected_mid).abs() < 1e-9);
+        assert!(mid.enabled);
+
+        // Degenerate range preserves exact clear frequency.
+        assert_eq!(interpolate_cutoff_hz(4_000.0, 4_000.0, 0.5), 4_000.0);
+        assert_eq!(interpolate_cutoff_hz(2_000.0, 8_000.0, 0.5), 2_000.0);
+
+        // Parity between AudioOcclusion::mix and AudioOcclusion3d::mix at (12_000, 600).
+        for factor in [0.1, 0.25, 0.5, 0.75, 1.0] {
+            let (_, manual) = AudioOcclusion {
+                factor,
+                min_gain: 1.0,
+            }
+            .mix();
+            let (_, spatial) = AudioOcclusion3d {
+                clear_cutoff_hz: 12_000.0,
+                occluded_cutoff_hz: 600.0,
+                occlusion_factor: factor,
+                ..Default::default()
+            }
+            .mix();
+            assert_eq!(manual, Some(spatial), "factor {factor}");
+        }
+    }
+
+    #[test]
+    fn occlusion_low_pass_combine_handles_disabled_and_equal_cutoffs() {
+        let spatial_disabled = OcclusionLowPass {
+            cutoff_hz: 20_000.0,
+            enabled: false,
+        };
+        let spatial_disabled_low = OcclusionLowPass {
+            cutoff_hz: 500.0,
+            enabled: false,
+        };
+        let manual_active = OcclusionLowPass {
+            cutoff_hz: 3_000.0,
+            enabled: true,
+        };
+        let manual_disabled = OcclusionLowPass {
+            cutoff_hz: 500.0,
+            enabled: false,
+        };
+        let spatial_equal = OcclusionLowPass {
+            cutoff_hz: 3_000.0,
+            enabled: true,
+        };
+        let spatial_lower = OcclusionLowPass {
+            cutoff_hz: 1_500.0,
+            enabled: true,
+        };
+        let spatial_higher = OcclusionLowPass {
+            cutoff_hz: 8_000.0,
+            enabled: true,
+        };
+
+        assert_eq!(
+            OcclusionLowPass::combine(None, spatial_higher),
+            spatial_higher
+        );
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_active), spatial_disabled),
+            manual_active
+        );
+        // Even if an inactive spatial filter carries a lower nominal cutoff, active manual wins.
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_active), spatial_disabled_low),
+            manual_active
+        );
+        // Equal active cutoffs select the manual filter consistently across both call sites.
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_active), spatial_equal),
+            manual_active
+        );
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_active), spatial_higher),
+            manual_active
+        );
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_active), spatial_lower),
+            spatial_lower
+        );
+        // A disabled manual filter never overrides an active spatial filter.
+        assert_eq!(
+            OcclusionLowPass::combine(Some(manual_disabled), spatial_higher),
+            spatial_higher
+        );
     }
 
     #[test]
