@@ -234,26 +234,39 @@ impl Sprite3d {
         let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x) ^ (scale.x < 0.0);
         let flip_y = self.flip_y ^ (scale.y < 0.0);
         let pivot = self.canvas_pivot(scale);
-        let (offset, extent) = if let Some(layout) = frame.and_then(|f| f.layout.as_ref()) {
-            let center = Vec2::new(
-                layout.sprite_source_offset[0] as f32,
-                layout.sprite_source_offset[1] as f32,
-            ) + layout.extent() * 0.5;
-            (
-                layout.local_point(center, self.size, pivot, flip_x, flip_y),
-                self.size * layout.extent() / layout.canvas(),
-            )
-        } else {
-            (-pivot * self.size, self.size)
-        };
+        let (offset, extent, foot_local) =
+            if let Some(layout) = frame.and_then(|f| f.layout.as_ref()) {
+                let canvas = layout.canvas();
+                let center = Vec2::new(
+                    layout.sprite_source_offset[0] as f32,
+                    layout.sprite_source_offset[1] as f32,
+                ) + layout.extent() * 0.5;
+                let foot = layout.local_point(
+                    Vec2::new(canvas.x * 0.5, if flip_y { 0.0 } else { canvas.y }),
+                    self.size,
+                    pivot,
+                    flip_x,
+                    flip_y,
+                );
+                (
+                    layout.local_point(center, self.size, pivot, flip_x, flip_y),
+                    self.size * layout.extent() / canvas,
+                    foot,
+                )
+            } else {
+                (
+                    -pivot * self.size,
+                    self.size,
+                    Vec2::new(-pivot.x * self.size.x, -(pivot.y + 0.5) * self.size.y),
+                )
+            };
         let offset = offset + self.trim_offset * self.size * mirror(flip_x, flip_y);
         let [x, y] = axes(transform, self.facing_mode, toward, scale, camera_right);
         Card {
             // Untrimmed canvas foot stays stable across animation frames.
             foot_y: (f64::from(transform.translation().y)
-                - f64::from(x.y) * f64::from(pivot.x) * f64::from(self.size.x)
-                - f64::from(y.y) * (f64::from(pivot.y) + 0.5) * f64::from(self.size.y))
-                as f32,
+                + f64::from(x.y) * f64::from(foot_local.x)
+                + f64::from(y.y) * f64::from(foot_local.y)) as f32,
             pose: Pose::from_axes(
                 transform.translation(),
                 [x, y],

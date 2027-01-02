@@ -4,13 +4,13 @@ use nara_ecs::{Disabled as DisabledEntity, Entity, World, query_including_disabl
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 use super::{
-    BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d,
-    PoseConstraintStatus, TwoBoneIk3d, hierarchy_path, joint, socket,
+    BoneSocket, FabrikIk3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d, PoseConstraintStatus,
+    TwoBoneIk3d, hierarchy_path, joint, socket,
 };
 use super::{fabrik, motion_warp, node_constraint, two_bone};
 
 pub(super) enum Operation {
-    LookAt(LookAtIk3d),
+    LookAt(Option<Entity>),
     TwoBone(two_bone::ResolvedTwoBone),
     Fabrik(fabrik::ResolvedFabrik),
     NodeConstraint(node_constraint::ResolvedNodeConstraint),
@@ -35,7 +35,7 @@ impl Operation {
             Self::LookAt(_) | Self::Socket(_) => vec![owner],
             Self::TwoBone(solver) => {
                 let mut out = vec![solver.root, solver.mid];
-                if solver.align_tip_rotation.is_some() {
+                if solver.align_tip {
                     out.push(solver.tip);
                 }
                 out
@@ -152,14 +152,18 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             }
             let mut inputs = hierarchy_path(world, entity).ok_or(InvalidChain)?;
             let depth = inputs.len();
-            if let Some(target) = solver.target_entity {
-                let target = target.resolve(world, entity).ok_or(UnresolvedTarget)?;
-                add_input(world, &mut inputs, Some(target))?;
-            }
+            let target_entity = match solver.target_entity {
+                Some(target) => {
+                    let target = target.resolve(world, entity).ok_or(UnresolvedTarget)?;
+                    add_input(world, &mut inputs, Some(target))?;
+                    Some(target)
+                }
+                None => None,
+            };
             Ok(Candidate {
                 entity,
                 depth,
-                operation: Operation::LookAt(solver),
+                operation: Operation::LookAt(target_entity),
                 inputs,
             })
         };
@@ -177,9 +181,7 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             let depth = solver.chain.depth();
             let mut inputs = solver.chain.path.clone();
             add_input(world, &mut inputs, solver.target_entity)?;
-            if let Some(IkPole3d::Entity(pole)) = solver.pole {
-                add_input(world, &mut inputs, pole.resolve(world, entity))?;
-            }
+            add_input(world, &mut inputs, solver.pole_entity)?;
             Ok(Candidate {
                 entity,
                 depth,

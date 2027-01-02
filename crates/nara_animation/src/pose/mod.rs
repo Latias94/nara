@@ -521,7 +521,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
     use order::Operation;
 
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        let operations = std::mem::take(&mut state.operations);
+        let mut operations = std::mem::take(&mut state.operations);
         let mut early_sockets = std::mem::take(&mut state.early_sockets);
         early_sockets.clear();
         if operations
@@ -545,7 +545,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
         }
         state.evaluated_statuses.clear();
         let result = (|| {
-            for prepared in &operations {
+            for prepared in &mut operations {
                 let entity = prepared.entity;
                 if matches!(prepared.operation, Operation::Socket(_))
                     && !early_sockets.contains(&entity)
@@ -556,9 +556,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                 let missing = |target| world.get::<GlobalTransform>(target).is_none();
                 let unresolved = if ready {
                     match &prepared.operation {
-                        Operation::LookAt(s) => s
-                            .target_entity
-                            .is_some_and(|t| t.resolve(world, entity).is_none_or(missing)),
+                        Operation::LookAt(target) => target.is_some_and(missing),
                         Operation::TwoBone(s) => s.target_entity.is_some_and(missing),
                         Operation::Fabrik(s) => s.target_entity.is_some_and(missing),
                         _ => false,
@@ -571,9 +569,9 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                         .evaluated_statuses
                         .insert(entity, PoseConstraintStatus::UnresolvedTarget);
                 }
-                match &prepared.operation {
-                    Operation::LookAt(solver) if ready => {
-                        look_at::solve(world, &mut state, entity, solver)?
+                match &mut prepared.operation {
+                    Operation::LookAt(target) if ready => {
+                        look_at::solve(world, &mut state, entity, *target)?
                     }
                     Operation::LookAt(_) => {
                         if let Some(reference) = state.look_at.get_mut(&entity) {
@@ -737,8 +735,8 @@ fn joint(world: &World, entity: Entity) -> Option<(Transform, Affine3A)> {
         .then_some((local, global))
 }
 
-fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
-    for parent in hierarchy_path(world, entity)?.into_iter().skip(1) {
+fn parent_affine_in_slice(world: &World, parents: &[Entity]) -> Option<Affine3A> {
+    for &parent in parents {
         if let Some(global) = world.get::<GlobalTransform>(parent) {
             return Some(global.affine());
         }
@@ -747,6 +745,11 @@ fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
         }
     }
     Some(Affine3A::IDENTITY)
+}
+
+fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
+    let path = hierarchy_path(world, entity)?;
+    parent_affine_in_slice(world, &path[1..])
 }
 
 fn set_rotation(world: &mut World, entity: Entity, rotation: Quat) {

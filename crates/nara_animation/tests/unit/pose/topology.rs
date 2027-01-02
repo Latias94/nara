@@ -714,3 +714,264 @@ fn overlapping_hit_owners_follow_authored_identity_order() {
     assert_ne!(forward, Quat::IDENTITY);
     assert_eq!(forward, sample(true));
 }
+
+#[test]
+fn o20_9a4_numeric_mutations_reuse_topology_while_structural_changes_rebuild() {
+    use crate::{BoneSocketTarget, NodeConstraintKind3d};
+
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+
+    // 1. TwoBoneIk3d arm (with align_tip_rotation = Some so we test numeric quat mutation too).
+    let tb_root = world.spawn(Transform::IDENTITY).id();
+    let tb_mid = world
+        .spawn((Transform::from_xyz(1.0, 0.0, 0.0), ChildOf(tb_root)))
+        .id();
+    let tb_tip = world
+        .spawn((Transform::from_xyz(1.0, 0.0, 0.0), ChildOf(tb_mid)))
+        .id();
+    let mut tb = TwoBoneIk3d::new(tb_root, tb_mid, tb_tip, Vec3::new(1.2, 0.8, 0.0))
+        .with_pole(IkPole3d::WorldPosition(Vec3::new(0.0, 0.0, 2.0)));
+    tb.align_tip_rotation = Some(Quat::from_rotation_y(0.2));
+    let tb_owner = world.spawn(tb).id();
+
+    // 2. FabrikIk3d chain.
+    let f0 = world.spawn(Transform::from_xyz(5.0, 0.0, 0.0)).id();
+    let f1 = world
+        .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(f0)))
+        .id();
+    let f2 = world
+        .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(f1)))
+        .id();
+    let f3 = world
+        .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(f2)))
+        .id();
+    let fk_owner = world
+        .spawn(FabrikIk3d::new([f0, f1, f2, f3], Vec3::new(6.0, 2.0, 0.0)))
+        .id();
+
+    // 3. LookAtIk3d head.
+    let look_owner = world
+        .spawn((
+            Transform::from_xyz(-5.0, 0.0, 0.0),
+            LookAtIk3d::new(Vec3::new(-4.0, 0.5, -2.0)),
+        ))
+        .id();
+
+    // 4. NodeConstraint3d.
+    let nc_src = world
+        .spawn(Transform::from_rotation(Quat::from_rotation_y(0.5)))
+        .id();
+    let nc_dst = world.spawn(Transform::IDENTITY).id();
+    let nc_owner = world
+        .spawn(NodeConstraint3d::rotation(nc_src, nc_dst, 0.5))
+        .id();
+
+    // 5. MotionWarp3d (both root traversal AND orientation warp).
+    let mw_pelvis = world.spawn(Transform::from_xyz(0.0, 1.0, 0.0)).id();
+    let mw_spine = world
+        .spawn((Transform::from_xyz(0.0, 0.5, 0.0), ChildOf(mw_pelvis)))
+        .id();
+    let mut mw = MotionWarp3d::orientation(mw_pelvis, [mw_spine], 1.0);
+    mw.warp_root = true;
+    mw.window_start = 0.0;
+    mw.window_end = 1.0;
+    mw.current_time = 0.1;
+    mw.authored_end_translation = Vec3::new(1.0, 0.0, 0.0);
+    mw.target_position = Vec3::new(3.0, 0.0, 0.0);
+    mw.velocity_ws = Vec3::new(0.5, 0.0, -1.0);
+    let mw_owner = world.spawn((Transform::IDENTITY, mw)).id();
+
+    // 6. BoneSocket.
+    let sock_target = world.spawn(Transform::from_xyz(0.0, 4.0, 0.0)).id();
+    let sock_owner = world
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(
+            sock_target.into(),
+        )))
+        .id();
+
+    let step = |app: &mut App| app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let builds = |app: &App| app.world().resource::<PoseState>().topology_builds;
+
+    // Frame 1 builds topology once.
+    step(&mut app);
+    assert_eq!(builds(&app), 1);
+    let initial_tb_root_rot = app.world().get::<Transform>(tb_root).unwrap().rotation;
+    let initial_fk_root_rot = app.world().get::<Transform>(f0).unwrap().rotation;
+    let initial_mw_x = app
+        .world()
+        .get::<Transform>(mw_owner)
+        .unwrap()
+        .translation
+        .x;
+
+    // Frames 2..=11: mutate ONLY numeric parameters across all 6 constraint types every frame.
+    // Topology builds MUST stay == 1 while live solved transforms track the new values!
+    for frame in 1..=10 {
+        let t = frame as f32 * 0.08;
+        let world = app.world_mut().unwrap();
+        {
+            let mut s = world.get_mut::<TwoBoneIk3d>(tb_owner).unwrap();
+            s.target = Vec3::new(1.2 - t * 0.4, 0.8 + t * 0.5, 0.2 * t);
+            s.pole = Some(IkPole3d::WorldPosition(Vec3::new(0.0, 0.2 * t, 2.0)));
+            s.weight = 0.5 + 0.05 * frame as f32;
+            s.align_tip_rotation = Some(Quat::from_rotation_y(0.2 + t));
+        }
+        {
+            let mut s = world.get_mut::<FabrikIk3d>(fk_owner).unwrap();
+            s.target = Vec3::new(6.0 + t * 0.6, 2.0 - t * 0.3, 0.1 * t);
+            s.weight = 0.6 + 0.04 * frame as f32;
+            s.max_iterations = 16 + frame;
+        }
+        {
+            let mut s = world.get_mut::<LookAtIk3d>(look_owner).unwrap();
+            s.target = Vec3::new(-4.0 + t, 0.5 + t * 0.3, -2.0);
+            s.weight = 0.7 + 0.03 * frame as f32;
+        }
+        {
+            let mut s = world.get_mut::<NodeConstraint3d>(nc_owner).unwrap();
+            s.weight = 0.2 + 0.08 * frame as f32;
+            s.kind = if frame.is_multiple_of(2) {
+                NodeConstraintKind3d::Rotation
+            } else {
+                NodeConstraintKind3d::Roll { axis: Vec3::Y }
+            };
+        }
+        {
+            let mut s = world.get_mut::<MotionWarp3d>(mw_owner).unwrap();
+            s.current_time = 0.1 + t;
+            s.target_position = Vec3::new(3.0 + t, 0.0, 0.0);
+            s.velocity_ws = Vec3::new(0.5 + t, 0.0, -1.0);
+            s.orientation_alpha = 0.4 + 0.05 * frame as f32;
+        }
+        {
+            let mut s = world.get_mut::<BoneSocket>(sock_owner).unwrap();
+            s.local_offset.translation.x = t;
+        }
+        step(&mut app);
+        assert_eq!(
+            builds(&app),
+            1,
+            "numeric mutation on frame {frame} must NOT rebuild pose topology"
+        );
+    }
+
+    // Confirm solvers read live mutated numeric values rather than stale prepared snapshots.
+    assert_ne!(
+        app.world().get::<Transform>(tb_root).unwrap().rotation,
+        initial_tb_root_rot
+    );
+    assert_ne!(
+        app.world().get::<Transform>(f0).unwrap().rotation,
+        initial_fk_root_rot
+    );
+    assert!(
+        app.world()
+            .get::<Transform>(mw_owner)
+            .unwrap()
+            .translation
+            .x
+            > initial_mw_x + 0.5,
+        "MotionWarp3d must advance with live current_time without topology rebuild"
+    );
+    assert!(
+        (app.world()
+            .get::<Transform>(sock_owner)
+            .unwrap()
+            .translation
+            .x
+            - 0.8)
+            .abs()
+            < 1e-4
+    );
+
+    // Structural mutations MUST trigger clean topology rebuilds and status updates:
+    let mut expected_builds = 1usize;
+
+    // (a) weight crossing 0.0 -> Disabled
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TwoBoneIk3d>(tb_owner)
+        .unwrap()
+        .weight = 0.0;
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+    assert_eq!(
+        app.world().get::<PoseConstraintStatus>(tb_owner),
+        Some(&PoseConstraintStatus::Disabled)
+    );
+
+    // (b) weight returning > 0.0 + align_tip_rotation toggling Some -> None
+    {
+        let mut s = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<TwoBoneIk3d>(tb_owner)
+            .unwrap();
+        s.weight = 1.0;
+        s.align_tip_rotation = None;
+    }
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+    assert_eq!(
+        app.world().get::<PoseConstraintStatus>(tb_owner),
+        Some(&PoseConstraintStatus::Ready)
+    );
+
+    // (c) target_entity change
+    let new_target = app
+        .world_mut()
+        .unwrap()
+        .spawn(Transform::from_xyz(1.0, 1.0, 0.0))
+        .id();
+    step(&mut app); // AddEvent for new_target's Transform/GlobalTransform
+    expected_builds = builds(&app);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TwoBoneIk3d>(tb_owner)
+        .unwrap()
+        .target_entity = Some(new_target.into());
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+
+    // (d) MotionWarp3d orientation_alpha crossing 0.0
+    app.world_mut()
+        .unwrap()
+        .get_mut::<MotionWarp3d>(mw_owner)
+        .unwrap()
+        .orientation_alpha = 0.0;
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+
+    // (e) FabrikIk3d enabled toggle
+    app.world_mut()
+        .unwrap()
+        .get_mut::<FabrikIk3d>(fk_owner)
+        .unwrap()
+        .enabled = false;
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+    assert_eq!(
+        app.world().get::<PoseConstraintStatus>(fk_owner),
+        Some(&PoseConstraintStatus::Disabled)
+    );
+
+    // (f) Reparenting via ChildOf
+    let relay = app.world_mut().unwrap().spawn(Transform::IDENTITY).id();
+    step(&mut app);
+    expected_builds = builds(&app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(tb_root)
+        .insert(ChildOf(relay));
+    step(&mut app);
+    expected_builds += 1;
+    assert_eq!(builds(&app), expected_builds);
+}

@@ -40,13 +40,13 @@ pub(super) fn target_in_parent_space(
     target_world: Vec3,
     target_offset: Vec3,
     parent_affine_f64: nara_scene::spatial::DAffine3,
+    path: &mut Vec<Entity>,
 ) -> Option<Vec3> {
-    let mut path = Vec::new();
-    let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
+    let origin = socket::precise_point(world, root, Vec3::ZERO, path)?;
     let target = match target_entity {
         Some(target) => {
             world.get::<GlobalTransform>(target)?;
-            socket::precise_point(world, target, target_offset, &mut path)?
+            socket::precise_point(world, target, target_offset, path)?
         }
         None => target_world.as_dvec3().to_array(),
     };
@@ -63,13 +63,16 @@ pub(super) fn target_in_parent_space(
     local.is_finite().then_some(local.as_vec3())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pole_in_parent_space(
     world: &World,
     owner: Entity,
     root: Entity,
     root_local: Transform,
     pole: Option<IkPole3d>,
+    pole_entity: Option<Entity>,
     parent_affine_f64: nara_scene::spatial::DAffine3,
+    path: &mut Vec<Entity>,
 ) -> Option<Vec3> {
     let pole = pole?;
     match pole {
@@ -77,8 +80,7 @@ pub(super) fn pole_in_parent_space(
             if !pos.is_finite() {
                 return None;
             }
-            let mut path = Vec::new();
-            let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
+            let origin = socket::precise_point(world, root, Vec3::ZERO, path)?;
             let delta = dvec3!(
                 f64::from(pos.x) - origin[0],
                 f64::from(pos.y) - origin[1],
@@ -88,11 +90,10 @@ pub(super) fn pole_in_parent_space(
             dir.is_finite().then_some(dir.as_vec3())
         }
         IkPole3d::Entity(entity) => {
-            let entity = entity.resolve(world, owner)?;
+            let entity = pole_entity.or_else(|| entity.resolve(world, owner))?;
             world.get::<GlobalTransform>(entity)?;
-            let mut path = Vec::new();
-            let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
-            let point = socket::precise_point(world, entity, Vec3::ZERO, &mut path)?;
+            let origin = socket::precise_point(world, root, Vec3::ZERO, path)?;
+            let point = socket::precise_point(world, entity, Vec3::ZERO, path)?;
             let delta = dvec3!(
                 point[0] - origin[0],
                 point[1] - origin[1],
