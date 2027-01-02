@@ -2,8 +2,8 @@
 struct nara_motion_outputs {
     @location(0) color: vec4f,
     @if(NORMAL) @location(1) normal: vec4f,
-    @if(NORMAL && VELOCITY) @location(2) velocity: vec2f,
-    @if(!NORMAL && VELOCITY) @location(1) velocity: vec2f,
+    @if(NORMAL && VELOCITY) @location(2) velocity: vec4f,
+    @if(!NORMAL && VELOCITY) @location(1) velocity: vec4f,
 };
 
 @if(VELOCITY) alias nara_motion_input = nara_motion_varyings;

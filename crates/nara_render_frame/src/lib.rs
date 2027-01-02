@@ -94,8 +94,9 @@ pub use error::RenderFramePacketError;
 pub use frame::{
     ImageTargetState, MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFrameSourceGeneration, RenderImageRegistration, RenderImageTargets,
-    RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
-    build_render_frame_packet, build_render_frame_packet_with_world_canvas, composited_views,
+    RenderPresentationStamp, RenderTargetDependency, ViewSettlement,
+    build_image_render_frame_packet, build_render_frame_packet,
+    build_render_frame_packet_with_world_canvas, composited_views,
 };
 pub use frozen::{FrozenFeatureFrame, FrozenTargetOutcome, TargetInvalidationReason};
 pub use nara_asset_formats::RenderImage2d;

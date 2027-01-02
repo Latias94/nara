@@ -73,7 +73,7 @@ pub(super) fn declare_views(
             settings.bloom = None;
         }
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
-        let isolated = enabled
+        let isolated = (enabled || packet.post_process_mode() == PostProcessMode::ReconstructOnly)
             && linear
             && (!matches!(view.load, ViewLoadOp::Load)
                 || view.dimension() == crate::ViewDimension::ThreeD
@@ -243,8 +243,14 @@ pub(super) fn declare_views(
                 last,
             },
         )?;
-        if isolated {
+        if isolated && packet.post_process_mode() == PostProcessMode::Inherit {
             let mut chain = PostChain {
+                exposure: extras
+                    .exposures
+                    .iter()
+                    .find(|(v, _)| *v == index)
+                    .map(|(_, t)| t.texture.resource),
+                compact_bloom: frame.compact_bloom.contains(&index),
                 graph: &mut graph,
                 extent,
                 format: scene_format,
@@ -254,7 +260,11 @@ pub(super) fn declare_views(
                 last: view_graph.1,
             };
             let planned = scoped
-                .filter(|effect| effect.stage != PostProcessStage::BeforeTransparent)
+                .filter(|effect| {
+                    effect.stage != PostProcessStage::BeforeTransparent
+                        && !(effect.stage == PostProcessStage::AfterView
+                            && effect.domain == Some(crate::gpu::RenderDomain::Render))
+                })
                 .map(|effect| {
                     let planned = effect.resolve(&shared_transients)?;
                     if planned.is_some() {
@@ -283,6 +293,7 @@ pub(super) fn declare_views(
             chain.camera(
                 settings,
                 &mut planned,
+                frame.grading.get(&index),
                 viewport.extent(),
                 shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
                 direct_output,
@@ -457,11 +468,35 @@ fn declare_one_view(
         ));
     }
     for (overlay, id, pass) in overlays {
-        let scratch = pass.scratch_textures(gpu, world, packet, extent, scene_format);
+        let mut scratch = pass.scratch_textures(gpu, world, packet, extent, scene_format);
+        if pass.writes_reactive_mask(&plan) && pass.reactive_alpha_layer() {
+            scratch.insert(0, color_target(extent, scene_format, false));
+        }
         view_graph.overlay(overlay, id, &scratch, pass.writes_reactive_mask(&plan))?;
     }
     for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
         view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
+    }
+    for candidate in effects.iter().filter(|e| {
+        e.view == Some(index)
+            && e.stage == PostProcessStage::AfterView
+            && e.domain == Some(crate::gpu::RenderDomain::Render)
+    }) {
+        if let Some(effect) = candidate.resolve(view_graph.shared_transients)? {
+            view_graph.history.extend(candidate.history.clone());
+            let (color, last) = append_effect(
+                view_graph.graph,
+                view_graph.color,
+                view_graph.last.as_slice(),
+                &effect,
+                Some(index),
+            );
+            view_graph.color = color;
+            view_graph.last = Some(last);
+        }
+    }
+    if let Some(pass) = passes.view_renderer(pipeline) {
+        pass.finalize_view(&mut view_graph, view)?;
     }
     view_graph.finish_reconstruction(passes)?;
     if view_graph.invalid_bindings || view_graph.pending_mask.is_some() {

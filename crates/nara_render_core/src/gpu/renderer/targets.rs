@@ -23,29 +23,38 @@ impl Renderer {
         let packet = &entry.packet;
         if let Err(error) = self.passes.publish_window(world, packet) {
             entry.publication = Publication::Rejected;
-            self.resources
-                .retire_history(|t| t == packet.temporal_target());
+            self.resources.journal.publish(packet, false);
+            self.resources.settle_views(&mut self.passes, false, false);
             if packet.presentation_window().is_some() {
                 self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
             }
             return Err(error);
         }
         entry.publication = Publication::Published;
+        self.resources.settle_views(&mut self.passes, false, false);
         Ok(())
     }
 
     /// Withdraws the window's presentation and temporal histories on surface reconfiguration.
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target.window_id(None) == Some(window)
+        });
         self.resources
             .retire_history(|target| target.window_id(None) == Some(window));
+        self.resources.settle_views(&mut self.passes, false, false);
         self.passes.on_surface_invalidated(world, window);
         self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
     /// Withdraws window histories and presentation as the host detaches its surfaces.
     pub fn on_surface_detached(&mut self, world: &mut World) {
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target.window_id(None).is_some()
+        });
         self.resources
             .retire_history(|target| target.window_id(None).is_some());
+        self.resources.settle_views(&mut self.passes, false, false);
         self.passes.on_surface_detached(world);
         self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
@@ -53,8 +62,12 @@ impl Renderer {
     /// Withdraws an image's presentation and temporal history when its target is retired.
     pub fn on_image_invalidated(&mut self, world: &World, image: Handle<RenderImage2d>) {
         self.passes.on_image_invalidated(world, image);
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target == RenderTarget::Image(image)
+        });
         self.resources
             .retire_history(|target| target == RenderTarget::Image(image));
+        self.resources.settle_views(&mut self.passes, false, false);
         self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 

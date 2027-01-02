@@ -21,7 +21,7 @@ use nara_render_3d::{
 pub(super) struct ViewUniform {
     relative_to_clip: [[f32; 4]; 4],
     clip_to_relative: [[f32; 4]; 4],
-    viewport: [f32; 4],
+    pub(super) region: nara_render_core::gpu::RegionUniform,
     depth_axis: [f32; 4],
     fog_camera: FogCamera,
     pub(super) atmosphere: nara_render_3d::AtmosphereLut,
@@ -190,12 +190,14 @@ impl ViewInstances {
         Ok(ViewUniform {
             relative_to_clip: relative_to_clip.to_cols_array_2d(),
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
-            viewport: [
-                viewport.physical_x as f32,
-                viewport.physical_y as f32,
-                viewport.physical_width as f32,
-                viewport.physical_height as f32,
-            ],
+            region: nara_render_core::gpu::RegionUniform::try_from(nara_render_core::ImageRegion {
+                active: viewport,
+                allocation: nara_render_core::Extent2d {
+                    width: viewport.physical_x.saturating_add(viewport.physical_width),
+                    height: viewport.physical_y.saturating_add(viewport.physical_height),
+                },
+            })
+            .map_err(|_| INVALID)?,
             depth_axis: camera.depth_axis.extend(0.0).to_array(),
             fog_camera: FogCamera::new(camera, relative_fog),
             atmosphere: Default::default(),

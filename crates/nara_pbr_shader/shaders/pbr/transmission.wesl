@@ -8,10 +8,25 @@ import package::pbr::vertex::Varyings;
 @group(3) @binding(2) var scene_color_image: texture_2d<f32>;
 @if(CUSTOM_MATERIAL) @group(3) @binding(3) var scene_color_sampler: sampler;
 
-fn transmission_uv(attachment_uv: vec2f) -> vec2f {
+fn transmission_local_uv(attachment_uv: vec2f) -> vec2f {
     let inset = view.attachment_inverse_size.xy * 0.5;
     let bounds = view.scene_color_bounds;
     return (attachment_uv - bounds.xy + inset) / max(bounds.zw - bounds.xy + 2.0 * inset, vec2f(1e-8));
+}
+
+fn active_size() -> vec2u {
+    let bounds = view.scene_color_bounds;
+    return vec2u(round((bounds.zw - bounds.xy) / view.attachment_inverse_size.xy)) + vec2u(1u);
+}
+
+fn mip_uv(local: vec2f, level: u32) -> vec2f {
+    let size = vec2f(max(active_size() >> vec2u(level), vec2u(1u)));
+    let texel = clamp(local * size, vec2f(0.5), size - 0.5);
+    return texel / vec2f(textureDimensions(scene_color_image, level));
+}
+
+fn transmission_uv(attachment_uv: vec2f) -> vec2f {
+    return mip_uv(transmission_local_uv(attachment_uv), 0u);
 }
 
 fn transmission_amount(input: Varyings, surface_index: u32, g: MaterialGradients) -> f32 {
@@ -47,12 +62,18 @@ fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geo
         attachment_uv = mix(bounds.xy - inset, bounds.zw + inset, local);
     }
     // The snapshot contains only the active viewport, with its own mip chain.
-    let uv = transmission_uv(clamp(attachment_uv, bounds.xy, bounds.zw));
-    let max_level = f32(textureNumLevels(scene_color_image) - 1u);
+    let uv = transmission_local_uv(clamp(attachment_uv, bounds.xy, bounds.zw));
+    let size = active_size();
+    let max_level = f32(firstLeadingBit(max(size.x, size.y)));
     let lod = roughness * clamp((ior - 1.0) * 2.0, 0.0, 1.0) * max_level;
     @if(CUSTOM_MATERIAL) let sampler_binding = scene_color_sampler;
     @else let sampler_binding = ibl_sampler;
-    let background = textureSampleLevel(scene_color_image, sampler_binding, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
+    // Clamp the bilinear footprint independently on both levels, including odd dimensions.
+    let low = floor(lod);
+    let high = ceil(lod);
+    let a = textureSampleLevel(scene_color_image, sampler_binding, mip_uv(uv, u32(low)), low);
+    let b = textureSampleLevel(scene_color_image, sampler_binding, mip_uv(uv, u32(high)), high);
+    let background = mix(a.rgb, b.rgb, fract(lod));
     var attenuation = vec3f(1.0);
     if path > 0.0 && surfaces[surface_index].transmission.w > 0.0 {
         let optical_depth = clamp(path * surfaces[surface_index].transmission.w, 1e-12, 1e6);

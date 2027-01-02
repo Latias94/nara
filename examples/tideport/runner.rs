@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Instant};
+use std::{fs, path::Path};
 
 use nara::{
     prelude::*,
@@ -293,13 +293,39 @@ pub fn run_bench(extent: Extent2d, frames: u64, resolution: DynamicResolutionCon
     )?;
     let image = builder.primary_image();
     install_app(builder.app_mut(), RenderTarget::Image(image.image()), false)?;
+    if resolution.enabled {
+        let app = builder.app_mut();
+        app.insert_resource(HostDynamicResolutionPolicy(resolution))?;
+        let world = app.world_mut()?;
+        let handles = *world.resource::<crate::world::TideportWorld>();
+        let request = TemporalUpscaler {
+            scale: RenderScalePolicy::Dynamic {
+                min: resolution.min_scale,
+                max: resolution.max_scale,
+            },
+            ..Default::default()
+        };
+        world.entity_mut(handles.camera).insert(request);
+        if let Some(rig) = world.get::<WaterPlanarReflectionRig3d>(handles.reflection_rig) {
+            let camera = rig.camera_entity;
+            world.entity_mut(camera).insert(TemporalUpscaler {
+                backend: UpscalerPreference::Spatial,
+                ..request
+            });
+        }
+    }
     let mut runner = builder.start()?;
     let raster_bytes = u64::from(extent.width) * u64::from(extent.height) * 128;
     runner.renderer_mut().set_idle_texture_budget_bytes(
         raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
     );
     if resolution.enabled {
-        adaptive_bench(&mut runner, image, frames, resolution)?;
+        adaptive_bench(
+            &mut runner,
+            frames,
+            RenderTarget::Image(image.image()),
+            extent,
+        )?;
     } else {
         runner.step_frames(frames, FixedTime::DEFAULT_TIMESTEP)?;
     }
@@ -315,63 +341,23 @@ pub fn run_bench(extent: Extent2d, frames: u64, resolution: DynamicResolutionCon
     Ok(())
 }
 
+#[path = "../common/admission.rs"]
+mod admission;
+
 fn adaptive_bench(
     runner: &mut OffscreenRunner,
-    image: RenderImagePacket,
     frames: u64,
-    resolution: DynamicResolutionConfig,
+    target: RenderTarget,
+    extent: Extent2d,
 ) -> DemoResult {
-    let extent = image.extent();
-    let mut controller = DynamicResolutionController::default();
-    let mut current = extent;
-    let mut warmup_until = WARMUP_FRAMES;
     let mut measured = 0;
     while measured < frames {
-        let start = Instant::now();
-        let output = runner.step(FixedTime::DEFAULT_TIMESTEP)?;
-        if runner.frame_index() > warmup_until {
+        runner.step(FixedTime::DEFAULT_TIMESTEP)?;
+        admission::verify(runner, target, extent)?;
+        if runner.frame_index() > WARMUP_FRAMES {
             measured += 1;
         }
-        // step waits for submission completion, including on untimed adapters.
-        #[cfg(feature = "gpu-timestamps")]
-        let gpu = runner
-            .renderer()
-            .gpu_timings_for_submission(output.report.ticket.ticket())
-            .map(|(timing, _)| timing.duration)
-            .filter(|duration| !duration.is_zero());
-        drop(output);
-        #[cfg(feature = "gpu-timestamps")]
-        let elapsed = gpu.unwrap_or_else(|| start.elapsed());
-        #[cfg(not(feature = "gpu-timestamps"))]
-        let elapsed = start.elapsed();
-        controller.record_gpu_frame_ms(&resolution, elapsed.as_secs_f32() * 1000.0);
-        let (width, height) = controller.scaled_extent(extent.width, extent.height);
-        let next = Extent2d { width, height };
-        if current != next && measured < frames {
-            let packet =
-                RenderImagePacket::new(image.image(), next).expect("nonzero scaled extent");
-            let change = runner
-                .runtime_mut()
-                .apply_command(move |world: &mut World| {
-                    world.resource_mut::<RenderImageTargets>().insert(packet);
-                })?;
-            if let Some(fault) = change.post_operation_fault {
-                return Err(nara::app::RuntimeScopeError::Faulted { fault }.into());
-            }
-            current = next;
-            // Both temporal history images may need new storage.
-            warmup_until = warmup_until.max(runner.frame_index() + 2);
-            let remaining = warmup_until - runner.frame_index();
-            runner.warm_up_again(remaining);
-        }
     }
-    println!(
-        "dyn_res_scale={:.3} ema_gpu_ms={:.2} extent={}x{}",
-        controller.current_scale(),
-        controller.ema_frame_time_ms().unwrap_or_default(),
-        current.width,
-        current.height
-    );
     Ok(())
 }
 

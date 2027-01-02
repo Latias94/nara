@@ -144,10 +144,13 @@ impl SubmissionFields {
     ) -> Result<u64, WgpuRenderError> {
         self.settle();
         let switching = self.scope != Some((world, epoch));
+        let mut read_bytes = 0u64;
         for key in committed_only {
-            if switching || self.committed(key).is_none() {
-                return Err(unavailable(key));
-            }
+            let slot = self
+                .committed(key)
+                .filter(|_| !switching)
+                .ok_or_else(|| unavailable(key))?;
+            read_bytes = read_bytes.saturating_add(slot.lease.descriptor().backing_bytes(false));
         }
         if self.scope.is_some_and(|(_, old)| old != epoch) {
             return Self::default().reserve_updates(updates);
@@ -155,6 +158,7 @@ impl SubmissionFields {
         self.check_space(updates, |key, field| {
             switching || key.is_scoped() && !active(key) && field.in_flight.is_empty()
         })
+        .map(|bytes| bytes.saturating_add(read_bytes))
     }
 
     pub(in crate::gpu) fn reserve_updates(
@@ -186,16 +190,17 @@ impl SubmissionFields {
             }
         }
         let mut bytes = 0u64;
+        // Updating reads the front and writes the back, even when the pair is resident.
         let replacements = updates
+            .inspect(|(_, desc)| {
+                bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
+            })
             .filter(|&(key, desc)| {
                 self.fields
                     .get(&key)
                     .filter(|f| !prune(key, f))
                     .and_then(Field::committed)
                     .is_none_or(|slot| slot.lease.descriptor() != desc.normalized())
-            })
-            .inspect(|(_, desc)| {
-                bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
             })
             .count();
         if resident + replacements > SAFETY_MAX_FIELD_PAIRS {

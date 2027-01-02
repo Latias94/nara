@@ -4,12 +4,12 @@ use super::*;
 /// aborted encoders and frames with no motion-vector consumers.
 #[derive(Default)]
 pub(in crate::gpu) struct MotionHistory {
-    views: nara_render_core::gpu::ViewHistory<Snapshot>,
+    views: crate::gpu::history::Producer<Snapshot>,
     pub(in crate::gpu) recording: Option<u64>,
     pub(in crate::gpu) submitted_frame: Option<u64>,
 }
 impl std::ops::Deref for MotionHistory {
-    type Target = nara_render_core::gpu::ViewHistory<Snapshot>;
+    type Target = crate::gpu::history::Producer<Snapshot>;
     fn deref(&self) -> &Self::Target {
         &self.views
     }
@@ -42,6 +42,8 @@ pub(in crate::gpu) struct MotionFrame {
     payload: Option<FrameUploadBuilder>,
 }
 
+type DisplacementPage = (wgpu::Buffer, Arc<nara_render_core::gpu::GpuAllocation>);
+
 #[derive(Default)]
 pub(in crate::gpu) struct Snapshot {
     pub(in crate::gpu) frame: Option<u64>,
@@ -53,7 +55,8 @@ pub(in crate::gpu) struct Snapshot {
     materials: HashMap<crate::gpu::instances::MaterialId, Option<MotionMaterial>>,
     pub(super) skin: SkinUniforms,
     // Only views with custom vertex displacement need a submitted appearance snapshot.
-    pub(super) displacement: Option<(wgpu::Buffer, Arc<nara_render_core::gpu::GpuAllocation>)>,
+    pub(super) displacement: Option<DisplacementPage>,
+    displacement_pages: Option<Arc<std::sync::Mutex<Vec<DisplacementPage>>>>,
     morph_weights: Vec<u32>,
     pub(super) globals: nara_render_data::GlobalShaderParams,
     pub(super) material_origin: Vec3,
@@ -140,8 +143,21 @@ impl Snapshot {
         {
             self.displacement = None;
         }
+        // The pool belongs to this view's transaction chain. A page remains pinned
+        // while any committed, speculative or aborted snapshot still owns its lease.
+        let mut pages = self.displacement_pages.as_ref().map(|pool| {
+            pool.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(pages) = pages.as_mut() {
+            pages.retain(|(buffer, lease)| buffer.size() >= needed || Arc::strong_count(lease) > 1);
+            self.displacement = pages
+                .iter()
+                .find(|(_, lease)| Arc::strong_count(lease) == 1)
+                .cloned();
+        }
         let (buffer, _) = self.displacement.get_or_insert_with(|| {
-            (
+            let page = (
                 crate::gpu::bindings::buffer(
                     context,
                     "nara_3d_displacement_history",
@@ -149,7 +165,11 @@ impl Snapshot {
                     crate::gpu::bindings::STORAGE_UPLOAD,
                 ),
                 Arc::new(nara_render_core::gpu::GpuAllocation::default()),
-            )
+            );
+            if let Some(mut pages) = pages {
+                pages.push(page.clone());
+            }
+            page
         });
         if !joints.is_empty() {
             context.write_buffer(buffer, 0, joints);
@@ -225,28 +245,28 @@ impl MotionFrame {
         table.morph.reset_previous();
         let current_words = table.morph.words.len();
         for view in context.frame.views() {
-            let Some(settings) = views
-                .get(&view.id)
-                .filter(|settings| settings.motion_vectors)
-            else {
+            if !views.get(&view.id).is_some_and(|s| s.motion_vectors)
+                && !context
+                    .view_plan(view.id)
+                    .is_some_and(|p| crate::gpu::scene::temporal_kernel(&p))
+            {
                 continue;
-            };
+            }
             let batches = draws.view(view.id)?;
-            let temporal = crate::gpu::scene::prepare_temporal(
-                batches.camera,
-                context,
-                view,
-                context.target.extent,
-                Some(settings),
-            );
+            let temporal = context
+                .view_frame_context_3d(view.id)
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "missing morph camera metadata",
+                ))?
+                .temporal;
             let Some(previous) = self
                 .history
-                .previous(context.frame, view, temporal)
+                .prior(context, view, temporal)
                 .filter(|history| !history.morph_weights.is_empty())
             else {
                 continue;
             };
-            let Some(range) = instance_range(batches.all_opaque()) else {
+            let Some(range) = instance_range(batches.surface_batches(true)) else {
                 continue;
             };
             for (position, &index) in draws.instances[range.start as usize..range.end as usize]
@@ -299,7 +319,7 @@ impl MotionFrame {
         next.morph_weights.clear();
         next.material_origin = inputs.origin;
         next.globals = inputs.wind.globals(inputs.wind_origin);
-        let previous = self.history.previous(context.frame, view, inputs.temporal);
+        let previous = self.history.prior(context, view, inputs.temporal);
         let replay = draws
             .filter(|_| !inputs.temporal.reset_geometry)
             .map_or(0, |(_, slots, _)| slots.len());
@@ -431,35 +451,32 @@ impl MotionFrame {
                     // Replay uses the submitted pose and camera origin in their original basis.
                     let mut revision = 0;
                     let mut old = DrawData::zeroed();
-                    old.skin_offset = CAMERA_ONLY;
-                    if let Some(pose) = previous.and_then(|sample| sample.pose(key, position)) {
-                        if pose.teleport_generation == draw.teleport_generation
-                            && pose.multi_history == multi_history
-                            && compatible
-                        {
-                            if let Some(parameters) = parameters.take() {
-                                self.previous_parameters
-                                    .entry(draw.material_id.clone())
-                                    .or_insert_with(|| Arc::clone(parameters));
-                            }
-                            old = pose.data;
-                            // Palette offsets and previous morph weights are repacked per view.
-                            if old.skin_count == 0 && old.morph[2] == 0 {
-                                revision = pose.revision;
-                            }
-                            old.morph = if old.morph[2] == 0 {
-                                [0; 4]
-                            } else {
-                                self.previous_morphs
-                                    .get(&(view.id, index))
-                                    .copied()
-                                    .unwrap_or_default()
-                            };
-                            // The replay only uses the first three lanes for morphing.
-                            old.morph[3] = pose.draw_index;
-                        } else {
-                            old.skin_offset = INVALID_POSE;
+                    old.skin_offset = INVALID_POSE;
+                    if let Some(pose) = previous.and_then(|sample| sample.pose(key, position))
+                        && pose.teleport_generation == draw.teleport_generation
+                        && pose.multi_history == multi_history
+                        && compatible
+                    {
+                        if let Some(parameters) = parameters.take() {
+                            self.previous_parameters
+                                .entry(draw.material_id.clone())
+                                .or_insert_with(|| Arc::clone(parameters));
                         }
+                        old = pose.data;
+                        // Palette offsets and previous morph weights are repacked per view.
+                        if old.skin_count == 0 && old.morph[2] == 0 {
+                            revision = pose.revision;
+                        }
+                        old.morph = if old.morph[2] == 0 {
+                            [0; 4]
+                        } else {
+                            self.previous_morphs
+                                .get(&(view.id, index))
+                                .copied()
+                                .unwrap_or_default()
+                        };
+                        // The replay only uses the first three lanes for morphing.
+                        old.morph[3] = pose.draw_index;
                     }
                     self.previous_poses[position] = old;
                     self.revisions[position] = revision;
@@ -500,6 +517,15 @@ impl MotionFrame {
                     .extend(next.poses.iter().enumerate().map(|(i, p)| (p.key, i)));
             }
             if appearance_slots != 0 {
+                next.displacement_pages = context
+                    .view_plan(view.id)
+                    .and_then(|p| p.transaction)
+                    .map(|handle| {
+                        self.history
+                            .parent(handle)
+                            .and_then(|s| s.displacement_pages.clone())
+                            .unwrap_or_default()
+                    });
                 self.pose_upload_bytes += next.capture_displacement(
                     context,
                     appearances.ok_or(HISTORY_CAPACITY)?,
@@ -536,8 +562,7 @@ impl MotionFrame {
         let (buffer, residency) =
             context.upload_buffer_with_allocation("3D motion frame", usage, payload.bytes())?;
         self.pose_upload_bytes += replay_bytes;
-        self.history
-            .stage(context.frame, view, inputs.temporal, next);
+        self.history.record(context, view, inputs.temporal, next)?;
         Ok(MotionUpload {
             buffer,
             residency,

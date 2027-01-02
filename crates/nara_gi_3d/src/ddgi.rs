@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::tracing::{TracePipeline, ray_mask};
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Mat4, Vec3};
+use nara_core::Vec3;
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite, Render3dShared,
@@ -153,6 +153,7 @@ struct ResolveGpu {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Update {
     camera: ScreenCamera,
+    previous_region: nara_render_core::gpu::RegionUniform,
     lattice: LatticeUniform,
     current_to_previous: [[f32; 4]; 4],
     sun_direction_history: [f32; 4],
@@ -758,7 +759,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             target,
             viewport,
             CameraProjection::default()
-                .view_mapping(Mat4::IDENTITY, viewport)
+                .view_mapping(nara_core::Mat4::IDENTITY, viewport)
                 .unwrap(),
             0,
             Some(Color::BLACK),
@@ -828,14 +829,25 @@ fn update_uniform(
     hardware: Option<nara_render_3d::RtSceneAnchor>,
     history: bool,
 ) -> Update {
-    let delta = (view.raster_origin().as_dvec3() - view.temporal.prev_origin.as_dvec3()).as_vec3();
-    let current_to_previous =
-        view.prev_raster_relative_world_to_clip * Mat4::from_translation(delta);
+    let delta = view.raster_origin().as_dvec3() - view.temporal.prev_origin.as_dvec3();
+    let mut current_to_previous = view.prev_raster_relative_world_to_clip;
+    current_to_previous.w_axis = (current_to_previous.as_dmat4() * delta.extend(1.)).as_vec4();
+    let previous_region = view.plan.sampling.previous.map_or_else(
+        || view.render_region(),
+        |p| {
+            nara_render_core::gpu::RegionUniform::try_from(nara_render_core::ImageRegion {
+                active: p.resolution.render_rect,
+                allocation: p.resolution.render_allocation,
+            })
+            .expect("admitted previous DDGI region")
+        },
+    );
     let lighting = view.lighting;
     // Reuse the three padding lanes of the shared lighting ABI for the RT ray origin.
     let anchor = hardware.map_or(Vec3::ZERO, |tile| tile.relative(view.raster_origin()));
     Update {
         camera: ScreenCamera::new(view),
+        previous_region,
         lattice,
         current_to_previous: current_to_previous.to_cols_array_2d(),
         sun_direction_history: (-lighting.sun_direction)

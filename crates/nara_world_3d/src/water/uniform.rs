@@ -50,8 +50,7 @@ pub(super) struct WaterUniform {
     pub(super) relative_from_local: [[f32; 4]; 4],
     pub(super) normal_from_local: [[f32; 4]; 3],
     pub(super) world_normal_to_view: [[f32; 4]; 3],
-    pub(super) viewport: [f32; 4],
-    pub(super) scene_bounds: [f32; 4],
+    pub(super) region: nara_render_core::gpu::RegionUniform,
     pub(super) attachment: [f32; 4],
     pub(super) geometry: [f32; 4],
     pub(super) phase: [f32; 4],
@@ -82,6 +81,8 @@ pub(super) struct WaterUniform {
     pub(super) pixel: PixelWater,
     pub(super) wind_tile: [f32; 4],
     pub(super) exclusions: [[[f32; 4]; 4]; MAX_WATER_EXCLUSIONS],
+    pub(super) jitter_pixels: [f32; 4],
+    pub(super) planar_region: nara_render_core::gpu::RegionUniform,
 }
 
 const _: () = {
@@ -91,13 +92,12 @@ const _: () = {
     assert!(offset_of!(WaterUniform, pixel) == 800);
     assert!(offset_of!(WaterUniform, wind_tile) == 816);
     assert!(offset_of!(WaterUniform, exclusions) == 832);
-    assert!(size_of::<WaterUniform>() == 832 + 64 * MAX_WATER_EXCLUSIONS);
+    assert!(size_of::<WaterUniform>() == 880 + 64 * MAX_WATER_EXCLUSIONS);
     assert!(size_of::<WaterUniform>() <= 16 * 1024);
     assert!(offset_of!(WaterUniform, relative_from_local) == 0);
     assert!(offset_of!(WaterUniform, normal_from_local) == 64);
     assert!(offset_of!(WaterUniform, world_normal_to_view) == 112);
-    assert!(offset_of!(WaterUniform, viewport) == 160);
-    assert!(offset_of!(WaterUniform, scene_bounds) == 176);
+    assert!(offset_of!(WaterUniform, region) == 160);
     assert!(offset_of!(WaterUniform, attachment) == 192);
     assert!(offset_of!(WaterUniform, geometry) == 208);
     assert!(offset_of!(WaterUniform, phase) == 224);

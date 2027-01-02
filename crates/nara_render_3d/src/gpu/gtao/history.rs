@@ -2,6 +2,7 @@ use super::*;
 use crate::gpu::GpuResult;
 
 pub(in crate::gpu) struct OpaqueHistoryInputs<'a> {
+    pub(in crate::gpu) jitter: ViewJitter3d,
     pub(in crate::gpu) depth: GraphTexture<'a>,
     pub(in crate::gpu) opaque_color: GraphTexture<'a>,
     pub(in crate::gpu) indirect: Option<GraphTexture<'a>>,
@@ -55,8 +56,14 @@ impl OpaqueHistory {
     ) -> GpuResult<Option<PreviousLighting>> {
         // The core rebases prev_origin and only supplies history from consecutive submissions.
         let reset = temporal.reset_lighting;
-        let requests =
-            history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, reset));
+        let requests = history_descriptors(
+            context
+                .view_plan(view.id)
+                .ok_or(WgpuRenderError::InvalidTarget("missing SSIL view plan"))?
+                .resolution
+                .render_allocation,
+        )
+        .map(|(slot, desc)| (slot, desc, reset));
         match context.prepare_history_group(view.id, requests) {
             Ok(pairs) => {
                 let valid = !reset && pairs.iter().all(|pair| pair.history_valid);
@@ -81,16 +88,28 @@ impl OpaqueHistory {
         exposure: f32,
         neutral: &wgpu::TextureView,
     ) -> GpuResult {
-        let requests =
-            history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, false));
+        let requests = history_descriptors(
+            context
+                .view_plan(view.id)
+                .ok_or(WgpuRenderError::InvalidTarget("missing SSIL view plan"))?
+                .resolution
+                .render_allocation,
+        )
+        .map(|(slot, desc)| (slot, desc, false));
         let outputs = match context.prepare_history_group(view.id, requests) {
             Ok(pairs) => pairs.map(|pair| pair.current.clone()),
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let normalization = [exposure.recip(), 0.0, 0.0, 0.0];
+        let normalization = [
+            exposure.recip(),
+            f32::from(inputs.indirect.is_some()),
+            0.0,
+            0.0,
+        ];
         let (normalization, norm_alloc) =
             crate::gpu::bindings::uniform(context, LABEL, &normalization)?;
+        let (camera, camera_alloc) = normal_uniform(context, view, inputs.jitter)?;
         let depth_res = inputs.depth;
         let opaque_res = inputs.opaque_color;
         let (indirect, indirect_alloc) = if let Some(res) = inputs.indirect {
@@ -105,6 +124,7 @@ impl OpaqueHistory {
                 BindGroupKind::Other,
                 LABEL,
                 &[
+                    buffer_binding(0, &camera, 0, VIEW_SIZE),
                     texture_binding(1, depth_res.target.view),
                     texture_binding(2, indirect),
                     texture_binding(6, opaque_res.target.view),
@@ -112,6 +132,7 @@ impl OpaqueHistory {
                 ],
             ),
             [
+                Some(camera_alloc),
                 Some(norm_alloc),
                 depth_res.allocation_id,
                 indirect_alloc,

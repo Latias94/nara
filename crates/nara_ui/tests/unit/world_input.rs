@@ -2143,3 +2143,199 @@ export component Hud() {
         }
     }
 }
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn e10_host_density_does_not_change_screen_bounds_or_last_presented_picking() {
+    use nara_render_core::{ViewPipelineId, gpu::*, graph::PassId};
+    use std::{cell::Cell, rc::Rc};
+    struct Scene(Rc<Cell<(u32, bool)>>);
+    impl RenderViewPass for Scene {
+        fn plan(&self, g: &mut ViewGraph<'_>, _: &ExtractedView) -> Result<(), WgpuRenderError> {
+            let color = g.next_version(g.scene_color());
+            g.add_pass(
+                PassId("test.scene"),
+                ViewStepId::new("scene"),
+                &[],
+                &[color],
+            );
+            g.set_scene_color(color);
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            ctx: &mut RenderPassContext<'_>,
+            view: &ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let resolution = ctx.resolved_view_plan().unwrap().resolution;
+            assert_eq!(resolution.display_rect, view.viewport);
+            let jitter_pixels = Vec2::new(0.25, -0.375);
+            let metadata = ViewFrameContext3d::build(
+                ctx,
+                view,
+                ViewFrameInputs3d {
+                    jitter_pixels,
+                    ..Default::default()
+                },
+            )?;
+            ctx.publish_view_frame_context_3d(view.id, metadata);
+            crate::overlay::OverlayKind::assert_raster_alignment(ctx, view);
+            let (_, fail) = self.0.get();
+            self.0.set((resolution.render_rect.physical_width, fail));
+            if fail {
+                return Err(WgpuRenderError::InvalidTarget("injected failed draw"));
+            }
+            Ok(())
+        }
+    }
+    struct Spatial;
+    impl ReconstructionPass for Spatial {
+        fn requirements(
+            &self,
+            _: &ResolvedViewPlan,
+        ) -> Result<ReconstructionRequirements, WgpuRenderError> {
+            Ok(ReconstructionRequirements {
+                output: wgpu::TextureFormat::Rgba16Float,
+                history: None,
+                usage: wgpu::TextureUsages::empty(),
+            })
+        }
+        fn record(
+            &mut self,
+            _: ReconstructionContext<'_>,
+            _: ReconstructionBinding<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    let raster = Rc::new(Cell::new((0, false)));
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Scene(raster.clone()))
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_reconstruction(Spatial)
+        .unwrap();
+    let extent = Extent2d::new(100, 100).unwrap();
+    let color = TextureCache::default()
+        .acquire(
+            &gpu,
+            PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8UnormSrgb),
+            &mut Default::default(),
+        )
+        .unwrap();
+    let viewport = ViewportRect::new(13, 9, 61, 73).unwrap();
+    let mut fixture = Fixture::with_viewports(viewport, None);
+    let id = fixture.mount("panel", panel_at(0., 4., 0.5, true), fixture.view);
+    let target = RenderTarget::Window(fixture.window.id);
+    let mut geometry = fixture
+        .app
+        .world()
+        .non_send::<Ui>()
+        .world_presentation(id, target, fixture.view, fixture.presentation)
+        .unwrap();
+    geometry.view.viewport = viewport;
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        load: ViewLoadOp::Clear(Color::BLACK),
+        ..geometry.view
+    });
+    for (i, (scale, width, fail)) in [
+        (1., 61, false),
+        (0.75, 46, false),
+        (0.5, 30, true),
+        (0.5, 30, false),
+        (1., 61, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let packet = build_render_frame_packet_for_source(
+            fixture.presentation.source_generation,
+            i as u64 + 2,
+            Some(fixture.window.id),
+            [&fixture.window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let world = fixture.app.world_mut().unwrap();
+        world.insert_resource(HostResolution {
+            primary: Some(fixture.window.id),
+            density: Some((scale, 1.)),
+            ..Default::default()
+        });
+        raster.set((0, fail));
+        let result = renderer.render_to_view(
+            world,
+            &RenderInput::capture(world, packet.clone()),
+            color.target(),
+        );
+        assert_eq!(raster.get(), (width, fail));
+        if fail {
+            assert!(matches!(
+                result,
+                Err(WgpuRenderError::InvalidTarget("injected failed draw"))
+            ));
+            assert_ne!(fixture.presentation, packet.presentation_stamp());
+        } else {
+            let mut report = result.unwrap();
+            renderer
+                .present_window(world, &mut report, packet.target())
+                .unwrap();
+            renderer.poll_gpu().unwrap();
+            let recorded = report.recorded_packet(packet.target()).unwrap();
+            assert_eq!(recorded.history_outcome(), Some(true));
+            fixture.presentation = recorded.presentation_stamp();
+            publish_presented_world_frame(world, recorded, Some(WorldInputMapping2d::identity()));
+            world
+                .non_send::<Ui>()
+                .surfaces
+                .borrow_mut()
+                .get_mut(&id)
+                .unwrap()
+                .publish_world_view(target, fixture.presentation, geometry, None);
+        }
+        let ui = world.non_send::<Ui>();
+        assert_eq!(
+            ui.world_presentation(id, target, fixture.view, fixture.presentation)
+                .unwrap()
+                .view
+                .viewport,
+            viewport
+        );
+        assert_eq!(
+            ui.document(id).unwrap().layout_revision(),
+            geometry.layout_revision
+        );
+        let screen = fixture.mount(
+            "screen",
+            UiSurfaceMode::ScreenOverlay {
+                target: RenderTarget::PrimaryWindow,
+            },
+            fixture.view,
+        );
+        assert_eq!(
+            fixture.send(click_at(Vec2::new(92., 92.)), false),
+            ["screen"]
+        );
+        fixture
+            .app
+            .world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .unmount(screen);
+        assert_eq!(fixture.send(click_at(Vec2::new(43., 45.)), true), ["panel"]);
+        assert!(fixture.send(click_at(Vec2::new(76., 45.)), true).is_empty());
+    }
+}

@@ -482,6 +482,8 @@ fn verify_gallery(
             "3d.opaque_composite",
             "3d.transparent",
             "3d.after_transparent",
+            "3d.material_reactive",
+            "3d.export_reactive",
         ],
     )?;
     println!(
@@ -640,6 +642,8 @@ fn verify_graph(
             "3d.scene_color_mips",
             "3d.outline_mask",
             "3d.after_transparent",
+            "3d.material_reactive",
+            "3d.export_reactive",
             "fret.ui.world",
             "foundry.tactical_edge",
             SELECTION_OUTLINE_3D_PASS_ID.0,

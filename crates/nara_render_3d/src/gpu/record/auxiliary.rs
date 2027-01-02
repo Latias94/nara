@@ -22,7 +22,16 @@ impl Gpu3dPass {
                         .get_or_insert_with(|| {
                             auto_exposure::Exposure::new(context.device, context.pipeline_cache())
                         })
-                        .record(context, view, color, temporal, exposure)
+                        .record(
+                            context,
+                            view,
+                            color,
+                            temporal,
+                            exposure,
+                            pass.write(auto_exposure::OUTPUT)?
+                                .texture
+                                .required("missing display exposure")?,
+                        )
                 })?;
             }
             return Ok(true);
@@ -122,7 +131,9 @@ impl AuxiliaryPass<'_> {
         };
         let input = |key| pass.has_read(key).then(|| pass.read(key)).transpose();
         match step {
-            schedule::OIT_COMPOSITE => {
+            schedule::OIT_COMPOSITE | schedule::OIT_REACTIVE => {
+                let mask = nara_render_core::gpu::REACTIVE_MASK;
+                let reactive = step == schedule::OIT_REACTIVE;
                 gpu.oit.record(
                     context,
                     view.viewport,
@@ -131,10 +142,14 @@ impl AuxiliaryPass<'_> {
                         pass.read(texture::OIT_REVEAL)?,
                     ),
                     (
-                        pass.write(texture::COLOR)?.target,
+                        pass.write(if reactive { mask } else { texture::COLOR })?
+                            .target,
                         output(texture::RESOLVE_COLOR)?,
                     ),
-                    samples.count(),
+                    (
+                        if reactive { 1 } else { samples.count() },
+                        !reactive || pass.has_read(mask),
+                    ),
                 );
                 return Ok(true);
             }
@@ -226,6 +241,7 @@ impl AuxiliaryPass<'_> {
                     context,
                     view,
                     OpaqueHistoryInputs {
+                        jitter,
                         depth: pass.read(texture::DEPTH)?,
                         opaque_color: pass.read(texture::OPAQUE_COLOR)?,
                         indirect: input(texture::GTAO)?,
@@ -246,14 +262,16 @@ impl AuxiliaryPass<'_> {
                     })?;
             }
             schedule::SSR_DELTA => gpu.apply_ssr_delta(context, view, pass)?,
-            schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
+            schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY | schedule::EXPORT_REACTIVE => {
                 let source = pass.read(texture::COPY_SOURCE)?;
-                gpu.raster_msaa(context.device).copy_color_with_allocation(
+                gpu.raster_msaa(context.device).copy_color_region(
                     context,
                     (source.target, source.allocation_id),
                     pass.write(texture::COPY_DESTINATION)?.target,
                     if step == schedule::MSAA_SEED { 4 } else { 1 },
                     frame,
+                    (step == schedule::EXPORT_REACTIVE)
+                        .then(|| (view.viewport, pass.has_read(texture::COPY_DESTINATION))),
                 )?;
             }
             schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
@@ -262,6 +280,7 @@ impl AuxiliaryPass<'_> {
                     pass.read(texture::DEPTH)?,
                     pass.write(texture::DEPTH)?.target,
                     step == schedule::DEPTH_RESOLVE_LOAD,
+                    view.viewport,
                 );
                 return Ok(true);
             }

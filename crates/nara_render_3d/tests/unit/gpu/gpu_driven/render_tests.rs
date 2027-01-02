@@ -1423,10 +1423,80 @@ fn multi_mesh_gpu_lod_cross_fade_hysteresis_recovery_and_reset() {
     }
 
     // 4. Hysteresis reversal stability within ±0.8 deadband around filtered_d = 6.0.
-    for jitter_z in [-6.5, -5.5, -6.4, -5.6] {
+    // Only the raster and indirect buffers are under test. Consume the actual
+    // Spatial input and clear D without depending on an upscaler implementation.
+    struct SpatialOutput;
+    impl nara_render_core::gpu::ReconstructionPass for SpatialOutput {
+        fn requirements(
+            &self,
+            plan: &nara_render_core::gpu::ResolvedViewPlan,
+        ) -> Result<nara_render_core::gpu::ReconstructionRequirements, WgpuRenderError> {
+            assert_eq!(plan.sample_count, 1);
+            Ok(nara_render_core::gpu::ReconstructionRequirements {
+                output: wgpu::TextureFormat::Rgba16Float,
+                history: None,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            })
+        }
+        fn record(
+            &mut self,
+            context: nara_render_core::gpu::ReconstructionContext<'_>,
+            binding: nara_render_core::gpu::ReconstructionBinding<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            assert!(binding.temporal.is_none());
+            drop(nara_render_core::gpu::begin_color_pass(
+                context.encoder,
+                binding.output.target.view,
+                "LOD display",
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ));
+            Ok(())
+        }
+    }
+    probe
+        .renderer
+        .passes_mut()
+        .register_reconstruction(SpatialOutput)
+        .unwrap();
+    world
+        .entity_mut(view.camera_entity)
+        .insert(nara_render_core::gpu::post_process::HdrSettings::linear());
+    // Oscillate R on the same target. Hi-Z must restart, while LOD stays inside its deadband.
+    for (jitter_z, side) in [(-6.5, 48), (-5.5, 96), (-6.4, 63), (-5.6, 96)] {
+        use nara_render_core::{
+            ImageRegion, ViewResolution,
+            gpu::{ReconstructionMode, ResolvedViewPlan},
+        };
         set_z(&mut world, jitter_z);
-        let output = probe.render(&world, [(image, view)]);
-        probe.finish(output);
+        let image = image.with_post_process_mode(PostProcessMode::Inherit);
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        probe.frame += 1;
+        let packet = build_image_render_frame_packet(probe.generation, probe.frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let mut plan = ResolvedViewPlan::native(
+            ViewResolution::new(
+                ImageRegion::full(image.extent()).unwrap(),
+                ImageRegion::new(ViewportRect::new(0, 0, side, side).unwrap(), image.extent())
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        plan.reconstruction = ReconstructionMode::Spatial;
+        let input = RenderInput::capture(&world, packet)
+            .with_view_plan(view.id, plan)
+            .unwrap();
+        let (_output, report) = probe.renderer.render_to_image(&world, &input).unwrap();
+        wait_for_submission(&probe.gpu, report.submission);
+        probe.renderer.check_errors().unwrap();
+        assert!(
+            !probe
+                .driven()
+                .stats(view.target, view.id)
+                .unwrap()
+                .hiz_pass1_active
+        );
         let state = probe.readback_cull_state(view);
         assert_eq!(
             [
@@ -2221,4 +2291,104 @@ fn translated_cull(origin: Vec3) -> Vec<CullSnapshot> {
         });
     }
     result
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn e05_poison_inactive_gtao_attachments_and_ungenerated_hiz_levels() {
+    use super::cull::{CullPipeline, InstanceBounds, Params};
+    use nara_render_core::gpu::{bind_group, binding, texture_binding};
+    let gpu = shared_gpu(None);
+    crate::gpu::gtao::tests::poison_blur(&gpu);
+    let device = gpu.device();
+    let queue = gpu.queue();
+    let pyramid = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("E05 poisoned capacity"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let params = Params::new(
+        ViewportRect::new(0, 0, 6, 6).unwrap(),
+        Mat4::IDENTITY,
+        (Some(Mat4::IDENTITY), false),
+        (false, false),
+        Vec3::ZERO,
+        0.,
+        (1, 1, 1),
+    );
+    let bounds = InstanceBounds::from_aabb(
+        nara_core::Aabb3d::new(Vec3::new(-0.9, -0.9, 0.25), Vec3::new(0.9, 0.9, 0.5)).unwrap(),
+        0,
+        0,
+    );
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("E05 cull"),
+            size: 256,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    use wgpu::BufferUsages as U;
+    let uniform = buffer(U::UNIFORM | U::COPY_DST);
+    let storage: [_; 6] = std::array::from_fn(|_| buffer(U::STORAGE | U::COPY_DST | U::COPY_SRC));
+    let read = buffer(U::MAP_READ | U::COPY_DST);
+    queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+    queue.write_buffer(&storage[0], 0, bytemuck::bytes_of(&bounds));
+    let cull = CullPipeline::new(device, None);
+    let pipeline = cull.pipeline(device, 0);
+    let view = pyramid.create_view(&Default::default());
+    let group = bind_group(
+        device,
+        "E05 cull",
+        &pipeline.get_bind_group_layout(0),
+        &[
+            binding(0, uniform.as_entire_binding()),
+            binding(1, storage[0].as_entire_binding()),
+            binding(2, storage[1].as_entire_binding()),
+            binding(3, storage[2].as_entire_binding()),
+            binding(4, storage[3].as_entire_binding()),
+            texture_binding(5, &view),
+            binding(6, storage[4].as_entire_binding()),
+            binding(7, storage[5].as_entire_binding()),
+        ],
+    );
+    // The padded AABB spans five pixels. Level two is the last generated level.
+    for (valid, poison, expected) in [(0.0_f32, 0.0_f32, 2u32), (0., 1., 2), (1., 0., 1)] {
+        for (mip_level, value) in [(2, valid), (3, poison)] {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level,
+                    ..pyramid.as_image_copy()
+                },
+                &value.to_le_bytes(),
+                Default::default(),
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage[3], 0, &read, 0, 4);
+        queue.submit([encoder.finish()]);
+        let flags = shared_stream::read_buffer(&gpu, &read);
+        assert_eq!(u32::from_le_bytes(flags[..4].try_into().unwrap()), expected);
+    }
 }

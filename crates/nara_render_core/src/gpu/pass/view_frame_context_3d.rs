@@ -72,12 +72,34 @@ impl ViewFrameContext3d {
                 "expected a 3D view",
             ));
         };
-        Self::from_mapping(
+        let plan = context
+            .view_plan(view.id)
+            .ok_or(crate::gpu::WgpuRenderError::InvalidTarget(
+                "invalid view dimensions",
+            ))?;
+        let r = plan.resolution;
+        let mut inputs = inputs;
+        if plan.sampling.current.phase_count > 1 {
+            inputs.jitter_pixels = plan.sampling.current.jitter_pixels;
+            inputs.previous_jitter_pixels = plan
+                .sampling
+                .previous
+                .unwrap_or(plan.sampling.current)
+                .jitter_pixels;
+        }
+        let previous_pixels = inputs.previous_jitter_pixels;
+        if let Some(previous) = plan.sampling.previous {
+            inputs.previous_jitter_pixels *= r.render_rect.extent().as_vec2()
+                / previous.resolution.render_rect.extent().as_vec2();
+        }
+        let mut result = Self::from_mapping(
             mapping,
-            view.viewport,
-            context.target.extent,
+            r.render_rect,
+            r.render_allocation,
             inputs,
-            |camera| {
+            |mut camera| {
+                camera.viewport = r.display_rect;
+                camera.extent = r.display_allocation;
                 context.prepare_view_temporal(
                     view,
                     view.view_layers,
@@ -86,7 +108,11 @@ impl ViewFrameContext3d {
                     inputs.cuts,
                 )
             },
-        )
+        )?;
+        if !result.temporal.reset_geometry {
+            result.previous_jitter_pixels = previous_pixels;
+        }
+        Ok(result)
     }
 
     fn from_mapping(

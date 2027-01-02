@@ -315,42 +315,20 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
         extent.height,
         quality.tier,
     );
-    let mut resize_warmup = 0;
+    // The host can defer image uploads across intermediate warmup submissions.
+    runner.step_frames(warmup_frames, STEP)?;
     if quality.dyn_res {
-        for _ in 0..warmup_frames {
-            adaptive_step(&mut runner, target, extent, &mut resize_warmup, None)?;
-        }
-    } else {
-        runner.step_frames(warmup_frames, STEP)?;
+        admission::verify(&runner, target, extent)?;
     }
     let mut totals = [0; 5];
     let mut peaks = [0; 5];
     let mut samples = Samples::default();
     let mut measured_extent = extent;
     for index in 0..frames {
-        let output = if quality.dyn_res {
-            while resize_warmup > 0 {
-                runner.warm_up_again(resize_warmup);
-                adaptive_step(&mut runner, target, extent, &mut resize_warmup, None)?;
-            }
-            let output = adaptive_step(
-                &mut runner,
-                target,
-                extent,
-                &mut resize_warmup,
-                Some(&mut samples),
-            )?;
-            measured_extent = output
-                .images
-                .iter()
-                .find(|(packet, _)| RenderTarget::Image(packet.image()) == target)
-                .ok_or("missing adaptive benchmark image")?
-                .0
-                .extent();
-            output
-        } else {
-            samples.step(&mut runner, STEP)?
-        };
+        let output = samples.step(&mut runner, STEP)?;
+        if quality.dyn_res {
+            measured_extent = admission::verify(&runner, target, extent)?;
+        }
         let work = output.report.work;
         let counts = [
             work.created_buffer_calls,
@@ -367,19 +345,24 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
             print_frame_stats(&mut runner, &output);
         }
     }
-    let timing = runner.timing_summary();
-    println!("Offscreen | {timing}");
-    if let Some(controller) = runner
-        .runtime()
-        .world()
-        .get_resource::<DynamicResolutionController>()
-    {
+    for report in runner.renderer().admission_reports() {
+        let r = report.resolution.render_rect.extent();
+        let d = report.resolution.display_rect.extent();
         println!(
-            "dyn_res_scale={:.3} ema_gpu_ms={:.2}",
-            controller.current_scale(),
-            controller.ema_frame_time_ms().unwrap_or_default()
+            "view={:?} R={}x{} D={}x{} mode={:?} fallback={:?} versions={} active_submission_bytes={}",
+            report.view_id,
+            r.width,
+            r.height,
+            d.width,
+            d.height,
+            report.resolved.reconstruction,
+            report.reason,
+            report.resolved.history.version_count(),
+            report.bytes
         );
     }
+    let timing = runner.timing_summary();
+    println!("Offscreen | {timing}");
     if let Some(gpu) = timing.gpu.filter(|gpu| !gpu.median.is_zero()) {
         let gpu_ms = gpu.median.as_secs_f64() * 1000.0;
         println!(
@@ -480,60 +463,8 @@ fn print_frame_stats(runner: &mut OffscreenRunner, output: &RenderFrameOutput) {
     }
 }
 
-fn adaptive_step(
-    runner: &mut OffscreenRunner,
-    target: RenderTarget,
-    base: Extent2d,
-    resize_warmup: &mut u64,
-    samples: Option<&mut Samples>,
-) -> DemoResult<RenderFrameOutput> {
-    let start = Instant::now();
-    let output = runner.step(STEP)?;
-    let interval = start.elapsed();
-    if let Some(samples) = samples {
-        samples.record(interval, &output);
-    }
-    // step waits for completion, so elapsed time also covers GPU work on untimed adapters.
-    let elapsed = runner
-        .renderer()
-        .gpu_timings_for_submission(output.report.ticket.ticket())
-        .map(|(timing, _)| timing.duration)
-        .filter(|d| !d.is_zero())
-        .unwrap_or(interval);
-    let RenderTarget::Image(image) = target else {
-        return Err("benchmark requires an image target".into());
-    };
-    let change = runner.runtime_mut().with_driver_scope(|scope| {
-        scope.with_world_mut(|world| {
-            let config = *world.resource::<DynamicResolutionConfig>();
-            let mut controller = world.resource_mut::<DynamicResolutionController>();
-            controller.record_gpu_frame_ms(&config, elapsed.as_secs_f32() * 1000.0);
-            let extent = crate::scaled_extent(&controller, base);
-            let mut targets = world.resource_mut::<RenderImageTargets>();
-            if targets
-                .get(image)
-                .is_some_and(|current| current.extent() == extent)
-            {
-                return false;
-            }
-            targets.insert(
-                RenderImagePacket::new(image, extent).expect("scaled dimensions are nonzero"),
-            );
-            true
-        })
-    })?;
-    if let Some(fault) = change.post_operation_fault {
-        return Err(nara::app::RuntimeScopeError::Faulted { fault }.into());
-    }
-    // Both frames of temporal history can allocate after a resize. Count these
-    // against any remaining initial warmup before excluding extra submissions.
-    *resize_warmup = if change.output {
-        2
-    } else {
-        resize_warmup.saturating_sub(1)
-    };
-    Ok(output)
-}
+#[path = "../common/admission.rs"]
+mod admission;
 
 fn build_runner(
     extent: Extent2d,
@@ -837,7 +768,7 @@ fn verify_timings(
         .world()
         .resource::<ShowcaseQuality>()
         .skip_post;
-    if main_passes.contains(&"nara.3d.taa") != post
+    if main_passes.contains(&"nara.reconstruct") != post
         || main_passes.contains(&"nara.3d.depth_of_field")
             != (post && preset.shot == CameraShotKind::IntimateCloseup)
         || main_passes.contains(&"nara.3d.painterly") != (post && !preset.raw)

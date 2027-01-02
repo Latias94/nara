@@ -1294,3 +1294,139 @@ fn delayed_lease_returns_share_the_ceiling_in_both_orders() {
         assert_eq!(resources.textures.estimated_idle_bytes(), tile * 3);
     }
 }
+
+#[test]
+fn e01_e02_e03_oscillating_resolution_keeps_gpu_versions_and_all_domains() {
+    use crate::{
+        ImageRegion, ViewResolutionRequest, ViewTargetRole,
+        gpu::{HistoryVersionPoolConfig, ReconstructionMode, TemporalReset},
+    };
+    let gpu = noop_gpu();
+    let display = ImageRegion::full(Extent2d::new(64, 48).unwrap()).unwrap();
+    for k in [1, 2] {
+        let mut resources = GpuFrameResources::new(&gpu);
+        let view = RenderViewId::try_acquire().unwrap();
+        resources
+            .journal
+            .pools
+            .insert(view, HistoryVersionPoolConfig { max_in_flight: k });
+        let mut work = WgpuNativeWorkStats::default();
+        let mut initial = HashSet::new();
+        let mut previous = None;
+        let mut phases = [0u32; 3];
+        for ordinal in 0..672 {
+            let index = (ordinal / 8 % 3) as usize;
+            let requested_scale = [1., 0.75, 0.5][index];
+            let r = ViewResolutionRequest {
+                role: ViewTargetRole::MainImage,
+                requested_scale,
+                maximum_scale: 1.,
+            }
+            .resolve(display)
+            .unwrap();
+            let point = nara_render_frame::temporal_sampling_point(r, ordinal);
+            assert_eq!(point.phase_count, [8, 14, 32][index]);
+            assert_eq!(r.render_rect.physical_width, [64, 48, 32][index]);
+            assert!((point.mip_lod_bias - (requested_scale.log2() - 1.)).abs() < 1e-5);
+            phases[index] |= 1 << point.phase_index;
+            let origin = if ordinal >= 337 { 50000. } else { 0. };
+            let camera = ViewTemporalCamera {
+                world_to_clip: Mat4::IDENTITY,
+                relative_world_to_clip: Mat4::IDENTITY,
+                projection: Some(Mat4::IDENTITY),
+                position: Vec3::X * (-origin as f32),
+                forward: Vec3::NEG_Z,
+                right: Vec3::X,
+                viewport: display.active,
+                extent: display.allocation,
+            };
+            let sample = journal::Sample {
+                capacity: None,
+                point,
+                mode: ReconstructionMode::BuiltinTier1,
+                ordinal,
+                cuts: Default::default(),
+                camera,
+                origin: [origin, 0., 0.],
+                camera_origin_exempt: false,
+                entity: Entity::PLACEHOLDER,
+                layers: RenderLayerMask::DEFAULT,
+            };
+            assert_eq!(
+                sample.reset(previous),
+                if ordinal == 0 {
+                    TemporalReset::ALL
+                } else {
+                    TemporalReset::NONE
+                }
+            );
+            if ordinal == 337 {
+                let exempt = journal::Sample {
+                    camera_origin_exempt: true,
+                    camera: previous.unwrap().camera,
+                    ..sample
+                };
+                assert_eq!(
+                    exempt.reset(Some(journal::Sample {
+                        camera_origin_exempt: true,
+                        ..previous.unwrap()
+                    })),
+                    TemporalReset::NONE
+                );
+            }
+            previous = Some(sample);
+            resources.begin_frame(gpu.epoch());
+            for (slot, format, extent) in [
+                (
+                    "hdr",
+                    wgpu::TextureFormat::Rgba16Float,
+                    r.display_allocation,
+                ),
+                ("depth", wgpu::TextureFormat::R32Float, r.display_allocation),
+                (
+                    "lighting",
+                    wgpu::TextureFormat::Rgba16Float,
+                    r.render_allocation,
+                ),
+            ] {
+                let key = PersistentTextureKey {
+                    view,
+                    slot,
+                    target: RenderTarget::PrimaryWindow,
+                };
+                let pair = resources
+                    .acquire_persistent_texture(
+                        &gpu,
+                        &mut work,
+                        key,
+                        PooledTextureDescriptor::target(extent, format),
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(pair.history_valid, ordinal != 0);
+                assert_ne!(pair.prev_residency, Some(pair.current_residency));
+            }
+            commit(&gpu, &mut resources);
+            let ids: HashSet<_> = resources
+                .persistent
+                .values()
+                .flat_map(|e| e.textures.iter().map(|t| t.allocation_id()))
+                .collect();
+            if ordinal == 0 {
+                initial = ids;
+                assert_eq!(initial.len(), 3 * usize::from(k + 1));
+            } else {
+                assert_eq!(initial, ids);
+            }
+        }
+        assert_eq!(phases, [0xff, 0x3fff, u32::MAX]);
+        let sample = previous.unwrap();
+        let mut next = sample;
+        next.mode = ReconstructionMode::BuiltinTier0;
+        assert_eq!(next.reset(previous), TemporalReset::UPSCALER_ONLY);
+        next.cuts.lighting = Some(5);
+        assert_eq!(next.reset(previous), TemporalReset::LIGHTING_AND_UPSCALER);
+        next.cuts.geometry = Some(1);
+        assert_eq!(next.reset(previous), TemporalReset::ALL);
+    }
+}

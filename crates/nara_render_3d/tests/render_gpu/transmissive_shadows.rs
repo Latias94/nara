@@ -432,7 +432,7 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
         assert_eq!(
             passes
                 .iter()
-                .filter(|&&pass| pass == PassId("nara.3d.taa"))
+                .filter(|&&pass| pass == PassId("nara.reconstruct"))
                 .count(),
             1
         );

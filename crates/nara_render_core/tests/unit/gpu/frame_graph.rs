@@ -133,6 +133,8 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     effects[0].scratch.push(scratch);
     effects[1].scratch.push(scratch);
     let mut chain = PostChain {
+        exposure: None,
+        compact_bloom: false,
         copy_output: false,
         graph: &mut graph,
         extent,
@@ -151,6 +153,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
             ..Default::default()
         },
         &mut effects,
+        None,
         extent,
         None,
         None,
@@ -798,4 +801,89 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
         }
         assert!(!plan.inspection.culled_passes.contains(&id));
     }
+}
+
+#[test]
+fn fused_grade_stops_at_fxaa_and_after_bloom_receives_the_merged_color() {
+    use crate::gpu::{CompositeInvocation, CompositeParameters, GradingSnapshot};
+    let extent = Extent2d::new(13, 9).unwrap();
+    let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let mut graph = FrameGraph::default();
+    let scene = graph.import("hdr");
+    let target = graph.import("display");
+    let grade = CompositeInvocation {
+        pass: COLOR_GRADING_PASS,
+        effect_index: 1,
+        invocation_index: 0,
+        parameters: CompositeParameters::ColorGrading(Arc::new(GradingSnapshot {
+            settings: Default::default(),
+            images: [None, None],
+        })),
+    };
+    let mut effects = [PassId("custom.bloom"), COLOR_GRADING_PASS, FXAA_PASS]
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| PlannedEffect {
+            index,
+            id,
+            invocation: 0,
+            seed: false,
+            output,
+            stage: if index == 0 {
+                PostProcessStage::AfterBloom
+            } else {
+                AfterToneMapping
+            },
+            view_reads: vec![],
+            scratch: vec![],
+        })
+        .collect::<Vec<_>>();
+    let mut chain = PostChain {
+        exposure: None,
+        compact_bloom: false,
+        copy_output: false,
+        graph: &mut graph,
+        extent,
+        format: output.format,
+        view: Some(0),
+        color: scene,
+        last: None,
+    };
+    chain.camera(
+        CameraPostProcess {
+            bloom: Some(crate::gpu::BloomSettings::hdr()),
+            vignette: Some(Default::default()),
+            fade: Some(Default::default()),
+            ..Default::default()
+        },
+        &mut effects,
+        Some(&grade),
+        extent,
+        None,
+        Some(target),
+    );
+    let compiled = graph.compile().unwrap();
+    let passes = compiled.passes();
+    let tail = &passes[passes.len() - 5..];
+    assert!(tail.iter().map(|p| p.id).eq([
+        PassId("nara.bloom.composite"),
+        PassId("custom.bloom"),
+        PassId("nara.composite"),
+        FXAA_PASS,
+        PassId("nara.post.finish")
+    ]));
+    assert!(matches!(
+        tail[2].node,
+        FrameNode::PostProcess {
+            step: PostProcessStep::Graded {
+                bloom: None,
+                finish: false
+            },
+            ..
+        }
+    ));
+    for pair in tail.windows(2) {
+        assert_eq!(pair[0].writes[0], pair[1].reads[0]);
+    }
+    assert_eq!(tail[4].writes[0], target);
 }

@@ -33,8 +33,18 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
 
     /// Returns the cached binding for `key`, inserting `create()` when absent.
     pub fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
-        const MAX_CACHED_BINDINGS: usize = 256;
-        if self.0.len() == MAX_CACHED_BINDINGS
+        self.get_or_create_bounded(key, frame, 256, create)
+    }
+
+    /// Use the admitted working set for caches owned by a single history chain.
+    pub fn get_or_create_bounded(
+        &mut self,
+        key: &K,
+        frame: u64,
+        capacity: usize,
+        create: impl FnOnce() -> V,
+    ) -> &V {
+        while self.0.len() >= capacity.max(1)
             && !self.0.contains_key(key)
             && let Some(oldest) = self
                 .0
@@ -51,6 +61,19 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
         *used = frame;
         value
     }
+}
+
+#[test]
+fn ninety_views_keep_all_three_admitted_versions() {
+    let mut chains: Vec<BindingCache<usize, ()>> =
+        (0..90).map(|_| BindingCache::default()).collect();
+    let mut calls = 0;
+    for frame in 0..12 {
+        for chain in &mut chains {
+            chain.get_or_create_bounded(&(frame as usize % 3), frame, 3, || calls += 1);
+        }
+    }
+    assert_eq!(calls, 270);
 }
 
 impl GpuImageCache {

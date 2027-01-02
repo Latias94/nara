@@ -275,12 +275,34 @@ pub(super) fn plan_shading_normals(
     depth: GraphTextureHandle,
     normals: GraphTextureHandle,
     reads: &[GraphTextureHandle],
+    features: bool,
+    mesh: bool,
 ) {
     let shaded = graph.next_version(normals);
     let mut descriptor = multisampled_color_descriptor(graph.extent(), reflectance::FORMAT, 4);
     descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     let multisampled = graph.transient(texture::NORMAL, descriptor);
-    graph.add_pass(PassId("3d.shading_normals"), step, reads, &[multisampled]);
+    if mesh {
+        graph.add_pass(PassId("3d.shading_normals"), step, reads, &[multisampled]);
+    }
+    let multisampled = if features {
+        let mut inputs = vec![depth];
+        let output = if mesh {
+            inputs.push(multisampled);
+            graph.next_version(multisampled)
+        } else {
+            multisampled
+        };
+        graph.add_pass(
+            PassId("3d.feature_normal_samples"),
+            FEATURE_NORMAL_MSAA,
+            &inputs,
+            &[output],
+        );
+        output
+    } else {
+        multisampled
+    };
     graph.add_pass(
         PassId("3d.shading_normals_resolve"),
         SHADING_NORMALS_RESOLVE,

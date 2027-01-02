@@ -258,6 +258,7 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
     // Row 3: Valid, prev !dyn, curr !dyn -> ReuseFinal (0 draws, 0 copies, 0 allocs).
     let (px2, s2, c2, w2) = render(&mut world);
     assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(s2.static_invalidations.iter().sum::<u8>(), 0);
     assert_eq!(s2.reused_cascades, [1, 1, 1]);
     assert_eq!(s2.dynamic_overlay_cascades, [0, 0, 0]);
     assert_eq!(c2, [0, 0, 0]);
@@ -341,6 +342,7 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
     let (px9, s9, c9, _) = render(&mut world);
     assert_eq!(s9.static_redrawn_cascades, [1, 1, 1]);
     assert_eq!(s9.static_reasons, [Some(CascadeRedraw::Casters); 3]);
+    assert_eq!(s9.static_invalidations[CascadeRedraw::Casters as usize], 3);
     assert_eq!(s9.dynamic_overlay_cascades[0], 1);
     assert_eq!(c9, [1, 1, 1]);
     assert_ne!(px9, baseline_static);
@@ -805,6 +807,7 @@ fn static_csm_parallel_static_mesh_threshold_invalidates_frozen_page() {
     assert_eq!(s1.static_reasons, [Some(CascadeRedraw::Cold); 3]);
     let (px2, s2) = render(&mut world);
     assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(s2.static_invalidations.iter().sum::<u8>(), 0);
     assert_eq!(px1, px2);
 
     // Frame 3: Move caster 0 (part of the >=256 parallel rigid table) inside the frozen projection!
@@ -952,6 +955,7 @@ fn static_csm_camera_occlusion_fade_invalidates_enter_sustained_and_exit() {
     assert_eq!(s1.static_reasons, [Some(CascadeRedraw::Cold); 3]);
     let (px2, s2) = render(&mut world);
     assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(s2.static_invalidations.iter().sum::<u8>(), 0);
     assert_eq!(px2, baseline_solid);
 
     // Frame 3 (Enter fade): pillar fades to near-invisible opacity=0.05 with affect_shadows=true.
@@ -998,4 +1002,206 @@ fn static_csm_camera_occlusion_fade_invalidates_enter_sustained_and_exit() {
     assert_eq!(s6.reused_cascades, [1, 1, 1]);
     assert_eq!(px_reuse, baseline_solid);
     renderer.check_errors().unwrap();
+}
+
+// Inspect production R-domain outputs without depending on a reconstruction kernel.
+struct InspectSources;
+impl nara_render_core::gpu::ReconstructionPass for InspectSources {
+    fn requirements(
+        &self,
+        _: &nara_render_core::gpu::ResolvedViewPlan,
+    ) -> Result<nara_render_core::gpu::ReconstructionRequirements, WgpuRenderError> {
+        Ok(nara_render_core::gpu::ReconstructionRequirements {
+            output: wgpu::TextureFormat::Rgba16Float,
+            history: None,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        })
+    }
+    fn record(
+        &mut self,
+        context: nara_render_core::gpu::ReconstructionContext<'_>,
+        binding: nara_render_core::gpu::ReconstructionBinding<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let inputs = binding.temporal.unwrap().inputs;
+        assert_eq!(
+            inputs.motion.target.format,
+            nara_render_core::gpu::TEMPORAL_VELOCITY_FORMAT
+        );
+        assert_eq!(inputs.reactive.target.format, wgpu::TextureFormat::R8Unorm);
+        for surface in [inputs.depth, inputs.motion, inputs.reactive] {
+            assert_eq!(surface.region, binding.color.region);
+        }
+        assert_eq!(inputs.exposure.scene_pre_exposure, 1.0);
+        let display = inputs.exposure.display_exposure.unwrap();
+        assert_eq!(display.target.format, wgpu::TextureFormat::Rgba32Float);
+        assert_eq!(display.target.extent, Extent2d::new(1, 1).unwrap());
+        drop(nara_render_core::gpu::begin_color_pass(
+            context.encoder,
+            binding.output.target.view,
+            "E04 display",
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ));
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn e04_static_csm_survives_admitted_drs_then_a_real_caster_moves() {
+    use nara_render_core::{
+        ImageRegion, ViewResolution,
+        gpu::{
+            HistoryHook, HistoryTransactions, HistoryVersionPoolConfig, ReconstructionMode,
+            ResolvedViewPlan, SubmissionTicket, TemporalViewId,
+        },
+        temporal_mip_lod_bias, temporal_phase_count,
+    };
+    let gpu = request_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_reconstruction(InspectSources)
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+        .unwrap();
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 48.,
+        static_cascade_cache: true,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            intensity: 3.0,
+            ..Default::default()
+        },
+        Transform::IDENTITY.with_looking_to(Vec3::new(0.3, -1., 0.3), Vec3::Y),
+    ));
+    let caster = world
+        .spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(2.)).unwrap()),
+            Transform::from_xyz(0., 0., -8.),
+        ))
+        .id();
+    let camera = world
+        .spawn((
+            Camera::pbr_3d(),
+            HdrSettings::linear(),
+            nara_render_3d::AutoExposure3d::default(),
+        ))
+        .id();
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+    let extent = Extent2d::new(256, 256).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let display = ImageRegion::full(extent).unwrap();
+    let proj = CameraProjection::default();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        display.active,
+        proj.view_mapping(Mat4::IDENTITY, display.active).unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut transactions = HistoryTransactions::new(gpu.epoch());
+    let mut previous = None;
+    // Warm both page banks, then force 120 consecutive dirty frames with no allocations.
+    for (i, width) in [256, 256, 129, 193, 128, 256, 256]
+        .into_iter()
+        .chain(std::iter::repeat_n(256, 120))
+        .enumerate()
+    {
+        if i >= 6 {
+            world.get_mut::<Transform>(caster).unwrap().translation.x =
+                if i % 2 == 0 { 0.5 } else { 0. };
+        }
+        spatial.run(&mut world);
+        let packet = make_frame(image, view, generation, i as u64 + 1, proj, Mat4::IDENTITY);
+        let mut plan = ResolvedViewPlan::native(
+            ViewResolution::new(
+                display,
+                ImageRegion::new(ViewportRect::new(0, 0, width, width).unwrap(), extent).unwrap(),
+            )
+            .unwrap(),
+        );
+        plan.reconstruction = ReconstructionMode::External(1);
+        let tx = transactions
+            .reserve(
+                TemporalViewId {
+                    epoch: gpu.epoch(),
+                    source: generation,
+                    target: packet.temporal_target(),
+                    registration_generation: packet
+                        .image_registration()
+                        .map_or(0, |r| r.generation()),
+                    view_id: view.id,
+                },
+                HistoryVersionPoolConfig { max_in_flight: 2 },
+                vec![],
+            )
+            .unwrap();
+        plan.transaction = transactions.handle(tx);
+        plan.sampling.previous = previous;
+        let point = &mut plan.sampling.current;
+        point.mip_lod_bias = temporal_mip_lod_bias(width, extent.width);
+        point.phase_count = temporal_phase_count(width, extent.width);
+        point.phase_index = i as u32 % point.phase_count;
+        point.jitter_pixels =
+            nara_core::Vec2::new(0.125, -0.25) * if i % 2 == 0 { 1.0 } else { -1.0 };
+        previous = Some(*point);
+        let input = RenderInput::capture(&world, packet)
+            .with_view_plan(view.id, plan)
+            .unwrap();
+        let (image, report) = renderer.render_to_image(&world, &input).unwrap();
+        assert!(transactions.record(tx));
+        assert!(transactions.submit(
+            tx,
+            SubmissionTicket {
+                epoch: gpu.epoch(),
+                serial: i as u64 + 1
+            }
+        ));
+        read_image(&gpu, &image);
+        renderer.check_errors().unwrap();
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap();
+        let hook: &mut dyn HistoryHook = pass;
+        assert!(transactions.commit(tx, hook));
+        assert!(transactions.retire(tx, hook));
+        let stats = pass.cascade_stats(view.id).unwrap();
+        match i {
+            0 => assert_eq!(stats.static_redrawn_cascades, [1; 3]),
+            6.. => {
+                assert_eq!(
+                    stats.static_invalidations[CascadeRedraw::Casters as usize],
+                    3
+                );
+                if i > 6 {
+                    assert_eq!(report.work.created_texture_calls, 0, "animated frame {i}");
+                }
+            }
+            _ => {
+                assert_eq!(
+                    stats.static_reused_cascades, [1; 3],
+                    "width={width} {stats:?}"
+                );
+                assert_eq!(stats.static_invalidations.iter().sum::<u8>(), 0);
+                if i >= 2 {
+                    assert_eq!(report.work.created_texture_calls, 0, "width={width}");
+                }
+            }
+        }
+    }
 }

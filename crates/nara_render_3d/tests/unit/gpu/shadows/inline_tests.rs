@@ -270,3 +270,30 @@ fn static_shadow_keys_ignore_signed_zero_but_preserve_changes() {
     assert_eq!(origin_key([-0., 1., -0.]), origin_key([0., 1., 0.]));
     assert_ne!(origin_key([0.; 3]), origin_key([f64::EPSILON; 3]));
 }
+
+#[test]
+fn e04_static_keys_survive_drs_and_count_real_invalidations() {
+    let initial = (9, ViewVisibility::default(), origin_key([0.; 3]));
+    for width in [1920, 960, 1440, 960, 1920] {
+        let bias = (width as f32 / 1920.).log2() - 1.;
+        assert!((width as f32 * (-bias).exp2() - 3840.).abs() < 0.001);
+        let reason = static_change(&initial, &initial);
+        assert_eq!(reason_counts([reason; CASCADE_COUNT]).iter().sum::<u8>(), 0);
+        assert_eq!(
+            CascadeAction::resolve(reason.is_none(), false, false),
+            CascadeAction::ReuseFinal
+        );
+    }
+    let mut changed = initial.clone();
+    changed.0 += 1;
+    assert_eq!(
+        reason_counts([static_change(&initial, &changed); CASCADE_COUNT])
+            [CascadeRedraw::Casters as usize],
+        CASCADE_COUNT as u8
+    );
+    changed.2 = origin_key([50000., 0., 0.]);
+    assert_eq!(
+        static_change(&initial, &changed),
+        Some(CascadeRedraw::Origin)
+    );
+}

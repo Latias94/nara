@@ -66,6 +66,9 @@ pub struct Fxaa {
 }
 
 impl PostProcessPass for Fxaa {
+    fn render_domain(&self) -> Option<nara_render_core::gpu::RenderDomain> {
+        Some(nara_render_core::gpu::RenderDomain::Display)
+    }
     #[cfg(not(target_family = "wasm"))]
     fn pipelined_transfer(
         &self,
@@ -140,6 +143,7 @@ pub struct ColorGrading {
     prepared: PreparedViews<GradingSnapshot>,
     luts: HashMap<LutKey, (GradingLut, (u64, u64))>,
     lut_use: u64,
+    lut_epoch: Option<nara_render_core::gpu::GpuEpoch>,
     effect: EffectState,
 }
 
@@ -248,11 +252,46 @@ impl ColorGrading {
         }
     }
 
+    fn check_lut_device(&mut self, context: &RenderPassContext<'_>) {
+        if self.lut_epoch.is_some_and(|e| e != context.epoch)
+            || self.effect.uses_another_device(context.device)
+        {
+            self.clear_caches();
+        }
+        self.lut_epoch = Some(context.epoch);
+    }
+    /// Resolve the retained LUT pair on the recording device. Fused instances are keyed by
+    /// content so a later invocation cannot overwrite an earlier queued upload.
+    pub fn prepare_fused_luts(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        run: &mut crate::fusion::FusedRun,
+    ) -> [wgpu::TextureView; 2] {
+        self.check_lut_device(context);
+        let Some(input) = run.grading.as_ref() else {
+            let key = LutKey::Empty;
+            let (empty, used) = self
+                .luts
+                .entry(key)
+                .or_insert_with(|| (GradingLut::new(context, 1), (0, 0)));
+            used.0 = self.effect.frame;
+            return [empty.view.clone(), empty.view.clone()];
+        };
+        let (a, primary) = self.lut_view(context, input, 0, true);
+        let (b, secondary) = if input.images[1].is_some() {
+            self.lut_view(context, input, 1, true)
+        } else {
+            (a.clone(), 0.)
+        };
+        run.uniform.set_grading(&input.settings, primary, secondary);
+        [a, b]
+    }
     fn lut_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         input: &GradingSnapshot,
         index: usize,
+        immutable: bool,
     ) -> (wgpu::TextureView, f32) {
         let configured = if index == 0 {
             &input.settings.lut
@@ -268,7 +307,7 @@ impl ColorGrading {
             None => LutKey::Empty,
             // A standalone LUT supports in-place hot editing. Keep blend sources immutable
             // so multiple cameras and pairs can share their uploads within a submission.
-            Some(_) if input.settings.secondary_lut.is_none() => {
+            Some(_) if !immutable && input.settings.secondary_lut.is_none() => {
                 LutKey::Editable(side, context.active_view_id())
             }
             Some(image) => LutKey::Resident(side, image.content_hash()),
@@ -312,6 +351,9 @@ fn grading_settings(
 }
 
 impl PostProcessPass for ColorGrading {
+    fn render_domain(&self) -> Option<nara_render_core::gpu::RenderDomain> {
+        Some(nara_render_core::gpu::RenderDomain::Display)
+    }
     #[cfg(not(target_family = "wasm"))]
     fn pipelined_transfer(
         &self,
@@ -371,13 +413,11 @@ impl PostProcessPass for ColorGrading {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
-        if self.effect.uses_another_device(context.device) {
-            self.clear_caches();
-        }
+        self.check_lut_device(context);
         let input = self.prepared.take(context)?;
-        let (primary, primary_domain) = self.lut_view(context, &input, 0);
+        let (primary, primary_domain) = self.lut_view(context, &input, 0, false);
         let (secondary, secondary_domain) = if input.images[1].is_some() {
-            self.lut_view(context, &input, 1)
+            self.lut_view(context, &input, 1, false)
         } else {
             (primary.clone(), 0.0)
         };
@@ -388,21 +428,11 @@ impl PostProcessPass for ColorGrading {
             Effect::ColorGrading {
                 luts: [&primary, &secondary],
                 source_id: pass.read_residency(0),
-                parameters: [
-                    finite_or(settings.exposure, 0.0).clamp(-16.0, 16.0).exp2(),
-                    finite_or(settings.contrast, 1.0).clamp(0.0, 4.0),
-                    finite_or(settings.saturation, 1.0).clamp(0.0, 4.0),
-                    settings.lut_blend_weight(),
-                    finite_or(settings.temperature, 0.0).clamp(-1.0, 1.0),
-                    finite_or(settings.tint, 0.0).clamp(-1.0, 1.0),
+                parameters: crate::fusion::grading_parameters(
+                    settings,
                     primary_domain,
-                    // -1 explicitly selects identity mixing. Zero still means unavailable.
-                    if settings.lut_identity_mix && settings.secondary_lut.is_none() {
-                        -1.0
-                    } else {
-                        secondary_domain
-                    },
-                ],
+                    secondary_domain,
+                ),
             },
         )
     }
@@ -410,6 +440,7 @@ impl PostProcessPass for ColorGrading {
     fn clear_caches(&mut self) {
         self.effect = EffectState::default();
         self.luts.clear();
+        self.lut_epoch = None;
     }
 }
 

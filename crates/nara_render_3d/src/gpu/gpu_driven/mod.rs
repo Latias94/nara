@@ -12,8 +12,8 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration,
     RenderPresentationStamp, RenderTarget, RenderViewId, ViewportRect,
     gpu::{
-        DepthPyramid, GpuAllocationId, GpuContext, GpuEpoch, HizPipelines, RenderPassContext,
-        RenderTargetView, ViewResourceMap, ViewTarget, WgpuRenderError,
+        DepthPyramid, GpuAllocationId, GpuContext, GpuEpoch, RenderPassContext, RenderTargetView,
+        ViewResourceMap, ViewTarget, WgpuRenderError,
         mesh_asset::{MeshPool, PageCapacity, Vertex, index_ranges},
     },
 };
@@ -338,7 +338,7 @@ struct CullView {
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
     lod_history: LodHistoryState,
-    pyramid: Option<DepthPyramid>,
+    pyramid: Option<hiz::RegionPyramid>,
     buffers: Option<CullBuffers>,
     instance_count: u32,
     slot_stride: u32,
@@ -358,7 +358,7 @@ pub(super) struct GpuDriven {
     // Shadow cull buffers do not depend on the main viewport extent, so keep them
     // separate from Hi-Z CullView replacements triggered by viewport resizes.
     shadow_views: ViewResourceMap<ViewKey, ShadowCullView>,
-    pipelines: Option<(CullPipeline, HizPipelines)>,
+    pipelines: Option<(CullPipeline, hiz::RegionPipelines)>,
     shadow_pipeline: Option<ShadowCullPipeline>,
     scratch: CullScratch,
     run_rows: Vec<[u32; 2]>,
@@ -367,6 +367,17 @@ pub(super) struct GpuDriven {
 }
 
 impl GpuDriven {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn enable_noop_culling(&mut self, gpu: &GpuContext) {
+        assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Noop);
+        self.prepare_device(gpu);
+        self.limits = CullLimits::new(
+            &gpu.device().limits(),
+            gpu.adapter().get_downlevel_capabilities().flags,
+            nara_render_core::gpu::DepthPyramid::USAGE,
+            self.command_layout(),
+        );
+    }
     pub(super) fn prepare_device(&mut self, gpu: &GpuContext) {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
@@ -412,7 +423,7 @@ impl GpuDriven {
         let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
             (
                 CullPipeline::new(device, cache),
-                HizPipelines::new(device, cache),
+                hiz::RegionPipelines::new(device, cache),
             )
         });
         if index < 4 {

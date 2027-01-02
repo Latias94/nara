@@ -17,6 +17,7 @@ pub use bindless::*;
 pub mod adapter_matrix;
 mod cache;
 mod canvas;
+pub mod composite_run;
 pub mod compute;
 mod debug;
 mod descriptor;
@@ -171,9 +172,9 @@ pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
 #[cfg(feature = "gpu-resource-stats")]
 pub use renderer::GpuWorkHealth;
 pub use renderer::{
-    DesktopSubmission, GpuTimingState, PrewarmBudget, RenderFrameOutput, RenderInput,
-    RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer, RendererRecovery,
-    SubmissionFeedback, SurfaceFrameTarget,
+    DesktopSubmission, GpuTimingState, HostResolution, PrewarmBudget, RenderFrameOutput,
+    RenderInput, RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer,
+    RendererRecovery, SubmissionFeedback, SurfaceFrameTarget,
 };
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
@@ -201,8 +202,8 @@ pub use work::retire_on_worker;
 pub use work::retire_on_worker_with;
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuBoundary, GpuCallbackHub, GpuEpoch, GpuMap,
-    GpuSubmission, GpuWorkStatus, SubmissionTicket, SurfaceImageLease, WgpuNativeWorkStats,
-    create_compute_pipeline, trace_gpu_alloc,
+    GpuSubmission, GpuWorkStatus, ResidentBytes, SubmissionTicket, SurfaceImageLease,
+    WgpuNativeWorkStats, create_compute_pipeline, trace_gpu_alloc,
 };
 
 use std::time::Duration;

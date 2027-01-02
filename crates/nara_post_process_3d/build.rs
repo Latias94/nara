@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .mount_namespaces(pbr, &["pbr", "mtoon"])
         .mount_namespaces(core, &["core", "post"]);
     let mut builtins = vec![
+        BuiltinShader::stock("RECONSTRUCT", "post::reconstruct"),
         BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
         BuiltinShader::stock("SSR", "post::ssr"),
         BuiltinShader::stock("STYLIZED", "post::stylized"),

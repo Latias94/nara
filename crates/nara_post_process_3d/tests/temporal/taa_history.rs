@@ -78,15 +78,15 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
         ..Default::default()
     });
 
-    // CameraPost's three matrices are unused by TAA. Rows 12..16 supply the viewport,
-    // sampling bounds, blend settings, and valid history on an unjittered grid (row 16 is tilt).
-    let mut camera = [[0.0_f32; 4]; 17];
-    camera[12..16].copy_from_slice(&[
-        [0.0, 0.0, 3.0, 3.0],
-        [0.5 / 3.0, 0.5 / 3.0, 2.5 / 3.0, 2.5 / 3.0],
-        [0.9, 4.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ]);
+    // A valid, unmoving sky sample exercises YCoCg clipping without a geometry projection.
+    let motion = rgba16(&[[0, 0, 0, 0x4000]; 9]);
+    let mut camera = [[0.0_f32; 4]; 10];
+    for region in camera[..6].as_chunks_mut::<2>().0 {
+        region[0] = [0, 0, 3, 3].map(f32::from_bits);
+        region[1] = [3, 3, 0, 0].map(f32::from_bits);
+    }
+    camera[7] = [1., 1., 0., 1.];
+    camera[8] = [0.9, 4., 0.06, 0.04];
     let uniform = ComputeBuffer::new(
         &gpu,
         "TAA regression camera",
@@ -106,12 +106,12 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
     // Inspect the actual resolve shader's f32 output before the attachment converts to half.
     let source = format!(
         "{}\n{}",
-        builtin::CAMERA_POST(),
+        builtin::RECONSTRUCT(),
         r#"
-@group(0) @binding(7) var<storage, read_write> resolved_test_color: vec4f;
+@group(0) @binding(10) var<storage, read_write> resolved_test_color: vec4f;
 @compute @workgroup_size(1)
 fn test_resolve() {
-    resolved_test_color = resolve_taa(vec2f(1.5));
+    resolved_test_color = reconstruct(vec2f(1.5)).color;
 }
 "#,
     );
@@ -142,17 +142,19 @@ fn test_resolve() {
                             binding: 0,
                             buffer: &uniform,
                         },
-                        sampled(1, &scene),
                         ComputeBinding::Sampler {
-                            binding: 2,
+                            binding: 1,
                             sampler: &sampler,
                         },
+                        sampled(2, &scene),
                         sampled(3, &depth),
-                        sampled(4, &zero),
-                        sampled(5, &history),
+                        sampled(4, &motion),
+                        sampled(5, &zero),
                         sampled(6, &zero),
+                        sampled(7, &history),
+                        sampled(8, &zero),
                         ComputeBinding::StorageBuffer {
-                            binding: 7,
+                            binding: 10,
                             buffer: &result,
                             read_only: false,
                         },
@@ -167,8 +169,11 @@ fn test_resolve() {
     // The inverse YCoCg of the clipped history is (69598, 20470, 20470). The green and blue
     // values distinguish clamping history before calculating its Karis weight.
     assert!((65_503.95..=65_504.0).contains(&r), "{r}");
-    assert!((g - 22_653.79).abs() < 2.0, "{g}");
-    assert!((b - 22_653.79).abs() < 2.0, "{b}");
+    let previous_luma = 0.2126 * 65504.0 + 0.7874 * 20470.0;
+    let confidence = 1.0 - (65504.0 - previous_luma) / (1.0 + 65504.0 + previous_luma);
+    let expected = 65504.0 + 0.9 * confidence * (20470.0 - 65504.0);
+    assert!((g - expected).abs() < 2.0, "{g}");
+    assert!((b - expected).abs() < 2.0, "{b}");
     assert_eq!(a, 1.0);
 }
 

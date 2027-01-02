@@ -5,7 +5,7 @@ use crate::gpu::{
 };
 use crate::{ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration};
 
-fn renderer() -> Renderer {
+pub(super) fn renderer() -> Renderer {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::NOOP;
     descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
@@ -206,7 +206,7 @@ fn replaced_registration_rejects_capture_and_async_dependents() {
     );
 }
 
-fn image() -> RenderImagePacket {
+pub(super) fn image() -> RenderImagePacket {
     RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
         Extent2d::new(8, 8).unwrap(),

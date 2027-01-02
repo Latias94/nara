@@ -389,7 +389,8 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             * f64::from(rays.dust_scale))
         .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {
-            view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
+            view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend)
+                .previous_grid(view, rays.resolution_scale),
             csm: CascadeUniform::relative_from(cascades, view.raster_origin()),
             sun_direction: toward_caster.extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
@@ -426,16 +427,17 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 raymarch_scope: "world.godrays.raymarch",
                 resolve_scope: "world.godrays.resolve",
                 extent,
+                scale: rays.resolution_scale,
                 depth,
-                source: cascades.shadow_map,
+                source: (cascades.shadow_map, view.shadow_cascades_residency),
                 sampler: &state.sampler,
                 weather: None,
                 wind_field,
                 wind_sampler: Some(&state.wind_sampler),
             },
             reuse,
-            |valid, _| {
-                uniform.view = uniform.view.with_history(valid);
+            |valid, writable, _| {
+                uniform.view = uniform.view.with_history(valid, writable);
                 uniform
             },
         )?;

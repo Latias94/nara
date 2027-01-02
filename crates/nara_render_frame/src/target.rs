@@ -30,6 +30,8 @@ pub enum PostProcessMode {
     Inherit,
     /// Preserve auxiliary data such as a selection mask. View and overlay passes still run.
     Disabled,
+    /// Auxiliary HDR producer. Reconstruct into the fixed image without display effects.
+    ReconstructOnly,
 }
 
 impl RenderImagePacket {

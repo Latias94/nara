@@ -205,7 +205,11 @@ impl Resources {
         let pipeline = self.pipes.as_mut()?.pipeline(
             gpu.device(),
             gpu.pipeline_cache(),
-            Pass::OccludedSilhouette,
+            if view.color_format == wgpu::TextureFormat::R8Unorm {
+                Pass::ReactiveSilhouette
+            } else {
+                Pass::OccludedSilhouette
+            },
             view.color_format,
             view.sample_count,
             reflected(view),

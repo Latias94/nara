@@ -1,3 +1,4 @@
+mod admission;
 mod encode;
 mod plan;
 
@@ -234,6 +235,9 @@ impl Renderer {
             }
             if output.report.bindings.take().is_some() {
                 for target in &mut output.report.targets {
+                    if owns {
+                        self.resources.journal.publish(&target.packet, false);
+                    }
                     target.publication = Publication::Rejected;
                 }
             }
@@ -247,7 +251,7 @@ impl Renderer {
             .bindings
             .take()
             .ok_or(WgpuRenderError::StaleSubmission)?;
-        let mut rejected = HashSet::new();
+
         let mut published = HashSet::new();
         for target in &mut output.report.targets {
             let packet = &target.packet;
@@ -261,8 +265,12 @@ impl Renderer {
                     .report
                     .needs_fresh_extraction
                     .insert(packet.target().logical_id());
-                rejected.insert(packet.temporal_target());
+
                 target.publication = Publication::Rejected;
+                if !packet.has_settlements() {
+                    self.resources
+                        .retire_history(|target| target == packet.temporal_target());
+                }
                 self.passes.finish_unpresented_target(packet, true);
                 continue;
             }
@@ -278,10 +286,12 @@ impl Renderer {
             };
         }
 
-        if !rejected.is_empty() {
+        for target in &output.report.targets {
             self.resources
-                .retire_history(|target| rejected.contains(&target));
+                .journal
+                .publish(&target.packet, target.publication != Publication::Rejected);
         }
+        self.resources.settle_views(&mut self.passes, false, false);
         self.passes.begin_publication(&published);
         for target in output
             .report
@@ -290,7 +300,15 @@ impl Renderer {
             .filter(|target| target.publication != Publication::Rejected)
         {
             let image = target.image_output.map(|index| &bindings[index].1);
-            self.passes.on_submitted(world, &target.packet, image);
+            let packet = &target.packet;
+            let retired = |v: crate::gpu::TemporalViewId| {
+                v.target == packet.temporal_target()
+                    && (v.source != packet.source_generation()
+                        || !packet.views().iter().any(|view| view.id == v.view_id))
+            };
+            self.resources.journal.retire_views(&retired);
+            crate::gpu::HistoryHook::retire_views(&mut self.passes, &retired);
+            self.passes.on_submitted(world, packet, image);
         }
         self.prune_image_presentations(world);
         #[cfg(feature = "gpu-resource-stats")]
@@ -397,6 +415,9 @@ impl Renderer {
             (&context, owner),
             acquire,
         );
+        if !matches!(encoded, Ok((Some(Ok(_)), _))) {
+            self.resources.settle_views(&mut self.passes, true, false);
+        }
         let (result, acquired) = match encoded {
             Ok(pair) => pair,
             Err(error) => {
@@ -423,6 +444,9 @@ impl Renderer {
             retired.insert(RenderTarget::Image(image));
         });
         if !retired.is_empty() {
+            crate::gpu::HistoryHook::retire_views(&mut self.passes, &|v| {
+                retired.contains(&v.target)
+            });
             self.resources
                 .retire_history(|target| retired.contains(&target));
         }
@@ -432,15 +456,13 @@ impl Renderer {
     /// Called automatically before extracting again or mutating the pass registry.
     pub fn cancel_extraction(&mut self) {
         if let Some((_, packets)) = self.unpublished.take() {
-            let mut rejected = HashSet::new();
             for packet in packets {
-                rejected.insert(packet.temporal_target());
+                self.resources.journal.publish(&packet, false);
                 self.passes.finish_unpresented_target(&packet, true);
             }
-            self.resources
-                .retire_history(|target| rejected.contains(&target));
             self.passes.abort_frame();
         }
+        self.resources.settle_views(&mut self.passes, true, false);
         if self.extraction.take().is_some() {
             self.passes.finish_frame_extraction(false);
             self.passes.abort_frame();
@@ -477,6 +499,7 @@ impl Renderer {
             Ok(owner) => self.encode_extracted_submission(job, inputs, &context, &owner),
             Err(error) => Err(self.abort_pre_record_error(error)),
         };
+        self.resources.settle_views(&mut self.passes, true, false);
         self.passes.finish_frame_extraction(
             result
                 .as_ref()
@@ -582,3 +605,5 @@ fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod admission_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod temporal_tests;

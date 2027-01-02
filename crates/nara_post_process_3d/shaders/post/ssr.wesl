@@ -3,6 +3,7 @@ import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, int
 import package::post::finite::{finite_scalar, finite_vector};
 import package::post::sanitize::sanitize_post_color;
 import package::core::math::unit;
+import package::core::region::{region_clamp_texel, region_is_in_bounds, region_uv_from_display_uv};
 import package::pbr::reflection_basis::nara_surface_reflection_basis;
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
@@ -49,7 +50,7 @@ fn eligible(z: f32, surface: vec4f) -> bool {
 // Reject rough hits before filtering. Mixing negative confidence across a
 // material boundary would otherwise tint a neighboring glossy history sample.
 fn glossy_at(pixel: vec2i) -> vec4f {
-    let raw = textureLoad(reflection_history, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    let raw = textureLoad(reflection_history, region_clamp_texel(camera.previous, pixel), 0);
     if !finite_vector(raw) { return vec4f(0.0); }
     let value = sanitize_post_color(raw, 0.0);
     return select(vec4f(0.0), value, value.a > 0.0);
@@ -67,11 +68,11 @@ fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection:
         return reflection;
     }
     let uv = viewport_uv(clip.xy / clip.w);
-    let border = 0.5 / camera.viewport.zw;
-    if any(uv < border) || any(uv > 1.0 - border) {
+    let mapped = region_uv_from_display_uv(camera.previous, uv, vec2f(0.0));
+    if !region_is_in_bounds(camera.previous, mapped) {
         return reflection;
     }
-    let coord = uv * camera.viewport.zw - 0.5;
+    let coord = mapped * vec2f(camera.previous.allocation.xy) - 0.5;
     let base = vec2i(floor(coord));
     let t = fract(coord);
     let history = mix(mix(glossy_at(base), glossy_at(base + vec2i(1, 0)), t.x),

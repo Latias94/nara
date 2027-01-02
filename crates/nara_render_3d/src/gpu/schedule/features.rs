@@ -344,6 +344,7 @@ impl SharedPlan {
                         | TRANSPARENT
                         | SHADING_NORMALS
                         | FINAL_SHADING_NORMALS
+                        | MATERIAL_REACTIVE
                         | REFLECTANCE
                 ))
             // The composite installs the fog binding only for subsequent draws.
@@ -355,6 +356,7 @@ impl SharedPlan {
                         | TRANSPARENT
                         | AFTER_TRANSPARENT
                         | FINAL_SHADING_NORMALS
+                        | MATERIAL_REACTIVE
                 )
     }
 }
@@ -543,6 +545,11 @@ pub(super) fn with_feature_scratch(
     has_csm: bool,
     inputs: &[GraphTextureHandle],
 ) -> Vec<GraphTextureHandle> {
+    let capacity = ExtractedView {
+        viewport: nara_render_core::ViewportRect::from_extent(graph.render_region().allocation)
+            .expect("validated allocation"),
+        ..*view
+    };
     let mut reads = inputs.to_vec();
     reads.extend(
         features
@@ -550,7 +557,7 @@ pub(super) fn with_feature_scratch(
             .enumerate()
             .filter(|(_, feature)| raster_feature_active(feature.as_ref(), view, has_csm))
             .filter_map(|(index, feature)| {
-                feature.scratch_texture(view).map(|descriptor| {
+                feature.scratch_texture(&capacity).map(|descriptor| {
                     graph.transient(texture::FEATURE_SCRATCH.indexed(index), descriptor)
                 })
             }),

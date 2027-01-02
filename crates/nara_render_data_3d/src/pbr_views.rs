@@ -30,18 +30,64 @@ use nara_render_data::{
 use crate::{DepthOfFieldSettings, TemporalUpscaler};
 
 use nara_render_frame::view_values::{OverrideSnapshot, ViewOverrides};
-use nara_render_settings::UpscalerRequest;
+use nara_render_settings::{TemporalCameraRequest, UpscalerRequest, ViewTemporalCuts};
 
 #[derive(Default, Resource)]
-struct PendingUpscalers(HashMap<RenderViewId, UpscalerRequest>);
+struct PendingUpscalers(
+    HashMap<RenderViewId, UpscalerRequest>,
+    HashMap<RenderViewId, TemporalCameraRequest>,
+    HashMap<RenderViewId, ViewTemporalCuts>,
+    HashMap<RenderViewId, Entity>,
+);
 
-fn freeze_requests(mut pending: ResMut<PendingUpscalers>, mut snapshot: ResMut<OverrideSnapshot>) {
+fn freeze_requests(world: &mut World) -> Result<(), BevyError> {
+    let mut pending = std::mem::take(&mut *world.resource_mut::<PendingUpscalers>());
+    // Auxiliary producers join after the regular camera query. Freeze their requests
+    // with the same generation as their image dependencies.
+    if let Some(merged) = world.get_resource::<nara_render_frame::view_values::MergedCameraViews>()
+    {
+        for &(id, entity) in &merged.cameras {
+            if !pending.3.contains_key(&id)
+                && let Some(policy) = world.get::<TemporalUpscaler>(entity)
+            {
+                pending
+                    .0
+                    .insert(id, policy.freeze(id).map_err(BevyError::error)?);
+            }
+        }
+    }
+    let mut exemptions = ViewOverrides::default();
+    exemptions.begin(world.resource::<OverrideSnapshot>().generation());
+    for (id, entity) in pending.3.drain() {
+        exemptions.insert(
+            id,
+            nara_render_settings::CameraOriginExempt(nara_scene::spatial::is_origin_exempt(
+                world, entity,
+            )),
+        );
+    }
+    let mut snapshot = world.resource_mut::<OverrideSnapshot>();
+    snapshot.capture(&exemptions);
     let mut requests = ViewOverrides::default();
     requests.begin(snapshot.generation());
     for (view, request) in pending.0.drain() {
         requests.insert(view, request);
     }
     snapshot.capture(&requests);
+    let mut cameras = ViewOverrides::default();
+    cameras.begin(snapshot.generation());
+    for (view, camera) in pending.1.drain() {
+        cameras.insert(view, camera);
+    }
+    snapshot.capture(&cameras);
+    let mut cuts = ViewOverrides::default();
+    cuts.begin(snapshot.generation());
+    for (view, revisions) in pending.2.drain() {
+        cuts.insert(view, revisions);
+    }
+    snapshot.capture(&cuts);
+    *world.resource_mut::<PendingUpscalers>() = pending;
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +300,10 @@ type PbrCameras<'w, 's> = Query<
         &'static mut CameraIdentity,
         Option<&'static CameraEntityExclusions3d>,
         Option<&'static TemporalUpscaler>,
+        Option<&'static crate::TaaSettings>,
+        Option<&'static crate::MotionVectors3d>,
+        Option<&'static crate::TemporalJitter3d>,
+        Option<&'static crate::CameraLightingCut3d>,
     ),
 >;
 
@@ -295,11 +345,17 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     {
         scene.poses.0.clear();
         scene.upscalers.0.clear();
+        scene.upscalers.1.clear();
+        scene.upscalers.2.clear();
+        scene.upscalers.3.clear();
         scene.filters.0.clear();
         return Ok(());
     }
     scene.scratch.clear();
     scene.upscaler_scratch.0.clear();
+    scene.upscaler_scratch.1.clear();
+    scene.upscaler_scratch.2.clear();
+    scene.upscaler_scratch.3.clear();
     scene.filter_scratch.0.clear();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
         for (
@@ -312,6 +368,10 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             identity,
             exclusions,
             upscaler,
+            taa,
+            motion,
+            jitter,
+            lighting_cut,
         ) in &mut scene.cameras
         {
             if !matches!(camera.pipeline, CameraPipeline::Pbr3d(_))
@@ -347,6 +407,28 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             scene.scratch.insert(id, resolved);
+            scene.upscaler_scratch.3.insert(id, entity);
+            scene.upscaler_scratch.2.insert(
+                id,
+                ViewTemporalCuts {
+                    geometry: camera
+                        .pbr()
+                        .and_then(|p| p.history_cut)
+                        .map(|cut| cut.revision()),
+                    lighting: lighting_cut.map(|cut| cut.revision()),
+                    upscaler: None,
+                },
+            );
+            scene.upscaler_scratch.1.insert(
+                id,
+                TemporalCameraRequest {
+                    samples: camera.pbr().map_or(1, |config| config.msaa.count()),
+                    taa: taa.and_then(|t| t.temporal_request()),
+                    motion: motion.is_none_or(|m| m.enabled),
+                    jitter: jitter.is_none_or(|j| j.enabled && j.scale.is_finite() && j.scale > 0.),
+                    sharpen_strength: taa.copied().unwrap_or_default().sharpen_strength,
+                },
+            );
             if let Some(request) = upscaler {
                 scene.upscaler_scratch.0.insert(id, request.freeze(id)?);
             }
@@ -376,7 +458,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     if captured.is_ok() {
         std::mem::swap(&mut scene.filters.0, &mut scene.filter_scratch.0);
         std::mem::swap(&mut scene.poses.0, &mut scene.scratch);
-        std::mem::swap(&mut scene.upscalers.0, &mut scene.upscaler_scratch.0);
+        std::mem::swap(&mut *scene.upscalers, &mut *scene.upscaler_scratch);
         scene.views.set_world_origin_offset(
             scene
                 .world_origin
@@ -467,8 +549,24 @@ mod tests {
         assert_eq!(view.viewport, viewport);
         let id = view.id;
         let first = world.resource::<OverrideSnapshot>().clone();
-        world.entity_mut(entity).remove::<TemporalUpscaler>();
+        world.get_mut::<Camera>(entity).unwrap().reset_history();
+        let cut = crate::CameraLightingCut3d::default();
+        world
+            .entity_mut(entity)
+            .insert(cut)
+            .remove::<TemporalUpscaler>();
         app.update().unwrap();
+        assert_eq!(
+            first.get::<ViewTemporalCuts>(id),
+            Some(&ViewTemporalCuts::default())
+        );
+        let second = app
+            .world()
+            .resource::<OverrideSnapshot>()
+            .get::<ViewTemporalCuts>(id)
+            .unwrap();
+        assert_eq!(second.lighting, Some(cut.revision()));
+        assert!(second.geometry.is_some());
         assert_eq!(
             first.get::<UpscalerRequest>(id).unwrap().scale(),
             request.scale

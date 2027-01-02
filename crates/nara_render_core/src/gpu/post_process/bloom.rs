@@ -20,14 +20,22 @@ pub(super) fn declare(
     scene: ResourceId,
     extent: Extent2d,
     after: &[PassIndex],
-    bloom: BloomSettings,
+    (bloom, compact): (BloomSettings, bool),
     view: Option<usize>,
     velocity: Option<ResourceId>,
 ) -> ResourceId {
     let BloomSettings { mode, radius, .. } = bloom;
     let (label, descriptor) = match mode {
         BloomMode::Classic => ("bloom.a", classic_descriptor(bloom_extent(extent))),
-        BloomMode::MipChain => ("bloom.chain", mip_descriptor(extent)),
+        BloomMode::MipChain => {
+            let mut desc = mip_descriptor(extent);
+            // Radius animation only changes the dispatched levels. Only an explicit
+            // budget downgrade can change the admitted backing descriptor.
+            if compact {
+                desc.mip_level_count = 1 + SceneComposite::bloom_mip_steps(extent, radius);
+            }
+            ("bloom.chain", desc)
+        }
     };
     let extracted = graph.transient(label, descriptor);
     let reads = [scene, velocity.unwrap_or(scene)];
@@ -118,7 +126,7 @@ fn add_pass(
     );
 }
 
-pub(super) fn bloom_extent(scene: Extent2d) -> Extent2d {
+pub(in crate::gpu) fn bloom_extent(scene: Extent2d) -> Extent2d {
     Extent2d {
         width: scene.width.div_ceil(2),
         height: scene.height.div_ceil(2),
@@ -192,7 +200,11 @@ impl BloomPipelines {
                     }
                     BloomMode::MipChain => {
                         let texture = mip_texture(output)?;
-                        if !matches_bloom_texture(texture, mip_descriptor(extent)) {
+                        let mut desc = mip_descriptor(extent);
+                        if settings.mip_depth == 0. && texture.mip_level_count() == 1 {
+                            desc.mip_level_count = 1;
+                        }
+                        if !matches_bloom_texture(texture, desc) {
                             return Err(WgpuRenderError::InvalidTarget(
                                 "invalid bloom mip texture",
                             ));
@@ -213,8 +225,25 @@ impl BloomPipelines {
                     let mut values = settings.values;
                     values.bloom_history = u32::from(history.history_valid);
                     values.bloom_velocity = u32::from(velocity.is_some());
+                    let active = context
+                        .view_plan(id)
+                        .map_or(metadata.viewport, |plan| plan.resolution.render_rect);
+                    if let Some(texture) = velocity {
+                        values.motion_region =
+                            crate::gpu::RegionUniform::try_from(crate::ImageRegion {
+                                active,
+                                allocation: texture.target.extent,
+                            })
+                            .map_err(|_| {
+                                WgpuRenderError::InvalidTarget("invalid bloom motion region")
+                            })?;
+                    }
                     if context.scene_color_dejittered() {
-                        values.velocity_offset = metadata.jitter_pixels.to_array();
+                        values.velocity_offset = context
+                            .view_plan(id)
+                            .filter(|p| p.sampling.current.phase_count > 1)
+                            .map_or(metadata.jitter_pixels, |p| p.sampling.current.jitter_pixels)
+                            .to_array();
                     } else {
                         values.jitter_delta =
                             (metadata.previous_jitter_pixels - metadata.jitter_pixels).to_array();
@@ -371,6 +400,21 @@ impl BloomPipelines {
         }
         context.record_draw_calls(1);
         Ok(())
+    }
+}
+
+pub(super) fn result_view(
+    context: &mut RenderPassContext<'_>,
+    bindings: &mut PostProcessBindings,
+    result: GraphTexture<'_>,
+    mode: BloomMode,
+) -> Result<wgpu::TextureView, WgpuRenderError> {
+    match mode {
+        BloomMode::Classic => Ok(result.target.view.clone()),
+        BloomMode::MipChain => {
+            let mips = bindings.mips(context, mip_texture(result)?);
+            Ok(bound_mip(mips, 0)?.view.clone())
+        }
     }
 }
 

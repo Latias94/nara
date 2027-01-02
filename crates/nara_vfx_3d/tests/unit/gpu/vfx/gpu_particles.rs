@@ -152,7 +152,7 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         ("rotation", offset_of!(Params, rotation)),
         ("right", offset_of!(Params, right)),
         ("up", offset_of!(Params, up)),
-        ("viewport", offset_of!(Params, viewport)),
+        ("region", offset_of!(Params, region)),
         ("shape", offset_of!(Params, shape)),
         ("initial_velocity", offset_of!(Params, initial_velocity)),
         ("spread", offset_of!(Params, spread)),
@@ -3407,6 +3407,38 @@ mod noop_budget {
             );
             assert_eq!(gpu.budget.used() + size_of::<Params>() as u64, before);
         });
+    }
+
+    #[test]
+    fn invalidated_depth_keeps_the_collision_uniform_for_the_next_sample() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let emitter = scene.bounce;
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticleEmitter3d>(emitter)
+            .unwrap()
+            .collision_camera = Some(scene.views.as_slice()[0].camera_entity);
+        let uniform = |gpu: &DeviceParticles| {
+            gpu.emitters[&emitter]
+                .views
+                .values()
+                .find_map(|v| v.collision_uniform.as_ref()?.0.allocation_id())
+        };
+        for _ in 0..3 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+        }
+        let allocation = harness.inspect(uniform).unwrap();
+        // A new source has no valid previous collision depth.
+        scene.generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        for _ in 0..2 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+            assert_eq!(harness.inspect(uniform), Some(allocation));
+        }
     }
 
     #[test]

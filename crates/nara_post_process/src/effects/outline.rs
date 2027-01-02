@@ -109,6 +109,10 @@ impl PostProcessPass for SelectionOutline {
         self.scope.clone()
     }
 
+    fn render_domain(&self) -> Option<nara_render_core::gpu::RenderDomain> {
+        matches!(self.source, MaskSource::ColoredView(..))
+            .then_some(nara_render_core::gpu::RenderDomain::Display)
+    }
     fn required_view_transients(&self) -> &[&'static str] {
         match &self.source {
             MaskSource::View(label) if self.color[3] > 0.0 => label,
@@ -192,7 +196,12 @@ impl PostProcessPass for SelectionOutline {
             }
         }
         .ok_or(WgpuRenderError::InvalidTarget("missing selection mask"))?;
-        validate_mask(&mask, context.target.extent, context.device)?;
+        let plan = context
+            .resolved_view_plan()
+            .filter(|_| matches!(self.source, MaskSource::ColoredView(..)));
+        let extent = plan.map_or(context.target.extent, |p| p.resolution.render_allocation);
+        let jitter = plan.map_or([0.; 2], |p| p.sampling.current.jitter_pixels.to_array());
+        validate_mask(&mask, extent, context.device)?;
         if mask.texture() == context.target.view.texture() {
             return Err(WgpuRenderError::InvalidTarget(
                 "selection mask aliases the post-process output",
@@ -204,8 +213,15 @@ impl PostProcessPass for SelectionOutline {
         ) {
             self.viewports.clear();
             self.viewports
-                .extend(pass.read_view_indices(1).iter().map(|&index| {
-                    viewport_bounds(context.frame.views()[index].viewport, context.target.extent)
+                .extend(pass.read_view_indices(1).iter().flat_map(|&index| {
+                    let view = &context.frame.views()[index];
+                    let display = viewport_bounds(view.viewport, context.target.extent);
+                    let render = plan
+                        .and_then(|_| context.view_plan(view.id))
+                        .map_or(display, |p| {
+                            viewport_bounds(p.resolution.render_rect, extent)
+                        });
+                    [display, render]
                 }));
             Some(OutlineViewports::upload(context, &self.viewports)?)
         } else {
@@ -224,8 +240,8 @@ impl PostProcessPass for SelectionOutline {
                     alpha,
                     width,
                     f32::from(matches!(self.source, MaskSource::ColoredView(..))),
-                    0.0,
-                    0.0,
+                    jitter[0],
+                    jitter[1],
                 ],
                 viewports: viewports.as_ref(),
             },

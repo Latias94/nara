@@ -256,6 +256,11 @@ impl FoliageUniform {
             .transpose()
             .to_cols_array_2d()
             .map(Vec4::from_array);
+        let prior = view
+            .plan
+            .sampling
+            .previous
+            .map_or(view.viewport, |p| p.resolution.render_rect);
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
         let pixel_y = 2.0 / view.viewport.physical_height as f32;
         // The vertex shader widens edges by up to half a pixel. Expanding the clip inequalities
@@ -471,8 +476,8 @@ impl FoliageUniform {
             jitter: [
                 view.jitter_pixels.x * pixel_x,
                 -view.jitter_pixels.y * pixel_y,
-                view.previous_jitter_pixels.x * pixel_x,
-                -view.previous_jitter_pixels.y * pixel_y,
+                view.previous_jitter_pixels.x * (2.0 / prior.physical_width as f32),
+                -view.previous_jitter_pixels.y * (2.0 / prior.physical_height as f32),
             ],
             colors: [
                 field.settings.root_color,

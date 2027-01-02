@@ -11,6 +11,12 @@ pub(super) struct PassBindings {
     scratch: Vec<(u32, BindGroupResource)>,
 }
 impl PassBindings {
+    pub(super) fn rotating(capacity: usize) -> Self {
+        Self {
+            entries: ResidencyBindGroupCache::rotating(capacity),
+            scratch: Vec::new(),
+        }
+    }
     pub(super) fn new(capacity: usize, ttl: u64) -> Self {
         Self {
             entries: ResidencyBindGroupCache::new(capacity, ttl),

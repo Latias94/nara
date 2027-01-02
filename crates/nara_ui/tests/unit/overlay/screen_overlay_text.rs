@@ -53,7 +53,7 @@ fn screen_frames(
     let color = test_target(gpu.device(), 320, 160, format);
     let output = color.create_view(&Default::default());
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let world = World::new();
+    let mut world = World::new();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         viewport: ViewportRect::from_extent(extent).unwrap(),
@@ -73,7 +73,8 @@ fn screen_frames(
         )
         .unwrap()
         .unwrap();
-        renderer
+        let target = packet.target();
+        let mut report = renderer
             .render_to_view(
                 &world,
                 &RenderInput::capture(&world, packet),
@@ -83,6 +84,9 @@ fn screen_frames(
                     extent,
                 },
             )
+            .unwrap();
+        renderer
+            .present_window(&mut world, &mut report, target)
             .unwrap();
         gpu.device()
             .poll(wgpu::PollType::wait_indefinitely())
@@ -339,6 +343,7 @@ fn static_draw_list_converges_under_quota_and_chunked_prewarm_stops_waking() {
     assert!(!frame(&mut renderer));
     assert_eq!(ui.work(id).unwrap().atlas_rasterizations, 0);
     let pixels = readback(&gpu, &color, extent);
+
     for (&actual, expected) in pixels[..3].iter().zip([0x38, 0xa8, 0x89]) {
         assert!(actual.abs_diff(expected) <= 1);
     }

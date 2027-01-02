@@ -349,7 +349,8 @@ impl TemporalJitter3d {
     pub fn for_camera(world: &nara_ecs::World, camera: nara_ecs::Entity) -> Option<Self> {
         let taa = world
             .get::<TaaSettings>(camera)
-            .is_some_and(|settings| settings.enabled)
+            .and_then(TaaSettings::temporal_request)
+            == Some(true)
             && world
                 .get::<MotionVectors3d>(camera)
                 .is_none_or(|motion| motion.enabled);
@@ -573,7 +574,27 @@ fn validate_distance_fade(start: f32, end: f32) -> Result<(), ComponentCodecErro
     }
 }
 
+#[test]
+fn zero_quality_defers_to_explicit_upscaling_only() {
+    let mut taa = TaaSettings {
+        enabled: true,
+        blend_factor: 0.,
+        sharpen_strength: 0.,
+        ..Default::default()
+    };
+    assert_eq!(taa.temporal_request(), None);
+    taa.blend_factor = 0.8;
+    assert_eq!(taa.temporal_request(), Some(true));
+    taa.enabled = false;
+    assert_eq!(taa.temporal_request(), Some(false));
+}
 impl TaaSettings {
+    /// Preserve an explicit veto while letting an idle quality override defer to the upscaler.
+    pub fn temporal_request(&self) -> Option<bool> {
+        (!self.enabled || self.blend_factor > 0. || self.sharpen_strength > 0.)
+            .then_some(self.enabled)
+    }
+
     render_setters!(
         with_enabled(enabled: bool),
         with_blend_factor(blend_factor: f32),

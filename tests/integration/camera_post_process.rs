@@ -74,7 +74,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
     for (image, color, taa) in expected {
         let passes = output.report.pass_ids(RenderFrameTarget::Image(image));
         assert!(passes.contains(&PassId("nara.bloom.extract")));
-        assert_eq!(passes.contains(&PassId("nara.3d.taa")), taa);
+        assert_eq!(passes.contains(&PassId("nara.reconstruct")), taa);
         let pixels = runner.readback_target(&output, image.image()).unwrap();
         assert!(
             pixels

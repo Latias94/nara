@@ -65,7 +65,7 @@ impl OitComposite {
         viewport: ViewportRect,
         (accum, reveal): (GraphTexture<'_>, GraphTexture<'_>),
         (color, resolve): (RenderTargetView<'_>, Option<RenderTargetView<'_>>),
-        samples: u32,
+        (samples, preserve): (u32, bool),
     ) {
         let device = context.device;
         let (composite, _) =
@@ -92,7 +92,15 @@ impl OitComposite {
             _ => create(),
         };
         let resolve = resolve.map(|output| (output.view, wgpu::StoreOp::Discard));
-        let target = color_attachment(color.view, wgpu::LoadOp::Load, resolve);
+        let target = color_attachment(
+            color.view,
+            if preserve {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            },
+            resolve,
+        );
         bindings::fullscreen(
             context,
             LABEL,

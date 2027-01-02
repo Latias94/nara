@@ -176,7 +176,7 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
     let offsets = [
         offset_of!(ViewUniform, relative_to_clip),
         offset_of!(ViewUniform, clip_to_relative),
-        offset_of!(ViewUniform, viewport),
+        offset_of!(ViewUniform, region),
         offset_of!(ViewUniform, depth_axis),
         offset_of!(ViewUniform, fog_camera),
         offset_of!(ViewUniform, atmosphere),

@@ -37,6 +37,7 @@ pub use inspection::{
     RenderGraphEdgeInfo, RenderGraphInspection, RenderGraphPassInfo, RenderGraphPassKind,
     RenderGraphResourceInfo,
 };
+mod composite;
 mod effects;
 mod reconstruction;
 mod view;
@@ -161,6 +162,29 @@ pub(super) struct FrameRequirements {
     pub shared_consumers: Vec<Vec<&'static str>>,
 }
 impl FrameRequirements {
+    pub(in crate::gpu) fn common_grid(&self, index: usize) -> bool {
+        use crate::gpu::post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL};
+        self.target_consumers
+            .iter()
+            .any(|&label| matches!(label, DEPTH_LABEL | VELOCITY_LABEL | NORMAL_LABEL))
+            || self.candidates.iter().any(|e| {
+                e.applies_to(index)
+                    && match e.stage {
+                        _ if e.domain.is_none()
+                            && (!e.labels.is_empty()
+                                || !e.view_demands.is_empty()
+                                || e.optional_label.is_some()) =>
+                        {
+                            true
+                        }
+                        PostProcessStage::AfterView => e.domain.is_none(),
+                        PostProcessStage::BeforeTransparent => {
+                            e.domain == Some(crate::gpu::RenderDomain::Display)
+                        }
+                        _ => e.domain == Some(crate::gpu::RenderDomain::Render),
+                    }
+            })
+    }
     pub fn inspect(
         world: &World,
         frame: &RenderInput,
@@ -191,6 +215,23 @@ impl FrameRequirements {
                             .copied()
                     })
                     .collect();
+                if frame
+                    .view_plan(packet.views()[view].id)
+                    .is_some_and(|plan| {
+                        !matches!(
+                            plan.reconstruction,
+                            super::ReconstructionMode::Identity
+                                | super::ReconstructionMode::Spatial
+                        )
+                    })
+                {
+                    labels.extend([
+                        super::post_process::DEPTH_LABEL,
+                        VELOCITY_LABEL,
+                        super::post_process::TEMPORAL_AA_DEMAND,
+                        super::post_process::MOTION_VECTORS_DEMAND,
+                    ]);
+                }
                 if frame.camera_post_process(view).bloom.is_some() {
                     labels.push(VELOCITY_LABEL);
                 }
@@ -243,7 +284,8 @@ impl FrameDeclaration {
             target_consumers,
             shared_consumers,
         } = requirements;
-        let needs_hdr = passes.extract_views(world, packet, &shared_consumers);
+        let needs_hdr = passes.extract_views(world, packet, &shared_consumers)
+            || packet.post_process_mode() == PostProcessMode::ReconstructOnly;
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
         let wants_composite = frame.has_camera_post_process()
             || enabled
@@ -416,6 +458,7 @@ struct PlannedEffect {
 }
 
 pub(super) struct EffectCandidate {
+    domain: Option<crate::gpu::RenderDomain>,
     seed: bool,
     index: usize,
     invocation: usize,
@@ -431,6 +474,8 @@ pub(super) struct EffectCandidate {
 }
 
 struct PostChain<'a> {
+    exposure: Option<ResourceId>,
+    compact_bloom: bool,
     copy_output: bool,
     graph: &'a mut FrameGraph,
     extent: Extent2d,
@@ -529,6 +574,7 @@ fn append_overlay_scratch(
 
 #[derive(Clone, Copy)]
 pub(super) struct GraphBindings<'a> {
+    histories: &'a [(ResourceId, Arc<TextureLease>)],
     plan: &'a FramePlan,
     slots: &'a [Arc<TextureLease>],
     output_root: ResourceId,

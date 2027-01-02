@@ -52,7 +52,7 @@ impl Session {
             "3d.gtao",
             "3d.outline_mask",
             SELECTION_OUTLINE_3D_PASS_ID.0,
-            "nara.3d.taa",
+            "nara.reconstruct",
             "nara.bloom.extract",
         ] {
             if passes.iter().filter(|p| p.0 == id).count() != views {

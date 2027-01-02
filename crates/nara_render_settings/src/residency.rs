@@ -108,6 +108,11 @@ impl<K, V> ResidencyCache<K, V> {
             ttl,
         }
     }
+    /// A history ring can rotate independently of pooled textures and upload pages.
+    /// Allow one full cache turnover between visits, still evicting retired allocations immediately.
+    pub fn rotating(capacity: usize) -> Self {
+        Self::new(capacity, capacity as u64)
+    }
     pub fn clear(&mut self) {
         self.entries.clear();
     }

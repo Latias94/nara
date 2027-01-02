@@ -171,9 +171,22 @@ impl PartialEq for RecordedFrameImages {
     }
 }
 
+/// Read-only outcome of a submitted camera. None denotes an unsettled GPU or host receipt.
+#[derive(Clone, Debug)]
+pub struct ViewSettlement(Arc<std::sync::atomic::AtomicU8>);
+impl ViewSettlement {
+    pub fn outcome(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+}
 /// A presentation lease that expires when its submitting GPU epoch is retired.
 #[derive(Clone, Debug)]
 pub struct PresentationEpoch {
+    settlements: Vec<(crate::RenderViewId, ViewSettlement)>,
     window_generation: Option<(u64, Option<u64>, u64)>,
     unavailable: Weak<AtomicBool>,
     gpu_epoch: Option<NonZeroU64>,
@@ -192,6 +205,7 @@ impl PresentationEpoch {
     pub const fn new(unavailable: Weak<AtomicBool>) -> Self {
         Self {
             unavailable,
+            settlements: Vec::new(),
             window_generation: None,
             gpu_epoch: None,
         }
@@ -217,6 +231,49 @@ impl PresentationEpoch {
 }
 
 impl RenderFramePacket {
+    pub fn bind_settlement(
+        &mut self,
+        view: crate::RenderViewId,
+        state: Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        if let Some(epoch) = &mut self.presentation_epoch {
+            epoch.settlements.push((view, ViewSettlement(state)));
+        }
+    }
+    /// Report the original image production stamp while retaining this submission's receipts.
+    pub fn reuse_image_production(&mut self, production: &Self) {
+        *self = Self {
+            presentation_epoch: self.presentation_epoch.take(),
+            ..production.clone()
+        };
+    }
+    /// Includes publication receipts for image producers with no camera views.
+    pub fn has_settlements(&self) -> bool {
+        self.presentation_epoch
+            .as_ref()
+            .is_some_and(|epoch| !epoch.settlements.is_empty())
+    }
+    pub fn view_settlement(&self, view: crate::RenderViewId) -> Option<&ViewSettlement> {
+        self.presentation_epoch
+            .as_ref()?
+            .settlements
+            .iter()
+            .find(|(id, _)| *id == view)
+            .map(|(_, s)| s)
+    }
+    pub fn history_outcome(&self) -> Option<bool> {
+        let mut result = Some(true);
+        if let Some(epoch) = &self.presentation_epoch {
+            for (_, s) in &epoch.settlements {
+                match s.outcome() {
+                    Some(false) => return Some(false),
+                    None => result = None,
+                    _ => {}
+                }
+            }
+        }
+        result
+    }
     pub fn override_generation(&self) -> u64 {
         self.overrides.generation()
     }

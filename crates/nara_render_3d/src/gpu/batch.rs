@@ -368,9 +368,19 @@ impl ViewDraws {
             batches.lit_decal_receiver =
                 effective.debug == crate::RenderDebugView3d::ClusterDensity;
             batches.decals.get_mut().reset();
+            // Extraction precedes raster admission. A temporal request needs 2D texels
+            // at every render scale (R * exp2(-bias) = 2D).
+            let demand = if frame
+                .view_override::<nara_render_core::gpu::UpscalerRequest>(view.id)
+                .is_some()
+            {
+                2.0
+            } else {
+                1.0
+            };
             let viewport_size = [
-                view.viewport.physical_width as f32,
-                view.viewport.physical_height as f32,
+                view.viewport.physical_width as f32 * demand,
+                view.viewport.physical_height as f32 * demand,
             ];
 
             for &(index, _, _, indirect, in_frustum, count) in &self.scratch.visible {

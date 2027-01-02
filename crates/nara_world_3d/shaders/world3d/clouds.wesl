@@ -1,3 +1,4 @@
+import package::core::region::{ImageRegionUniform, region_clamp_texel};
 import package::world3d::froxel_grid::{AerialMedium, aerial_transmission};
 import package::core::scattering::henyey_greenstein;
 import package::pbr::fog_profile::{ViewFog, fog_path};
@@ -7,9 +8,8 @@ import package::post::fullscreen::fullscreen_position;
 public struct VolumeView {
     clip_to_relative: mat4x4f,
     relative_to_prev_clip: mat4x4f,
-    viewport: vec4f,
-    scene_bounds: vec4f,
-    image_size: vec4u,
+    region: ImageRegionUniform,
+    image_size: vec4u, // Current and previous local grids, each starting at zero.
     eye: vec4f,
     forward: vec4f,
     fog: ViewFog,
@@ -44,14 +44,13 @@ public fn volume_wind_offset(wind: VolumeWind, point: vec2f, footprint: f32,
     return (wind.flow.xy * gust + noise.zw * wind.flow.w) * (wind.flow.z * weight);
 }
 
-public fn volume_texel(view: VolumeView, full_size: vec2u, uv: vec2f) -> vec2i {
-    let extent = vec2f(full_size);
-    let sample_uv = (view.viewport.xy + uv * view.viewport.zw) / extent;
-    return vec2i(clamp(sample_uv, view.scene_bounds.xy, view.scene_bounds.zw) * extent);
+public fn volume_texel(view: VolumeView, uv: vec2f) -> vec2i {
+    let rect = view.region.active_rect;
+    return region_clamp_texel(view.region, vec2i(rect.xy) + vec2i(floor(uv * vec2f(rect.zw))));
 }
 
 public fn volume_ray(view: VolumeView, texel: vec2i) -> VolumeRay {
-    let uv = (vec2f(texel) + 0.5 - view.viewport.xy) / view.viewport.zw;
+    let uv = (vec2f(texel) + 0.5 - vec2f(view.region.active_rect.xy)) / vec2f(view.region.active_rect.zw);
     let clip = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
     let near = view.clip_to_relative * vec4f(clip, 1.0, 1.0);
     let far = view.clip_to_relative * vec4f(clip, 0.0, 1.0);
@@ -79,7 +78,7 @@ public fn volume_end(ray: VolumeRay, depth: f32, distance_cap: f32) -> f32 {
 }
 
 public fn volume_jitter(view: VolumeView, pixel: vec2i) -> f32 {
-    let phase = dot(vec2f(pixel) - view.viewport.xy, vec2f(0.06711056, 0.00583715));
+    let phase = dot(vec2f(pixel) - vec2f(view.region.active_rect.xy), vec2f(0.06711056, 0.00583715));
     return fract(52.9829189 * fract(phase) + f32(view.temporal.x & 1023u) * 0.61803398875);
 }
 
@@ -155,7 +154,7 @@ fn blend_history(view: VolumeView, ray: VolumeRay, encoded: vec4f, current: vec4
         }
     }
     let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
-    let size = view.image_size.xy;
+    let size = view.image_size.zw;
     let pixel_position = uv * vec2f(size) - 0.5;
     let base = vec2i(floor(pixel_position));
     let fraction = fract(pixel_position);
@@ -196,7 +195,7 @@ public fn upsample_volume(
     pixel: vec2f,
     limit: f32,
 ) -> vec4f {
-    let uv = (pixel - view.viewport.xy) / view.viewport.zw;
+    let uv = (pixel - vec2f(view.region.active_rect.xy)) / vec2f(view.region.active_rect.zw);
     let size = view.image_size.xy;
     let p = uv * vec2f(size) - 0.5;
     let first = vec2i(floor(p));
@@ -212,7 +211,7 @@ public fn upsample_volume(
     for (var i = 0u; i < 4u; i += 1u) {
         let coord = clamp(first + taps[i], vec2i(0), vec2i(size) - 1);
         let sample_uv = (vec2f(coord) + 0.5) / vec2f(size);
-        let texel = volume_texel(view, textureDimensions(depth_image), sample_uv);
+        let texel = volume_texel(view, sample_uv);
         let tap_ray = volume_ray(view, texel);
         let tap_limit = volume_end(tap_ray, textureLoad(depth_image, texel, 0), view.reprojection.x);
         let sample_val = textureLoad(volume, coord, 0);
@@ -530,7 +529,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     // Duplicate the final row/column for odd extents. Every compact texel is initialized.
     let pixel = select(id.xy, min(2u * id.xy + cloud_phase_xy(), size - 1u), sparse);
     let uv = (vec2f(pixel) + 0.5) / vec2f(size);
-    let texel = volume_texel(clouds.view, textureDimensions(opaque_depth), uv);
+    let texel = volume_texel(clouds.view, uv);
     let ray = volume_ray(clouds.view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
     let limit = volume_end(ray, depth, clouds.view.reprojection.x);
@@ -671,7 +670,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     encoded.w = deck_weight;
     if sparse {
         textureStore(cloud_output, id.xy + vec2u(0u, compact.y), encoded);
-    } else if all(id.xy < textureDimensions(geometry_output)) {
+    } else if clouds.view.temporal.w != 0u {
         textureStore(geometry_output, id.xy, encoded);
     }
     textureStore(cloud_output, id.xy, result);
@@ -721,7 +720,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     let size = view.image_size.xy;
     if any(id.xy >= size) { return; }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let texel = volume_texel(view, textureDimensions(opaque_depth), uv);
+    let texel = volume_texel(view, uv);
     let ray = volume_ray(view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
     let limit = volume_end(ray, depth, view.reprojection.x);
@@ -808,4 +807,19 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
         return vec4f(0.0);
     }
     return upsample_volume(clouds.view, cloud_color, opaque_depth, pixel.xy, limit);
+}
+
+// Compare the resolved cloud layer alone, before tonemapping or sky compositing.
+@fragment fn fs_reactive(@builtin(position) pixel: vec4f) -> @location(0) f32 {
+    let view = clouds.view;
+    let rect = view.region.active_rect;
+    let uv = (pixel.xy - vec2f(rect.xy)) / vec2f(rect.zw);
+    let tap = min(vec2u(uv * vec2f(view.image_size.xy)), view.image_size.xy - 1u);
+    let current = textureLoad(cloud_color, tap, 0);
+    if view.temporal.y == 0u { return saturate(current.a); }
+    let prior = textureLoad(history_color, tap, 0);
+    let weights = vec3f(0.2126, 0.7152, 0.0722);
+    let delta = abs(dot(current.rgb - prior.rgb, weights)) / (1.0 + dot(max(current.rgb, prior.rgb), weights));
+    let uncertainty = current.a * (1.0 - saturate(view.reprojection.y));
+    return saturate(max(uncertainty, abs(current.a - prior.a) + delta));
 }

@@ -58,7 +58,10 @@ impl RenderPass for HistoryCheck {
     }
 }
 
-pub(super) fn run(capture_name: &str, register_taa: impl FnOnce(&mut RenderPassRegistry)) {
+pub(super) fn run(
+    capture_name: &str,
+    register_taa: impl FnOnce(&mut RenderPassRegistry, &nara_render_core::ExtractedView),
+) {
     let mut scene = Scene::new();
     let mut world = World::new();
     let camera = world
@@ -112,7 +115,7 @@ pub(super) fn run(capture_name: &str, register_taa: impl FnOnce(&mut RenderPassR
     );
     let extent = scene.destination.extent();
     let passes = scene.renderer.passes_mut();
-    register_taa(passes);
+    register_taa(passes, &main);
     passes
         .register_overlay(
             PassId("test.reflection_histories"),

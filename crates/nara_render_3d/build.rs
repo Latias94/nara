@@ -107,6 +107,7 @@ const CULL_SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader::stock("CLUSTER_CULL", "pbr::cluster_cull"),
     BuiltinShader::stock("PBR_CULL", "cull"),
+    BuiltinShader::stock("REGION_HIZ", "pbr::region_hiz"),
     BuiltinShader::stock("PBR_SHADOW_CULL", "shadow_cull"),
 ];
 
@@ -160,19 +161,21 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         ],
         &[],
     )?;
-    add_replay(
-        &resolver,
-        &mut fragments,
-        "normal_material",
-        &[
-            lut.clone(),
-            surface.clone(),
-            pbr.join("pbr/surface_clip.wesl"),
-            shaders.join("pbr/shading_normal.wesl"),
-            shaders.join("pbr/normal_mesh.wesl"),
-        ],
-        &[],
-    )?;
+    for (name, full) in [("normal_material", false), ("normal_material_full", true)] {
+        add_replay(
+            &resolver,
+            &mut fragments,
+            name,
+            &[
+                lut.clone(),
+                surface.clone(),
+                pbr.join("pbr/surface_clip.wesl"),
+                shaders.join("pbr/shading_normal.wesl"),
+                shaders.join("pbr/normal_mesh.wesl"),
+            ],
+            &[("PBR_FULL", full)],
+        )?;
+    }
     for (name, normal, velocity) in [
         ("mrt_normal", true, false),
         ("mrt_velocity", false, true),

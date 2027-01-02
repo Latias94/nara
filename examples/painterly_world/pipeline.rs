@@ -166,6 +166,9 @@ impl PainterlyPostProcess {
 }
 
 impl PostProcessPass for PainterlyPostProcess {
+    fn render_domain(&self) -> Option<nara::render_wgpu::RenderDomain> {
+        Some(nara::render_wgpu::RenderDomain::Display)
+    }
     fn required_view_transients(&self) -> &[&'static str] {
         &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
     }
@@ -226,7 +229,29 @@ impl PostProcessPass for PainterlyPostProcess {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing active 3D view metadata",
             ))?;
-        let bytes = Uniform::new(metadata, self.settings, self.lanterns).to_bytes();
+        let mut view = *metadata;
+        let mut raster = view.viewport;
+        let mut jitter = if context.scene_color_dejittered() {
+            view.jitter_pixels.to_array()
+        } else {
+            [0.; 2]
+        };
+        if let Some(plan) = context.resolved_view_plan()
+            && plan.reconstruction != nara::render_wgpu::ReconstructionMode::Identity
+        {
+            view.viewport = plan.resolution.display_rect;
+            raster = plan.resolution.render_rect;
+            jitter = plan.sampling.current.jitter_pixels.to_array();
+        }
+        let mut uniform = Uniform::new(&view, self.settings, self.lanterns);
+        uniform.raster = [
+            raster.physical_x,
+            raster.physical_y,
+            raster.physical_width,
+            raster.physical_height,
+        ];
+        uniform.origin[2..].copy_from_slice(&jitter.map(f32::to_bits));
+        let bytes = uniform.to_bytes();
         if self.settings.is_pbr_split() {
             self.divider.record(context, pass, &bytes)
         } else {
@@ -255,6 +280,7 @@ struct Uniform {
     lanterns: [[f32; 4]; 3],
     options: [u32; 4],
     origin: [u32; 4],
+    raster: [u32; 4],
 }
 
 impl Uniform {
@@ -285,6 +311,7 @@ impl Uniform {
             eye_time: view.camera_position.extend(shimmer_time as f32).to_array(),
             sun_direction: view.sun_direction.extend(0.0).to_array(),
             lanterns,
+            raster: [0; 4],
             origin: [view.viewport.physical_x, view.viewport.physical_y, 0, 0],
             options: [
                 settings.style as u32,
@@ -306,7 +333,8 @@ impl Uniform {
             .chain(self.lanterns.into_iter().flatten())
             .map(f32::to_bits)
             .chain(self.options)
-            .chain(self.origin);
+            .chain(self.origin)
+            .chain(self.raster);
         for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }

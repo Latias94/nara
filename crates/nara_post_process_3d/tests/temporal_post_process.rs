@@ -1,7 +1,11 @@
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "temporal/external.rs"]
+mod external;
 #[path = "temporal/reconstruction.rs"]
 mod reconstruction;
+#[path = "temporal/upscale.rs"]
+mod upscale;
 use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets, BlendMode,
@@ -396,7 +400,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             result
                 .report
                 .pass_ids(target)
-                .contains(&PassId("nara.3d.taa"))
+                .contains(&PassId("nara.reconstruct"))
         );
         let view = result.report.presented_packet(target).unwrap().views()[0].id;
         samples.push(
@@ -554,6 +558,96 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
 
 #[test]
 #[ignore = "requires a native Vulkan or DX12 adapter"]
+fn e23_reconstruction_reuses_bindings_and_reads_warm_display_history() {
+    use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget};
+    use nara_render_data_3d::{RenderScalePolicy, TemporalUpscaler};
+    for (preset, scale) in [
+        (RenderBudgetPreset::Desktop, 1.),
+        (RenderBudgetPreset::CompactTbdr, 0.75),
+    ] {
+        let mut builder = fixture();
+        let primary = builder.primary_image();
+        let world = builder.app_mut().world_mut().unwrap();
+        world.insert_resource(RenderMemoryBudget::for_preset(preset));
+        let fresh = image(world, EXTENT);
+        for (target, blend_factor) in [(primary, 0.9), (fresh, 0.)] {
+            world.spawn((
+                camera(target, ORTHOGRAPHIC),
+                HdrSettings::linear(),
+                TemporalUpscaler {
+                    scale: RenderScalePolicy::Fixed(scale),
+                    ..Default::default()
+                },
+                TaaSettings {
+                    blend_factor,
+                    sharpen_strength: 0.,
+                    ..Default::default()
+                },
+            ));
+        }
+        let edge = world
+            .spawn(cuboid(
+                Vec3::new(2.2, 0.042, 0.02),
+                Vec3::new(0., 0., -4.),
+                StandardMaterial::unlit(Color::WHITE),
+            ))
+            .id();
+        world.get_mut::<Transform>(edge).unwrap().rotation = Quat::from_rotation_z(0.28);
+        let mut runner = builder.start().unwrap();
+        let mut history_pixels = 0;
+        for index in 0..132 {
+            let result = frame(&mut runner);
+            let passes = result.report.pass_ids(RenderFrameTarget::Image(primary));
+            let report = runner
+                .renderer()
+                .admission_reports()
+                .iter()
+                .find(|r| r.target == RenderTarget::Image(primary.image()))
+                .unwrap();
+            use nara_render_core::gpu::ReconstructionMode;
+            let tier = if scale == 1. {
+                ReconstructionMode::BuiltinTier1
+            } else {
+                ReconstructionMode::BuiltinTier0
+            };
+            assert_eq!(report.resolved.reconstruction, tier);
+            assert_eq!(
+                report.resolution.render_rect.extent(),
+                nara_render_core::quantize_render_extent(EXTENT, scale)
+            );
+            assert!(
+                passes.contains(&PassId("nara.reconstruct"))
+                    && !passes.contains(&PassId("nara.3d.rcas"))
+            );
+            if index >= 12 {
+                assert_steady(&result);
+            }
+            if index < 12 {
+                let warm = Pixels::read(&runner, &result, primary);
+                let current = Pixels::read(&runner, &result, fresh);
+                let changed = warm
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(current.rgba.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                if index == 0 {
+                    assert_eq!(changed, 0);
+                }
+                history_pixels += changed;
+            }
+        }
+        assert!(
+            history_pixels > 0,
+            "warm history must change resolved pixels"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -566,10 +660,6 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
             TaaSettings {
                 // The first frame has no history, so the comparison isolates the mip bias.
                 sharpen_strength: 0.0,
-                ..Default::default()
-            },
-            TemporalJitter3d {
-                enabled: false,
                 ..Default::default()
             },
         ))
@@ -626,7 +716,7 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
         output
             .report
             .pass_ids(target)
-            .contains(&PassId("nara.3d.taa"))
+            .contains(&PassId("nara.reconstruct"))
     );
     let sharper = Pixels::read(&runner, &output, primary).at(96, 72);
     let coarse = Pixels::read(&runner, &output, plain).at(96, 72);
@@ -645,7 +735,7 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
         !output
             .report
             .pass_ids(target)
-            .contains(&PassId("nara.3d.taa"))
+            .contains(&PassId("nara.reconstruct"))
     );
     assert_eq!(Pixels::read(&runner, &output, primary).at(96, 72), coarse);
 }
@@ -681,7 +771,7 @@ fn removing_and_reinserting_temporal_effects_preserves_explicit_motion_controls(
             output
                 .report
                 .pass_ids(target)
-                .contains(&PassId("nara.3d.taa")),
+                .contains(&PassId("nara.reconstruct")),
             taa
         );
         assert_eq!(
@@ -746,15 +836,23 @@ fn removing_and_reinserting_temporal_effects_preserves_explicit_motion_controls(
     runner
         .renderer_mut()
         .passes_mut()
-        .remove_pipeline_post_process(ViewPipelineId::RENDER_3D, PassId("nara.3d.taa"))
+        .remove_pipeline_post_process(ViewPipelineId::RENDER_3D, PassId("nara.3d.rcas"))
         .unwrap();
     change(&mut runner, |world| {
         let mut camera = world.entity_mut(active);
         camera.remove::<(MotionVectors3d, TemporalJitter3d)>();
         camera.insert(TaaSettings::default());
     });
-    validate(&frame(&mut runner), false, false, false);
-    assert_eq!(
+    // Removing only RCAS must leave temporal producer demands and reconstruction intact.
+    let reconstructed = frame(&mut runner);
+    validate(&reconstructed, true, true, false);
+    assert!(
+        !reconstructed
+            .report
+            .pass_ids(target)
+            .contains(&PassId("nara.3d.rcas"))
+    );
+    assert_ne!(
         runner
             .runtime()
             .world()
@@ -842,8 +940,14 @@ fn disabled_and_zero_radius_camera_effects_skip_the_render_graph() {
         disabled.report.pass_ids(target),
         zero_radius.report.pass_ids(target)
     );
+    assert!(
+        !disabled
+            .report
+            .pass_ids(target)
+            .contains(&PassId("nara.reconstruct"))
+    );
     for id in [
-        "taa",
+        "rcas",
         "motion_blur",
         "ssr",
         "depth_of_field",
@@ -1981,10 +2085,10 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
 
 #[test]
 #[ignore = "requires a native Vulkan or DX12 adapter"]
-fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
+fn e09_odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
     // The final sRGB pass dithers in attachment coordinates. Compare the
     // pre-dither estimates so moving a viewport does not change the test signal.
-    // Match hash_pixel and output_color in post/composite.wesl, in 8-bit units.
+    // Match hash_pixel and quantize in post/color_ops.wesl, in 8-bit units.
     fn dither(x: u32, y: u32) -> f32 {
         let hash = |salt: u32| {
             let mut bits = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ salt;
@@ -1995,7 +2099,11 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
         hash(0x243f6a88) + hash(0x85a308d3) - 1.0
     }
 
-    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+    for (samples, scaled) in [
+        (MsaaSamples::Off, false),
+        (MsaaSamples::X4, false),
+        (MsaaSamples::X4, true),
+    ] {
         let mut builder = fixture();
         let primary = builder.primary_image();
         let world = builder.app_mut().world_mut().unwrap();
@@ -2034,6 +2142,16 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
                     },
                     ssr_camera_pose(),
                     TaaSettings::default(),
+                    nara_render_data_3d::TemporalUpscaler {
+                        scale: nara_render_data_3d::RenderScalePolicy::Fixed(if !scaled {
+                            1.
+                        } else if index == 0 {
+                            0.75
+                        } else {
+                            0.5
+                        }),
+                        ..Default::default()
+                    },
                     BloomSettings {
                         threshold: 0.25,
                         intensity: 0.8,
@@ -2103,7 +2221,7 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
             assert_eq!(result.report.view_count(target), 2);
             for id in [
                 "nara.3d.ssr",
-                "nara.3d.taa",
+                "nara.reconstruct",
                 "nara.3d.motion_blur",
                 "nara.3d.depth_of_field",
             ] {

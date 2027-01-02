@@ -16,6 +16,7 @@ pub(super) enum Pass {
     Velocity,
     Reactive,
     OccludedSilhouette,
+    ReactiveSilhouette,
 }
 impl From<FeatureSurfaceOutputs> for Pass {
     fn from(output: FeatureSurfaceOutputs) -> Self {
@@ -35,11 +36,12 @@ impl Pass {
             Self::Normals => "fs_normals",
             Self::Velocity => "fs_velocity",
             Self::Reactive => "fs_reactive",
+            Self::ReactiveSilhouette => "fs_silhouette_reactive",
             Self::OccludedSilhouette => "fs_occluded_silhouette",
         }
     }
     fn vertex(self) -> &'static str {
-        if self == Self::OccludedSilhouette {
+        if matches!(self, Self::OccludedSilhouette | Self::ReactiveSilhouette) {
             "vs_silhouette"
         } else {
             "vs_main"
@@ -123,6 +125,7 @@ fn layouts() -> [Vec<Entry>; 3] {
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     shader: wgpu::ShaderModule,
+    sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
     variants: HashMap<(Pass, Option<Format>, u32, bool), wgpu::RenderPipeline>,
     pub linear: wgpu::Sampler,
     compare: wgpu::Sampler,
@@ -171,6 +174,7 @@ impl Pipelines {
         Self {
             layouts,
             shader,
+            sample_shader: Default::default(),
             variants: HashMap::new(),
             linear: sampler(None),
             compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
@@ -189,6 +193,18 @@ impl Pipelines {
         mirrored: bool,
     ) -> wgpu::RenderPipeline {
         let format = kind.format(attachment);
+        let module = if samples > 1 {
+            self.sample_shader.get_or_init(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(LABEL),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::shader::builtin::SPRITE_3D_MSAA().into(),
+                    ),
+                })
+            })
+        } else {
+            &self.shader
+        };
         self.variants
             .entry((kind, format, samples, mirrored))
             .or_insert_with(|| {
@@ -206,7 +222,7 @@ impl Pipelines {
                 let target = format.map(|format| wgpu::ColorTargetState {
                     format,
                     blend: match kind {
-                        Pass::Reactive => Some(wgpu::BlendState {
+                        Pass::Reactive | Pass::ReactiveSilhouette => Some(wgpu::BlendState {
                             color: max,
                             alpha: max,
                         }),
@@ -231,7 +247,7 @@ impl Pipelines {
                 let depth = depth_state(
                     Format::Depth32Float,
                     matches!(kind, Pass::Depth | Pass::Shadow | Pass::Color),
-                    if kind == Pass::OccludedSilhouette {
+                    if matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette) {
                         wgpu::CompareFunction::Less
                     } else {
                         wgpu::CompareFunction::GreaterEqual
@@ -239,7 +255,7 @@ impl Pipelines {
                 );
                 RasterPipeline {
                     layout: Some(&layout),
-                    vertex: (&self.shader, kind.vertex()),
+                    vertex: (module, kind.vertex()),
                     primitive: wgpu::PrimitiveState {
                         front_face: if mirrored {
                             wgpu::FrontFace::Cw
@@ -251,12 +267,7 @@ impl Pipelines {
                     depth: Some(depth),
                     samples,
                     cache,
-                    ..RasterPipeline::fullscreen(
-                        LABEL,
-                        &self.shader,
-                        kind.entry(),
-                        &targets[..count],
-                    )
+                    ..RasterPipeline::fullscreen(LABEL, module, kind.entry(), &targets[..count])
                 }
                 .create(device)
             })

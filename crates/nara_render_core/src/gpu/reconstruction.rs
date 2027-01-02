@@ -111,8 +111,40 @@ pub enum FallbackReason {
     ByteBudget,
 }
 
+/// One ordered change made by admission, including changes outside the frozen outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdmissionStep {
+    pub reason: FallbackReason,
+    pub change: AdmissionChange,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AdmissionChange {
+    Reconstruction {
+        from: ReconstructionMode,
+        to: ReconstructionMode,
+    },
+    Samples {
+        from: u32,
+        to: u32,
+    },
+    InFlight {
+        from: u8,
+        to: u8,
+    },
+    BloomRadius {
+        from: f32,
+        to: f32,
+    },
+    MaximumScale {
+        from: f32,
+        to: f32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedAdmissionReport {
+    pub target: RenderTarget,
+    pub resolution: ViewResolution,
     pub view_id: RenderViewId,
     pub requested: AdmissionOutcome,
     pub resolved: AdmissionOutcome,
@@ -154,11 +186,15 @@ pub struct HistoryTransactionId {
 /// Passes only need the candidate identity and the predecessor they can sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HistoryTransactionHandle {
+    pub(super) versions: u16,
     pub(super) id: HistoryTransactionId,
     pub(super) view: TemporalViewId,
     pub(super) speculative_parent: Option<HistoryTransactionId>,
 }
 impl HistoryTransactionHandle {
+    pub fn version_count(self) -> usize {
+        usize::from(self.versions)
+    }
     pub fn id(self) -> HistoryTransactionId {
         self.id
     }
@@ -182,6 +218,7 @@ pub enum HistoryTransactionState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTransaction {
+    pub(super) versions: u16,
     pub id: HistoryTransactionId,
     pub view: TemporalViewId,
     /// A speculative parent must commit first. Abort invalidates all descendants.
@@ -304,6 +341,7 @@ pub struct Reconstruct<T = RegionTexture> {
 }
 #[derive(Clone, Copy)]
 pub struct ReconstructionTexture<'a> {
+    pub allocation_id: Option<super::GpuAllocationId>,
     pub target: super::RenderTargetView<'a>,
     pub region: ImageRegion,
 }
@@ -321,8 +359,29 @@ pub struct ReconstructionContext<'a> {
     #[cfg(not(target_family = "wasm"))]
     pub native: Option<&'a mut dyn super::NativeReconstructionDispatcher>,
 }
+/// Restores a transferred kernel with its prepared camera snapshots and GPU cache intact.
+#[cfg(not(target_family = "wasm"))]
+pub type ThreadReconstruction = Box<dyn FnOnce() -> Box<dyn ReconstructionPass> + Send>;
+
 /// A single device-local implementation dispatches the admitted mode per view.
 pub trait ReconstructionPass: 'static {
+    #[cfg(not(target_family = "wasm"))]
+    fn supports_pipelined_execution(&self) -> bool {
+        false
+    }
+    #[cfg(not(target_family = "wasm"))]
+    fn into_thread_pass(self: Box<Self>) -> Option<ThreadReconstruction> {
+        None
+    }
+    /// Freeze per-camera data after admission, including views with no display effects.
+    fn prepare_views(
+        &mut self,
+        _world: &nara_ecs::World,
+        _views: &mut dyn Iterator<Item = (&crate::ExtractedView, ResolvedViewPlan)>,
+    ) {
+    }
+    fn abort_frame(&mut self) {}
+    fn retire_views(&mut self, _matches: &dyn Fn(TemporalViewId) -> bool) {}
     fn requirements(
         &self,
         plan: &ResolvedViewPlan,

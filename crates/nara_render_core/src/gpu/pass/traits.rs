@@ -19,6 +19,10 @@ pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
+    /// Draw into a transparent premultiplied layer and merge its coverage into the mask without replay. The overlay reserves scratch slot zero.
+    fn reactive_alpha_layer(&self) -> bool {
+        false
+    }
     /// Opt into the last R-grid mask attachment before reconstruction.
     fn writes_reactive_mask(&self, _plan: &crate::gpu::ResolvedViewPlan) -> bool {
         false
@@ -132,6 +136,15 @@ pub trait RenderPass: Any {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// Manually assembled packets may have no camera extraction snapshot.
+    fn camera_request(
+        &self,
+        _world: &World,
+        _view: &ExtractedView,
+    ) -> Option<nara_render_settings::TemporalCameraRequest> {
+        None
+    }
+
     /// The same admission result used to declare the active view's graph.
     fn resolved_view_plan(
         &self,
@@ -263,6 +276,15 @@ pub trait RenderViewPass: Any {
 
     /// Declares a view from the current destination snapshot before GPU recording.
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError>;
+
+    /// Final R-domain producers see the completed world overlays and all mask writers.
+    fn finalize_view(
+        &self,
+        _graph: &mut ViewGraph<'_>,
+        _view: &ExtractedView,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
 
     /// Whether the host should allocate a cooperative startup budget for this pass.
     fn has_startup_prewarm(&self) -> bool {

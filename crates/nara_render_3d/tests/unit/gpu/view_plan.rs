@@ -773,7 +773,8 @@ fn ssr_four_sample_graph_reuses_slots_within_desktop_surface_budget() {
                 d.format.theoretical_memory_footprint(d.size) * u64::from(d.sample_count)
             };
             let bytes: u64 = slots.iter().map(size).sum();
-            assert_eq!(bytes, pixels * if surfaces { 96 } else { 92 });
+            // Four-channel motion can reuse a retired HDR slot.
+            assert_eq!(bytes, pixels * 92);
             assert!(bytes <= transient, "{bytes} > {transient}");
             assert!(2 * 8 * pixels <= budget / 4);
             // A frame leases all physical slots at once. Model descriptor-matched

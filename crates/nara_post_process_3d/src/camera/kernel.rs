@@ -1,3 +1,4 @@
+pub(super) mod reconstruction;
 mod ssr;
 #[cfg(test)]
 #[path = "../../tests/unit/webgpu_layouts.rs"]
@@ -28,6 +29,8 @@ pub(super) struct CameraUniform {
     parameters: [f32; 4],
     extra: [f32; 4],
     pub(super) tilt: [f32; 4],
+    pub(super) geometry: nara_render_core::gpu::RegionUniform,
+    pub(super) previous: nara_render_core::gpu::RegionUniform,
 }
 
 impl CameraUniform {
@@ -48,6 +51,8 @@ impl CameraUniform {
             parameters,
             extra,
             tilt: [0.0; 4],
+            geometry: Zeroable::zeroed(),
+            previous: Zeroable::zeroed(),
         }
     }
 
@@ -91,6 +96,14 @@ impl CameraUniform {
         true
     }
 
+    pub(super) fn map_geometry(
+        &mut self,
+        context: &RenderPassContext<'_>,
+        view: &ViewFrameContext3d,
+    ) -> Result<(), WgpuRenderError> {
+        self.geometry = crate::geometry_uniform(context, view)?;
+        Ok(())
+    }
     pub(super) fn scissor(&self) -> [u32; 4] {
         self.viewport.map(|pixel| pixel as u32)
     }
@@ -98,7 +111,7 @@ impl CameraUniform {
 
 #[derive(Clone, Copy)]
 pub(super) enum Kernel {
-    Taa,
+    Rcas,
     MotionBlur,
     DepthOfField,
     Ssr,
@@ -107,7 +120,7 @@ pub(super) enum Kernel {
 impl Kernel {
     const fn entries(self) -> (&'static str, Option<(&'static str, wgpu::TextureFormat)>) {
         match self {
-            Self::Taa => ("fs_taa", Some(("fs_sharpen", HDR_SCENE_FORMAT))),
+            Self::Rcas => ("fs_sharpen", None),
             Self::MotionBlur => (
                 "fs_motion_blur",
                 Some(("fs_motion_tiles", wgpu::TextureFormat::Rg16Float)),
@@ -317,6 +330,7 @@ const DOF_FORMATS: [wgpu::TextureFormat; 3] = [
 fn raster_entries(kind: Kernel) -> &'static [wgpu::BindGroupLayoutEntry] {
     match kind {
         Kernel::Ssr => &RASTER_LAYOUT,
+        Kernel::Rcas => &RASTER_LAYOUT[..3],
         _ => &RASTER_LAYOUT[..7],
     }
 }
@@ -469,7 +483,7 @@ impl CameraDraw<'_> {
         textures: [CameraTexture<'_>; N],
     ) -> wgpu::BindGroup {
         let device = &mut self.device;
-        debug_assert_eq!(N, if device.ssr.is_some() { 6 } else { 5 });
+        debug_assert!(matches!(N, 1 | 5 | 6));
         self.uniform.group(
             context,
             &mut device.bindings,

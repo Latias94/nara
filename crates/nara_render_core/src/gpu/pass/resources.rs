@@ -1,3 +1,4 @@
+pub(in crate::gpu) mod journal;
 use crate::gpu::GpuAllocationId;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -50,7 +51,12 @@ pub struct PersistentTexturePair<'a> {
 
 #[derive(Clone)]
 struct PersistentTextures {
-    textures: [Arc<TextureLease>; 2],
+    writer: Option<journal::Writer>,
+    textures: Vec<Arc<TextureLease>>,
+    // Shared by speculative copies and Undo snapshots of this exact allocation set.
+    committed: Arc<std::sync::atomic::AtomicUsize>,
+    previous: usize,
+    identity: Option<crate::gpu::TemporalViewId>,
     current: usize,
     temporal_generation: u64,
     last_written: u64,
@@ -137,46 +143,55 @@ pub(super) struct TemporalSample {
     pub(super) has_clock: bool,
 }
 
+#[derive(Clone)]
 struct TemporalState {
+    writer: Option<journal::Writer>,
     sample: TemporalSample,
     context: ViewTemporalContext,
     reset_generation: u64,
     dejittered: bool,
 }
 
+fn continuous_camera(
+    (mut prev, prior_origin, was_exempt): (ViewTemporalCamera, [f64; 3], bool),
+    (current, origin, exempt): (ViewTemporalCamera, [f64; 3], bool),
+) -> Option<ViewTemporalCamera> {
+    let delta = if exempt {
+        DVec3::ZERO
+    } else {
+        DVec3::from_array(origin) - DVec3::from_array(prior_origin)
+    };
+    if was_exempt != exempt
+        || prev.viewport != current.viewport
+        || prev.extent != current.extent
+        || prev.projection_changed(&current, delta.to_array())
+        || prev.forward.dot(current.forward) < 0.5
+        || prev.right.dot(current.right) < 0.5
+    {
+        return None;
+    }
+    if delta != DVec3::ZERO {
+        prev.position = (prev.position.as_dvec3() - delta).as_vec3();
+        prev.world_to_clip = absolute_clip(prev.relative_world_to_clip, prev.position);
+    }
+    (prev.position.distance_squared(current.position) <= 1024.).then_some(prev)
+}
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
         let previous_camera = previous
-            .filter(|prev| {
-                prev.window_generation == self.window_generation
-                    && prev.camera_origin_exempt == self.camera_origin_exempt
-            })
-            .and_then(|prev| {
-                let delta = if self.camera_origin_exempt {
-                    DVec3::ZERO
-                } else {
-                    DVec3::from_array(self.world_origin_offset)
-                        - DVec3::from_array(prev.world_origin_offset)
-                };
-                let mut camera = prev.camera;
-                if camera.projection_changed(&self.camera, delta.to_array()) {
-                    return None;
-                }
-                if delta != DVec3::ZERO {
-                    camera.position = (camera.position.as_dvec3() - delta).as_vec3();
-                    camera.world_to_clip =
-                        absolute_clip(camera.relative_world_to_clip, camera.position);
-                }
-                Some(camera)
+            .filter(|p| p.window_generation == self.window_generation)
+            .and_then(|p| {
+                continuous_camera(
+                    (p.camera, p.world_origin_offset, p.camera_origin_exempt),
+                    (
+                        self.camera,
+                        self.world_origin_offset,
+                        self.camera_origin_exempt,
+                    ),
+                )
             });
-        let reset_geometry = previous_camera.is_none_or(|camera| {
-            camera.extent != self.camera.extent
-                || camera.viewport != self.camera.viewport
-                || camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
-                || camera.forward.dot(self.camera.forward) < 0.5
-                || camera.right.dot(self.camera.right) < 0.5
-        }) || previous
-            .is_some_and(|prev| prev.cuts.geometry != self.cuts.geometry);
+        let reset_geometry = previous_camera.is_none()
+            || previous.is_some_and(|p| p.cuts.geometry != self.cuts.geometry);
         let previous_camera = previous_camera
             .filter(|_| !reset_geometry)
             .unwrap_or(self.camera);
@@ -198,9 +213,7 @@ impl TemporalSample {
             frame_index,
             reset_geometry,
             reset_lighting: reset_geometry
-                || previous.is_some_and(|prev| {
-                    self.cuts.lighting.is_some() && self.cuts.lighting != prev.cuts.lighting
-                }),
+                || previous.is_some_and(|prev| self.cuts.lighting != prev.cuts.lighting),
             target: self.target,
             target_sequence: self.submission_sequence,
         }
@@ -209,14 +222,15 @@ impl TemporalSample {
 
 type HistoryPlan = HashMap<PersistentTextureKey, PooledTextureDescriptor>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct TargetDemand {
     bytes: u64,
     surface_pixels: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct TargetCommit {
+    writer: Option<journal::Writer>,
     sequence: u64,
     count: u64,
     demand: TargetDemand,
@@ -224,6 +238,7 @@ struct TargetCommit {
 
 /// GPU resources reused by all passes on a renderer.
 pub struct GpuFrameResources {
+    pub(in crate::gpu) journal: journal::Journal,
     pub(in crate::gpu) uploads: FrameRingBuffer,
     pub(in crate::gpu) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
@@ -265,6 +280,7 @@ impl GpuFrameResources {
     pub fn new(context: &GpuContext) -> Self {
         let (textures, persistent_textures) = TextureCache::frame_pools();
         let mut resources = Self {
+            journal: journal::Journal::new(context.epoch()),
             uploads: FrameRingBuffer::default(),
             images: GpuImageCache::new(context, "nara_sampled_image", 1024)
                 .with_dynamic_ceiling(ACTIVE_ASSET_CEILING),
@@ -416,6 +432,7 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
+        self.journal.retire_targets(&target);
         self.target_commits.retain(|key, _| {
             #[cfg(test)]
             self.history_visits.set(self.history_visits.get() + 1);
@@ -425,6 +442,10 @@ impl GpuFrameResources {
         self.temporal
             .retain(|_, state| !target(state.sample.target));
         self.sync_idle_budget();
+    }
+
+    pub(in crate::gpu) fn switching_world(&self, world: WorldId) -> bool {
+        self.history_world.is_some_and(|id| id != world)
     }
 
     pub(in crate::gpu) fn scope_history(&mut self, world: WorldId) {
@@ -467,8 +488,11 @@ impl GpuFrameResources {
     pub(in crate::gpu) fn retain_transients(&self, retained: &mut Vec<Box<dyn Send + Sync>>) {
         // A submitted ping-pong pair outlives any slot eviction until the GPU finishes.
         retained.extend(
+            // The texture pool reuses the most recently returned lease first. Release
+            // in reverse slot order so transient bindings stay paired with each view.
             self.transients
                 .iter()
+                .rev()
                 .chain(
                     self.pending_persistent
                         .values()
@@ -508,13 +532,17 @@ impl GpuFrameResources {
             }
         }
         self.submission_fields.finish(submission);
+        if let Some(ticket) = submission.or(upload_retirement) {
+            self.checkpoint_history(ticket, submission.is_some());
+        }
         self.finish_history(submission);
         if submission.is_some() {
             self.textures.advance_frame();
             self.persistent_textures.advance_frame();
             self.sync_idle_budget();
         }
-        self.transients.clear();
+        // Completion may already have released the GPU's retained references.
+        while self.transients.pop().is_some() {}
         self.retained.clear();
         self.planned_history.clear();
         self.skipped_history.clear();
@@ -527,16 +555,8 @@ impl GpuFrameResources {
             .in_flight_history
             .pop_front_if(|(_, ticket)| ticket.status() != GpuWorkStatus::Pending)
         {
-            if ready.status() != GpuWorkStatus::Complete {
-                dropped |= !self.persistent.is_empty();
-                // Later frames may already have sampled the failed submission's history.
-                for (_, entry) in self.persistent.drain() {
-                    entry.discard();
-                }
-                self.temporal.clear();
-                self.pending_persistent.clear();
-                self.pending_temporal.clear();
-            }
+            // Per-view journals own rollback. Never invalidate an unrelated chain.
+            dropped |= ready.status() != GpuWorkStatus::Complete;
         }
         dropped
     }
@@ -553,6 +573,7 @@ impl GpuFrameResources {
             self.pending_temporal.clear();
             return;
         };
+
         let sequence = self.next_submission_sequence();
         // FIFO execution allows the next encoding to sample provisional history.
         if submission.status() == GpuWorkStatus::Pending
@@ -572,6 +593,7 @@ impl GpuFrameResources {
         }
         for (target, demand) in self.staged_targets.drain() {
             let commit = self.target_commits.entry(target).or_default();
+            commit.writer = self.journal.writer(submission, target);
             commit.sequence = sequence;
             commit.count = commit.count.saturating_add(1);
             commit.demand = demand;
@@ -580,7 +602,8 @@ impl GpuFrameResources {
             if !entry.written {
                 continue;
             }
-            entry.current = 1 - entry.current;
+            entry.previous = entry.current;
+            entry.current = (entry.current + 1) % entry.textures.len();
             entry.last_written = sequence;
             self.persistent.insert(key, entry);
         }
@@ -592,6 +615,28 @@ impl GpuFrameResources {
             self.target_commits[&entry.sample.target].sequence - entry.sample.submission_sequence
                 <= HISTORY_IDLE_FRAMES
         });
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(in crate::gpu) fn history_ids_for_test(
+        &self,
+        view: RenderViewId,
+    ) -> HashSet<GpuAllocationId> {
+        self.persistent
+            .iter()
+            .filter(|(k, _)| k.view == view)
+            .flat_map(|(_, e)| e.textures.iter().map(|l| l.allocation_id()))
+            .collect()
+    }
+    pub(in crate::gpu) fn history_charges(&self, base: u64) -> u64 {
+        let history = self.images.attachments.as_ref().map_or_else(
+            || {
+                self.history_pressure(&self.planned_history, false)
+                    .map_or(0, |x| x.0)
+            },
+            |b| b.history,
+        );
+        base.saturating_add(history)
     }
 
     /// Reserve the non-history part of the active budget before evaluating history groups.
@@ -654,7 +699,7 @@ impl GpuFrameResources {
         for group in groups.clone().filter(|g| !g.optional) {
             add(&mut self.planned_history, group)?;
         }
-        let switching = self.history_world.is_some_and(|id| id != world);
+        let switching = self.switching_world(world);
         let (mut history, _) = self.history_pressure(&self.planned_history, switching)?;
         for group in groups.filter(|g| g.optional) {
             self.history_scratch.clone_from(&self.planned_history);
@@ -694,17 +739,24 @@ impl GpuFrameResources {
         let (active, limit) = self.persistent_textures.active_limits();
         // Keep planned originals available for rollback until the resize commits.
         let mut bytes = 0u64;
-        let mut peak = plan.len();
+        let mut peak = 0;
         let mut needed = 0;
         for (key, desc) in plan {
+            let versions = self.journal.versions(key.view);
+            // Every planned version belongs to the active set, even on a cache hit.
+            // Only checkout pressure below depends on previous residency.
+            bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(versions as u64));
+            peak += versions;
             if !switching && let Some(entry) = self.persistent.get(key) {
-                if entry.textures[0].descriptor() == *desc {
+                if entry.textures[0].descriptor() == *desc
+                    && entry.textures.len() == versions
+                    && entry.identity == self.journal.identity(key.view)
+                {
                     continue;
                 }
-                peak += 1;
+                peak += entry.textures.len();
             }
-            bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
-            needed += 2 * usize::from(!self.pending_persistent.contains_key(key));
+            needed += versions * usize::from(!self.pending_persistent.contains_key(key));
         }
         if let Some(budget) = &self.images.attachments {
             Self::check_backing(
@@ -714,12 +766,12 @@ impl GpuFrameResources {
                 Some(budget.limit),
             )?;
         }
-        if peak > limit / 2 {
+        if peak > limit {
             return Err(WgpuRenderError::Capacity(
                 "render submission history texture pairs",
             ));
         }
-        let excess = (active + needed).saturating_sub(limit).div_ceil(2);
+        let excess = (active + needed).saturating_sub(limit);
         if excess == 0 {
             return Ok((bytes, Vec::new()));
         }
@@ -740,15 +792,20 @@ impl GpuFrameResources {
                 .then_some(key)
             })
             .collect();
-        if victims.len() < excess {
-            return Err(WgpuRenderError::TargetsBusy);
-        }
         victims.sort_unstable_by_key(|k| (self.persistent[k].last_written, k.view, k.slot));
-        victims.truncate(excess);
+        let mut freed = 0;
+        let last = victims
+            .iter()
+            .position(|key| {
+                freed += self.persistent[key].textures.len();
+                freed >= excess
+            })
+            .ok_or(WgpuRenderError::TargetsBusy)?;
+        victims.truncate(last + 1);
         Ok((bytes, victims))
     }
 
-    pub(super) fn prepare_history_group(
+    pub(in crate::gpu) fn prepare_history_group(
         &mut self,
         gpu: &GpuContext,
         work: &mut WgpuNativeWorkStats,
@@ -801,18 +858,23 @@ impl GpuFrameResources {
             }
             let descriptor = descriptor.normalized();
             let temporal_generation = self.temporal_generation(key);
-            let mut entry = if let Some(resident) = self
-                .persistent
-                .get(&key)
-                .filter(|entry| entry.textures[0].descriptor() == descriptor)
-            {
+            let versions = self.journal.versions(key.view);
+            let identity = self.journal.identity(key.view);
+            let mut entry = if let Some(resident) = self.persistent.get(&key).filter(|entry| {
+                entry.textures[0].descriptor() == descriptor
+                    && entry.textures.len() == versions
+                    && entry.identity == identity
+            }) {
                 resident.clone()
             } else {
                 PersistentTextures {
-                    textures: [
-                        self.persistent_textures.acquire(gpu, descriptor, work)?,
-                        self.persistent_textures.acquire(gpu, descriptor, work)?,
-                    ],
+                    writer: None,
+                    textures: (0..versions)
+                        .map(|_| self.persistent_textures.acquire(gpu, descriptor, work))
+                        .collect::<Result<_, _>>()?,
+                    committed: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+                    previous: versions - 1,
+                    identity,
                     current: 0,
                     temporal_generation,
                     last_written: 0,
@@ -820,6 +882,16 @@ impl GpuFrameResources {
                     written: false,
                 }
             };
+            let committed = entry.committed.load(std::sync::atomic::Ordering::Relaxed);
+            let count = entry.textures.len();
+            entry.current = (0..count)
+                .map(|offset| (entry.current + offset) % count)
+                .find(|&index| {
+                    index != committed
+                        && index != entry.previous
+                        && self.journal.writable(&entry.textures[index])
+                })
+                .ok_or(WgpuRenderError::TargetsBusy)?;
             if reset || entry.temporal_generation != temporal_generation {
                 entry.last_written = 0;
                 entry.temporal_generation = temporal_generation;
@@ -840,7 +912,7 @@ impl GpuFrameResources {
             .map_or(0, |state| state.reset_generation)
     }
 
-    pub(super) fn mark_persistent_written(&mut self, key: PersistentTextureKey) {
+    pub(in crate::gpu) fn mark_persistent_written(&mut self, key: PersistentTextureKey) {
         self.pending_persistent
             .get_mut(&key)
             .expect("prepared history slot")
@@ -862,6 +934,24 @@ impl GpuFrameResources {
         Ok(self.persistent_pair(key))
     }
 
+    pub(in crate::gpu) fn history_lease(
+        &self,
+        key: PersistentTextureKey,
+        previous: bool,
+    ) -> Option<Arc<TextureLease>> {
+        let entry = self.pending_persistent.get(&key)?;
+        if previous && !self.persistent_pair(key).history_valid {
+            return None;
+        }
+        Some(
+            entry.textures[if previous {
+                entry.previous
+            } else {
+                entry.current
+            }]
+            .clone(),
+        )
+    }
     pub(super) fn persistent_pair(&self, key: PersistentTextureKey) -> PersistentTexturePair<'_> {
         let entry = &self.pending_persistent[&key];
         let prev = (entry.last_written != 0
@@ -869,7 +959,7 @@ impl GpuFrameResources {
                 .target_commits
                 .get(&key.target)
                 .is_some_and(|clock| clock.sequence == entry.last_written))
-        .then(|| &entry.textures[1 - entry.current]);
+        .then(|| &entry.textures[entry.previous]);
         let current = &entry.textures[entry.current];
         PersistentTexturePair {
             prev: prev.map(|lease| lease.target().view),
@@ -890,7 +980,8 @@ impl GpuFrameResources {
             .entry(view)
             .or_insert_with(|| {
                 let previous = self.temporal.get(&view).filter(|state| {
-                    state.sample.source == sample.source
+                    !self.journal.reset(view).geometry
+                        && state.sample.source == sample.source
                         && state.sample.window_generation == sample.window_generation
                         && state.sample.target == sample.target
                         && state.sample.camera_entity == sample.camera_entity
@@ -909,11 +1000,13 @@ impl GpuFrameResources {
                 let frame_index =
                     valid.map_or(0, |state| state.context.frame_index.saturating_add(1));
                 let mut context = sample.context(valid.map(|state| &state.sample), frame_index);
+                context.reset_lighting |= self.journal.reset(view).lighting;
                 context.target_sequence = count.saturating_add(1);
                 let reset_generation = valid
                     .filter(|_| !context.reset_geometry)
                     .map_or(sample.submission_sequence, |state| state.reset_generation);
                 TemporalState {
+                    writer: None,
                     sample,
                     context,
                     reset_generation,

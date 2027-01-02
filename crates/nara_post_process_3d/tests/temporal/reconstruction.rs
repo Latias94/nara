@@ -4,9 +4,15 @@ use std::{cell::Cell, rc::Rc};
 use wgpu::TextureFormat as Format;
 
 #[derive(Clone, Default)]
-struct Events(Rc<std::cell::RefCell<Vec<Event>>>);
+struct Events(
+    Rc<std::cell::RefCell<Vec<Event>>>,
+    Rc<Cell<Option<(HistoryTransactionId, SubmissionTicket)>>>,
+);
 type Event = (&'static str, HistoryTransactionId);
 impl HistoryHook for Events {
+    fn submitted(&mut self, id: HistoryTransactionId, ticket: SubmissionTicket) {
+        self.1.set(Some((id, ticket)));
+    }
     fn commit(&mut self, id: HistoryTransactionId) {
         self.0.borrow_mut().push(("commit", id));
     }
@@ -19,6 +25,9 @@ impl HistoryHook for Events {
 }
 struct Effect(ResolvedViewPlan, Events);
 impl PostProcessPass for Effect {
+    fn view_scope(&self, _: &nara_ecs::World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        PostProcessViewScope::Views(frame.views().iter().map(|v| v.id).collect())
+    }
     fn history_hook(&mut self) -> Option<&mut dyn HistoryHook> {
         Some(&mut self.1)
     }
@@ -40,6 +49,10 @@ impl PostProcessPass for Effect {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         assert_eq!(self.resolved_view_plan(context), Some(self.0));
+        assert_eq!(
+            context.scene_color_dejittered(),
+            self.0.reconstruction != ReconstructionMode::Spatial
+        );
         assert_eq!(
             pass.read(0)?.target.extent,
             self.0.resolution.display_allocation
@@ -116,12 +129,15 @@ impl RenderViewPass for Producer {
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        _: &ExtractedView,
+        view: &ExtractedView,
         step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         assert_eq!(self.resolved_view_plan(context), Some(self.plan));
-        if step != ViewStepId::new("inputs") {
+        if step == ViewStepId::new("inputs") {
+            let metadata = ViewFrameContext3d::build(context, view, Default::default())?;
+            context.publish_view_frame_context_3d(view.id, metadata);
+        } else {
             assert_eq!(
                 pass.has_read(REACTIVE_MASK),
                 step != ViewStepId::new("opaque")
@@ -371,13 +387,8 @@ fn graph_records_reconstruction_after_all_mask_writers_or_zero_fallback() {
         assert_eq!(node.writes.len(), expected);
         assert!(recorded.get());
         assert!(transactions.record(transaction));
-        assert!(transactions.submit(
-            transaction,
-            SubmissionTicket {
-                epoch: gpu.epoch(),
-                serial: 1
-            }
-        ));
+        assert_eq!(events.1.get(), Some((transaction, report.ticket.ticket())));
+        assert!(transactions.submit(transaction, report.ticket.ticket()));
         let hooks = renderer.passes_mut();
         if writers {
             assert!(transactions.commit(transaction, hooks));
@@ -391,5 +402,74 @@ fn graph_records_reconstruction_after_all_mask_writers_or_zero_fallback() {
             &[(if writers { "commit" } else { "abort" }, transaction); 3]
         );
         assert_eq!(&trace[3..], &[("retire", transaction); 3]);
+    }
+}
+
+#[test]
+fn zero_sharpen_skips_the_display_draw_and_both_tiers_reuse_the_candidate() {
+    use nara_post_process_3d::{BuiltinReconstruction, RcasPass, prelude::TaaSettings};
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let display = ImageRegion::full(extent).unwrap();
+    let render = ImageRegion::full(Extent2d::new(8, 8).unwrap()).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn(TaaSettings::default()).id();
+    let mut views = ExtractedViews::default();
+    let id = RenderViewId::try_acquire().unwrap();
+    views.push(ExtractedView::from_camera(
+        id,
+        camera,
+        RenderLayerMask::ALL,
+        RenderTarget::Image(image.image()),
+        display.active,
+        ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let frame = build_image_render_frame_packet(source, 1, &views, image)
+        .unwrap()
+        .unwrap();
+    let view = &frame.views()[0];
+    let mut pass = RcasPass::new();
+    assert_eq!(pass.render_domain(), Some(RenderDomain::Display));
+    let kernel = BuiltinReconstruction::new(Default::default(), nara_core::Mat4::IDENTITY);
+    for mode in [
+        ReconstructionMode::BuiltinTier0,
+        ReconstructionMode::BuiltinTier1,
+    ] {
+        let mut plan = ResolvedViewPlan::native(ViewResolution::new(display, render).unwrap());
+        plan.reconstruction = mode;
+        let req = kernel.requirements(&plan).unwrap();
+        assert_eq!(req.output, req.history.unwrap().color);
+        assert!(req.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        for strength in [0., 0.17] {
+            world
+                .get_mut::<TaaSettings>(camera)
+                .unwrap()
+                .sharpen_strength = strength;
+            pass.begin_planning();
+            let draw = pass
+                .plan_resolved_view(
+                    &world,
+                    &frame,
+                    PooledTextureDescriptor::target(extent, Format::Rgba16Float),
+                    &gpu,
+                    PostProcessInvocation {
+                        view: Some(view),
+                        index: 0,
+                    },
+                    Some(&plan),
+                )
+                .unwrap();
+            assert_eq!(draw.is_some(), strength > 0.);
+            if draw.is_some() {
+                assert!(pass.history_textures(view).is_empty());
+            }
+        }
     }
 }

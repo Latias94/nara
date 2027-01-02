@@ -160,6 +160,65 @@ fn image_target() -> RenderImagePacket {
     .unwrap()
 }
 #[test]
+fn hidden_frame_commits_an_empty_sprite_version() {
+    use nara_render_core::gpu::{
+        DeviceLifecycle, HistoryTransactions, HistoryVersionPoolConfig, SubmissionTicket,
+        TemporalViewId,
+    };
+    let epoch = DeviceLifecycle::default().begin_request().unwrap();
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            crate::tests::sprite(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    let key = TemporalViewId {
+        epoch,
+        view_id: id,
+        source: frame.source_generation(),
+        target: frame.temporal_target(),
+        registration_generation: 0,
+    };
+    let mut versions = HistoryTransactions::new(epoch);
+    let mut feature = Sprite3dFeature::default();
+    for serial in 1..=3 {
+        if serial == 2 {
+            world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
+        }
+        if serial == 3 {
+            world.entity_mut(entity).insert((
+                InheritedVisibility::VISIBLE,
+                GlobalTransform::from_transform(Transform::from_xyz(1., 0., 0.)),
+            ));
+        }
+        feature.extract(&world, &[&frame]);
+        assert_eq!(feature.is_active_for_view(&frame.views()[0]), serial != 2);
+        let tx = versions
+            .reserve(key, HistoryVersionPoolConfig { max_in_flight: 2 }, vec![])
+            .unwrap();
+        feature
+            .stage_view_history(versions.handle(tx).unwrap())
+            .unwrap();
+        if serial == 3 {
+            assert!(
+                feature.histories[&id]
+                    .previous(entity, Vec3::ZERO, false)
+                    .is_none()
+            );
+        }
+        assert!(versions.record(tx));
+        assert!(versions.submit(tx, SubmissionTicket { epoch, serial }));
+        assert!(versions.commit(tx, feature.history_hook().unwrap()));
+        assert!(versions.retire(tx, feature.history_hook().unwrap()));
+        feature.finish_target_publication(&frame, true);
+    }
+}
+
+#[test]
 fn empty_commits_failed_submissions_and_retained_images_keep_distinct_lifetimes() {
     use nara_render_3d::CameraEntityExclusions3d;
     let mut world = World::new();

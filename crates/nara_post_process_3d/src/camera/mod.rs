@@ -1,12 +1,14 @@
 //! HDR effects driven by camera components and the graph's resolved 3D attachments.
 
 mod kernel;
+pub use kernel::reconstruction::BuiltinReconstruction;
 #[cfg(test)]
 #[path = "../../tests/unit/camera_optics.rs"]
 mod tests;
 
 use nara_core::Mat4;
 use nara_ecs::World;
+use nara_render_core::gpu::{ReconstructionMode, RenderDomain, ResolvedViewPlan};
 use nara_render_data_3d::{
     DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
 };
@@ -23,21 +25,21 @@ use nara_render_core::{
 use kernel::{CameraTexture, CameraUniform, Kernel, NativeKernel};
 use nara_render_core::gpu::post_process::{
     HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass,
-    PostProcessViewScope, PreparedViews, TEMPORAL_AA_DEMAND,
+    PostProcessViewScope, PreparedViews,
 };
 
 mod depth_of_field;
 mod motion_blur;
+mod rcas;
 mod ssr;
-mod taa;
 
 pub use depth_of_field::DepthOfFieldPass;
 #[cfg(test)]
 use depth_of_field::{coc_radius_scale, tilt_parameters};
 pub use motion_blur::MotionBlurPass;
+pub use rcas::RcasPass;
 pub(crate) use ssr::SsrCommits;
 pub use ssr::{SsrPass, SsrRuntimeStatus, SsrTracingBackend};
-pub use taa::TaaPass;
 
 const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 1;
 
@@ -59,6 +61,7 @@ struct CameraPostAdapter<S, const N: usize, State = ()> {
     prepared: PreparedViews<S>,
     kernel: NativeKernel,
     state: State,
+    planned_history: Mutex<Vec<(RenderViewId, Option<Extent2d>)>>,
 }
 
 impl<S, const N: usize, State> CameraPostAdapter<S, N, State> {
@@ -74,6 +77,7 @@ impl<S, const N: usize, State> CameraPostAdapter<S, N, State> {
             prepared: PreparedViews::new(),
             kernel: NativeKernel::new(kind),
             state,
+            planned_history: Mutex::new(Vec::new()),
         }
     }
 }
@@ -91,6 +95,14 @@ trait CameraEffect<S> {
         view: &nara_render_core::ExtractedView,
     ) -> Option<&'a Self::Settings> {
         world.get::<Self::Settings>(view.camera_entity)
+    }
+    fn plan_reconstruction(
+        &self,
+        _world: &World,
+        _view: &nara_render_core::ExtractedView,
+        _plan: &ResolvedViewPlan,
+    ) -> bool {
+        true
     }
     fn active(settings: &Self::Settings) -> bool;
     fn capture(world: &World, settings: Self::Settings) -> S;
@@ -144,7 +156,12 @@ where
         Self::DEMANDS
     }
     fn history_textures(&self, view: &nara_render_core::ExtractedView) -> History {
-        Self::history(view.viewport.extent())
+        lock(&self.planned_history)
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == view.id)
+            .map_or(Some(view.viewport.extent()), |(_, size)| *size)
+            .map_or_else(Vec::new, Self::history)
     }
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         let velocity = Self::DEMANDS.contains(&MOTION_VECTORS_DEMAND);
@@ -163,6 +180,35 @@ where
                 .map(|view| view.id)
                 .collect(),
         )
+    }
+    fn render_domain(&self) -> Option<RenderDomain> {
+        Some(if matches!(Self::KIND, Kernel::Ssr) {
+            RenderDomain::Render
+        } else {
+            RenderDomain::Display
+        })
+    }
+    fn plan_resolved_view(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
+        invocation: PostProcessInvocation<'_>,
+        plan: Option<&ResolvedViewPlan>,
+    ) -> Result<Option<Plan>, WgpuRenderError> {
+        if let (Some(plan), Some(view)) = (plan, invocation.view) {
+            if !self.plan_reconstruction(world, view, plan) {
+                return Ok(None);
+            }
+            if matches!(Self::KIND, Kernel::Ssr) {
+                lock(&self.planned_history)
+                    .push((view.id, Some(plan.resolution.render_allocation)));
+            }
+        } else if matches!(Self::KIND, Kernel::Rcas) {
+            return Ok(None);
+        }
+        self.plan_view_with_gpu(world, frame, output, gpu, invocation)
     }
     fn plan_view_with_gpu(
         &self,
@@ -192,6 +238,7 @@ where
     }
     fn begin_planning(&mut self) {
         self.prepared.clear();
+        lock(&self.planned_history).clear();
         self.kernel.begin_planning();
     }
     fn begin_frame(&mut self) {
@@ -219,7 +266,8 @@ where
     ) -> Result<(), WgpuRenderError> {
         let settings = self.prepared.take(context)?;
         let (id, view) =
-            crate::camera_view(context, graph).inspect_err(|_| self.missing_inputs())?;
+            crate::camera_view(context, graph, matches!(Self::KIND, Kernel::Ssr), N != 0)
+                .inspect_err(|_| self.missing_inputs())?;
         context.record_scope(Self::LABEL, |context| {
             self.record_view(context, graph, id, settings, view)
         })
@@ -263,6 +311,21 @@ macro_rules! delegate_camera_post_pass {
             }
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
                 self.0.view_scope(world, frame)
+            }
+            fn render_domain(&self) -> Option<RenderDomain> {
+                self.0.render_domain()
+            }
+            fn plan_resolved_view(
+                &self,
+                world: &World,
+                frame: &RenderFramePacket,
+                output: PooledTextureDescriptor,
+                gpu: &GpuContext,
+                invocation: PostProcessInvocation<'_>,
+                plan: Option<&ResolvedViewPlan>,
+            ) -> Result<Option<Plan>, WgpuRenderError> {
+                self.0
+                    .plan_resolved_view(world, frame, output, gpu, invocation, plan)
             }
             fn plan_view_with_gpu(
                 &self,

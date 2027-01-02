@@ -326,6 +326,7 @@ pub(super) fn estimated_allocation_bytes(
 
 #[derive(Debug)]
 struct GpuTextureHandle {
+    _resident: super::ResidentBytes,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -333,6 +334,7 @@ struct GpuTextureHandle {
 #[derive(Debug)]
 struct CachedTexture<H = GpuTextureHandle> {
     handle: H,
+    ordinal: u64,
     allocation: OnceLock<GpuAllocation>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
@@ -345,7 +347,6 @@ struct TexturePool<H = GpuTextureHandle> {
     textures: VecDeque<CachedTexture<H>>,
     max_active: usize,
     active: usize,
-    #[cfg(feature = "gpu-resource-stats")]
     active_bytes: u64,
     frame: u64,
     created: u64,
@@ -359,7 +360,6 @@ impl<H> Default for TexturePool<H> {
             textures: VecDeque::new(),
             max_active: 0,
             active: 0,
-            #[cfg(feature = "gpu-resource-stats")]
             active_bytes: 0,
             frame: 0,
             created: 0,
@@ -447,6 +447,19 @@ fn lock_pool<H: Send + 'static>(
     }
 }
 impl<H> TexturePool<H> {
+    // Lease drops can arrive in any order. Prefer the most recently used cohort,
+    // then restore its creation order so stable graph slots keep their bindings.
+    fn take_matching(&mut self, descriptor: PooledTextureDescriptor) -> Option<CachedTexture<H>> {
+        let index = self
+            .textures
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| entry.descriptor == descriptor)
+            .max_by_key(|(_, entry)| (entry.last_used_frame, std::cmp::Reverse(entry.ordinal)))?
+            .0;
+        self.textures.remove(index)
+    }
     fn estimated_idle_bytes(&self) -> u64 {
         // Admission bounds this sum by the previous budget.
         self.textures
@@ -616,11 +629,7 @@ impl TextureCache {
             let mut pools = lock_pool(&self.0);
             let idle = pools.pool(self.1);
             check_pool(idle, epoch)?;
-            let cached = idle
-                .textures
-                .iter()
-                .rposition(|entry| entry.descriptor == descriptor)
-                .and_then(|index| idle.textures.remove(index));
+            let cached = idle.take_matching(descriptor);
             cached.map(|cached| {
                 idle.reused += 1;
                 (cached, ActiveReservation::new(self, idle))
@@ -630,14 +639,14 @@ impl TextureCache {
             cached
         } else {
             descriptor.validate_on(context)?;
-            let (reservation, frame) = {
+            let (reservation, frame, ordinal) = {
                 let mut pools = lock_pool(&self.0);
                 let idle = pools.pool(self.1);
                 check_pool(idle, epoch)?;
                 idle.epoch = Some(epoch);
                 idle.created += 1;
                 let frame = idle.frame;
-                (ActiveReservation::new(self, idle), frame)
+                (ActiveReservation::new(self, idle), frame, idle.created)
             };
             let allocation = descriptor.allocation_descriptor("nara_render_target");
             let texture = device.create_texture(&allocation);
@@ -665,19 +674,22 @@ impl TextureCache {
                 aspect: descriptor.view_aspect,
                 ..Default::default()
             });
+            let estimated_bytes =
+                estimated_allocation_bytes(&allocation, context.memoryless_attachments());
             let cached = CachedTexture {
-                handle: GpuTextureHandle { texture, view },
+                ordinal,
+                handle: GpuTextureHandle {
+                    texture,
+                    view,
+                    _resident: context.callbacks().track_residency(estimated_bytes),
+                },
                 allocation: OnceLock::new(),
                 descriptor,
-                estimated_bytes: estimated_allocation_bytes(
-                    &allocation,
-                    context.memoryless_attachments(),
-                ),
+                estimated_bytes,
                 last_used_frame: frame,
             };
             (cached, reservation)
         };
-        #[cfg(feature = "gpu-resource-stats")]
         {
             let mut pools = lock_pool(&self.0);
             let pool = pools.pool(self.1);
@@ -819,7 +831,6 @@ impl Drop for TextureLease {
             };
             let idle = pools.pool(self.kind);
             idle.active = idle.active.saturating_sub(1);
-            #[cfg(feature = "gpu-resource-stats")]
             {
                 idle.active_bytes = idle
                     .active_bytes

@@ -6,6 +6,7 @@ struct Uniform {
     lanterns: array<vec4f, 3>,
     options: vec4u,
     origin: vec4u,
+    raster: vec4u,
 }
 
 @group(0) @binding(2) var scene: texture_2d<f32>;
@@ -52,6 +53,12 @@ fn tone_at(p: vec2i) -> vec3f {
     return compress(straight(sanitize_hdr(textureLoad(scene, vec2i(settings.origin.xy) + raster_pixel(p), 0))));
 }
 
+fn geometry_pixel(p: vec2i) -> vec2i {
+    let uv = (vec2f(p) + 0.5) / vec2f(settings.options.zw);
+    let local = floor(uv * vec2f(settings.raster.zw) + bitcast<vec2f>(settings.origin.zw));
+    return vec2i(settings.raster.xy) + clamp(vec2i(local), vec2i(0), vec2i(settings.raster.zw) - 1);
+}
+
 fn eye_distance(p: vec2i, depth: f32) -> f32 {
     let uv = (vec2f(p) + 0.5) / vec2f(settings.options.zw);
     let h = settings.clip_to_world * vec4f(uv * vec2f(2., -2.) + vec2f(-1., 1.), depth, 1.);
@@ -61,7 +68,7 @@ fn eye_distance(p: vec2i, depth: f32) -> f32 {
 @fragment
 fn structure_tensor(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy);
-    let center_depth = textureLoad(reverse_depth, vec2i(settings.origin.xy) + p, 0);
+    let center_depth = textureLoad(reverse_depth, geometry_pixel(p), 0);
     var gradient = vec2f(0.);
     var depth_gradient = vec2f(0.);
     var normal_dx = vec3f(0.);
@@ -70,8 +77,8 @@ fn structure_tensor(@builtin(position) position: vec4f) -> @location(0) vec4f {
         for (var x = -1; x <= 1; x++) {
             let tap = raster_pixel(p + vec2i(x, y));
             let sobel = 0.125 * vec2f(f32(x * (2 - abs(y))), f32(y * (2 - abs(x))));
-            let depth = textureLoad(reverse_depth, vec2i(settings.origin.xy) + tap, 0);
-            let n = textureLoad(view_normals, vec2i(settings.origin.xy) + tap, 0).xyz;
+            let depth = textureLoad(reverse_depth, geometry_pixel(tap), 0);
+            let n = textureLoad(view_normals, geometry_pixel(tap), 0).xyz;
             gradient += sobel * dot(tone_at(tap), LUMA);
             depth_gradient += sobel * clamp((depth - center_depth) / max(center_depth, 0.0001), -2., 2.);
             normal_dx += sobel.x * n;
@@ -131,7 +138,7 @@ fn world_normal(view_normal: vec3f) -> vec3f {
 
 fn ghibli(p: vec2i, color: vec3f, depth: f32, contour: f32) -> vec3f {
     let luma = dot(color, LUMA);
-    let normal = textureLoad(view_normals, vec2i(settings.origin.xy) + p, 0);
+    let normal = textureLoad(view_normals, geometry_pixel(p), 0);
     let ground = smoothstep(0.0005, 0.002, depth) * normal.w;
     let sun = -settings.sun_direction.xyz;
     let facing_sun = 0.5 + 0.5 * dot(world_normal(normal.xyz), sun);
@@ -294,7 +301,7 @@ fn stylize(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if settings.options.x == 0u {
         return hdr;
     }
-    let depth = textureLoad(reverse_depth, vec2i(settings.origin.xy) + p, 0);
+    let depth = textureLoad(reverse_depth, geometry_pixel(p), 0);
     let tensor = textureLoad(tensor_smooth_map, p, 0);
     let source = straight(hdr);
     let tone = compress(source);

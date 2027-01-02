@@ -1,9 +1,96 @@
 //! Native adapter ABI. Only the render host may submit work.
 use super::{AdapterFacts, GpuEpoch, SubmissionTicket, TemporalReset, TemporalViewId};
 use crate::{Extent2d, ImageRegion, RenderViewId, TemporalSampling};
-use std::ops::RangeInclusive;
+use std::{
+    collections::HashMap,
+    ops::RangeInclusive,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BackendKey {
+    view: TemporalViewId,
+    backend: u64,
+    generation: u64,
+}
+type Failures = HashMap<BackendKey, ExternalUpscalerError>;
+
+/// Failure decisions belong to one capture and its replans. A new capture probes again.
+#[derive(Clone, Default)]
+pub struct ExternalRetryBatch(Arc<Mutex<Failures>>);
+impl ExternalRetryBatch {
+    pub fn same_batch(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn failure(
+        &self,
+        view: TemporalViewId,
+        backend: u64,
+        generation: u64,
+    ) -> Option<ExternalUpscalerError> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&BackendKey {
+                view,
+                backend,
+                generation,
+            })
+            .copied()
+    }
+    pub fn record_failure(
+        &self,
+        view: TemporalViewId,
+        backend: u64,
+        generation: u64,
+        error: ExternalUpscalerError,
+    ) {
+        if error != ExternalUpscalerError::DeviceLost {
+            self.0.lock().unwrap().insert(
+                BackendKey {
+                    view,
+                    backend,
+                    generation,
+                },
+                error,
+            );
+        }
+    }
+}
+
+/// Every encoding path holds the same device-local backend slot until retirement.
+#[derive(Clone, Default)]
+pub struct SerialSlots(std::rc::Rc<std::cell::RefCell<std::collections::HashSet<u64>>>);
+pub struct SerialLease {
+    slots: SerialSlots,
+    backend: u64,
+}
+impl SerialSlots {
+    pub fn busy(&self, backend: u64) -> bool {
+        self.0.borrow().contains(&backend)
+    }
+    pub fn acquire(&self, backend: u64) -> Result<SerialLease, super::WgpuRenderError> {
+        if !self.0.borrow_mut().insert(backend) {
+            return Err(super::WgpuRenderError::GpuBoundaryBusy);
+        }
+        Ok(SerialLease {
+            slots: self.clone(),
+            backend,
+        })
+    }
+}
+impl Drop for SerialLease {
+    fn drop(&mut self) {
+        self.slots.0.borrow_mut().remove(&self.backend);
+    }
+}
 
 pub trait NativeReconstructionDispatcher: 'static {
+    /// Recovery strategy of an explicitly prepared view, if any.
+    fn explicit_recovery(&self, _view: TemporalViewId, _backend: u64) -> Option<UpscalerRecovery> {
+        None
+    }
+
     fn backend(&mut self, id: u64) -> Option<&mut dyn ExternalUpscalerBackend>;
     fn reset_device(&mut self, epoch: GpuEpoch);
 }
@@ -76,7 +163,7 @@ pub struct UpscalerResources<T> {
     pub depth: T,
     pub motion: T,
     pub reactive: T,
-    pub exposure: T,
+    pub exposure: Option<T>,
     pub output: T,
 }
 
@@ -84,6 +171,23 @@ pub struct UpscalerResources<T> {
 pub struct UpscalerTextureSpec {
     pub format: wgpu::TextureFormat,
     pub usage: wgpu::TextureUsages,
+}
+
+impl UpscalerResources<UpscalerTextureSpec> {
+    pub fn supports(self, usage: UpscalerResources<wgpu::TextureUsages>) -> bool {
+        usage
+            .exposure
+            .is_none_or(|u| self.exposure.is_some_and(|s| s.usage.contains(u)))
+            && [
+                (self.color, usage.color),
+                (self.motion, usage.motion),
+                (self.depth, usage.depth),
+                (self.reactive, usage.reactive),
+                (self.output, usage.output),
+            ]
+            .into_iter()
+            .all(|(spec, u)| spec.usage.contains(u))
+    }
 }
 
 #[derive(Clone, Debug)]
