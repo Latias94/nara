@@ -181,7 +181,13 @@ impl Waiter {
             state.waker.take()
         };
         if let Some(waker) = waker {
-            waker.wake();
+            // Executor callbacks can panic during both wake and waker destruction.
+            // Isolate them separately so a wake panic followed by a drop panic cannot abort,
+            // and sibling waiters in a shared flight still receive their result.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                waker.wake_by_ref();
+            }));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(waker)));
         }
     }
 
@@ -202,8 +208,18 @@ impl Waiter {
         });
         // Complete and wake the waiter before dropping any abandoned transport handle
         // so a panicking transport drop cannot leave the future permanently pending.
-        self.finish(Err(SegmentError::Cancelled));
-        drop(abandoned);
+        // Isolate both steps so a panic in one never aborts during unwind of the other.
+        let finish_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.finish(Err(SegmentError::Cancelled));
+        }))
+        .err();
+        let drop_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(abandoned);
+        }))
+        .err();
+        if let Some(payload) = drop_panic.or(finish_panic) {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -295,17 +311,34 @@ impl SegmentedArchive {
             self.start(request, sink);
         }
         let result = poll_fn(|context| {
-            // Both cloning and dropping a Waker can invoke executor code.
-            let waker = context.waker().clone();
-            let previous = {
-                let mut state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
+            {
+                let state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(result) = &state.result {
                     return Poll::Ready(result.clone());
                 }
-                state.waker.replace(waker)
+                if state
+                    .waker
+                    .as_ref()
+                    .is_some_and(|existing| existing.will_wake(context.waker()))
+                {
+                    return Poll::Pending;
+                }
+            }
+            // Both cloning and dropping a Waker can invoke executor code.
+            let waker = context.waker().clone();
+            let (ready, dropped_waker) = {
+                let mut state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(result) = &state.result {
+                    (Some(result.clone()), Some(waker))
+                } else {
+                    (None, state.waker.replace(waker))
+                }
             };
-            drop(previous);
-            Poll::Pending
+            drop(dropped_waker);
+            match ready {
+                Some(result) => Poll::Ready(result),
+                None => Poll::Pending,
+            }
         })
         .await;
         drop(subscription);
@@ -508,5 +541,112 @@ mod tests {
         }
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         assert!(live.0.lock().unwrap().listeners.is_empty());
+    }
+
+    #[test]
+    fn waiter_finish_isolates_double_panicking_waker_and_request_build_segment_skips_redundant_clones()
+     {
+        struct DoublePanicWaker {
+            wake_ran: Arc<AtomicBool>,
+            drop_ran: Arc<AtomicBool>,
+        }
+        impl Wake for DoublePanicWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wake_ran.store(true, Ordering::Release);
+                panic!("waiter wake panicked");
+            }
+        }
+        impl Drop for DoublePanicWaker {
+            fn drop(&mut self) {
+                self.drop_ran.store(true, Ordering::Release);
+                panic!("waiter waker drop panicked");
+            }
+        }
+
+        let wake_ran = Arc::new(AtomicBool::new(false));
+        let drop_ran = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::new(Waiter {
+            inner: Weak::new(),
+            segment: SegmentId::BOOT,
+            state: Mutex::new(WaiterState {
+                result: None,
+                waker: Some(Waker::from(Arc::new(DoublePanicWaker {
+                    wake_ran: Arc::clone(&wake_ran),
+                    drop_ran: Arc::clone(&drop_ran),
+                }))),
+            }),
+        });
+        waiter.finish(Err(SegmentError::Cancelled));
+        assert!(wake_ran.load(Ordering::Acquire));
+        assert!(drop_ran.load(Ordering::Acquire));
+        assert_eq!(
+            waiter.state.lock().unwrap().result,
+            Some(Err(SegmentError::Cancelled))
+        );
+
+        // Verify request_build_segment avoids cloning on same-waker re-polls and ready polls.
+        static SEG_CLONES: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn seg_clone(data: *const ()) -> RawWaker {
+            SEG_CLONES.fetch_add(1, Ordering::Relaxed);
+            RawWaker::new(data, &SEG_VTABLE)
+        }
+        unsafe fn seg_noop(_: *const ()) {}
+        static SEG_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(seg_clone, seg_noop, seg_noop, seg_noop);
+
+        struct HoldTransport;
+        impl super::super::SegmentTransport for HoldTransport {
+            fn get(
+                &self,
+                _: super::super::SegmentGet,
+                _: super::super::SegmentSink,
+            ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+                Ok(Box::new(()))
+            }
+        }
+
+        let boot = super::super::AssetSegmentDescriptor {
+            byte_len: 128,
+            digest: blake3::hash(&[0; 128]),
+            product_count: 0,
+            dependencies: vec![],
+        };
+        let manifest =
+            super::super::AssetBuildManifest::new(boot, vec![], Default::default()).unwrap();
+        let archive = SegmentedArchive::new(manifest, HoldTransport, Default::default());
+        let cancel = SegmentCancellation::default();
+        let mut fut = std::pin::pin!(archive.request_segment(SegmentId::BOOT, &cancel));
+
+        let before = SEG_CLONES.load(Ordering::Relaxed);
+        // SAFETY: SEG_VTABLE functions never dereference the null data pointer.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &SEG_VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            SEG_CLONES.load(Ordering::Relaxed) - before,
+            1,
+            "initial pending poll should clone waker once"
+        );
+        // Re-polling with an equivalent waker (will_wake == true) must not clone again.
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            SEG_CLONES.load(Ordering::Relaxed) - before,
+            1,
+            "re-polling with same waker must take will_wake fast path"
+        );
+        // Completing the waiter and polling ready must not clone again.
+        cancel.cancel();
+        assert_eq!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(SegmentError::Cancelled))
+        );
+        assert_eq!(
+            SEG_CLONES.load(Ordering::Relaxed) - before,
+            1,
+            "ready poll must not clone waker"
+        );
     }
 }

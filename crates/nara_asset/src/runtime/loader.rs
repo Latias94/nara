@@ -24,7 +24,17 @@ use super::project_reload::{
 use super::{
     AssetLoadContext, AssetLoadError, AssetLoader, AssetLoaderRegistry, DecodedAsset,
     MAX_DEPENDENCY_DECODE_DEPTH, PreparedAsset, Request, catch_asset_load,
+    io_scheduler::ReserveError,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransientLoadError {
+    NotResident(AssetProductRef),
+    IoBusy {
+        reference: AssetProductRef,
+        required_bytes: u64,
+    },
+}
 
 impl AssetLoadError {
     // Peel loader-to-loader propagation while keeping a concrete decoder's own source.
@@ -176,11 +186,12 @@ impl AssetLoadContext<'_> {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<Option<crate::ProductSnapshot>, AssetLoadError> {
+        self.last_transient_error = None;
         self.source
             .resolve_product_snapshot(reference, expected)
             .inspect_err(|error| {
                 if let AssetLoadError::NotResident { reference } = error {
-                    self.not_resident = Some(*reference);
+                    self.last_transient_error = Some(TransientLoadError::NotResident(*reference));
                 }
             })
     }
@@ -216,6 +227,7 @@ impl AssetLoadContext<'_> {
         reference: AssetProductRef,
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
+        self.last_transient_error = None;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if self.watches(reference)
             && let Some(import) = self
@@ -283,13 +295,29 @@ impl AssetLoadContext<'_> {
     }
 
     fn validate_import_edge(&mut self, edge: AssetDependencyEdge) -> Result<(), AssetLoadError> {
+        self.last_transient_error = None;
         let target = edge.target;
         if edge.kind.is_required() {
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             if self.watches(target) {
-                return self.probe_link(target, edge.expected_kind, true);
+                return self
+                    .probe_link(target, edge.expected_kind, true)
+                    .inspect_err(|error| {
+                        if let AssetLoadError::NotResident { reference } = error {
+                            self.last_transient_error =
+                                Some(TransientLoadError::NotResident(*reference));
+                        }
+                    });
             }
-            return self.source.require_resident(target, edge.expected_kind);
+            return self
+                .source
+                .require_resident(target, edge.expected_kind)
+                .inspect_err(|error| {
+                    if let AssetLoadError::NotResident { reference } = error {
+                        self.last_transient_error =
+                            Some(TransientLoadError::NotResident(*reference));
+                    }
+                });
         }
         let Some(expected) = edge.expected_kind else {
             return Ok(());
@@ -359,6 +387,7 @@ impl AssetLoadContext<'_> {
         reference: AssetProductRef,
         loader: &L,
     ) -> Result<L::Asset, AssetLoadError> {
+        self.last_transient_error = None;
         if reference == self.reference || self.active_decodes.contains(&reference) {
             return Err(AssetLoadError::DependencyDecodeCycle { reference });
         }
@@ -414,21 +443,58 @@ impl AssetLoadContext<'_> {
         self.active_decodes.pop();
         self.reference = previous;
         self.mode = previous_mode;
+        match &result {
+            Ok(_) => self.last_transient_error = None,
+            Err(AssetLoadError::NotResident { reference }) => {
+                self.last_transient_error = Some(TransientLoadError::NotResident(*reference));
+            }
+            Err(AssetLoadError::IoBusy { reference }) => {
+                if !matches!(
+                    self.last_transient_error,
+                    Some(TransientLoadError::IoBusy {
+                        reference: recorded,
+                        ..
+                    }) if recorded == *reference
+                ) {
+                    self.last_transient_error = None;
+                }
+            }
+            Err(_) => self.last_transient_error = None,
+        }
         result
     }
 
-    fn reserve_dependency(&mut self, reference: AssetProductRef) -> Result<u64, AssetLoadError> {
-        let bytes = super::io_scheduler::charge(self.source, reference);
-        if let Some(permit) = &mut self.permit {
-            if let Err(error) = permit.try_reserve_additional(reference, bytes) {
-                if let AssetLoadError::IoBusy { reference } = &error {
-                    self.io_busy = Some(*reference);
+    fn reserve_additional(
+        &mut self,
+        reference: AssetProductRef,
+        extra: u64,
+    ) -> Result<(), AssetLoadError> {
+        self.last_transient_error = None;
+        if let Some(permit) = &mut self.permit
+            && let Err(error) = permit.try_reserve_additional(reference, extra)
+        {
+            return match error {
+                ReserveError::Busy {
+                    reference,
+                    required_bytes,
+                } => {
+                    self.last_transient_error = Some(TransientLoadError::IoBusy {
+                        reference,
+                        required_bytes,
+                    });
+                    Err(AssetLoadError::IoBusy { reference })
                 }
-                return Err(error);
-            }
-            self.io_busy = None;
+                ReserveError::Failed(error) => Err(error),
+            };
         }
-        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+        self.estimated_bytes = self.estimated_bytes.saturating_add(extra);
+        Ok(())
+    }
+
+    fn reserve_dependency(&mut self, reference: AssetProductRef) -> Result<u64, AssetLoadError> {
+        self.last_transient_error = None;
+        let bytes = super::io_scheduler::charge(self.source, reference);
+        self.reserve_additional(reference, bytes)?;
         Ok(bytes)
     }
 
@@ -451,17 +517,7 @@ impl AssetLoadContext<'_> {
         // A compressed pack or an unindexed source can expand beyond the quote.
         let actual = payload.bytes.len() as u64;
         if actual > reserved {
-            let extra = actual - reserved;
-            if let Some(permit) = &mut self.permit {
-                if let Err(error) = permit.try_reserve_additional(reference, extra) {
-                    if let AssetLoadError::IoBusy { reference } = &error {
-                        self.io_busy = Some(*reference);
-                    }
-                    return Err(error);
-                }
-                self.io_busy = None;
-            }
-            self.estimated_bytes = self.estimated_bytes.saturating_add(extra);
+            self.reserve_additional(reference, actual - reserved)?;
         }
         Ok(payload)
     }
@@ -471,6 +527,7 @@ impl AssetLoadContext<'_> {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.last_transient_error = None;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if self.watches(reference) {
             let result = if let Some(import) = self.observed_import(reference)? {
@@ -491,7 +548,12 @@ impl AssetLoadContext<'_> {
             };
             if !matches!(result, Err(AssetLoadError::NotFound { reference: missing }) if missing == reference)
             {
-                return result;
+                return result.inspect_err(|error| {
+                    if let AssetLoadError::NotResident { reference } = error {
+                        self.last_transient_error =
+                            Some(TransientLoadError::NotResident(*reference));
+                    }
+                });
             }
         }
         self.source
@@ -499,26 +561,50 @@ impl AssetLoadContext<'_> {
             .read_resident(reference, expected)
             .inspect_err(|error| {
                 if let AssetLoadError::NotResident { reference } = error {
-                    self.not_resident = Some(*reference);
+                    self.last_transient_error = Some(TransientLoadError::NotResident(*reference));
                 }
             })
     }
 
     fn loader_error(
-        &self,
+        &mut self,
         reference: AssetProductRef,
         source: impl Error + Send + Sync + 'static,
     ) -> AssetLoadError {
-        // Some loader error adapters erase the original cause. The context still knows which
-        // resident read failed, so a retry can keep using the parent's existing handle.
-        if let Some(reference) = self.not_resident {
-            return AssetLoadError::NotResident { reference };
-        }
+        // Explicit admission or transient errors in the loader's error chain always win.
+        // Fall back to the most recent transient context failure only when an adapter
+        // erased the cause into a generic Decode error.
         let error = AssetLoadError::from_loader(reference, source);
         if matches!(error, AssetLoadError::Decode { .. })
-            && let Some(reference) = self.io_busy
+            && let Some(transient) = self.last_transient_error
         {
-            return AssetLoadError::IoBusy { reference };
+            return match transient {
+                TransientLoadError::NotResident(reference) => {
+                    AssetLoadError::NotResident { reference }
+                }
+                TransientLoadError::IoBusy { reference, .. } => {
+                    AssetLoadError::IoBusy { reference }
+                }
+            };
+        }
+        match &error {
+            AssetLoadError::NotResident { reference } => {
+                self.last_transient_error = Some(TransientLoadError::NotResident(*reference));
+            }
+            AssetLoadError::IoBusy { reference } => {
+                if !matches!(
+                    self.last_transient_error,
+                    Some(TransientLoadError::IoBusy {
+                        reference: recorded,
+                        ..
+                    }) if recorded == *reference
+                ) {
+                    self.last_transient_error = None;
+                }
+            }
+            _ => {
+                self.last_transient_error = None;
+            }
         }
         error
     }
@@ -722,8 +808,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         source,
         dependencies: Vec::new(),
         active_decodes: Vec::new(),
-        not_resident: None,
-        io_busy: None,
+        last_transient_error: None,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         staged_imports: reload,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -738,7 +823,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     let result = catch_asset_load(reference, || {
         let root_bytes = context.permit.as_deref().map_or_else(
             || super::io_scheduler::charge(source, reference),
-            super::io_scheduler::Permit::bytes,
+            super::io_scheduler::Permit::used_bytes,
         );
         context.estimated_bytes = root_bytes;
         let kind = loader.cooked_kind();
@@ -780,6 +865,16 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     let project = stamp
         .filter(|_| !context.project_inputs.watched.is_empty())
         .map(|stamp| ProjectLoad::new(source.clone(), stamp, reference, context.project_inputs));
+    let required_bytes = match (&result, context.last_transient_error) {
+        (
+            Err(AssetLoadError::IoBusy { reference }),
+            Some(TransientLoadError::IoBusy {
+                reference: recorded,
+                required_bytes,
+            }),
+        ) if *reference == recorded => Some(required_bytes),
+        _ => None,
+    };
     LoadOutcome {
         result: result.map(|value| {
             normalize_edges(&mut context.dependencies);
@@ -799,6 +894,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
                 project: project.clone(),
             }
         }),
+        required_bytes,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         project,
     }
@@ -823,6 +919,7 @@ impl Eq for RegisteredLoader {}
 
 pub(super) struct LoadOutcome<T> {
     pub(super) result: Result<T, AssetLoadError>,
+    pub(super) required_bytes: Option<u64>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     pub(super) project: Option<ProjectLoad>,
 }
@@ -831,6 +928,7 @@ impl<T> LoadOutcome<T> {
     pub(super) fn failed(error: AssetLoadError) -> Self {
         Self {
             result: Err(error),
+            required_bytes: None,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project: None,
         }
@@ -838,6 +936,7 @@ impl<T> LoadOutcome<T> {
     fn map<U>(self, map: impl FnOnce(T) -> U) -> LoadOutcome<U> {
         LoadOutcome {
             result: self.result.map(map),
+            required_bytes: self.required_bytes,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project: self.project,
         }
@@ -948,7 +1047,7 @@ impl<L: AssetLoader> ErasedLoader for L {
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             None,
         )
-        .map(|prepared| prepared.into_publication(request, permit.bytes()))
+        .map(|prepared| prepared.into_publication(request, permit.used_bytes()))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -1062,9 +1161,10 @@ impl<L: AssetLoader> ErasedLoader for L {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<(), AssetLoadError> {
+        let reference = context.reference;
         self.load(bytes, context)
             .map(drop)
-            .map_err(|source| context.loader_error(context.reference, source))
+            .map_err(|source| context.loader_error(reference, source))
     }
 
     fn slot_snapshot(

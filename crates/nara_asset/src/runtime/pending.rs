@@ -361,8 +361,10 @@ impl AssetServer {
         }
         let requests = &mut self.runtime.requests;
         let mut order = self.io.order(priority);
+        let mut min_admit_bytes = 0;
         let mode = requests.get(&id).map_or(mode, |queued| {
             order.merge(queued.order);
+            min_admit_bytes = queued.min_admit_bytes;
             mode.max(queued.mode)
         });
         requests.insert(
@@ -375,6 +377,7 @@ impl AssetServer {
                 requested_at: AssetStates::removal_epoch(),
                 source_generation: self.runtime.source_generation,
                 mode,
+                min_admit_bytes,
             },
         );
         Ok(handle)
@@ -498,7 +501,7 @@ pub(super) fn load_sync<T>(
         (result, request, source, loader, registry)
     };
     let handle = request.handle;
-    let request = if refresh {
+    let mut request = if refresh {
         Request {
             mode: RequestMode::Refresh,
             ..request
@@ -522,7 +525,12 @@ pub(super) fn load_sync<T>(
     // Only the explicit synchronous API joins an existing worker. Take the job
     // out of the World first so no resource borrow spans the wait.
     let completed = take_current(world, handle)
-        .map(nara_app::tasks::block_on)
+        .map(|job| {
+            // Release any pre-admitted permit before waiting on an already-admitted
+            // worker so the worker cannot hit self-inflicted IoBusy on dependencies.
+            drop(admitted.take());
+            nara_app::tasks::block_on(job)
+        })
         .filter(|_outcome| {
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             if !refresh && let Some(project) = &_outcome.project {
@@ -536,14 +544,20 @@ pub(super) fn load_sync<T>(
         completed
     } else {
         let admission = super::catch_asset_load(request.reference, || {
-            if admitted.is_some() {
-                return Ok(admitted);
+            let root_bytes = super::io_scheduler::charge(&source, request.reference);
+            let admit_bytes = root_bytes.max(request.min_admit_bytes);
+            if let Some(permit) = admitted.take() {
+                if admit_bytes <= permit.reserved_bytes() {
+                    return Ok(Some(permit));
+                }
+                drop(permit);
             }
-            let charge = super::io_scheduler::charge(&source, request.reference);
-            world
-                .resource::<AssetServer>()
-                .io
-                .admit(request.reference, charge, None)
+            world.resource::<AssetServer>().io.admit_with_headroom(
+                request.reference,
+                root_bytes,
+                admit_bytes,
+                None,
+            )
         });
         match admission {
             Ok(Some(permit)) => loader.0.read(request, &source, &registry, permit),
@@ -557,6 +571,9 @@ pub(super) fn load_sync<T>(
         }
     };
     if let Err(AssetLoadError::IoBusy { reference }) = outcome.result {
+        if let Some(required) = outcome.required_bytes {
+            request.min_admit_bytes = request.min_admit_bytes.max(required);
+        }
         requeue(world, request);
         return Err(AssetLoadError::IoBusy { reference });
     }
@@ -702,7 +719,11 @@ pub(super) fn requeue(world: &mut World, mut request: Request) {
     }
     mark_queued_reload(world, request.handle);
     let mut server = world.resource_mut::<AssetServer>();
-    request.source_generation = server.runtime_source_generation();
+    let generation = server.runtime_source_generation();
+    if request.source_generation != generation {
+        request.source_generation = generation;
+        request.min_admit_bytes = 0;
+    }
     server
         .runtime
         .requests
@@ -710,6 +731,7 @@ pub(super) fn requeue(world: &mut World, mut request: Request) {
         .and_modify(|queued| {
             queued.mode = queued.mode.max(request.mode);
             queued.order.merge(request.order);
+            queued.min_admit_bytes = queued.min_admit_bytes.max(request.min_admit_bytes);
         })
         .or_insert(request);
 }
@@ -788,6 +810,9 @@ fn publish_one(world: &mut World, mut load: PendingLoad) {
         return;
     };
     if matches!(outcome.result, Err(AssetLoadError::IoBusy { .. })) {
+        if let Some(required) = outcome.required_bytes {
+            load.request.min_admit_bytes = load.request.min_admit_bytes.max(required);
+        }
         requeue(world, load.request);
         return;
     }
@@ -797,6 +822,7 @@ fn publish_one(world: &mut World, mut load: PendingLoad) {
         .as_ref()
         .is_some_and(|project| project.check_current().is_err() || project.is_pending(world))
     {
+        load.request.min_admit_bytes = 0;
         requeue(world, load.request);
         return;
     }

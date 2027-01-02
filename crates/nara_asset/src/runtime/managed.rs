@@ -326,32 +326,41 @@ pub(super) fn prune(world: &mut World) {
             }
         }
     }
-    let requests = world.resource::<AssetRequests>();
-    let server = world.resource::<AssetServer>();
-    let states = world.resource::<AssetStates>();
-    let finished = server
-        .runtime
-        .managed_only
-        .iter()
-        .filter_map(|(&id, &product)| {
-            let live = requests.live_products.contains(&product);
-            let state = states.state(id).map(|s| s.load_state());
-            // managed_only spans both the waiting queue and PendingLoads. Revoking
-            // the Loading state invalidates publication and restart together.
-            let pending = server.runtime.requests.contains_key(&id)
-                || matches!(
-                    state,
-                    Some(LoadState::Loading | LoadState::NotResident { .. })
-                );
-            if !live && (pending || state.is_none()) {
-                return Some((id, !is_runtime_asset_resident(world, id)));
-            }
-            if pending {
-                return None;
-            }
-            Some((id, false))
-        })
-        .collect::<Vec<_>>();
+    let finished = {
+        let requests = world.resource::<AssetRequests>();
+        let server = world.resource::<AssetServer>();
+        let states = world.resource::<AssetStates>();
+        server
+            .runtime
+            .managed_only
+            .iter()
+            .filter_map(|(&id, &product)| {
+                let live = requests.live_products.contains(&product);
+                let state = states.state(id).map(|s| s.load_state());
+                // managed_only spans both the waiting queue and PendingLoads. Revoking
+                // the Loading state invalidates publication and restart together.
+                let pending = server.runtime.requests.contains_key(&id)
+                    || matches!(
+                        state,
+                        Some(LoadState::Loading | LoadState::NotResident { .. })
+                    );
+                if !live && (pending || state.is_none()) {
+                    return Some((id, !is_runtime_asset_resident(world, id)));
+                }
+                if pending {
+                    return None;
+                }
+                Some((id, false))
+            })
+            .collect::<Vec<_>>()
+    };
+    {
+        let live_products = &mut world.resource_mut::<AssetRequests>().live_products;
+        live_products.clear();
+        if live_products.capacity() > 256 {
+            live_products.shrink_to_fit();
+        }
+    }
     for (id, abandon) in finished {
         let mut server = world.resource_mut::<AssetServer>();
         server.runtime.managed_only.remove(&id);
@@ -454,6 +463,51 @@ mod tests {
                 .iter()
                 .all(|counter| counter.load(Ordering::Relaxed) == 0),
             "prune must skip active subscriber scan when managed_only is empty"
+        );
+    }
+
+    #[test]
+    fn prune_clears_and_shrinks_live_products_after_spike() {
+        const SPIKE: usize = 300;
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::AssetPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+
+        for index in 1..=SPIKE {
+            let id: AssetId = format!("0193a100-1111-7000-8000-{index:012x}")
+                .parse()
+                .unwrap();
+            let product = AssetProductRef::primary(id);
+            let handle = world
+                .resource_mut::<AssetServer>()
+                .reserve_product::<Vec<u8>>(product)
+                .unwrap();
+            world
+                .resource_mut::<AssetServer>()
+                .runtime
+                .managed_only
+                .insert(handle.id(), product);
+            world
+                .resource_mut::<AssetStates>()
+                .set_loading(handle.id(), false);
+            world
+                .resource_mut::<AssetRequests>()
+                .active
+                .push(Subscriber {
+                    product,
+                    pending: Box::new(|| true),
+                    advance: Box::new(|_| true),
+                });
+        }
+
+        prune(world);
+
+        let live_products = &world.resource::<AssetRequests>().live_products;
+        assert!(live_products.is_empty());
+        assert!(
+            live_products.capacity() <= 256,
+            "live_products retained spike capacity {}",
+            live_products.capacity()
         );
     }
 }

@@ -392,21 +392,18 @@ fn ignores_project_watch_path_does_not_follow_directory_symlinks() {
     )
     .unwrap();
 
-    let linked = mount.directory().root().join("assets/linked_dir");
-    let real_ignored = mount.directory().root().join("assets/ignored_dir");
+    let linked = mount.directory().root().join("assets").join("linked_dir");
+    let real_ignored = mount.directory().root().join("assets").join("ignored_dir");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &linked).unwrap();
     #[cfg(windows)]
     {
+        let linked_arg = nara_core::vfs::strip_verbatim_prefix(&linked);
+        let outside_arg = nara_core::vfs::strip_verbatim_prefix(&outside);
         let status = std::process::Command::new("cmd.exe")
-            .args([
-                "/d",
-                "/c",
-                "mklink",
-                "/J",
-                linked.to_str().unwrap(),
-                outside.to_str().unwrap(),
-            ])
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(linked_arg.as_os_str())
+            .arg(outside_arg.as_os_str())
             .status()
             .unwrap();
         assert!(status.success());
