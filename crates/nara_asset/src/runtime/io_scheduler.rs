@@ -318,25 +318,51 @@ impl Permit {
         reference: AssetProductRef,
         extra: u64,
     ) -> Result<(), AssetLoadError> {
+        if extra == 0 {
+            return Ok(());
+        }
         let mut state = self.io.lock();
+        #[cfg(feature = "cooked-portable")]
+        if let Some(id) = self.transfer
+            && !state.transfers.contains_key(&id)
+        {
+            return Err(crate::SegmentError::Cancelled.into());
+        }
         let limits = state.limits;
+        let Some(total) = self.bytes.checked_add(extra) else {
+            state.stats.rejected_requests += 1;
+            return Err(AssetLoadError::IoAdmission {
+                reference,
+                estimated_bytes: u64::MAX,
+                limits,
+            });
+        };
+        if total > limits.max_in_flight_bytes {
+            state.stats.rejected_requests += 1;
+            return Err(AssetLoadError::IoAdmission {
+                reference,
+                estimated_bytes: total,
+                limits,
+            });
+        }
         if extra
             > limits
                 .max_in_flight_bytes
                 .saturating_sub(state.stats.in_flight_bytes)
         {
-            state.stats.rejected_requests += 1;
-            return Err(AssetLoadError::IoAdmission {
-                reference,
-                estimated_bytes: self.bytes.saturating_add(extra),
-                limits,
-            });
+            return Err(AssetLoadError::IoBusy { reference });
         }
         state.stats.in_flight_bytes += extra;
         if self.frame == Some(state.epoch) {
             state.bytes = state.bytes.saturating_add(extra);
         }
-        self.bytes += extra;
+        self.bytes = total;
+        #[cfg(feature = "cooked-portable")]
+        if let Some(id) = self.transfer
+            && let Some((recorded, _)) = state.transfers.get_mut(&id)
+        {
+            *recorded = self.bytes;
+        }
         Ok(())
     }
 }
@@ -830,5 +856,75 @@ mod tests {
             .is_err()
         );
         assert_eq!(io.lock().stats, IoSchedulerStats::default());
+    }
+
+    #[test]
+    fn try_reserve_additional_distinguishes_transient_busy_from_permanent_admission() {
+        let io = scheduler(2, 10);
+        let permit_a = io.admit(key(), 6, None).unwrap().unwrap();
+        let mut permit_b = io.admit(key(), 2, None).unwrap().unwrap();
+
+        // Total 2 + 5 = 7 <= 10, but only 2 bytes are free while permit_a holds 6.
+        assert!(matches!(
+            permit_b.try_reserve_additional(key(), 5),
+            Err(AssetLoadError::IoBusy { .. })
+        ));
+        assert_eq!(io.lock().stats.rejected_requests, 0);
+        assert_eq!(permit_b.bytes(), 2);
+        assert_eq!(io.lock().stats.in_flight_bytes, 8);
+
+        // Total 2 + 9 = 11 > 10 can never fit even alone: permanent IoAdmission.
+        assert!(matches!(
+            permit_b.try_reserve_additional(key(), 9),
+            Err(AssetLoadError::IoAdmission {
+                estimated_bytes: 11,
+                ..
+            })
+        ));
+        assert_eq!(io.lock().stats.rejected_requests, 1);
+
+        // Once sibling permit_a releases, permit_b reserves +5 cleanly.
+        drop(permit_a);
+        permit_b.try_reserve_additional(key(), 5).unwrap();
+        assert_eq!(permit_b.bytes(), 7);
+        assert_eq!(io.lock().stats.in_flight_bytes, 7);
+        assert_eq!(io.lock().stats.rejected_requests, 1);
+
+        drop(permit_b);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    #[test]
+    fn remount_releases_updated_bytes_after_transfer_try_reserve_additional() {
+        use std::task::{Context, Poll};
+        let io = scheduler(2, 32 << 20);
+        let source = RuntimeAssetSource::from_memory(
+            crate::RuntimeAssetMode::Cooked,
+            crate::source::MemoryAssetSource::new(),
+        );
+        let cancel = crate::SegmentCancellation::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut request =
+            std::pin::pin!(io.prefetch(key(), &source, io.order(Normal), false, &cancel, 0));
+        let Poll::Ready(Ok(mut permit)) = request.as_mut().poll(&mut cx) else {
+            panic!("expected immediate admission");
+        };
+        let initial = permit.bytes();
+        permit.try_reserve_additional(key(), 1024).unwrap();
+        assert_eq!(io.lock().stats.in_flight_bytes, initial + 1024);
+
+        io.remount(1);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+        assert!(matches!(
+            permit.try_reserve_additional(key(), 64),
+            Err(AssetLoadError::Segment(crate::SegmentError::Cancelled))
+        ));
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+        drop(permit);
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
     }
 }

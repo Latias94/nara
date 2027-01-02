@@ -33,8 +33,11 @@ impl SegmentCancellation {
             drop(released);
         }
         for listener in listeners {
+            // Executor callbacks can panic during both wake and waker destruction.
+            // Isolate them separately so a wake panic followed by a drop panic cannot abort.
             let _ =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener.wake_by_ref()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(listener)));
         }
         let mut first_panic = None;
         for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
@@ -60,32 +63,79 @@ impl SegmentCancellation {
     /// Wait for cancellation before a transfer has been started. Dropping the
     /// future unregisters its waker without affecting any other subscriber.
     pub async fn cancelled(&self) {
-        struct Listener<'a>(&'a SegmentCancellation, Arc<Waker>);
+        struct Listener<'a> {
+            cancel: &'a SegmentCancellation,
+            waker: Arc<Waker>,
+            registered: bool,
+        }
         impl Drop for Listener<'_> {
             fn drop(&mut self) {
-                let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-                state.listeners.retain(|w| !Arc::ptr_eq(w, &self.1));
+                if !self.registered {
+                    return;
+                }
+                let removed = {
+                    let mut state = self.cancel.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    state
+                        .listeners
+                        .iter()
+                        .position(|w| Arc::ptr_eq(w, &self.waker))
+                        .map(|pos| state.listeners.swap_remove(pos))
+                };
+                drop(removed);
             }
         }
         let mut listener: Option<Listener<'_>> = None;
         poll_fn(|cx| {
+            let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.cancelled {
+                if let Some(old) = listener.as_mut() {
+                    old.registered = false;
+                }
+                return Poll::Ready(());
+            }
             if listener
                 .as_ref()
-                .is_none_or(|old| !old.1.will_wake(cx.waker()))
+                .is_some_and(|old| old.waker.will_wake(cx.waker()))
             {
-                let waker = Arc::new(cx.waker().clone());
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
+                return Poll::Pending;
+            }
+            drop(state);
+            // Cloning and dropping a Waker can invoke arbitrary executor code.
+            let waker = Arc::new(cx.waker().clone());
+            let mut replaced = None;
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.cancelled {
+                if let Some(old) = listener.as_mut() {
+                    old.registered = false;
+                }
+                drop(state);
+                drop(waker);
+                return Poll::Ready(());
+            }
+            if let Some(old) = listener.as_mut() {
+                if let Some(pos) = state
                     .listeners
-                    .push(waker.clone());
-                listener = Some(Listener(self, waker));
-            }
-            if self.is_cancelled() {
-                Poll::Ready(())
+                    .iter()
+                    .position(|w| Arc::ptr_eq(w, &old.waker))
+                {
+                    replaced = Some(state.listeners.swap_remove(pos));
+                }
+                state.listeners.push(Arc::clone(&waker));
+                let previous = std::mem::replace(&mut old.waker, waker);
+                old.registered = true;
+                drop(state);
+                drop(replaced);
+                drop(previous);
             } else {
-                Poll::Pending
+                state.listeners.push(Arc::clone(&waker));
+                drop(state);
+                listener = Some(Listener {
+                    cancel: self,
+                    waker,
+                    registered: true,
+                });
             }
+            Poll::Pending
         })
         .await;
     }
@@ -260,5 +310,203 @@ impl SegmentedArchive {
         .await;
         drop(subscription);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        task::{Context, RawWaker, RawWakerVTable, Wake},
+    };
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    impl Signal {
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    #[test]
+    fn panicking_waker_drop_still_wakes_other_listeners_and_cancels_waiters() {
+        type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+        struct DropPanicWaker {
+            holder: Arc<Mutex<Option<BoxFuture>>>,
+            drop_ran: Arc<AtomicBool>,
+        }
+        impl Wake for DropPanicWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                // Dropping the cancelled() future during wake releases its Arc<Waker>,
+                // leaving cancel() with the sole strong reference so drop(listener)
+                // runs DropPanicWaker::drop inside cancel().
+                let future = self.holder.lock().unwrap().take();
+                drop(future);
+            }
+        }
+        impl Drop for DropPanicWaker {
+            fn drop(&mut self) {
+                self.drop_ran.store(true, Ordering::Release);
+                panic!("custom waker drop panicked");
+            }
+        }
+
+        let cancel = SegmentCancellation::default();
+        let holder: Arc<Mutex<Option<BoxFuture>>> = Arc::new(Mutex::new(None));
+        let drop_ran = Arc::new(AtomicBool::new(false));
+
+        let cancel_clone = cancel.clone();
+        let mut first_fut: BoxFuture = Box::pin(async move { cancel_clone.cancelled().await });
+        {
+            let waker = Waker::from(Arc::new(DropPanicWaker {
+                holder: Arc::clone(&holder),
+                drop_ran: Arc::clone(&drop_ran),
+            }));
+            let mut cx = Context::from_waker(&waker);
+            assert!(first_fut.as_mut().poll(&mut cx).is_pending());
+        }
+        *holder.lock().unwrap() = Some(first_fut);
+
+        let signal2 = Arc::new(Signal::default());
+        let waker2 = Waker::from(Arc::clone(&signal2));
+        let mut second_fut = std::pin::pin!(cancel.cancelled());
+        assert!(
+            second_fut
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker2))
+                .is_pending()
+        );
+
+        let waiter_signal = Arc::new(Signal::default());
+        let waiter = Arc::new(Waiter {
+            inner: Weak::new(),
+            segment: SegmentId::BOOT,
+            state: Mutex::new(WaiterState {
+                result: None,
+                waker: Some(Waker::from(Arc::clone(&waiter_signal))),
+            }),
+        });
+        cancel.register(&waiter);
+
+        cancel.cancel();
+
+        assert!(
+            drop_ran.load(Ordering::Acquire),
+            "DropPanicWaker::drop should have executed inside cancel()"
+        );
+        assert!(
+            signal2.take(),
+            "second listener must still be woken after first waker drop panics"
+        );
+        assert!(
+            waiter_signal.take(),
+            "waiter must still be cancelled after listener waker drop panics"
+        );
+        assert_eq!(
+            waiter.state.lock().unwrap().result,
+            Some(Err(SegmentError::Cancelled))
+        );
+        assert_eq!(
+            second_fut.as_mut().poll(&mut Context::from_waker(&waker2)),
+            Poll::Ready(())
+        );
+    }
+
+    #[test]
+    fn already_cancelled_fast_path_skips_waker_clone_and_replaces_old_waker_outside_lock() {
+        let cancel = SegmentCancellation::default();
+        cancel.cancel();
+
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn clone(data: *const ()) -> RawWaker {
+            CLONES.fetch_add(1, Ordering::Relaxed);
+            RawWaker::new(data, &VTABLE)
+        }
+        unsafe fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+        let before = CLONES.load(Ordering::Relaxed);
+        // SAFETY: VTABLE functions never dereference the null data pointer.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut fut = std::pin::pin!(cancel.cancelled());
+        assert_eq!(
+            fut.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(())
+        );
+        assert_eq!(
+            CLONES.load(Ordering::Relaxed),
+            before,
+            "already-cancelled poll must not clone or allocate a waker"
+        );
+
+        // Replacing an active waker and dropping the future must drop old wakers outside the lock.
+        struct ProbeWaker {
+            cancel: SegmentCancellation,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Wake for ProbeWaker {
+            fn wake(self: Arc<Self>) {
+                assert!(
+                    self.cancel.0.try_lock().is_ok(),
+                    "waker must be woken outside SegmentCancellation lock"
+                );
+            }
+        }
+        impl Drop for ProbeWaker {
+            fn drop(&mut self) {
+                assert!(
+                    self.cancel.0.try_lock().is_ok(),
+                    "waker must be dropped outside SegmentCancellation lock"
+                );
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let live = SegmentCancellation::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut fut = std::pin::pin!(live.cancelled());
+            {
+                let first = Waker::from(Arc::new(ProbeWaker {
+                    cancel: live.clone(),
+                    drops: Arc::clone(&drops),
+                }));
+                assert!(
+                    fut.as_mut()
+                        .poll(&mut Context::from_waker(&first))
+                        .is_pending()
+                );
+            }
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            {
+                let second = Waker::from(Arc::new(ProbeWaker {
+                    cancel: live.clone(),
+                    drops: Arc::clone(&drops),
+                }));
+                assert!(
+                    fut.as_mut()
+                        .poll(&mut Context::from_waker(&second))
+                        .is_pending()
+                );
+            }
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(live.0.lock().unwrap().listeners.is_empty());
     }
 }

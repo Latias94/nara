@@ -556,6 +556,10 @@ pub(super) fn load_sync<T>(
             Err(error) => super::LoadOutcome::failed(error),
         }
     };
+    if let Err(AssetLoadError::IoBusy { reference }) = outcome.result {
+        requeue(world, request);
+        return Err(AssetLoadError::IoBusy { reference });
+    }
     scheduler.release_reservation(request.order);
     let resident = super::is_runtime_asset_resident(world, handle);
     world
@@ -783,6 +787,10 @@ fn publish_one(world: &mut World, mut load: PendingLoad) {
             .or_insert(load);
         return;
     };
+    if matches!(outcome.result, Err(AssetLoadError::IoBusy { .. })) {
+        requeue(world, load.request);
+        return;
+    }
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     if outcome
         .project

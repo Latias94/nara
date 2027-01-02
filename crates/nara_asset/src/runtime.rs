@@ -158,9 +158,11 @@ pub struct AssetLoadContext<'a> {
     mode: RuntimeAssetMode,
     source: &'a RuntimeAssetSource,
     permit: Option<&'a mut io_scheduler::Permit>,
+    estimated_bytes: u64,
     dependencies: Vec<AssetDependencyEdge>,
     active_decodes: Vec<AssetProductRef>,
     not_resident: Option<AssetProductRef>,
+    io_busy: Option<AssetProductRef>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     staged_imports: Option<&'a mut BTreeMap<AssetId, Arc<ProjectImport>>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -234,6 +236,8 @@ pub struct PreparedAsset<T> {
     dependencies: Vec<AssetProductRef>,
     dependency_edges: Vec<AssetDependencyEdge>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    estimated_bytes: u64,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     project: Option<ProjectLoad>,
 }
 
@@ -244,6 +248,7 @@ impl<T: Asset> PreparedAsset<T> {
             value: map(self.value),
             dependencies: self.dependencies,
             dependency_edges: self.dependency_edges,
+            estimated_bytes: self.estimated_bytes,
             project: self.project,
         }
     }
@@ -254,6 +259,8 @@ impl<T: Asset> PreparedAsset<T> {
             value,
             dependencies: Vec::new(),
             dependency_edges: Vec::new(),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            estimated_bytes: 0,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project: None,
         }
@@ -944,6 +951,7 @@ fn finish_async(world: &mut World, request: Request, outcome: LoadOutcome<Decode
         && !matches!(
             error,
             AssetLoadError::NotResident { .. }
+                | AssetLoadError::IoBusy { .. }
                 | AssetLoadError::Publish(AssetStateError::StaleCommit { .. })
         )
     {
@@ -961,6 +969,10 @@ fn finish(
     let handle = request.handle;
     if !request.current_or_requeue(world) {
         return Err(AssetStateError::StaleCommit { id: handle }.into());
+    }
+    if let Err(AssetLoadError::IoBusy { reference }) = outcome.result {
+        pending::requeue(world, request);
+        return Err(AssetLoadError::IoBusy { reference });
     }
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let result = match &outcome.project {

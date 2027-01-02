@@ -1295,3 +1295,197 @@ fn claimed_typed_residency_defers_eviction_to_domain_governor() {
     assert!(assets.contains(before));
     assert!(assets.contains(after));
 }
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn transient_io_busy_requeues_and_succeeds_without_rejection_once_sibling_releases() {
+    use std::sync::{Condvar, Mutex};
+
+    let id_a: nara_core::AssetId = "0193a100-1111-7000-8000-000000000101".parse().unwrap();
+    let id_b: nara_core::AssetId = "0193a100-1111-7000-8000-000000000102".parse().unwrap();
+    let id_dep: nara_core::AssetId = "0193a100-1111-7000-8000-000000000103".parse().unwrap();
+
+    let mut source = MemoryAssetSource::new();
+    source.insert(&asset_id_path(id_a), b"aaaaaa").unwrap();
+    source.insert(&asset_id_path(id_b), b"bb").unwrap();
+    source.insert(&asset_id_path(id_dep), b"ccccc").unwrap();
+
+    let a_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let a_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let b_busy_hits = Arc::new(AtomicUsize::new(0));
+
+    struct BarrierLoader {
+        id_a: nara_core::AssetId,
+        id_b: nara_core::AssetId,
+        id_dep: nara_core::AssetId,
+        a_entered: Arc<(Mutex<bool>, Condvar)>,
+        a_release: Arc<(Mutex<bool>, Condvar)>,
+        b_busy_hits: Arc<AtomicUsize>,
+    }
+
+    impl AssetLoader for BarrierLoader {
+        type Asset = Text;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Text, AssetLoadError> {
+            if context.id() == self.id_a {
+                {
+                    let mut entered = self.a_entered.0.lock().unwrap();
+                    *entered = true;
+                    self.a_entered.1.notify_all();
+                }
+                let mut released = self.a_release.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !*released {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "timed out waiting to release task A");
+                    let (guard, _) = self.a_release.1.wait_timeout(released, remaining).unwrap();
+                    released = guard;
+                }
+                return Ok(Text(bytes.to_vec()));
+            }
+            assert_eq!(context.id(), self.id_b);
+            match context.read_dependency(self.id_dep, None) {
+                Ok(dep) => Ok(Text([bytes, dep.as_slice()].concat())),
+                Err(error) => {
+                    if matches!(error, AssetLoadError::IoBusy { .. }) {
+                        self.b_busy_hits.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        source,
+    ))
+    .unwrap();
+    app.register_asset_loader(BarrierLoader {
+        id_a,
+        id_b,
+        id_dep,
+        a_entered: Arc::clone(&a_entered),
+        a_release: Arc::clone(&a_release),
+        b_busy_hits: Arc::clone(&b_busy_hits),
+    })
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_io_limits(nara_asset::IoLimits {
+            max_in_flight_reads: 2,
+            max_in_flight_bytes: 10,
+        });
+
+    let handle_a = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_a)
+        .unwrap();
+    let handle_b = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<Text>(id_b)
+        .unwrap();
+
+    // First update admits A (6 bytes) and B (2 bytes) concurrently (8 <= 10).
+    app.update().unwrap();
+
+    // Wait for A to reach its barrier and B to encounter transient IoBusy (total 7 <= 10, free 2 < 5).
+    {
+        let mut entered = a_entered.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !*entered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "task A never entered loader");
+            let (guard, _) = a_entered.1.wait_timeout(entered, remaining).unwrap();
+            entered = guard;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while b_busy_hits.load(Ordering::Acquire) == 0
+        || app
+            .world()
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .in_flight_reads
+            > 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "task B never hit transient IoBusy"
+        );
+        std::thread::yield_now();
+    }
+
+    // Pumping updates while A still holds 6 bytes must re-queue B without failing or rejecting.
+    app.update().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .rejected_requests,
+        0
+    );
+    assert_eq!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle_b.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
+    );
+    assert!(
+        app.world()
+            .resource::<AssetStates>()
+            .load_error(handle_b.id())
+            .is_none()
+    );
+
+    // Release task A; both A and B must now complete cleanly without rejection.
+    {
+        let mut released = a_release.0.lock().unwrap();
+        *released = true;
+        a_release.1.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.update().unwrap();
+        let states = app.world().resource::<AssetStates>();
+        let a_ready = matches!(
+            states.state(handle_a.id()).map(|s| s.load_state()),
+            Some(LoadState::Loaded)
+        );
+        let b_ready = matches!(
+            states.state(handle_b.id()).map(|s| s.load_state()),
+            Some(LoadState::Loaded)
+        );
+        if a_ready && b_ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tasks A and B did not finish");
+        std::thread::yield_now();
+    }
+
+    let assets = app.world().resource::<Assets<Text>>();
+    assert_eq!(assets.get(handle_a).unwrap().0, b"aaaaaa");
+    assert_eq!(assets.get(handle_b).unwrap().0, b"bbccccc");
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(stats.rejected_requests, 0);
+    assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+    assert!(b_busy_hits.load(Ordering::Acquire) >= 1);
+}
