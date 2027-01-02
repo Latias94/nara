@@ -340,6 +340,7 @@ pub(super) enum PassPipeline {
         bool,
     ),
     XRaySilhouette(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
+    BloomMask(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
 
@@ -405,6 +406,18 @@ impl PassPipeline {
                 false,
             ),
             DrawPass::XRaySilhouette(format, samples) => Self::XRaySilhouette(key, format, samples),
+            DrawPass::BloomMask(samples, outline) => Self::BloomMask(
+                if outline {
+                    MeshPipeline {
+                        double_sided: false,
+                        ..key
+                    }
+                } else {
+                    key
+                },
+                samples,
+                outline,
+            ),
             DrawPass::Shadow => Self::Shadow(key),
         }
     }
@@ -457,6 +470,7 @@ impl PassPipeline {
             | Self::Shadow(key)
             | Self::XRaySilhouette(key, ..) => key.alpha == PsoAlphaMode::Mask,
             Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
+            Self::BloomMask(key, _, outline) => outline || key.alpha != PsoAlphaMode::Opaque,
             Self::Wireframe(..) | Self::Sky(..) => false,
         }
     }
@@ -511,7 +525,7 @@ impl PassPipeline {
                 Self::Motion(key, ..) | Self::XRaySilhouette(key, ..) => {
                     hooks.surface_override && key.alpha == PsoAlphaMode::Mask
                 }
-                Self::Outline(key, ..) => {
+                Self::Outline(key, ..) | Self::BloomMask(key, _, false) => {
                     hooks.surface_override && key.alpha != PsoAlphaMode::Opaque
                 }
                 _ => false,
@@ -887,7 +901,10 @@ impl Pipelines {
         let tier = material.tier;
         let view = kind.view_key(tier, Default::default(), material.transmission);
         let cloud = view.cloud_shadow;
-        let mtoon_outline = matches!(kind, PassPipeline::MToonOutline(..));
+        let mtoon_outline = matches!(
+            kind,
+            PassPipeline::MToonOutline(..) | PassPipeline::BloomMask(_, _, true)
+        );
         let source = if material.bindless {
             use nara_pbr_shader::builtin::{PBR_LEAN_BINDLESS, PBR_LEAN_BINDLESS_NO_CLOUD};
             if cloud {

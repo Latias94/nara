@@ -721,7 +721,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
                     samples,
                     crate::gpu::pipeline::OpaqueMrt::COLOR,
                 ),
-                (false, false),
+                (false, false, false),
             );
             assert_eq!(requests.insertions, 5);
             eprintln!(
@@ -948,7 +948,7 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
             crate::MsaaSamples::Off,
             crate::gpu::pipeline::OpaqueMrt::COLOR,
         ),
-        (true, false),
+        (true, false, false),
     );
     assert_eq!(requests.insertions, 5);
 }
@@ -1274,7 +1274,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
                 MsaaSamples::Off,
                 OpaqueMrt::COLOR,
             ),
-            (outlines, cloud),
+            (outlines, cloud, false),
         );
         (requests.finish(&scene), requests.capacities(entity))
     };
@@ -1359,7 +1359,7 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
                     MsaaSamples::Off,
                     OpaqueMrt::COLOR,
                 ),
-                (false, main),
+                (false, main, false),
             );
             assert_eq!(
                 cache.finish(&pass.scene.view(&pass.target_captures.active().scene)),
@@ -1463,7 +1463,7 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
         &scene,
         view,
         (wgpu::TextureFormat::Rgba16Float, samples, OpaqueMrt::COLOR),
-        (false, false),
+        (false, false, false),
     );
     for output in [SurfaceReplay::Normals, SurfaceReplay::Reflectance] {
         requests.capture_opaque_replay(
@@ -1728,7 +1728,7 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
             MsaaSamples::Off,
             OpaqueMrt::COLOR,
         ),
-        (false, false),
+        (false, false, false),
     );
     let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
     requests
@@ -2821,4 +2821,119 @@ fn inherited_impostor_lod_keeps_direct_shadows_during_lod_debug() {
             .iter()
             .any(|(_, pass)| matches!(pass, PassPipeline::Shadow(key) if key.indirect))
     );
+}
+
+#[test]
+fn bloom_mask_dense_indirect_keeps_visible_tail_and_lod_exempt_batches() {
+    let culled = nara_core::Affine3A::from_translation(Vec3::X * 50.0);
+    let visible = nara_core::Affine3A::IDENTITY;
+
+    // 1. Dense MultiMesh3d where instance 0 is frustum-culled and instance 1 is visible.
+    for indirect in [false, true] {
+        let mut world = World::new();
+        let frame = batch_frame(&mut world);
+        let multi = multi_quads(&[culled, visible]);
+        world.spawn((
+            multi,
+            crate::StandardMaterial::default().bloom_contribution(0.0),
+        ));
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
+        let mut draws = ViewDraws::default();
+        let mut pool = MeshPool::default();
+        draws.prepare(
+            &scene,
+            &frame,
+            indirect.then_some(CullAdmission {
+                limits: indirect_limits(),
+                pool: &mut pool,
+                frame: 1,
+            }),
+            0.0,
+        );
+        let view = draws.view(frame.views()[0].id).unwrap();
+        assert_eq!(
+            view.bloom_masks.len(),
+            1,
+            "indirect={indirect}: dense batch with culled instance 0 must keep visible tail"
+        );
+        if indirect {
+            assert!(
+                view.opaque()[0].indirect.is_some(),
+                "expected GPU-driven indirect opaque batch"
+            );
+            assert_eq!(
+                view.bloom_masks[0].indirect,
+                view.opaque()[0].indirect,
+                "indirect bloom mask batch must preserve its indirect draw metadata"
+            );
+            assert_eq!(view.bloom_masks[0].instances.len(), 2);
+        } else {
+            assert_eq!(view.bloom_masks[0].instances.len(), 1);
+        }
+    }
+
+    // 2. Dense MultiMesh3d with ALL instances frustum-culled skips bloom mask completely.
+    {
+        let mut world = World::new();
+        let frame = batch_frame(&mut world);
+        let multi = multi_quads(&[culled, culled]);
+        world.spawn((
+            multi,
+            crate::StandardMaterial::default().bloom_contribution(0.0),
+        ));
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
+        let mut draws = ViewDraws::default();
+        let mut pool = MeshPool::default();
+        draws.prepare(
+            &scene,
+            &frame,
+            Some(CullAdmission {
+                limits: indirect_limits(),
+                pool: &mut pool,
+                frame: 1,
+            }),
+            0.0,
+        );
+        let view = draws.view(frame.views()[0].id).unwrap();
+        assert!(
+            view.bloom_masks.is_empty(),
+            "fully frustum-culled dense batch must stay on the zero-cost bloom fast path"
+        );
+    }
+
+    // 3. MultiMesh3d with LOD0 non-exempt (1.0) and LOD1 exempt (0.0) schedules bloom mask
+    //    and retains its GPU-driven indirect batch metadata for LOD replay.
+    {
+        let mut world = World::new();
+        let frame = batch_frame(&mut world);
+        let mut multi = multi_quads(&[culled, visible]);
+        let lod1_mat = crate::StandardMaterial::default().bloom_contribution(0.0);
+        multi.lods.push(crate::MultiMeshLod3d {
+            mesh: geometry::quad(Vec2::splat(0.5)).unwrap().into(),
+            material: Some(lod1_mat.0.clone()),
+            min_distance: 1.0,
+            max_screen_fraction: None,
+        });
+        world.spawn((multi, crate::StandardMaterial::default()));
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
+        let mut draws = ViewDraws::default();
+        let mut pool = MeshPool::default();
+        draws.prepare(
+            &scene,
+            &frame,
+            Some(CullAdmission {
+                limits: indirect_limits(),
+                pool: &mut pool,
+                frame: 1,
+            }),
+            0.0,
+        );
+        let view = draws.view(frame.views()[0].id).unwrap();
+        assert_eq!(view.bloom_masks.len(), 1);
+        assert_eq!(view.bloom_masks[0].indirect, view.opaque()[0].indirect);
+        assert!(view.bloom_masks[0].indirect.is_some());
+    }
 }

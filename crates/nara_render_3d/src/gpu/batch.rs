@@ -234,11 +234,13 @@ impl ViewDraws {
                     shadow_materials: Vec::new(),
                     outline_materials: HashMap::new(),
                     xray_materials: HashMap::new(),
+                    bloom_mask_materials: HashMap::new(),
                     viewport: view.viewport,
                     min_screen_pixels,
                     outlines: Vec::new(),
                     mtoon_outlines: Vec::new(),
                     xray_silhouettes: Vec::new(),
+                    bloom_masks: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
                     transparent_z_write: 0,
@@ -896,6 +898,36 @@ impl DrawBatch {
             .iter()
             .any(|&slot| scene.instances.draws[slot as usize].no_decal_receiver)
     }
+
+    pub(super) fn has_visible_bloom_exempt(
+        &self,
+        scene: &Scene,
+        cull: &RelativeViewCull,
+        forward: Vec3,
+        indices: &[u32],
+    ) -> bool {
+        let slots = self.slots(indices);
+        if let Some(run) = scene
+            .instances
+            .dense_run(self.draw as u32, slots)
+            .filter(|run| run.len() == slots.len())
+        {
+            if !draw_has_bloom_exempt_material(scene, self.draw as u32) {
+                return false;
+            }
+            let screen_outline_width = scene.instances.draws[self.draw].route.screen_outline_width;
+            return run.iter().any(|bounds| {
+                mip_demand::dense_instance_bounds(bounds, cull, forward, screen_outline_width)
+                    .is_none_or(|aabb| cull.frustum.intersects_aabb(aabb))
+            });
+        }
+        slots.iter().any(|&slot| {
+            draw_has_bloom_exempt_material(scene, slot)
+                && scene.instances.draws[slot as usize]
+                    .effective_bounds(cull, forward)
+                    .is_none_or(|aabb| cull.frustum.intersects_aabb(aabb))
+        })
+    }
 }
 
 pub(super) use crate::gpu::gpu_driven::IndirectBatch;
@@ -1051,6 +1083,112 @@ fn outline_batches(
                 }
                 outlines.try_reserve(1).map_err(|_| "3D outline batches")?;
                 outlines.push(DrawBatch {
+                    draw: run[0] as usize,
+                    instances: start..end,
+                    indirect: None,
+                    layer: batch.layer,
+                });
+            }
+            start = end;
+        }
+    }
+    Ok(())
+}
+
+fn draw_has_bloom_exempt_material(scene: &Scene, index: u32) -> bool {
+    let draw = &scene.instances.draws[index as usize];
+    scene
+        .instances
+        .draw_materials(draw)
+        .any(|(material, _)| material.bloom_contribution < 1.0)
+}
+
+fn record_bloom_mask_material(
+    scene: &Scene,
+    index: usize,
+    indirect: bool,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
+) -> Result<(), &'static str> {
+    let draw = &scene.instances.draws[index];
+    let material = scene.instances.materials.get(draw.material);
+    let lod_custom = draw.multi.is_some()
+        && scene.instances.multi_lods(draw.entity).any(|lod| {
+            scene
+                .instances
+                .materials
+                .get(lod.draw(draw).material)
+                .custom
+                .is_some()
+        });
+    if material.custom.is_some() || lod_custom {
+        materials
+            .try_reserve(1)
+            .map_err(|_| "3D bloom mask materials")?;
+        materials
+            .entry((
+                draw.entity,
+                MeshPipeline {
+                    indirect,
+                    ..MeshPipeline::for_draw(draw, material.alpha)
+                },
+            ))
+            .or_insert(index);
+    }
+    Ok(())
+}
+
+fn bloom_mask_batches(
+    scene: &Scene,
+    cull: &RelativeViewCull,
+    forward: Vec3,
+    batches: &[DrawBatch],
+    instances: &[u32],
+    bloom_masks: &mut Vec<DrawBatch>,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
+) -> Result<(), &'static str> {
+    let draw_visible_exempt = |index: u32| {
+        draw_has_bloom_exempt_material(scene, index)
+            && scene.instances.draws[index as usize]
+                .effective_bounds(cull, forward)
+                .is_none_or(|bounds| cull.frustum.intersects_aabb(bounds))
+    };
+    let entity = |index: u32| scene.instances.draws[index as usize].entity;
+    for batch in batches {
+        if !batch.has_visible_bloom_exempt(scene, cull, forward, instances) {
+            continue;
+        }
+        let mut start = batch.instances.start;
+        let indices = batch.slots(instances);
+        if batch.indirect.is_some() {
+            if scene
+                .instances
+                .dense_run(batch.draw as u32, indices)
+                .is_some_and(|run| run.len() == indices.len())
+            {
+                record_bloom_mask_material(scene, batch.draw, true, materials)?;
+            } else {
+                for host in indices.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    record_bloom_mask_material(scene, host[0] as usize, true, materials)?;
+                }
+            }
+            bloom_masks
+                .try_reserve(1)
+                .map_err(|_| "3D bloom mask batches")?;
+            bloom_masks.push(batch.clone());
+            continue;
+        }
+        for run in indices
+            .chunk_by(|&first, &second| draw_visible_exempt(first) == draw_visible_exempt(second))
+        {
+            let end = start + run.len() as u32;
+            if draw_visible_exempt(run[0]) {
+                for host in run.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    record_bloom_mask_material(scene, host[0] as usize, false, materials)?;
+                }
+                bloom_masks
+                    .try_reserve(1)
+                    .map_err(|_| "3D bloom mask batches")?;
+                bloom_masks.push(DrawBatch {
                     draw: run[0] as usize,
                     instances: start..end,
                     indirect: None,

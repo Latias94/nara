@@ -31,8 +31,71 @@ impl Sprite3dDirectionalSet {
         ResolvedSprite3dDirection {
             index,
             slice: self.slices.get(index),
+            grid_row: self.grid.as_ref().and_then(|g| g.direction_rows.get(index)),
         }
     }
+}
+
+impl Sprite3dDirectionalGrid {
+    /// Computes the normalized UV cell for `(row_slot, active_frame)` in O(1) without allocation.
+    #[must_use]
+    pub fn resolve_region(
+        &self,
+        row: u32,
+        frame: Option<&SpriteFrameState>,
+        base_uv: TextureRegion,
+    ) -> TextureRegion {
+        let cols = self.cols.max(1);
+        let rows = self.rows.max(1);
+        let col_start = self.col_start.min(cols - 1);
+        let remaining = cols - col_start;
+        let effective_col_count = if self.col_count == 0 {
+            remaining
+        } else {
+            self.col_count.min(remaining).max(1)
+        };
+        let active_frame_index = frame.map_or(self.frame_col, |f| f.frame_index);
+        let col = col_start + (active_frame_index % effective_col_count);
+        let resolved_row = self.row_offset.saturating_add(row).min(rows - 1);
+        let (base_min, base_size, base_max) =
+            if base_uv == TextureRegion::FULL || !base_uv.is_valid_uv() {
+                (Vec2::ZERO, Vec2::ONE, Vec2::ONE)
+            } else {
+                (base_uv.min, base_uv.size, base_uv.max().min(Vec2::ONE))
+            };
+        let (min_x, size_x) = grid_axis_span(col, cols, base_min.x, base_size.x, base_max.x);
+        let (min_y, size_y) =
+            grid_axis_span(resolved_row, rows, base_min.y, base_size.y, base_max.y);
+        TextureRegion::new(Vec2::new(min_x, min_y), Vec2::new(size_x, size_y))
+    }
+}
+
+fn grid_axis_span(
+    index: u32,
+    count: u32,
+    base_min: f32,
+    base_size: f32,
+    base_max: f32,
+) -> (f32, f32) {
+    let t0 = f64::from(index) / f64::from(count);
+    let t1 = if index + 1 == count {
+        1.0
+    } else {
+        f64::from(index + 1) / f64::from(count)
+    };
+    let min_f64 = f64::from(base_min) + t0 * f64::from(base_size);
+    let max_f64 = if index + 1 == count {
+        f64::from(base_max)
+    } else {
+        f64::from(base_min) + t1 * f64::from(base_size)
+    };
+    let min = (min_f64 as f32).clamp(base_min, base_max);
+    let max = (max_f64 as f32).clamp(min, base_max);
+    let mut size = max - min;
+    if min + size > base_max {
+        size = f32::from_bits(size.to_bits().saturating_sub(1));
+    }
+    (min, size)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +144,7 @@ pub struct Card<'a> {
     pub flip_x: bool,
     pub flip_y: bool,
     pub slice: Option<&'a Sprite3dSlice>,
+    pub grid_row: Option<&'a Sprite3dDirectionalRow>,
     axes: [Vec3; 2],
     #[cfg(feature = "wgpu")]
     pub offset: Vec2,
@@ -221,17 +285,31 @@ impl Sprite3d {
         frame: Option<&SpriteFrameState>,
     ) -> Card<'a> {
         let toward = if toward.is_finite() { toward } else { Vec3::Z };
-        let slice = directions.and_then(|d| d.resolve_for_view(transform, toward).slice);
-        let active = frame.and_then(|frame| frame.region);
-        let region = match (active, slice) {
-            (Some(base), Some(s)) => TextureRegion::new(
-                base.min + s.uv_rect.min * base.size,
-                s.uv_rect.size * base.size,
-            ),
-            (_, Some(s)) => s.uv_rect,
-            (_, None) => active.unwrap_or(self.uv_rect),
+        let resolved_dir = directions.map(|d| d.resolve_for_view(transform, toward));
+        let grid_pair = directions
+            .and_then(|d| d.grid.as_ref())
+            .zip(resolved_dir.and_then(|r| r.grid_row));
+        let slice = if grid_pair.is_some() {
+            None
+        } else {
+            resolved_dir.and_then(|r| r.slice)
         };
-        let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x) ^ (scale.x < 0.0);
+        let grid_row = grid_pair.map(|(_, row)| row);
+        let active = frame.and_then(|frame| frame.region);
+        let region = if let Some((grid, row)) = grid_pair {
+            grid.resolve_region(row.row, frame, self.uv_rect)
+        } else {
+            match (active, slice) {
+                (Some(base), Some(s)) => TextureRegion::new(
+                    base.min + s.uv_rect.min * base.size,
+                    s.uv_rect.size * base.size,
+                ),
+                (_, Some(s)) => s.uv_rect,
+                (_, None) => active.unwrap_or(self.uv_rect),
+            }
+        };
+        let dir_flip_x = grid_row.map_or_else(|| slice.is_some_and(|s| s.flip_x), |row| row.flip_x);
+        let flip_x = self.flip_x ^ dir_flip_x ^ (scale.x < 0.0);
         let flip_y = self.flip_y ^ (scale.y < 0.0);
         let pivot = self.canvas_pivot(scale);
         let (offset, extent, foot_local) =
@@ -277,6 +355,7 @@ impl Sprite3d {
             flip_x,
             flip_y,
             slice,
+            grid_row,
             axes: [x, y],
             #[cfg(feature = "wgpu")]
             offset,
@@ -310,10 +389,11 @@ impl Sprite3d {
         let sprite = self.sanitized();
         let scale = card_scale(transform, local);
         let card = sprite.resolve(transform, scale, toward_view, directions, frame);
-        if let Some(socket) = card
-            .slice
-            .and_then(|s| s.sockets.iter().find(|p| p.name == name))
-        {
+        let dir_sockets = card
+            .grid_row
+            .map(|r| r.sockets.as_slice())
+            .or_else(|| card.slice.map(|s| s.sockets.as_slice()));
+        if let Some(socket) = dir_sockets.and_then(|s| s.iter().find(|p| p.name == name)) {
             let p = socket.offset * 2. * mirror(card.flip_x, card.flip_y);
             return Some(
                 card.pose.anchor

@@ -5,6 +5,20 @@ use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 
 use crate::spatial::Transform;
 
+/// Texture filtering mode for `Sprite3d` and `Sprite3dSource`.
+#[derive(SchemaValue, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[schema(crate = "nara_reflect")]
+pub enum Sprite3dFilterMode {
+    #[schema(discriminant = 0)]
+    Linear,
+    #[default]
+    #[schema(discriminant = 1)]
+    SharpBilinear,
+    #[schema(discriminant = 2)]
+    Nearest,
+}
+
 /// Authored facing mode for `Sprite3dSource`.
 #[derive(SchemaValue, Debug, Clone, Copy, Default, PartialEq)]
 #[schema(crate = "nara_reflect")]
@@ -128,8 +142,10 @@ pub struct Sprite3dSource {
     pub rim_strength: f32,
     #[schema(alias = "Reactive Strength", range = 0.0..=1.0)]
     pub reactive_strength: f32,
-    #[schema(alias = "Sharp Bilinear")]
-    pub sharp_bilinear: bool,
+    #[schema(alias = "Bloom Contribution", range = 0.0..=1.0)]
+    pub bloom_contribution: f32,
+    #[schema(alias = "Filter Mode")]
+    pub filter_mode: Sprite3dFilterMode,
     #[schema(alias = "Shadow Policy")]
     pub shadow_policy: Sprite3dShadowPolicySource,
     #[schema(alias = "Cast Local Shadows")]
@@ -173,7 +189,8 @@ impl Default for Sprite3dSource {
             rim_color: LinearRgb::WHITE,
             rim_strength: 0.0,
             reactive_strength: 0.85,
-            sharp_bilinear: true,
+            bloom_contribution: 1.0,
+            filter_mode: Sprite3dFilterMode::SharpBilinear,
             shadow_policy: Sprite3dShadowPolicySource::default(),
             cast_local_shadows: true,
             receive_shadows: true,
@@ -261,6 +278,12 @@ impl Sprite3dSource {
                 "finite FootY sort bias",
             ));
         }
+        if !self.bloom_contribution.is_finite() || !(0.0..=1.0).contains(&self.bloom_contribution) {
+            return Err(ComponentCodecError::invalid_field(
+                "bloom_contribution",
+                "bloom_contribution in 0..=1",
+            ));
+        }
         if !self.sort_order.is_finite() {
             return Err(ComponentCodecError::invalid_field(
                 "sort_order",
@@ -296,6 +319,28 @@ mod tests {
         let encoded = default.encode_component().unwrap();
         let decoded = Sprite3dSource::decode_component((&encoded).into()).unwrap();
         assert_eq!(decoded, default);
+
+        for filter_mode in [
+            Sprite3dFilterMode::Linear,
+            Sprite3dFilterMode::SharpBilinear,
+            Sprite3dFilterMode::Nearest,
+        ] {
+            let source = Sprite3dSource {
+                filter_mode,
+                bloom_contribution: 0.35,
+                ..Default::default()
+            };
+            source.validate().unwrap();
+            let encoded = source.encode_component().unwrap();
+            let decoded = Sprite3dSource::decode_component((&encoded).into()).unwrap();
+            assert_eq!(decoded, source);
+        }
+
+        let bad_bloom = Sprite3dSource {
+            bloom_contribution: 1.5,
+            ..Default::default()
+        };
+        assert!(bad_bloom.validate().is_err());
 
         let mut bad_clip = Sprite3dSource {
             flipbook: Some("0193f100-2222-7000-8000-000000000011".parse().unwrap()),

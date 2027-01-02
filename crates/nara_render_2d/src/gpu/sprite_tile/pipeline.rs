@@ -86,7 +86,7 @@ impl Projection {
     }
 
     pub(super) fn needs_view_uniform(self, custom_material: bool) -> bool {
-        custom_material
+        (custom_material && !matches!(self, Self::Dynamic(_)))
             || matches!(
                 self,
                 Self::TileUniform | Self::MultiMesh | Self::SkinnedMesh | Self::Particles
@@ -115,6 +115,7 @@ pub(super) struct DrawPipelineKey<A = AlphaMode> {
     pub(super) flat_lit: bool,
     pub(super) stencil: Option<wgpu::TextureFormat>,
     pub(super) premultiplied_texture: bool,
+    pub(super) clip_masked: bool,
     pub(super) lighting_tier: LightingTier,
     pub(super) sample_count: u32,
 }
@@ -140,6 +141,7 @@ impl DrawPipelineKey {
             flat_lit: false,
             stencil: None,
             premultiplied_texture: false,
+            clip_masked: false,
             lighting_tier: LightingTier::Unlit,
             sample_count: 1,
         }
@@ -166,6 +168,7 @@ impl DrawPipelineKey {
             flat_lit: self.flat_lit,
             stencil: self.stencil,
             premultiplied_texture: self.premultiplied_texture,
+            clip_masked: self.clip_masked,
             lighting_tier: self.lighting_tier,
             sample_count: self.sample_count,
         }
@@ -253,6 +256,7 @@ struct PipelineKey {
     flat_lit: bool,
     stencil: Option<wgpu::TextureFormat>,
     premultiplied_texture: bool,
+    clip_masked: bool,
     lighting_tier: LightingTier,
     sample_count: u32,
 }
@@ -281,6 +285,7 @@ impl CustomPipelineKey {
                 flat_lit: draw.flat_lit,
                 stencil: draw.stencil,
                 premultiplied_texture: draw.premultiplied_texture,
+                clip_masked: draw.clip_masked,
                 lighting_tier: draw.lighting_tier,
                 sample_count: draw.sample_count,
             },
@@ -405,6 +410,7 @@ pub(super) struct Pipelines {
     normal_layout: [Option<wgpu::BindGroupLayout>; 2],
     pub(super) particle_view_layout: Option<wgpu::BindGroupLayout>,
     particle_draw_layout: Option<wgpu::BindGroupLayout>,
+    dynamic_mask_layout: Option<wgpu::BindGroupLayout>,
     skin_layout: [Option<wgpu::BindGroupLayout>; 2],
     tile_vertex: [Option<wgpu::ShaderModule>; 2],
     trail_vertex: Option<wgpu::ShaderModule>,
@@ -412,7 +418,7 @@ pub(super) struct Pipelines {
     skin_vertex: [Option<wgpu::ShaderModule>; 2],
     particle_shader: Option<wgpu::ShaderModule>,
     multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
-    dynamic_shader: [Option<wgpu::ShaderModule>; 5],
+    dynamic_shader: [Option<wgpu::ShaderModule>; 10],
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: [Option<wgpu::ShaderModule>; 2],
     mesh_normal_shader: [Option<wgpu::ShaderModule>; 2],
@@ -658,12 +664,17 @@ impl Pipelines {
         let tier = usize::from(raster);
         let shader = if matches!(draw.projection, Projection::Dynamic(_)) {
             let (index, source): (usize, fn() -> &'static str) =
-                match (draw.normal_mapped, draw.flat_lit, raster) {
-                    (true, _, true) => (0, builtin::DYNAMIC_NORMAL_RASTER),
-                    (true, _, false) => (1, builtin::DYNAMIC_NORMAL),
-                    (_, true, true) => (2, builtin::DYNAMIC_FORWARD_RASTER),
-                    (_, true, false) => (3, builtin::DYNAMIC_FORWARD),
-                    _ => (4, builtin::DYNAMIC_FLAT),
+                match (draw.clip_masked, draw.normal_mapped, draw.flat_lit, raster) {
+                    (false, true, _, true) => (0, builtin::DYNAMIC_NORMAL_RASTER),
+                    (false, true, _, false) => (1, builtin::DYNAMIC_NORMAL),
+                    (false, _, true, true) => (2, builtin::DYNAMIC_FORWARD_RASTER),
+                    (false, _, true, false) => (3, builtin::DYNAMIC_FORWARD),
+                    (false, ..) => (4, builtin::DYNAMIC_FLAT),
+                    (true, true, _, true) => (5, builtin::DYNAMIC_MASKED_NORMAL_RASTER),
+                    (true, true, _, false) => (6, builtin::DYNAMIC_MASKED_NORMAL),
+                    (true, _, true, true) => (7, builtin::DYNAMIC_MASKED_FORWARD_RASTER),
+                    (true, _, true, false) => (8, builtin::DYNAMIC_MASKED_FORWARD),
+                    (true, ..) => (9, builtin::DYNAMIC_MASKED_FLAT),
                 };
             self.dynamic_shader[index]
                 .get_or_insert_with(|| create_shader(device, "nara_dynamic_mesh2d", source()))
@@ -706,8 +717,13 @@ impl Pipelines {
         }
         .clone();
         let normal = self.surface_layout(device, draw.lighting_tier);
-        let particles = (draw.projection == Projection::Particles)
-            .then(|| self.particle_draw_layout(device).clone());
+        let extra = if draw.projection == Projection::Particles {
+            Some(self.particle_draw_layout(device).clone())
+        } else if matches!(draw.projection, Projection::Dynamic(_)) && draw.clip_masked {
+            Some(self.dynamic_mask_layout(device).clone())
+        } else {
+            None
+        };
         let (view, vertex) = self.stock_inputs(device, draw, false);
         let (view, vertex) = (view.cloned(), vertex.cloned());
         let entries = &mut self.stock;
@@ -720,7 +736,7 @@ impl Pipelines {
                 device,
                 draw.projection,
                 texture_layout,
-                particles.as_ref(),
+                extra.as_ref(),
                 view.as_ref(),
                 normal.as_ref(),
             );
@@ -829,6 +845,15 @@ impl Pipelines {
         self.particle_draw_layout
             .get_or_insert_with(|| super::particles::draw_layout(device))
     }
+
+    pub(super) fn dynamic_mask_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.dynamic_mask_layout.get_or_insert_with(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nara.2d.dynamic_mask"),
+                entries: &super::textures::dynamic_mask_entries(),
+            })
+        })
+    }
 }
 
 fn mesh_material_source(
@@ -892,7 +917,11 @@ fn create_layout(
         view_layout,
         normal_layout,
     ];
-    let groups = validation::group_count(view_layout.is_some(), normal_layout.is_some());
+    let groups = validation::group_count(
+        material_layout.is_some(),
+        view_layout.is_some(),
+        normal_layout.is_some(),
+    );
     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nara_sprite_tile"),
         bind_group_layouts: &layouts[..groups],

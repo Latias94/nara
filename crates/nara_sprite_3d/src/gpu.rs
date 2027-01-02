@@ -1,4 +1,4 @@
-use crate::Sprite3d;
+use crate::{MAX_SPRITE3D_LAYERS, Sprite3d, Sprite3dLayers};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetSnapshots, image::ImageAsset};
 use nara_core::{Aabb3d, Vec3};
@@ -23,10 +23,12 @@ use std::{
 };
 mod data;
 mod draw;
+mod layers;
 mod pipeline;
 use data::{History, Item, SpriteInstanceGpu, Uniform};
 use draw::{Resources, Slot};
-use pipeline::{Pass, Pipelines};
+use layers::{ResolvedLayer, sanitize_layer_tint};
+use pipeline::{Pass, PipelineSpec, Pipelines};
 const LABEL: &str = "nara_sprite_3d";
 const CLOUD: GraphResourceKey = GraphResourceKey::new("nara.world_3d", "cloud_sun_mask");
 pub const SPRITE_3D_RENDER_PLUGIN_ID: PluginId = PluginId::new("nara.sprite.3d.render");
@@ -163,7 +165,9 @@ impl Sprite3dFeature {
     }
     fn cancel(&mut self, ids: impl Iterator<Item = RenderViewId>) {
         let mut unowned = HashSet::new();
+        let mut cancelled = Vec::new();
         for id in ids {
+            cancelled.push(id);
             if let Some(history) = self.histories.get_mut(&id) {
                 history.finish(false);
                 if !self.targets.contains_key(&id) {
@@ -171,6 +175,7 @@ impl Sprite3dFeature {
                 }
             }
         }
+        self.resources.discard_views(&cancelled);
         self.retire(&unowned);
     }
     fn active_ids(frames: &[&RenderFramePacket]) -> HashSet<RenderViewId> {
@@ -185,6 +190,7 @@ impl Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         kind: Pass,
+        slot: Slot,
         board: Option<&ViewBlackboard<'_, '_>>,
     ) -> Result<(), WgpuRenderError> {
         let id = view.view.id;
@@ -193,7 +199,7 @@ impl Sprite3dFeature {
             return Err(WgpuRenderError::StaleExtraction);
         };
         self.resources
-            .prepare(gpu, view, items, history, kind, Slot::Camera, None, board)
+            .prepare(gpu, view, items, history, kind, slot, None, board)
     }
     fn prepare_shadow<const LOCAL: bool>(
         &mut self,
@@ -247,7 +253,8 @@ impl RenderFeature3d for Sprite3dFeature {
                 | FeatureFlags::SHADOW_CASCADES
                 | FeatureFlags::WRITE_SURFACE_NORMALS
                 | FeatureFlags::WRITE_SURFACE_VELOCITY
-                | FeatureFlags::WRITE_REACTIVE_MASK,
+                | FeatureFlags::WRITE_REACTIVE_MASK
+                | FeatureFlags::WRITE_BLOOM_MASK,
             shared_reads: &[FeatureTextureRead {
                 key: CLOUD,
                 hook: FeatureHook::Prepare,
@@ -334,10 +341,52 @@ impl RenderFeature3d for Sprite3dFeature {
                     entity.get(),
                     entity.get(),
                 );
-                let image = self.images.resolve(world, &sprite.image);
-                let Some(quad) = card.pick_quad(entity.id(), &sprite, layers, image) else {
+                let mut resolved_layers = Vec::new();
+                let mut pick_layer_images = Vec::new();
+                if let Some(stack) = entity.get::<Sprite3dLayers>() {
+                    for layer in stack
+                        .layers
+                        .iter()
+                        .filter(|l| l.visible)
+                        .take(MAX_SPRITE3D_LAYERS)
+                    {
+                        let tint = sanitize_layer_tint(layer.tint);
+                        if tint.a <= 0. {
+                            continue;
+                        }
+                        if let Some(img) = self.images.resolve(world, &layer.image) {
+                            let normal = layer
+                                .normal_map
+                                .as_ref()
+                                .and_then(|n| self.images.resolve(world, n));
+                            pick_layer_images.push((img.clone(), tint.a));
+                            resolved_layers.push(ResolvedLayer {
+                                image: img,
+                                normal,
+                                tint,
+                            });
+                        }
+                    }
+                }
+                let image = if let Some(base) = resolved_layers.first() {
+                    Some(base.image.clone())
+                } else {
+                    self.images.resolve(world, &sprite.image)
+                };
+                let depth_map = sprite
+                    .depth_map
+                    .as_ref()
+                    .and_then(|dm| self.images.resolve(world, &dm.image));
+                let Some(mut quad) = card.pick_quad_with_layers(
+                    entity.id(),
+                    &sprite,
+                    layers,
+                    image,
+                    pick_layer_images,
+                ) else {
                     continue;
                 };
+                quad.depth_map = crate::simulation::pick_depth_map(&sprite, depth_map.clone());
                 items.push(Item {
                     origin_exempt: is_origin_exempt(world, entity.id()),
                     pose: card.pose,
@@ -346,6 +395,8 @@ impl RenderFeature3d for Sprite3dFeature {
                         .normal_map
                         .as_ref()
                         .and_then(|i| self.images.resolve(world, i)),
+                    depth_map,
+                    layers: resolved_layers,
                     sprite,
                     transform,
                     scale,
@@ -410,8 +461,10 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn finish_target_publication(&mut self, frame: &RenderFramePacket, published: bool) {
         let target = frame.temporal_target();
+        let view_ids: Vec<RenderViewId> = frame.views().iter().map(|v| v.id).collect();
         if !published {
-            self.cancel(frame.views().iter().map(|v| v.id));
+            self.resources.discard_views(&view_ids);
+            self.cancel(view_ids.into_iter());
             return;
         }
         let expired = frame.image_registration().is_some_and(|r| !r.is_live());
@@ -428,10 +481,12 @@ impl RenderFeature3d for Sprite3dFeature {
             })
             .collect();
         if expired {
-            missing.extend(frame.views().iter().map(|v| v.id));
+            self.resources.discard_views(&view_ids);
+            missing.extend(view_ids);
             self.retire(&missing);
             return;
         }
+        self.resources.commit_views(&view_ids);
         self.retire(&missing);
         for v in frame.views() {
             if let Some(history) = self.histories.get_mut(&v.id) {
@@ -491,6 +546,7 @@ impl RenderFeature3d for Sprite3dFeature {
             self.retire(&ids);
             self.retirements = ids;
         } else {
+            self.resources.discard_pending();
             let staged = std::mem::take(&mut self.staged_views);
             self.cancel(staged.into_iter());
             self.owners_by_target.clear();
@@ -526,6 +582,11 @@ impl RenderFeature3d for Sprite3dFeature {
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.get(&view.id).is_some_and(|v| !v.is_empty())
     }
+    fn writes_bloom_mask_for_view(&self, view: &ExtractedView) -> bool {
+        self.views
+            .get(&view.id)
+            .is_some_and(|v| v.iter().any(|item| item.sprite.bloom_contribution < 1.0))
+    }
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
         for item in self.views.get(&view.id).into_iter().flatten() {
             if let Some(bounds) = item.shadow_bounds() {
@@ -538,7 +599,7 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, board.attachments(), Pass::Depth, None)
+        self.prepare_view(gpu, board.attachments(), Pass::Depth, Slot::Camera, None)
     }
     fn depth_prepass(
         &mut self,
@@ -591,7 +652,7 @@ impl RenderFeature3d for Sprite3dFeature {
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.prepare_view(gpu, view, Pass::Color, Some(board))?;
+        self.prepare_view(gpu, view, Pass::Color, Slot::Camera, Some(board))?;
         if self.silhouettes.is_active_for_view(view.view)
             && let Some(draws) = self.resources.silhouette(gpu, view)
         {
@@ -614,7 +675,7 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, view, output.into(), None)?;
+        self.prepare_view(gpu, view, output.into(), Slot::Camera, None)?;
         self.reactive_outline = if output == FeatureSurfaceOutputs::ReactiveMask {
             self.resources.silhouette(gpu, view)
         } else {
@@ -624,7 +685,7 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn draw_surface_output(
         &mut self,
-        _: FeatureSurfaceOutputs,
+        _output: FeatureSurfaceOutputs,
         pass: &mut wgpu::RenderPass<'_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {

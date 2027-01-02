@@ -335,6 +335,12 @@ impl Gpu3dPass {
                 Render3dShared::VELOCITY_LABEL,
                 samples.count(),
             ))
+        } else if step == schedule::FEATURE_BLOOM_MASK_MSAA {
+            Some((
+                crate::FeatureSurfaceOutputs::BloomMask,
+                Render3dShared::BLOOM_MASK_LABEL,
+                samples.count(),
+            ))
         } else {
             schedule::SURFACES
                 .into_iter()
@@ -355,8 +361,12 @@ impl Gpu3dPass {
             attachments.raster_depth_residency = depth.allocation_id;
             let cascades = active_cascades.is_some();
             let active = |f: &&mut Box<dyn crate::RenderFeature3d>| {
-                f.descriptor().flags.contains(output.flag())
-                    && schedule::raster_feature_active(f.as_ref(), view, cascades)
+                let flag_ok = if output == BloomMask {
+                    f.writes_bloom_mask_for_view(view)
+                } else {
+                    f.descriptor().flags.contains(output.flag())
+                };
+                flag_ok && schedule::raster_feature_active(f.as_ref(), view, cascades)
             };
             let mut prepare = feature_prepare(context);
             for feature in self.features.iter_mut().flatten().filter(active) {
@@ -365,6 +375,8 @@ impl Gpu3dPass {
             let preserve = pass.has_read(key);
             let load = if preserve {
                 wgpu::LoadOp::Load
+            } else if output == BloomMask {
+                wgpu::LoadOp::Clear(wgpu::Color::WHITE)
             } else {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             };
@@ -743,6 +755,9 @@ impl Gpu3dPass {
             }
             schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
+            }
+            schedule::BLOOM_MASK_FIRST | schedule::BLOOM_MASK_NEXT => {
+                gpu.record_bloom_mask(context, record, pass, step == schedule::BLOOM_MASK_FIRST)
             }
             schedule::OPAQUE => {
                 gpu.record_opaque(context, record, pass, feature_base, phases[0], extensions)?;

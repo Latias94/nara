@@ -131,7 +131,12 @@ impl GeometryQueue {
                 world
                     .get_resource::<DynamicScene>()
                     .into_iter()
-                    .flat_map(|scene| scene.draws.iter().map(|draw| &draw.texture)),
+                    .flat_map(|scene| {
+                        scene
+                            .draws
+                            .iter()
+                            .flat_map(|draw| std::iter::once(&draw.texture).chain(draw.mask.iter()))
+                    }),
             )
             .chain(multi_meshes.iter().filter_map(|mesh| mesh.texture.as_ref()))
             .any(|texture| texture.target().is_some())
@@ -159,7 +164,15 @@ impl GeometryQueue {
         self.dynamic
             .sources
             .iter()
-            .filter_map(|source| source.resources.texture.target())
+            .flat_map(|source| {
+                source.resources.texture.target().into_iter().chain(
+                    source
+                        .resources
+                        .mask
+                        .as_ref()
+                        .and_then(PreparedTexture2d::target),
+                )
+            })
             .for_each(&mut *read);
         self.multi_mesh_sources
             .iter()
@@ -208,6 +221,11 @@ impl GeometryQueue {
                         let draw = &self.dynamic.sources[source].resources;
                         let sampler = SamplerDescriptor::LINEAR_CLAMP;
                         if let Some(image) = draw.texture.resource() {
+                            visit(image, sampler, viewport_px);
+                        }
+                        if let Some(image) =
+                            draw.mask.as_ref().and_then(PreparedTexture2d::resource)
+                        {
                             visit(image, sampler, viewport_px);
                         }
                         if let NormalMapState::Ready(image) = &draw.normal {

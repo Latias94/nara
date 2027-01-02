@@ -63,11 +63,13 @@ impl Projection {
 }
 
 // Preserve holes in the group index space (e.g. a stock forward draw uses 0 and 3).
-pub(super) fn group_count(view: bool, surface: bool) -> usize {
+pub(super) fn group_count(material: bool, view: bool, surface: bool) -> usize {
     if surface {
         4
     } else if view {
         3
+    } else if material {
+        2
     } else {
         1
     }
@@ -130,6 +132,9 @@ impl DrawPipelineKey {
             None if self.projection == Projection::Particles => {
                 super::super::particles::draw_entries().to_vec()
             }
+            None if matches!(self.projection, Projection::Dynamic(_)) && self.clip_masked => {
+                super::super::textures::dynamic_mask_entries().to_vec()
+            }
             None => vec![],
         };
         let surface = match self.lighting_tier {
@@ -137,7 +142,7 @@ impl DrawPipelineKey {
             tier => crate::gpu::lighting::normal_entries(tier),
         };
         let groups = [main.as_slice(), &extra, &view, &surface];
-        let count = group_count(!view.is_empty(), !surface.is_empty());
+        let count = group_count(!extra.is_empty(), !view.is_empty(), !surface.is_empty());
         let vertices: Vec<_> = self
             .key(self.targets().0)
             .vertex_buffers(cutoff)

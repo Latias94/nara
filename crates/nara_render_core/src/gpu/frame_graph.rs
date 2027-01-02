@@ -14,8 +14,8 @@ use super::{
     SubmissionFieldTexture, TextureLease, WgpuImageOutput, WgpuRenderError,
     pass::HistoryGroup,
     post_process::{
-        COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
-        VELOCITY_LABEL,
+        BLOOM_MASK_LABEL, COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep,
+        SceneComposite, VELOCITY_LABEL,
     },
     submission::{SubmissionBindings, SubmissionPlan},
 };
@@ -234,6 +234,7 @@ impl FrameRequirements {
                 }
                 if frame.camera_post_process(view).bloom.is_some() {
                     labels.push(VELOCITY_LABEL);
+                    labels.push(BLOOM_MASK_LABEL);
                 }
                 labels.sort_unstable();
                 labels.dedup();

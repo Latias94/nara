@@ -72,6 +72,7 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         vertex_alpha_as_ao: false,
         instance_custom_x_as_ao: false,
         sharp_bilinear: true,
+        bloom_contribution: 1.0,
         base_color_texture: Some(texture(1)),
         metallic_roughness_texture: Some(texture(2)),
         normal_texture: Some(texture(3)),
@@ -276,7 +277,7 @@ fn nmat_rejects_malformed_extension_data() {
             Err(InvalidCooked(found)) if found == reason
         ));
     }
-    for bit in [0x20, 0x40, 0x80] {
+    for bit in [0x40, 0x80] {
         let mut invalid_flags = bytes.clone();
         invalid_flags[VERTEX_COLOR_FLAG] |= bit;
         assert!(matches!(
@@ -831,5 +832,72 @@ fn nmat_v1_ao_only_changes_the_two_reserved_bits() {
         expected[VERTEX_COLOR_FLAG] = flags;
         assert_eq!(asset.encode_cooked().unwrap(), expected);
         assert_eq!(Material3dAsset::from_cooked(&expected).unwrap(), asset);
+    }
+}
+
+#[test]
+fn nmat_v1_bloom_contribution_is_opt_in_and_round_trips_across_models() {
+    let default_bytes = Material3dAsset::default().encode_cooked().unwrap();
+    assert_eq!(
+        default_bytes[VERTEX_COLOR_FLAG] & FLAG_HAS_BLOOM_CONTRIBUTION,
+        0
+    );
+
+    for shading_model in [
+        ShadingModel3d::Pbr,
+        ShadingModel3d::Unlit,
+        ShadingModel3d::MToon,
+    ] {
+        for bloom_contribution in [0.0_f32, 0.25, 0.5, 0.99] {
+            let desc = Material3dDescriptor {
+                shading_model,
+                bloom_contribution,
+                mtoon: (shading_model == ShadingModel3d::MToon)
+                    .then(|| Box::new(MToonDescriptor::default())),
+                ..Default::default()
+            };
+            let asset = Material3dAsset::new(desc.clone()).unwrap();
+            let bytes = asset.encode_cooked().unwrap();
+            assert_ne!(bytes[VERTEX_COLOR_FLAG] & FLAG_HAS_BLOOM_CONTRIBUTION, 0);
+            assert_eq!(
+                &bytes[bytes.len() - size_of::<f32>()..],
+                &bloom_contribution.to_le_bytes()
+            );
+            let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
+            assert_eq!(decoded.descriptor(), &desc);
+            assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+
+            // Truncating the trailing bloom contribution float fails cleanly.
+            assert!(matches!(
+                Material3dAsset::from_cooked(&bytes[..bytes.len() - 1]),
+                Err(InvalidCooked("truncated field"))
+            ));
+        }
+    }
+
+    // Reject out-of-range or nonfinite bloom contribution values both in-memory and on the wire.
+    let mut bad_wire = Material3dAsset::new(Material3dDescriptor {
+        bloom_contribution: 0.5,
+        ..Default::default()
+    })
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let tail = bad_wire.len() - size_of::<f32>();
+    for invalid in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(
+            Material3dAsset::new(Material3dDescriptor {
+                bloom_contribution: invalid,
+                ..Default::default()
+            }),
+            Err(Material3dAssetError::InvalidFactor("bloom contribution"))
+        ));
+        bad_wire[tail..].copy_from_slice(&invalid.to_le_bytes());
+        assert!(matches!(
+            Material3dAsset::from_cooked(&bad_wire),
+            Err(CookedModelAssetError::Material(
+                Material3dAssetError::InvalidFactor("bloom contribution")
+            ))
+        ));
     }
 }

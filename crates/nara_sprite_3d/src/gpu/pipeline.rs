@@ -8,6 +8,15 @@ use wgpu::{
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub(super) struct PipelineSpec {
+    pub kind: Pass,
+    pub attachment: Format,
+    pub samples: u32,
+    pub mirrored: bool,
+    pub has_depth_map: bool,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub(super) enum Pass {
     Color,
     Depth,
@@ -15,6 +24,7 @@ pub(super) enum Pass {
     Normals,
     Velocity,
     Reactive,
+    BloomMask,
     OccludedSilhouette,
     ReactiveSilhouette,
 }
@@ -24,6 +34,7 @@ impl From<FeatureSurfaceOutputs> for Pass {
             FeatureSurfaceOutputs::Normals => Self::Normals,
             FeatureSurfaceOutputs::Velocity => Self::Velocity,
             FeatureSurfaceOutputs::ReactiveMask => Self::Reactive,
+            FeatureSurfaceOutputs::BloomMask => Self::BloomMask,
         }
     }
 }
@@ -36,6 +47,7 @@ impl Pass {
             Self::Normals => "fs_normals",
             Self::Velocity => "fs_velocity",
             Self::Reactive => "fs_reactive",
+            Self::BloomMask => "fs_bloom_mask",
             Self::ReactiveSilhouette => "fs_silhouette_reactive",
             Self::OccludedSilhouette => "fs_occluded_silhouette",
         }
@@ -104,6 +116,7 @@ fn layouts() -> [Vec<Entry>; 3] {
             texture(0, true),
             texture(1, true),
             entry(2, Binding::Sampler(wgpu::SamplerBindingType::Filtering)),
+            texture(3, false),
         ],
         vec![
             entry(
@@ -126,7 +139,9 @@ pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     shader: wgpu::ShaderModule,
     sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
-    variants: HashMap<(Pass, Option<Format>, u32, bool), wgpu::RenderPipeline>,
+    depth_map_shader: std::sync::OnceLock<wgpu::ShaderModule>,
+    depth_map_sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
+    variants: HashMap<(Pass, Option<Format>, u32, bool, bool), wgpu::RenderPipeline>,
     pub linear: wgpu::Sampler,
     compare: wgpu::Sampler,
     empty: wgpu::TextureView,
@@ -176,6 +191,8 @@ impl Pipelines {
             layouts,
             shader,
             sample_shader: Default::default(),
+            depth_map_shader: Default::default(),
+            depth_map_sample_shader: Default::default(),
             variants: HashMap::new(),
             linear: sampler(None),
             compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
@@ -188,26 +205,45 @@ impl Pipelines {
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
-        kind: Pass,
-        attachment: Format,
-        samples: u32,
-        mirrored: bool,
+        spec: PipelineSpec,
     ) -> wgpu::RenderPipeline {
+        let PipelineSpec {
+            kind,
+            attachment,
+            samples,
+            mirrored,
+            has_depth_map,
+        } = spec;
         let format = kind.format(attachment);
-        let module = if samples > 1 {
-            self.sample_shader.get_or_init(|| {
+        let module = match (has_depth_map, samples > 1) {
+            (false, false) => &self.shader,
+            (false, true) => self.sample_shader.get_or_init(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(LABEL),
                     source: wgpu::ShaderSource::Wgsl(
                         crate::shader::builtin::SPRITE_3D_MSAA().into(),
                     ),
                 })
-            })
-        } else {
-            &self.shader
+            }),
+            (true, false) => self.depth_map_shader.get_or_init(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("nara_sprite_3d.depth_map"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::shader::builtin::SPRITE_3D_DEPTH_MAP().into(),
+                    ),
+                })
+            }),
+            (true, true) => self.depth_map_sample_shader.get_or_init(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("nara_sprite_3d.depth_map.msaa"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::shader::builtin::SPRITE_3D_DEPTH_MAP_MSAA().into(),
+                    ),
+                })
+            }),
         };
         self.variants
-            .entry((kind, format, samples, mirrored))
+            .entry((kind, format, samples, mirrored, has_depth_map))
             .or_insert_with(|| {
                 let groups = self.layouts.each_ref().map(Some);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -241,14 +277,20 @@ impl Pipelines {
                         }),
                         _ => None,
                     },
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if kind == Pass::BloomMask {
+                        wgpu::ColorWrites::RED
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
                 });
                 let count = usize::from(target.is_some());
                 let targets = [target];
                 let depth = depth_state(
                     Format::Depth32Float,
                     matches!(kind, Pass::Depth | Pass::Shadow | Pass::Color),
-                    if matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette) {
+                    if kind == Pass::BloomMask {
+                        wgpu::CompareFunction::Equal
+                    } else if matches!(kind, Pass::OccludedSilhouette | Pass::ReactiveSilhouette) {
                         wgpu::CompareFunction::Less
                     } else {
                         wgpu::CompareFunction::GreaterEqual
@@ -341,12 +383,21 @@ mod tests {
         }
     }
 
-    fn check(kind: Pass) {
+    fn check_variant(kind: Pass, has_depth_map: bool) {
         let entries = layouts();
         let groups = entries.each_ref().map(Vec::as_slice);
         let groups = &groups[..kind.groups()];
-        nara_render_3d::assert_webgpu_core_layout(kind.entry(), groups);
-        let source = crate::shader::builtin::SPRITE_3D();
+        let label = if has_depth_map {
+            format!("{}_depth_map", kind.entry())
+        } else {
+            kind.entry().to_owned()
+        };
+        nara_render_3d::assert_webgpu_core_layout(&label, groups);
+        let source = if has_depth_map {
+            crate::shader::builtin::SPRITE_3D_DEPTH_MAP()
+        } else {
+            crate::shader::builtin::SPRITE_3D()
+        };
         let module = naga::front::wgsl::parse_str(source).unwrap();
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -363,6 +414,14 @@ mod tests {
                 .iter()
                 .position(|entry| entry.name == name)
                 .unwrap();
+            let ep = &module.entry_points[index];
+            if stage == Stages::FRAGMENT {
+                let writes_frag_depth = entry_writes_frag_depth(&module, ep);
+                assert_eq!(
+                    writes_frag_depth, has_depth_map,
+                    "{label}: unexpected frag_depth presence (Early-Z contract)"
+                );
+            }
             let used = info.get_entry_point(index);
             for (handle, var) in module.global_variables.iter() {
                 if !used[handle].is_empty()
@@ -429,9 +488,31 @@ mod tests {
             }
         }
     }
+    fn entry_writes_frag_depth(module: &naga::Module, ep: &naga::EntryPoint) -> bool {
+        let Some(result) = &ep.function.result else {
+            return false;
+        };
+        if result.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth)) {
+            return true;
+        }
+        if let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
+            return members
+                .iter()
+                .any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth)));
+        }
+        false
+    }
+    fn check(kind: Pass) {
+        check_variant(kind, false);
+        check_variant(kind, true);
+    }
     #[test]
     fn webgpu_core_silhouette() {
         check(Pass::OccludedSilhouette)
+    }
+    #[test]
+    fn webgpu_core_reactive_silhouette() {
+        check(Pass::ReactiveSilhouette)
     }
     #[test]
     fn webgpu_core_color() {
@@ -456,5 +537,9 @@ mod tests {
     #[test]
     fn webgpu_core_reactive_mask() {
         check(Pass::Reactive)
+    }
+    #[test]
+    fn webgpu_core_bloom_mask() {
+        check(Pass::BloomMask)
     }
 }

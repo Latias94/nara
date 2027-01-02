@@ -95,9 +95,13 @@ fn request_draw_images(
         .iter()
         .flat_map(|mesh| &mesh.draws)
         .flat_map(|draw| {
-            [image_slot(&draw.texture), draw.normal_texture.as_ref()]
-                .into_iter()
-                .flatten()
+            [
+                image_slot(&draw.texture),
+                draw.mask_texture.as_ref().and_then(image_slot),
+                draw.normal_texture.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
         });
     for slot in mesh_textures
         .chain(dynamic_textures)

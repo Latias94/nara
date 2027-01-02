@@ -22,7 +22,7 @@ pub(super) fn declare(
     after: &[PassIndex],
     (bloom, compact): (BloomSettings, bool),
     view: Option<usize>,
-    velocity: Option<ResourceId>,
+    (velocity, bloom_mask): (Option<ResourceId>, Option<ResourceId>),
 ) -> ResourceId {
     let BloomSettings { mode, radius, .. } = bloom;
     let (label, descriptor) = match mode {
@@ -38,17 +38,27 @@ pub(super) fn declare(
         }
     };
     let extracted = graph.transient(label, descriptor);
-    let reads = [scene, velocity.unwrap_or(scene)];
+    let mut reads = [scene, scene, scene];
+    let mut read_count = 1;
+    if let Some(velocity) = velocity {
+        reads[read_count] = velocity;
+        read_count += 1;
+    }
+    if let Some(bloom_mask) = bloom_mask {
+        reads[read_count] = bloom_mask;
+        read_count += 1;
+    }
     graph.add_pass(
         PassId("nara.bloom.extract"),
         FrameNode::PostProcess {
             step: PostProcessStep::Bloom(BloomStep::Extract {
                 mode,
                 velocity: velocity.is_some(),
+                bloom_mask: bloom_mask.is_some(),
             }),
             view,
         },
-        &reads[..1 + usize::from(velocity.is_some())],
+        &reads[..read_count],
         &[extracted],
         after,
     );
@@ -161,6 +171,7 @@ pub(in crate::gpu) fn history_texture(extent: Extent2d) -> (&'static str, Pooled
 #[derive(Default)]
 pub(super) struct BloomPipelines {
     extract: [Option<FullscreenPipeline>; 2],
+    extract_masked: [Option<FullscreenPipeline>; 2],
     temporal: Option<wgpu::RenderPipeline>,
     classic: Option<[FullscreenPipeline; 2]>,
     mip_chain: Option<[FullscreenPipeline; 2]>,
@@ -176,7 +187,7 @@ impl BloomPipelines {
         step: BloomStep,
         source: GraphTexture<'_>,
         output: GraphTexture<'_>,
-        velocity: Option<GraphTexture<'_>>,
+        (velocity, bloom_mask): (Option<GraphTexture<'_>>, Option<GraphTexture<'_>>),
         settings: &TargetSettings,
     ) -> Result<(), WgpuRenderError> {
         context.insert_debug_marker(match step {
@@ -225,10 +236,11 @@ impl BloomPipelines {
                     let mut values = settings.values;
                     values.bloom_history = u32::from(history.history_valid);
                     values.bloom_velocity = u32::from(velocity.is_some());
+                    values.has_bloom_mask = u32::from(bloom_mask.is_some());
                     let active = context
                         .view_plan(id)
                         .map_or(metadata.viewport, |plan| plan.resolution.render_rect);
-                    if let Some(texture) = velocity {
+                    if let Some(texture) = velocity.or(bloom_mask) {
                         values.motion_region =
                             crate::gpu::RegionUniform::try_from(crate::ImageRegion {
                                 active,
@@ -256,14 +268,15 @@ impl BloomPipelines {
                     let uniform = bindings.uniform(context, &buffer);
                     let previous =
                         bindings.texture(context, previous.as_ref().unwrap_or(source.target.view));
-                    let velocity = bindings.unfiltered_texture(
+                    let aux = bindings.bloom_aux(
                         context,
                         velocity.map_or(source.target.view, |velocity| velocity.target.view),
+                        bloom_mask.map_or(source.target.view, |mask| mask.target.view),
                     );
                     let pipeline = self.temporal.get_or_insert_with(|| {
                         RasterPipeline {
                             vertex: (shader, "vs_main"),
-                            layout: Some(&bindings.layouts.composite_exposure),
+                            layout: Some(&bindings.layouts.bloom_extract),
                             cache: context.pipeline_cache(),
                             ..RasterPipeline::fullscreen(
                                 "nara_bloom_temporal",
@@ -288,7 +301,7 @@ impl BloomPipelines {
                         None,
                     );
                     pass.set_pipeline(pipeline);
-                    for (index, group) in [&source_group, &uniform, &previous, &velocity]
+                    for (index, group) in [&source_group, &uniform, &previous, &aux]
                         .into_iter()
                         .enumerate()
                     {
@@ -299,26 +312,81 @@ impl BloomPipelines {
                     context.mark_history_written(id, HISTORY);
                 } else {
                     let karis = mode == BloomMode::MipChain;
-                    let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {
-                        FullscreenPipeline::new(
-                            device,
-                            shader,
-                            &bindings.layouts.with_settings,
-                            SceneComposite::FORMAT,
-                            "nara_bloom_extract",
-                            [
-                                "vs_main",
-                                if karis {
-                                    "fs_extract_karis"
-                                } else {
-                                    "fs_extract"
-                                },
-                            ],
-                            None,
-                            context.pipeline_cache(),
-                        )
-                    });
-                    pipeline.draw_to(context, &view, &[&source_group, &settings.uniform]);
+                    if let Some(mask) = bloom_mask {
+                        let pipeline =
+                            self.extract_masked[usize::from(karis)].get_or_insert_with(|| {
+                                FullscreenPipeline::new(
+                                    device,
+                                    shader,
+                                    &bindings.layouts.bloom_extract,
+                                    SceneComposite::FORMAT,
+                                    "nara_bloom_extract_masked",
+                                    [
+                                        "vs_main",
+                                        if karis {
+                                            "fs_extract_karis_masked"
+                                        } else {
+                                            "fs_extract_masked"
+                                        },
+                                    ],
+                                    None,
+                                    context.pipeline_cache(),
+                                )
+                            });
+                        let aux = bindings.bloom_aux(context, source.target.view, mask.target.view);
+                        let mut values = settings.values;
+                        values.has_bloom_mask = 1;
+                        let active = context
+                            .active_viewport()
+                            .filter(|vp| {
+                                vp.physical_x.saturating_add(vp.physical_width)
+                                    <= mask.target.extent.width
+                                    && vp.physical_y.saturating_add(vp.physical_height)
+                                        <= mask.target.extent.height
+                            })
+                            .or_else(|| crate::ViewportRect::from_extent(mask.target.extent))
+                            .ok_or(WgpuRenderError::InvalidTarget("invalid bloom mask region"))?;
+                        values.motion_region =
+                            crate::gpu::RegionUniform::try_from(crate::ImageRegion {
+                                active,
+                                allocation: mask.target.extent,
+                            })
+                            .map_err(|_| {
+                                WgpuRenderError::InvalidTarget("invalid bloom mask region")
+                            })?;
+                        let buffer = context.upload_buffer(
+                            "nara_bloom_extract_mask",
+                            wgpu::BufferUsages::UNIFORM,
+                            bytemuck::bytes_of(&values),
+                        )?;
+                        let uniform = bindings.uniform(context, &buffer);
+                        pipeline.draw_to(
+                            context,
+                            &view,
+                            &[&source_group, &uniform, &source_group, &aux],
+                        );
+                    } else {
+                        let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {
+                            FullscreenPipeline::new(
+                                device,
+                                shader,
+                                &bindings.layouts.with_settings,
+                                SceneComposite::FORMAT,
+                                "nara_bloom_extract",
+                                [
+                                    "vs_main",
+                                    if karis {
+                                        "fs_extract_karis"
+                                    } else {
+                                        "fs_extract"
+                                    },
+                                ],
+                                None,
+                                context.pipeline_cache(),
+                            )
+                        });
+                        pipeline.draw_to(context, &view, &[&source_group, &settings.uniform]);
+                    }
                 }
             }
             BloomStep::Horizontal | BloomStep::Vertical => {

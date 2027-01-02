@@ -2792,3 +2792,913 @@ fn prune_shrinks_owned_scratch_after_transient_overlay_spike() {
         shrunk_cap
     );
 }
+
+fn collect_tree_texts(tree: &UiTree, root: fret_core::NodeId) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(text) = tree.text_content(node) {
+            out.push(text.as_str().to_owned());
+        }
+        for &child in tree.children(node).iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+#[test]
+fn derived_vec_of_records_renders_fret_for_loop_and_emits_row_id() {
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct ChoiceItem {
+        id: String,
+        title: String,
+        cost: u8,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct BattleHud {
+        choices: Vec<ChoiceItem>,
+    }
+
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+
+export struct ChoiceItem {
+    id: String
+    title: String
+    cost: Int
+}
+
+extern choices: List<ChoiceItem>
+action cmd(String) = "cmd"
+
+export component Hud() {
+    col(w: 240px, h: 160px) {
+        for item in choices key item.id {
+            button(key: item.id, w: 200px, h: 32px) {
+                on click => emit cmd(item.id)
+                text(f"{item.title} ({item.cost})", hit: .none)
+            }
+        }
+    }
+}"#,
+    );
+    app.insert_resource(BattleHud {
+        choices: vec![
+            ChoiceItem {
+                id: "strike".into(),
+                title: "Strike".into(),
+                cost: 1,
+            },
+            ChoiceItem {
+                id: "fireball".into(),
+                title: "Fireball".into(),
+                cost: 4,
+            },
+            ChoiceItem {
+                id: "guard".into(),
+                title: "Guard".into(),
+                cost: 0,
+            },
+        ],
+    })
+    .unwrap()
+    .bind_ui_resource::<BattleHud>(ui, "")
+    .unwrap();
+
+    let mut rejections = app
+        .world()
+        .resource::<Messages<UiProjectionRejection>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        rejections
+            .read(app.world().resource::<Messages<UiProjectionRejection>>())
+            .next()
+            .is_none(),
+        "expected List<ChoiceItem> projection to succeed cleanly"
+    );
+
+    let emitted = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 200.0]), 1.0, 0.0)
+            .unwrap();
+        assert_eq!(
+            collect_tree_texts(document.tree(), document.root()),
+            ["Strike (1)", "Fireball (4)", "Guard (0)"]
+        );
+        let target = document
+            .tree()
+            .find_by_key(document.root(), "fireball")
+            .expect("keyed choice button");
+        let bounds = document.tree().bounds(target).unwrap();
+        let center = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        document.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: center,
+            delta: [0.0, 0.0],
+        });
+        document.dispatch(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        });
+        document.dispatch(InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        });
+        let actions = document.drain_actions();
+        actions
+            .into_iter()
+            .filter_map(|action| match action {
+                UiAction::Trigger {
+                    action, payload, ..
+                } if document.data().action_interner().resolve(action) == Some("cmd") => payload,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(emitted, [UiValue::from("fireball")]);
+
+    // Mutate the list in ECS and verify Fret re-renders the updated rows.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<BattleHud>()
+        .choices
+        .push(ChoiceItem {
+            id: "heal".into(),
+            title: "Heal".into(),
+            cost: 3,
+        });
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 200.0]), 1.0, 0.0)
+            .unwrap();
+        assert_eq!(
+            collect_tree_texts(document.tree(), document.root()),
+            ["Strike (1)", "Fireball (4)", "Guard (0)", "Heal (3)"]
+        );
+    }
+}
+
+#[test]
+fn derived_nested_party_records_and_two_way_row_hop_edits_update_in_place_atomically() {
+    // Intentionally omits `Default` and `Clone` on all record structs.
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct Skill {
+        id: String,
+        title: String,
+        cost: u8,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct Stats {
+        hp: i32,
+        mp: i32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct PartyMember {
+        id: String,
+        stats: Stats,
+        skills: Vec<Skill>,
+        nickname: Option<String>,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct PartyHud {
+        party: Vec<PartyMember>,
+    }
+
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+
+export struct Skill {
+    id: String
+    title: String
+    cost: Int
+}
+
+export struct Stats {
+    hp: Int
+    mp: Int
+}
+
+export struct PartyMember {
+    id: String
+    stats: Stats
+    skills: List<Skill>
+    nickname: String?
+}
+
+extern party: List<PartyMember>
+
+export component Hud() {
+    col(w: 300px, h: 200px) {
+        for member in party key member.id {
+            col(key: member.id) {
+                text(f"{member.id}:{member.stats.hp}/{member.stats.mp}")
+                text(member.nickname ?? "none")
+                for skill in member.skills key skill.id {
+                    text(f"{skill.title}:{skill.cost}")
+                }
+            }
+        }
+    }
+}"#,
+    );
+    app.insert_resource(PartyHud {
+        party: vec![
+            PartyMember {
+                id: "aria".into(),
+                stats: Stats { hp: 100, mp: 30 },
+                skills: vec![
+                    Skill {
+                        id: "fire".into(),
+                        title: "Fire".into(),
+                        cost: 5,
+                    },
+                    Skill {
+                        id: "ice".into(),
+                        title: "Ice".into(),
+                        cost: 4,
+                    },
+                ],
+                nickname: Some("Pyro".into()),
+            },
+            PartyMember {
+                id: "bran".into(),
+                stats: Stats { hp: 140, mp: 10 },
+                skills: vec![Skill {
+                    id: "bash".into(),
+                    title: "Bash".into(),
+                    cost: 2,
+                }],
+                nickname: None,
+            },
+        ],
+    })
+    .unwrap()
+    .bind_ui_resource::<PartyHud>(ui, "")
+    .unwrap();
+
+    let mut rejections = app
+        .world()
+        .resource::<Messages<UiProjectionRejection>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let rejected: Vec<_> = rejections
+        .read(app.world().resource::<Messages<UiProjectionRejection>>())
+        .cloned()
+        .collect();
+    assert_eq!(rejected, []);
+    {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 200.0]), 1.0, 0.0)
+            .unwrap();
+        assert_eq!(
+            collect_tree_texts(document.tree(), document.root()),
+            [
+                "aria:100/30",
+                "Pyro",
+                "Fire:5",
+                "Ice:4",
+                "bran:140/10",
+                "none",
+                "Bash:2",
+            ]
+        );
+    }
+
+    // Create row projections for:
+    // 1. Nested struct field inside row: `party[id="aria"].stats.hp`
+    // 2. Chained nested list hop: `party[id="aria"].skills[id="fire"].cost`
+    let (surface, hp_path, skill_cost_path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = host.document_mut(ui).unwrap();
+        let store = doc.data_mut();
+        let party_list = store.find_path("party").unwrap();
+        let hp_path = store
+            .project_row(
+                party_list,
+                "id",
+                &ValueKey::Str("aria".into()),
+                0,
+                "stats.hp",
+            )
+            .unwrap();
+        let skills_list = store
+            .project_row(party_list, "id", &ValueKey::Str("aria".into()), 0, "skills")
+            .unwrap();
+        let skill_cost_path = store
+            .project_row(skills_list, "id", &ValueKey::Str("fire".into()), 0, "cost")
+            .unwrap();
+        assert_eq!(
+            UiEditTarget::resolve(store, skill_cost_path),
+            Ok(UiEditTarget::Row {
+                list_path: "party".into(),
+                hops: vec![
+                    UiRowHop {
+                        key_field: "id".into(),
+                        row_key: ValueKey::Str("aria".into()),
+                        field: "skills".into(),
+                    },
+                    UiRowHop {
+                        key_field: "id".into(),
+                        row_key: ValueKey::Str("fire".into()),
+                        field: "cost".into(),
+                    },
+                ],
+            })
+        );
+        (
+            doc.tree().surface_origin(doc.root()),
+            hp_path,
+            skill_cost_path,
+        )
+    };
+
+    // Reorder `party` in ECS before committing to prove keyed lookup updates `aria` in place.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartyHud>()
+        .party
+        .reverse();
+
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    {
+        let world = app.world_mut().unwrap();
+        world
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("party".into()),
+                action: edit_action(
+                    surface,
+                    hp_path,
+                    EditPhase::Commit,
+                    EditMode::Absolute(UiValue::I64(85)),
+                ),
+            })
+            .unwrap();
+        world
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("party".into()),
+                action: edit_action(
+                    surface,
+                    skill_cost_path,
+                    EditPhase::Commit,
+                    EditMode::Absolute(UiValue::I64(9)),
+                ),
+            })
+            .unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let outcomes: Vec<_> = results
+        .read(app.world().resource::<Messages<UiBindingResult>>())
+        .map(|entry| entry.outcome.clone())
+        .collect();
+    assert_eq!(outcomes, [Ok(true), Ok(true)]);
+    {
+        let party = &app.world().resource::<PartyHud>().party;
+        assert_eq!(party[0].id, "bran");
+        assert_eq!(party[0].stats, Stats { hp: 140, mp: 10 });
+        assert_eq!(party[1].id, "aria");
+        assert_eq!(party[1].stats, Stats { hp: 85, mp: 30 });
+        assert_eq!(party[1].skills[0].cost, 9);
+        assert_eq!(party[1].skills[1].cost, 4);
+    }
+
+    // Invalid row edit (`cost = 300` overflows `u8`) must reject atomically with zero mutation.
+    {
+        let world = app.world_mut().unwrap();
+        world
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("party".into()),
+                action: edit_action(
+                    surface,
+                    skill_cost_path,
+                    EditPhase::Commit,
+                    EditMode::Absolute(UiValue::I64(300)),
+                ),
+            })
+            .unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let outcomes: Vec<_> = results
+        .read(app.world().resource::<Messages<UiBindingResult>>())
+        .map(|entry| entry.outcome.clone())
+        .collect();
+    assert_eq!(outcomes, [Err(UiCommitError::FieldWriteRejected)]);
+    {
+        let party = &app.world().resource::<PartyHud>().party;
+        assert_eq!(party[1].skills[0].cost, 9);
+        assert_eq!(party[1].stats, Stats { hp: 85, mp: 30 });
+    }
+}
+
+#[test]
+fn derived_option_and_record_fields_round_trip_with_fret_while_preserving_dotted_structs() {
+    #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
+    struct ChoiceItem {
+        id: String,
+        title: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct HeroRecord {
+        name: String,
+        hp: i32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct ScoreHud {
+        score: i32,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct DialogState {
+        prompt: Option<String>,
+        countdown: Option<i32>,
+        selected: Option<ChoiceItem>,
+        #[ui(record)]
+        active_hero: HeroRecord,
+        hud: ScoreHud,
+    }
+
+    assert_eq!(
+        DialogState::ui_fields(),
+        [
+            "prompt",
+            "countdown",
+            "selected",
+            "active_hero",
+            "hud.score"
+        ]
+    );
+
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+
+export struct ChoiceItem {
+    id: String
+    title: String
+}
+
+export struct HeroRecord {
+    name: String
+    hp: Int
+}
+
+extern prompt: String?
+extern countdown: Int?
+extern selected: ChoiceItem?
+extern active_hero: HeroRecord
+extern score: Int = "hud.score"
+
+export component Hud() {
+    col(w: 240px, h: 160px) {
+        text(prompt ?? "empty")
+        text(f"t={countdown ?? -1}")
+        text(f"hero={active_hero.name}:{active_hero.hp}")
+        text(f"score={score}")
+    }
+}"#,
+    );
+    app.insert_resource(DialogState {
+        prompt: None,
+        countdown: Some(15),
+        selected: None,
+        active_hero: HeroRecord {
+            name: "Kael".into(),
+            hp: 90,
+        },
+        hud: ScoreHud { score: 42 },
+    })
+    .unwrap()
+    .bind_ui_resource::<DialogState>(ui, "")
+    .unwrap();
+
+    // Default dotted nested struct still rejects bare path lookup.
+    assert_eq!(app.world().resource::<DialogState>().ui_field("hud"), None);
+    assert_eq!(
+        app.world().resource::<DialogState>().ui_field("hud.score"),
+        Some(UiValue::I64(42))
+    );
+    // `#[ui(record)]` rejects dotted subpaths.
+    assert_eq!(
+        app.world()
+            .resource::<DialogState>()
+            .ui_field("active_hero.hp"),
+        None
+    );
+
+    let mut rejections = app
+        .world()
+        .resource::<Messages<UiProjectionRejection>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let rejected: Vec<_> = rejections
+        .read(app.world().resource::<Messages<UiProjectionRejection>>())
+        .cloned()
+        .collect();
+    assert_eq!(rejected, []);
+    assert_eq!(value(&app, ui, "prompt"), Some(UiValue::Null));
+    assert_eq!(value(&app, ui, "countdown"), Some(UiValue::I64(15)));
+    assert_eq!(value(&app, ui, "selected"), Some(UiValue::Null));
+    assert_eq!(value(&app, ui, "hud.score"), Some(UiValue::I64(42)));
+    {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 200.0]), 1.0, 0.0)
+            .unwrap();
+        assert_eq!(
+            collect_tree_texts(document.tree(), document.root()),
+            ["empty", "t=15", "hero=Kael:90", "score=42"]
+        );
+    }
+
+    // Round-trip `Option<String>` (None -> Some), `Option<i32>` (Some -> Null),
+    // `Option<ChoiceItem>` (None -> Some without `Default`), and `#[ui(record)]` whole object.
+    let choice_val = build_ui_object([
+        ("id", UiValue::from("c1")),
+        ("title", UiValue::from("Parley")),
+    ]);
+    let hero_val = build_ui_object([("name", UiValue::from("Lyra")), ("hp", UiValue::I64(110))]);
+    for (path, next) in [
+        ("prompt", UiValue::from("Choose wisely")),
+        ("countdown", UiValue::Null),
+        ("selected", choice_val.clone()),
+        ("active_hero", hero_val.clone()),
+        ("hud.score", UiValue::I64(99)),
+    ] {
+        let event = edit_event(&app, ui, path, EditPhase::Commit, next);
+        app.world_mut().unwrap().write_message(event).unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let state = app.world().resource::<DialogState>();
+        assert_eq!(state.prompt.as_deref(), Some("Choose wisely"));
+        assert_eq!(state.countdown, None);
+        assert_eq!(
+            state.selected,
+            Some(ChoiceItem {
+                id: "c1".into(),
+                title: "Parley".into(),
+            })
+        );
+        assert_eq!(
+            state.active_hero,
+            HeroRecord {
+                name: "Lyra".into(),
+                hp: 110,
+            }
+        );
+        assert_eq!(state.hud.score, 99);
+    }
+    assert_eq!(value(&app, ui, "selected"), Some(choice_val));
+    assert_eq!(value(&app, ui, "active_hero"), Some(hero_val));
+
+    // Reset `Option<ChoiceItem>` back to `Null` and reject malformed `active_hero` atomically.
+    let bad_hero = build_ui_object([
+        ("name", UiValue::from("Corrupted")),
+        ("hp", UiValue::from("not_an_int")),
+    ]);
+    for (path, next) in [("selected", UiValue::Null), ("active_hero", bad_hero)] {
+        let event = edit_event(&app, ui, path, EditPhase::Commit, next);
+        app.world_mut().unwrap().write_message(event).unwrap();
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let state = app.world().resource::<DialogState>();
+        assert_eq!(state.selected, None);
+        assert_eq!(
+            state.active_hero,
+            HeroRecord {
+                name: "Lyra".into(),
+                hp: 110,
+            }
+        );
+    }
+    assert_eq!(value(&app, ui, "selected"), Some(UiValue::Null));
+}
+
+#[test]
+fn live_preview_cancel_restores_option_and_preserves_skipped_rows() {
+    #[derive(Debug, PartialEq, Eq, UiBindable, UiFromValue)]
+    struct ChoiceItem {
+        id: String,
+        title: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct RowWithSkip {
+        id: String,
+        cost: u8,
+        #[ui(skip)]
+        secret_tag: u64,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct LiveDialog {
+        selected: Option<ChoiceItem>,
+        rows: Vec<RowWithSkip>,
+    }
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["selected", "rows"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(LiveDialog {
+        selected: Some(ChoiceItem {
+            id: "c1".into(),
+            title: "Parley".into(),
+        }),
+        rows: vec![RowWithSkip {
+            id: "r1".into(),
+            cost: 3,
+            secret_tag: 0xDEAD,
+        }],
+    })
+    .unwrap()
+    .bind_ui_resource_with_mode::<LiveDialog>(ui, "", UiLivePreviewMode::Live)
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    // `Option<ChoiceItem>`: Begin -> Live(Null) -> Cancel restores the full struct.
+    let mut outcomes = app
+        .world()
+        .resource::<Messages<UiTransactionOutcome>>()
+        .get_cursor_current();
+    let opt_tx = TransactionId::allocate();
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Begin,
+        EditMode::Absolute(UiValue::Null),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::Null),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().selected, None);
+    let preview_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(preview_outcomes, [(opt_tx, UiEditPhase::Preview, Ok(true))]);
+
+    send_edit(
+        &mut app,
+        ui,
+        "selected",
+        opt_tx,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::Null),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<LiveDialog>().selected,
+        Some(ChoiceItem {
+            id: "c1".into(),
+            title: "Parley".into(),
+        })
+    );
+    let cancel_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(cancel_outcomes, [(opt_tx, UiEditPhase::Cancel, Ok(true))]);
+
+    // `Vec<RowWithSkip>`: Live(empty_list) is rejected without dropping skipped fields.
+    let clear_tx = TransactionId::allocate();
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Begin,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows.len(), 1);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let clear_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(
+        clear_outcomes,
+        [(
+            clear_tx,
+            UiEditPhase::Preview,
+            Err(UiCommitError::FieldWriteRejected)
+        )]
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "rows",
+        clear_tx,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::empty_list()),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .for_each(drop);
+
+    // Projected row edit on `Vec<RowWithSkip>` previews and cancels in place with skipped field intact.
+    let (surface, cost_path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = host.document_mut(ui).unwrap();
+        let store = doc.data_mut();
+        let rows_list = store.find_path("rows").unwrap();
+        let cost_path = store
+            .project_row(rows_list, "id", &ValueKey::Str("r1".into()), 0, "cost")
+            .unwrap();
+        (doc.tree().surface_origin(doc.root()), cost_path)
+    };
+    let row_tx = TransactionId::allocate();
+    let send_row = |app: &mut App, phase: EditPhase, cost: i64| {
+        let mut action = edit_action(
+            surface,
+            cost_path,
+            phase,
+            EditMode::Absolute(UiValue::I64(cost)),
+        );
+        if let UiAction::SetPath { tx, .. } = &mut action {
+            *tx = row_tx;
+        }
+        app.world_mut()
+            .unwrap()
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("rows".into()),
+                action,
+            })
+            .unwrap();
+    };
+    send_row(&mut app, EditPhase::Begin, 3);
+    send_row(&mut app, EditPhase::Live, 99);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows[0].cost, 99);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let row_preview_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(
+        row_preview_outcomes,
+        [(row_tx, UiEditPhase::Preview, Ok(true))]
+    );
+
+    send_row(&mut app, EditPhase::Cancel, 99);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<LiveDialog>().rows[0].cost, 3);
+    assert_eq!(
+        app.world().resource::<LiveDialog>().rows[0].secret_tag,
+        0xDEAD
+    );
+    let row_outcomes: Vec<_> = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+        .collect();
+    assert_eq!(row_outcomes, [(row_tx, UiEditPhase::Cancel, Ok(true))]);
+}
+
+#[test]
+fn row_edit_preserves_nested_option_some_none_and_recursive_tree_projects() {
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct OptionalRow {
+        id: String,
+        score: i32,
+        nested: Option<Option<i32>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, UiBindable)]
+    struct TreeNode {
+        label: String,
+        children: Vec<TreeNode>,
+    }
+
+    #[derive(Resource, UiBindable)]
+    struct AuditHud {
+        rows: Vec<OptionalRow>,
+        #[ui(record)]
+        tree: TreeNode,
+    }
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["rows", "tree"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(AuditHud {
+        rows: vec![OptionalRow {
+            id: "a".into(),
+            score: 1,
+            nested: Some(None),
+        }],
+        tree: TreeNode {
+            label: "root".into(),
+            children: vec![TreeNode {
+                label: "child".into(),
+                children: vec![],
+            }],
+        },
+    })
+    .unwrap()
+    .bind_ui_resource::<AuditHud>(ui, "")
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let (surface, score_path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = host.document_mut(ui).unwrap();
+        let store = doc.data_mut();
+        let rows_list = store.find_path("rows").unwrap();
+        let score_path = store
+            .project_row(rows_list, "id", &ValueKey::Str("a".into()), 0, "score")
+            .unwrap();
+        (doc.tree().surface_origin(doc.root()), score_path)
+    };
+    app.world_mut()
+        .unwrap()
+        .write_message(UiActionEvent {
+            ui,
+            name: Some("rows".into()),
+            action: edit_action(
+                surface,
+                score_path,
+                EditPhase::Commit,
+                EditMode::Absolute(UiValue::I64(42)),
+            ),
+        })
+        .unwrap();
+    let updated_tree = build_ui_object([
+        ("label", UiValue::from("root_2")),
+        (
+            "children",
+            UiValue::from(vec![build_ui_object([
+                ("label", UiValue::from("child_2")),
+                ("children", UiValue::empty_list()),
+            ])]),
+        ),
+    ]);
+    let tree_event = edit_event(&app, ui, "tree", EditPhase::Commit, updated_tree.clone());
+    app.world_mut().unwrap().write_message(tree_event).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let hud = app.world().resource::<AuditHud>();
+    assert_eq!(hud.rows[0].score, 42);
+    assert_eq!(hud.rows[0].nested, Some(None));
+    assert_eq!(hud.tree.label, "root_2");
+    assert_eq!(hud.tree.children[0].label, "child_2");
+    assert_eq!(value(&app, ui, "tree"), Some(updated_tree));
+}

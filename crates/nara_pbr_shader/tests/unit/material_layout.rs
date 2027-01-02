@@ -74,6 +74,10 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     | "fs_outline_blend_lod"
                     | "fs_xray_mask"
                     | "fs_xray_mask_lod"
+                    | "fs_bloom_mask_mask"
+                    | "fs_bloom_mask_mask_lod"
+                    | "fs_bloom_mask_blend"
+                    | "fs_bloom_mask_blend_lod"
             ) {
                 let coverage = if name == "fs_shadow_mask" {
                     "material_surface"
@@ -190,7 +194,7 @@ fn assert_group_zero(
             "vs_shadow" | "vs_shadow_aux" | "vs_shadow_indirect" | "vs_shadow_indirect_aux" => {
                 vec![0, 6]
             }
-            "vs_sky" | "fs_shadow_lod" | "fs_wireframe" => vec![],
+            "vs_sky" | "fs_shadow_lod" | "fs_wireframe" | "fs_bloom_mask" => vec![],
             "fs_sky" => vec![0, 2, 3, 10, 12, 16],
             "fs_depth_lod"
             | "fs_wireframe_lod"
@@ -205,7 +209,12 @@ fn assert_group_zero(
             | "fs_xray"
             | "fs_xray_lod"
             | "fs_xray_mask"
-            | "fs_xray_mask_lod" => vec![0],
+            | "fs_xray_mask_lod"
+            | "fs_bloom_mask_lod"
+            | "fs_bloom_mask_mask"
+            | "fs_bloom_mask_mask_lod"
+            | "fs_bloom_mask_blend"
+            | "fs_bloom_mask_blend_lod" => vec![0],
             "fs_shadow_mask" => surface_hook
                 .then_some(0)
                 .into_iter()

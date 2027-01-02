@@ -120,6 +120,10 @@ impl Default for SpotLight {
 }
 
 /// Uniform scene light independent of position and direction.
+///
+/// In 3D PBR shading, `AmbientLight` is added on top of [`EnvironmentMap`] image-based lighting
+/// rather than replacing it. When a camera uses an [`EnvironmentMap`] for full-sky IBL, set
+/// `AmbientLight.intensity` to `0.0` (or keep it very low) to avoid double-counting ambient energy.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
 #[require(InheritedVisibility)]
 #[schema(

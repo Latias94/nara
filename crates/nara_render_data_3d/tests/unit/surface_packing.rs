@@ -413,3 +413,27 @@ fn signed_zero_shares_the_detail_cache_entry() {
     assert!(a == b);
     assert_eq!(hash.hash_one(a), hash.hash_one(b));
 }
+
+#[test]
+fn bloom_contribution_packs_into_attenuation_w_without_changing_surface_stride() {
+    assert_eq!(size_of::<SurfaceData>(), 960);
+    let images = MaterialImages::default();
+    let default_surface = images.surface_data(&Material3dDescriptor::default());
+    assert_eq!(default_surface.bloom_contribution(), 1.0);
+
+    for (raw, expected) in [
+        (0.0_f32, 0.0_f32),
+        (0.25, 0.25),
+        (1.0, 1.0),
+        (-0.5, 0.0),
+        (2.5, 1.0),
+        (f32::NAN, 1.0),
+        (f32::INFINITY, 1.0),
+    ] {
+        let surface = images.surface_data(&Material3dDescriptor {
+            bloom_contribution: raw,
+            ..Default::default()
+        });
+        assert_eq!(surface.bloom_contribution(), expected);
+    }
+}

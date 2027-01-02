@@ -328,6 +328,7 @@ fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
         FeatureFlags::WRITE_SURFACE_NORMALS,
         FeatureFlags::WRITE_SURFACE_VELOCITY,
         FeatureFlags::WRITE_REACTIVE_MASK,
+        FeatureFlags::WRITE_BLOOM_MASK,
         FeatureFlags::SCENE_COLOR,
         FeatureFlags::OPAQUE_DEPTH,
         FeatureFlags::SCENE_LIGHTING,
@@ -881,6 +882,150 @@ mod compiled {
             );
         });
     }
+
+    #[test]
+    fn msaa_feature_bloom_mask_runs_at_4x_before_resolve() {
+        struct BloomMaskConsumer;
+        impl PostProcessPass for BloomMaskConsumer {
+            fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+                PostProcessViewScope::Views(vec![frame.views()[0].id])
+            }
+            fn required_view_transients(&self) -> &[&'static str] {
+                &[Render3dShared::BLOOM_MASK_LABEL]
+            }
+            fn record(&mut self, _: &mut RenderPassContext<'_>, pass: GraphPass<'_>) -> GpuResult {
+                pass.read(1)?;
+                Ok(())
+            }
+        }
+
+        for with_exempt_mesh in [false, true] {
+            let gpu = crate::gpu::gpu_driven::noop_gpu(Some(wgpu::Features::empty()));
+            let mut world = World::new();
+            world.insert_resource(RenderMemoryBudget::desktop());
+            let extent = Extent2d::new(32, 32).unwrap();
+            let image =
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+            let target = RenderTarget::Image(image.image());
+            let viewport = ViewportRect::from_extent(extent).unwrap();
+            let projection = CameraProjection::Perspective {
+                fov_y: 1.,
+                near: 0.1,
+                far: None,
+            };
+            let camera = world
+                .spawn((
+                    Camera {
+                        target,
+                        projection,
+                        pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                            msaa: MsaaSamples::X4,
+                            ..Default::default()
+                        }),
+                        ..Camera::pbr_3d()
+                    },
+                    Transform::default(),
+                ))
+                .id();
+            let material = crate::StandardMaterial::default()
+                .bloom_contribution(if with_exempt_mesh { 0.0 } else { 1.0 });
+            world.spawn((
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+                Transform::from_translation(Vec3::new(0., 0., -3.)),
+                material,
+            ));
+            register_spatial(&mut world);
+            let mut spatial = Schedule::default();
+            spatial.add_systems(propagate_spatial);
+            spatial.run(&mut world);
+            let mut views = ExtractedViews::default();
+            views.push(ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                camera,
+                RenderLayerMask::DEFAULT,
+                target,
+                viewport,
+                projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+                0,
+                Some(Color::BLACK),
+            ));
+            let packet = build_image_render_frame_packet(
+                RenderFrameSourceGeneration::try_acquire().unwrap(),
+                1,
+                &views,
+                image,
+            )
+            .unwrap()
+            .unwrap();
+            let mut renderer = Renderer::new(gpu);
+            let mut pass = Gpu3dPass::default();
+            pass.register_feature(Feature(
+                FeatureDescriptor {
+                    flags: FeatureFlags::WRITE_BLOOM_MASK,
+                    ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+                },
+                None,
+            ));
+            let registry = renderer.passes_mut();
+            let pipeline = ViewPipelineId::RENDER_3D;
+            registry.register_view_pass(pipeline, pass).unwrap();
+            registry
+                .register_pipeline_post_process(
+                    pipeline,
+                    PassId("test.bloom"),
+                    PostProcessStage::AfterView,
+                    BloomMaskConsumer,
+                )
+                .unwrap();
+            let input = RenderInput::capture(&world, packet.clone());
+            let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+            renderer.poll_gpu().unwrap();
+            renderer.check_errors().unwrap();
+            let graph = report.graph_inspection(packet.target()).unwrap();
+
+            let feature_msaa = index(graph, "3d.feature_bloom_mask_samples");
+            let resolve = index(graph, "3d.bloom_mask_resolve");
+            let consumer = index(graph, "test.bloom");
+            assert!(
+                feature_msaa < resolve,
+                "4x feature bloom mask must execute before resolve:\n{}",
+                graph.to_summary_text()
+            );
+            assert!(
+                graph
+                    .passes
+                    .iter()
+                    .all(|p| p.name != "3d.feature_bloom_mask"),
+                "1x feature bloom mask must not run under 4x MSAA:\n{}",
+                graph.to_summary_text()
+            );
+            assert!(
+                graph.edges.iter().all(|e| {
+                    !(e.to == feature_msaa
+                        && graph.resources[e.resource].name == texture::DEPTH.name
+                        && graph.passes[e.from].name == "3d.depth_resolve")
+                }),
+                "4x feature bloom mask must read 4x raster depth, not resolved depth:\n{}",
+                graph.to_summary_text()
+            );
+            edge(graph, feature_msaa, resolve, texture::BLOOM_MASK.name);
+            edge(graph, resolve, consumer, Render3dShared::BLOOM_MASK_LABEL);
+            if with_exempt_mesh {
+                let mesh = index(graph, Render3dShared::BLOOM_MASK_LABEL);
+                assert!(mesh < feature_msaa);
+                edge(graph, mesh, feature_msaa, texture::BLOOM_MASK.name);
+            } else {
+                assert!(
+                    graph
+                        .passes
+                        .iter()
+                        .all(|p| p.name != Render3dShared::BLOOM_MASK_LABEL),
+                    "feature-only MSAA bloom mask must not schedule mesh bloom mask pass:\n{}",
+                    graph.to_summary_text()
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -890,7 +1035,7 @@ fn reactive_only_skips_feature_normals_and_velocity() {
         ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
     }])
     .unwrap();
-    let passes: Vec<_> = super::super::surface_passes(plan.surface_writes, [true; 3])
+    let passes: Vec<_> = super::super::surface_passes(plan.surface_writes, [true; 4])
         .map(|(id, _)| id)
         .collect();
     assert_eq!(
@@ -898,5 +1043,46 @@ fn reactive_only_skips_feature_normals_and_velocity() {
         [nara_render_core::graph::PassId(
             crate::Render3dShared::REACTIVE_MASK_LABEL
         )]
+    );
+}
+
+#[test]
+fn bloom_mask_feature_honors_per_view_opt_in_and_consumer_presence() {
+    struct DynamicBloomFeature(bool);
+    impl RenderFeature3d for DynamicBloomFeature {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                flags: FeatureFlags::WRITE_BLOOM_MASK,
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn writes_bloom_mask_for_view(&self, _view: &ExtractedView) -> bool {
+            self.0
+        }
+    }
+
+    let inactive: [Box<dyn RenderFeature3d>; 1] = [Box::new(DynamicBloomFeature(false))];
+    let inactive_plan = SharedPlan::new([&inactive, &[], &[], &[]], &view(), false).unwrap();
+    assert!(
+        super::super::surface_passes(inactive_plan.surface_writes, [true; 4])
+            .next()
+            .is_none(),
+        "dynamic feature returning false must not schedule 3d.bloom_mask"
+    );
+
+    let active: [Box<dyn RenderFeature3d>; 1] = [Box::new(DynamicBloomFeature(true))];
+    let active_plan = SharedPlan::new([&active, &[], &[], &[]], &view(), false).unwrap();
+    // Without a bloom consumer (4th bool = false), no pass is scheduled.
+    assert!(
+        super::super::surface_passes(active_plan.surface_writes, [true, true, true, false])
+            .next()
+            .is_none()
+    );
+    let passes: Vec<_> = super::super::surface_passes(active_plan.surface_writes, [true; 4])
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        passes,
+        [nara_render_core::graph::PassId("3d.feature_bloom_mask")]
     );
 }

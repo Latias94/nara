@@ -210,6 +210,46 @@ fn vertex_displace(input: VertexDisplaceInput) -> vec3f {
 }
 
 #[test]
+fn signature_probe_ignores_comments_and_newlines_between_fn_and_hook_name() {
+    let bad_vertex = material(
+        r"
+// fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement
+fn
+vertex_displace(input: VertexDisplaceInput) -> vec3f {
+    return input.world_position;
+}
+",
+    );
+    assert!(
+        matches!(
+            &bad_vertex,
+            Err(ShaderCompileError::Invalid(message))
+                if message.contains("expected fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement")
+        ),
+        "unexpected diagnostic for vertex_displace: {bad_vertex:?}"
+    );
+
+    let bad_coverage = material(
+        r"
+// fn vertex_displace
+// fn shadow_coverage(input: ShadowCoverageInput) -> f32
+fn
+shadow_coverage(input: SurfaceOverrideInput) -> f32 {
+    return input.base_color.a;
+}
+",
+    );
+    assert!(
+        matches!(
+            &bad_coverage,
+            Err(ShaderCompileError::Invalid(message))
+                if message.contains("expected fn shadow_coverage(input: ShadowCoverageInput) -> f32")
+        ),
+        "unexpected diagnostic for shadow_coverage: {bad_coverage:?}"
+    );
+}
+
+#[test]
 fn lighting_hook_screen_indirect_and_ao_have_distinct_accessors() {
     assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 2);
     let old = material(
@@ -899,7 +939,11 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             | "fs_outline_blend"
             | "fs_outline_blend_lod"
             | "fs_xray_mask"
-            | "fs_xray_mask_lod" => &[0],
+            | "fs_xray_mask_lod"
+            | "fs_bloom_mask_mask"
+            | "fs_bloom_mask_mask_lod"
+            | "fs_bloom_mask_blend"
+            | "fs_bloom_mask_blend_lod" => &[0],
             _ => &[],
         };
         assert_eq!(used, expected, "{}", entry.name);
