@@ -36,7 +36,11 @@ struct Terrain {
     slope: vec4f, // Cliff layer, slope start/end, has splat grid.
     projection: vec4f, // Steep slope interval, macro repeats per metre and strength.
     macro_phase: vec4f, // XYZ phase and maximum shadow distance.
-    coverage: vec4u, // Rect offset/count, hole bitset and shadow directory offsets.
+    coverage: vec4u, // Rect offset/count, hole bitset offset, reserved.
+    elevation_detail_bounds: vec4f, // Raster-relative minimum XZ and inverse span.
+    elevation_macro_bounds: vec4f,
+    elevation_params: vec4f, // Relative base Y, detail/macro pitch, valid and overlap bits.
+    elevation_stacked_bounds: vec4f, // Raster-relative XZ union of same-tier intersections.
     edge_steps: vec4f, // -X, -Z, +X, +Z max outer step. Zero means no neighbor.
     edge_half: vec4f, // -X, -Z, +X, +Z min(self, neighbor) clipmap half-resolution.
     edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), material mip bias (z), reserved (w).
@@ -56,6 +60,7 @@ struct Terrain {
 @group(0) @binding(5) var layer_ao_roughness_height: texture_2d_array<f32>;
 @group(0) @binding(6) var layer_sampler: sampler;
 @group(0) @binding(7) var accumulation_field: texture_2d_array<f32>;
+@group(0) @binding(8) var elevation_field: texture_2d_array<f32>;
 
 fn last_sample() -> vec2f {
     return vec2f(surface.grid.xy - 1u);
@@ -337,7 +342,7 @@ struct TerrainVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) grid_position: vec2f,
-    @location(2) height_or_level: f32,
+    @location(2) local_height: f32, // Reused for the instance index only in ring diagnostics.
     @location(3) field_position: vec2f,
     @location(4) lifted_height: f32,
     @location(5) anchor_xz: vec2f,
@@ -487,12 +492,14 @@ fn terrain_words(i: u32) -> vec4f {
     return vec4f(terrain_word(i), terrain_word(i+1u), terrain_word(i+2u), terrain_word(i+3u));
 }
 
-fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
-    if header.z != 0u {
-        let cell = min(vec2u(max(p, vec2f(0.0))), cells - 1u);
-        let i = cell.y * cells.x + cell.x;
-        if (heights[header.z + (i >> 5u)] & (1u << (i & 31u))) != 0u { return true; }
-    }
+fn carved(header: vec3u, p: vec2f, cells: vec2u) -> bool {
+    if header.z == 0u { return false; }
+    let cell = min(vec2u(max(p, vec2f(0.0))), cells - 1u);
+    let i = cell.y * cells.x + cell.x;
+    return (heights[header.z + (i >> 5u)] & (1u << (i & 31u))) != 0u;
+}
+
+fn cut_out(header: vec3u, xz: vec2f) -> bool {
     for (var i = 0u; i < header.y; i += 1u) {
         let rect = terrain_words(header.x + i * 4u);
         if all(xz >= rect.xy) && all(xz < rect.zw) { return true; }
@@ -500,46 +507,70 @@ fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
     return false;
 }
 
+fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
+    return carved(header, p, cells) || cut_out(header, xz);
+}
+
 @fragment fn fs_depth_coverage(input: TerrainVertex) {
     if uncovered(surface.coverage.xyz, input.anchor_xz, input.grid_position, surface.grid.xy - 1u) { discard; }
 }
 
-// The directory uses receiver-local metres and detail-first precedence. A hole
-// in a resident tile must not expose a parent vista as a phantom blocker.
-fn neighbor_blocks(point: vec2f, ray_y: f32, inside: bool) -> bool {
-    let base = surface.coverage.w;
-    if base == 0u { return false; }
-    let count = heights[base];
-    var detail = inside;
-    for (var i = 0u; i < count; i += 1u) {
-        let entry = base + 1u + 16u * i;
-        let vista = heights[entry+15u] != 0u;
-        if vista && detail { break; }
-        let bounds = terrain_words(entry);
-        if any(point < bounds.xy) || any(point >= bounds.zw) { continue; }
-        detail = detail || !vista;
-        let uv = (point - bounds.xy) / (bounds.zw - bounds.xy);
-        let dims = terrain_words(entry + 4u);
-        let header = vec3u(heights[entry+8u], heights[entry+9u], heights[entry+10u]);
-        let extent = vec2f(terrain_word(entry+12u),terrain_word(entry+13u));
-        if uncovered(header, (uv - 0.5) * extent, uv * dims.xy, vec2u(dims.xy)) { continue; }
-        let p = uv * dims.zw;
-        let a = min(vec2u(p), vec2u(dims.zw) - 1u);
-        let f = p - vec2f(a);
-        let pitch = u32(dims.z) + 1u;
-        let north = heights[entry+14u] + a.y * pitch + a.x;
-        let south = north + pitch;
-        let h0 = mix(terrain_word(north), terrain_word(north+1u), f.x);
-        let h1 = mix(terrain_word(south), terrain_word(south+1u), f.x);
-        if mix(h0, h1, f.y) > ray_y { return true; }
+const NO_BLOCKER: f32 = -1.0e30;
+const DETAIL_HOLE: f32 = -1.0e25;
+
+// Mask empty taps before interpolation. In particular a zero-weight valid tap
+// next to three holes must not manufacture a zero-height blocker.
+fn elevation_bilinear(h: vec4f, f: vec2f) -> f32 {
+    let valid = h > vec4f(-1.0e20);
+    let w = vec4f(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4f(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+    let weights = select(vec4f(0.0), w, valid);
+    let total = dot(weights, vec4f(1.0));
+    if total < 0.5 {
+        // Only a majority of unclaimed taps can expose the coarser vista.
+        let owned = dot(select(vec4f(0.0), w, h > vec4f(-1.0e27)), vec4f(1.0));
+        return select(NO_BLOCKER, DETAIL_HOLE, owned >= 0.5);
     }
-    return false;
+    return dot(select(vec4f(0.0), h, valid), weights) / total;
+}
+
+fn elevation_layer(xz: vec2f, bounds: vec4f, layer: i32) -> f32 {
+    let size = vec2f(textureDimensions(elevation_field, 0));
+    let p = (xz - bounds.xy) * bounds.zw * size - 0.5;
+    if !(all(p >= vec2f(0.0)) && all(p < size - 1.0)) { return NO_BLOCKER; }
+    let a = vec2i(p);
+    let heights4 = vec4f(textureLoad(elevation_field, a, layer, 0).r,
+        textureLoad(elevation_field, a + vec2i(1, 0), layer, 0).r,
+        textureLoad(elevation_field, a + vec2i(0, 1), layer, 0).r,
+        textureLoad(elevation_field, a + vec2i(1, 1), layer, 0).r);
+    return elevation_bilinear(heights4, fract(p));
+}
+
+// Return elevation above the common base and the pitch of the contributing grid.
+fn elevation_at(xz: vec2f, flags: u32) -> vec2f {
+    if (flags & 1u) != 0u {
+        let detail = elevation_layer(xz, surface.elevation_detail_bounds, 0);
+        if detail > -1.0e20 { return vec2f(detail, surface.elevation_params.y); }
+        if detail > -1.0e27 { return vec2f(NO_BLOCKER, 0.0); }
+    }
+    if (flags & 2u) != 0u {
+        return vec2f(elevation_layer(xz, surface.elevation_macro_bounds, 1), surface.elevation_params.z);
+    }
+    return vec2f(NO_BLOCKER, 0.0);
 }
 
 fn far_weight(splits: vec4f, depth: f32) -> f32 {
     let start = mix(splits.z, splits.y, splits.w);
     if start >= splits.z { return step(splits.z, depth); }
     return smoothstep(start, splits.z, depth);
+}
+
+// Inside the receiver, the exact heightfield already tested its own surface.
+// A vista may still see detail (bit 2), or a peer in the same tier (bit 3).
+fn interior_layers(flags: u32, xz: vec2f, stacked: vec4f) -> u32 {
+    if (flags & 8u) != 0u && all(xz >= stacked.xy) && all(xz < stacked.zw) {
+        return flags;
+    }
+    return select(0u, flags & 1u, (flags & 4u) != 0u);
 }
 
 fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
@@ -555,21 +586,40 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
     // A coarse triangle may lie below the source at the receiver. Starting
     // inside the full-resolution surface produces false shadows at LOD seams.
     let receiver = max(local.y, bilinear_height(clamp(origin / cell, vec2f(0.0), last_sample())));
+    let flags = u32(surface.elevation_params.w);
+    let world_origin = (surface.world_from_local * vec4f(local.x, receiver, local.z, 1.0)).xyz;
     for (var i = 0u; i < steps; i += 1u) {
         let distance = f32(i + 1u) * stride;
         let point = origin + direction.xz * distance;
         let ray_y = receiver + direction.y * distance + 0.02;
         let inside = all(point >= vec2f(0.0)) && all(point <= size);
-        // A resident mountain or overhang can block even within this footprint.
-        if surface.coverage.w != 0u {
-            if neighbor_blocks(point - size * 0.5, ray_y, inside) { return 0.0; }
-            if !inside { continue; }
-        } else if !inside { break; }
+        let ray = world_origin + toward_light * distance;
+        var layers = flags;
+        var solid = false;
         let grid = min(point / cell, last_sample());
-        let h = bilinear_height(grid);
-        if h > ray_y {
+        if inside {
+            let h = bilinear_height(grid);
             let blocker = vec4f(point.x - 0.5 * size.x, h, point.y - 0.5 * size.y, 0.0);
-            if !uncovered(surface.coverage.xyz, (surface.world_from_local * blocker).xz, grid, surface.grid.xy - 1u) { return 0.0; }
+            let cutout = cut_out(surface.coverage.xyz, (surface.world_from_local * blocker).xz);
+            solid = !cutout && !carved(surface.coverage.xyz, grid, surface.grid.xy - 1u);
+            if solid && h > ray_y { return 0.0; }
+            // A carved hole still belongs to this tile. A cutout can expose a parent.
+            if !cutout {
+                layers = interior_layers(flags, ray.xz, surface.elevation_stacked_bounds);
+                if layers == 0u { continue; }
+            }
+        } else if flags == 0u { break; }
+        let coarse = elevation_at(ray.xz, layers);
+        let excess = coarse.x - (ray.y - surface.elevation_params.x);
+        if coarse.x > -1.0e20 && excess > 0.02 {
+            // Only a same-tier lookup can include the solid receiver itself.
+            // Bound the reconstruction error by the height change over one texel.
+            if solid && (layers & 8u) != 0u {
+                let n = surface.normal_from_local * terrain_normal(grid);
+                let slope = (abs(n.x) + abs(n.z)) / max(abs(n.y), 1e-5);
+                if excess <= 0.02 + slope * coarse.y { continue; }
+            }
+            return 0.0;
         }
     }
     return 1.0;
@@ -587,7 +637,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     let terrain_up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let geometric_normal = unit(surface.normal_from_local * local_normal, terrain_up);
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
-    let position = vec3f(xz.x, input.height_or_level, xz.y);
+    let position = vec3f(xz.x, input.local_height, xz.y);
     let dx = dpdx(position);
     let dy = dpdy(position);
     let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
@@ -621,7 +671,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
             vec3f(0.98, 0.035, 0.025), vec3f(0.57, 0.12, 0.92), vec3f(0.06, 0.51, 1.0),
             vec3f(0.02, 0.85, 0.74), vec3f(0.5, 0.9, 0.18), vec3f(0.98, 0.51, 0.15),
             vec3f(0.94, 0.13, 0.39), vec3f(0.24, 0.18, 0.66));
-        return vec4f(rings[min(u32(round(max(input.height_or_level, 0.0))), 10u)] * debug_form(geometric_normal), 1.0);
+        return vec4f(rings[min(u32(round(max(input.local_height, 0.0))), 10u)] * debug_form(geometric_normal), 1.0);
     }
     let v = to_eye(surface.view, input.world);
     let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);

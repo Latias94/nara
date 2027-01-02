@@ -98,33 +98,28 @@ fn spot_cone(draw: &mut DebugDraw3d, ray: Ray3d, range: f32, angle: f32, color: 
 
 /// Draws the visible mesh skins’ parent-to-joint segments once per joint.
 pub fn skeletons(draw: &mut DebugDraw3d, world: &World) {
-    let Some(mut meshes) = world.try_query::<(&MeshSkin3d, Option<&InheritedVisibility>)>() else {
+    let Some(mut meshes) = world.try_query::<(Entity, &MeshSkin3d, Option<&InheritedVisibility>)>()
+    else {
         return;
     };
     let color = Color::rgb(0.92, 0.55, 1.0);
     let mut drawn = EntityHashSet::default();
-    for (skin, _) in meshes
+    let mut model_scratch = Vec::new();
+    for (entity, skin, _) in meshes
         .iter(world)
-        .filter(|(_, visibility)| visibility.is_none_or(|visibility| visibility.get()))
+        .filter(|(_, _, visibility)| visibility.is_none_or(|visibility| visibility.get()))
     {
-        for (&joint, bone) in skin.joints().iter().zip(skin.skeleton().joints()) {
-            let Some(parent) = bone
-                .parent
-                .and_then(|parent| skin.joints().get(parent as usize))
-            else {
-                continue;
-            };
-            if let (Some(start), Some(end)) = (
-                world.get::<GlobalTransform>(*parent),
-                world.get::<GlobalTransform>(joint),
-            ) && drawn.insert(joint)
+        let joint_world = nara_render_data_3d::skinning::presentation_joint_worlds(
+            skin,
+            world,
+            Some(entity),
+            &mut model_scratch,
+        );
+        for (slot, bone) in skin.skeleton().joints().iter().enumerate() {
+            if let Some(parent) = bone.parent
+                && let (Some(start), Some(end)) = (joint_world(parent as usize), joint_world(slot))
+                && drawn.insert(skin.joints()[slot])
             {
-                let presentation =
-                    world.get_resource::<nara_render_data::CameraPresentationPoses>();
-                let start = presentation
-                    .map_or_else(|| start.affine(), |poses| poses.resolve(*parent, start));
-                let end =
-                    presentation.map_or_else(|| end.affine(), |poses| poses.resolve(joint, end));
                 draw.line(start.translation.into(), end.translation.into(), color);
             }
         }

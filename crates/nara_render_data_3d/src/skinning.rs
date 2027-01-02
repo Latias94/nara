@@ -1,33 +1,113 @@
-//! Conservative skinning bounds and affine winding classification.
+//! Presentation poses, conservative skinning bounds and affine winding classification.
 use std::ops::Range;
 
 use nara_asset::model::VertexSkin;
 use nara_core::{Aabb3d, Affine3A, Mat3, Mat4};
 
 #[cfg(feature = "model-scene")]
+use {
+    nara_animation::{CompiledSkinLayout, MeshSkin3d, SkinPoseBuffer3d},
+    nara_ecs::{Entity, World},
+    nara_render_data::CameraPresentationPoses,
+    nara_scene::spatial::GlobalTransform,
+};
+
+/// A model may host its animation player on a node inside the evaluated hierarchy.
+#[cfg(feature = "model-scene")]
+#[derive(nara_ecs::Component)]
+pub(crate) struct ModelPoseRoot(pub Entity);
+
+#[cfg(feature = "model-scene")]
+enum JointSource<'a> {
+    Flat(&'a CompiledSkinLayout),
+    Ecs,
+    Withdrawn,
+}
+
+/// Resolves palette indices to joint world transforms before inverse binds. Evaluates FK once
+/// per mesh, even when debug drawing also looks up each joint's parent. Full writeback keeps
+/// the completed ECS pose authoritative, including constraints applied after animation.
+#[cfg(feature = "model-scene")]
+pub fn presentation_joint_worlds<'a>(
+    binding: &'a MeshSkin3d,
+    world: &'a World,
+    mesh_entity: Option<Entity>,
+    model_scratch: &'a mut Vec<Affine3A>,
+) -> impl Fn(usize) -> Option<Affine3A> + 'a {
+    let poses = world.get_resource::<CameraPresentationPoses>();
+    let resolve = move |entity| {
+        let global = world.get::<GlobalTransform>(entity)?;
+        Some(poses.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)))
+    };
+    let source = if let Some(owner) = binding.pose_owner().or(mesh_entity)
+        && let Some(buffer) = world.get::<SkinPoseBuffer3d>(owner)
+        && !buffer.is_full_ecs_sync()
+        && let Some(layout) = binding.matching_layout(buffer)
+    {
+        let root = world
+            .get::<ModelPoseRoot>(owner)
+            .map_or(owner, |root| root.0);
+        if let Some(root_world) = resolve(root)
+            && binding.compute_world_transforms_into(buffer, root_world, model_scratch, resolve)
+        {
+            JointSource::Flat(layout)
+        } else {
+            // Unsynced joints have no current ECS pose to fall back to.
+            JointSource::Withdrawn
+        }
+    } else {
+        JointSource::Ecs
+    };
+    move |slot| match source {
+        JointSource::Flat(layout) => model_scratch
+            .get(layout.palette_to_dfs(slot)?.index())
+            .copied(),
+        JointSource::Ecs => resolve(*binding.joints().get(slot)?),
+        JointSource::Withdrawn => None,
+    }
+}
+
+/// Writes a palette for an explicitly bound skin or an ECS-only skeleton.
+#[cfg(feature = "model-scene")]
 pub fn write_presentation_palette(
-    binding: &nara_animation::MeshSkin3d,
-    world: &nara_ecs::World,
+    binding: &MeshSkin3d,
+    world: &World,
     mesh_from_world: Mat4,
     matrices: &mut Vec<Mat4>,
 ) {
-    let Some(poses) = world.get_resource::<nara_render_data::CameraPresentationPoses>() else {
-        binding.write_palette(world, mesh_from_world, matrices);
-        return;
-    };
+    write_presentation_palette_with_scratch(
+        binding,
+        world,
+        None,
+        mesh_from_world,
+        &mut Vec::new(),
+        matrices,
+    );
+}
+
+/// The inverse must use the presented mesh transform. Pass the host entity to also support
+/// local pose buffers on manually spawned meshes with no explicit owner.
+#[cfg(feature = "model-scene")]
+pub fn write_presentation_palette_with_scratch(
+    binding: &MeshSkin3d,
+    world: &World,
+    mesh_entity: Option<Entity>,
+    mesh_from_world: Mat4,
+    model_scratch: &mut Vec<Affine3A>,
+    matrices: &mut Vec<Mat4>,
+) {
     matrices.clear();
     if !mesh_from_world.is_finite() {
         return;
     }
+    let joint_world = presentation_joint_worlds(binding, world, mesh_entity, model_scratch);
     matrices.reserve(binding.joints().len());
-    for (&entity, joint) in binding.joints().iter().zip(binding.skeleton().joints()) {
-        let Some(global) = world.get::<nara_scene::spatial::GlobalTransform>(entity) else {
+    for (slot, joint) in binding.skeleton().joints().iter().enumerate() {
+        let Some(global) = joint_world(slot) else {
             matrices.clear();
             return;
         };
-        let skin = mesh_from_world
-            * Mat4::from(poses.resolve(entity, global))
-            * Mat4::from(joint.inverse_bind);
+        let skin = mesh_from_world * Mat4::from(global) * Mat4::from(joint.inverse_bind);
         if !skin.is_finite() {
             matrices.clear();
             return;
@@ -135,4 +215,53 @@ pub fn animation_palette_bounds(
         }
     }
     skinned_bounds(bind, Affine3A::IDENTITY, palette)
+}
+
+#[cfg(all(test, feature = "model-scene"))]
+mod tests {
+    use super::*;
+    use nara_asset::model::{SkeletonAsset, SkeletonJoint};
+    use nara_core::Vec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn stale_presentation_cannot_supply_a_missing_model_root() {
+        let mut world = World::new();
+        let root = world.spawn(GlobalTransform::default()).id();
+        let owner = world
+            .spawn((ModelPoseRoot(root), GlobalTransform::default()))
+            .id();
+        let joint = world.spawn(GlobalTransform::default()).id();
+        let bind = |local_transform| {
+            let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+                name: "joint".into(),
+                parent: None,
+                local_transform,
+                inverse_bind: Affine3A::IDENTITY,
+            }])
+            .unwrap();
+            MeshSkin3d::new(Arc::new(skeleton), [joint])
+                .unwrap()
+                .with_pose_owner(owner)
+        };
+        let skin = bind(Affine3A::IDENTITY);
+        let mut buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+        buffer.clear_ecs_sync_joints();
+        world.entity_mut(owner).insert(buffer);
+        let mut poses = CameraPresentationPoses::default();
+        poses.insert_pose(root, Affine3A::from_translation(Vec3::X));
+        world.insert_resource(poses);
+        let mut palette = Vec::new();
+        write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
+        assert_eq!(palette, [Mat4::from_translation(Vec3::X)]);
+
+        world.despawn(root);
+        write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
+        assert!(palette.is_empty());
+
+        // An unrelated buffer has no authority over this binding, even with a missing root.
+        let other = bind(Affine3A::from_translation(Vec3::Y));
+        write_presentation_palette(&other, &world, Mat4::IDENTITY, &mut palette);
+        assert_eq!(palette, [Mat4::IDENTITY]);
+    }
 }

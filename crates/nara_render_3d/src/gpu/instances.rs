@@ -182,6 +182,7 @@ pub(super) struct InstanceTable {
     material_edits: Vec<(usize, Option<Arc<Material3dAsset>>)>,
     deformed_meshes: HashSet<MeshKey>,
     skin_palette: Vec<Mat4>,
+    skin_model_scratch: Vec<Affine3A>,
     skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
     pub(super) capacity_error: Option<&'static str>,
 }

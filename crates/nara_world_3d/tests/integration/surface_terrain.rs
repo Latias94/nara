@@ -1231,6 +1231,62 @@ mod gpu_native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn moving_a_distant_caster_updates_the_shadow_without_reallocating_terrain() {
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 4.);
+        let mut receiver =
+            Terrain3d::new(Heightfield3dAsset::flat(33, 33, Vec2::splat(6.), 0.).unwrap());
+        receiver.settings.far_shadow_steps = 64;
+        receiver.settings.far_shadow_max_distance = 12.;
+        scene.world.spawn((receiver, GlobalTransform::IDENTITY));
+        let mut ridge =
+            Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(3.), 5.).unwrap());
+        ridge.settings.skirt_depth = 0.;
+        let pose = |z| GlobalTransform::from_transform(Transform::from_xyz(-7., 0., z));
+        // Keep the receiver closest to the camera at (0, 23, 15) in XZ. At z=+4
+        // the ridge would take over TERRAIN_HEIGHT export and rebind its source
+        // buffer independently of the far-shadow field being measured here.
+        const CLEAR_Z: f32 = -4.;
+        let caster = scene.world.spawn((ridge, pose(CLEAR_Z))).id();
+        for frame in 1..=6 {
+            scene.render(frame).unwrap();
+        }
+        let budget = SteadyStateBudget {
+            max_buffer_creations: 0,
+            max_texture_creations: 0,
+            max_bind_group_creations: 0,
+            ..Default::default()
+        };
+        let (before, steady) = scene.render(7).unwrap();
+        budget.check(7, steady).unwrap();
+        let lit = scene.pixel(&before, Vec3::ZERO)[1];
+        for (frame, z, moved) in [
+            (8, 0., true),
+            (9, 0., false),
+            (10, CLEAR_Z, true),
+            (11, CLEAR_Z, false),
+        ] {
+            if moved {
+                scene.world.entity_mut(caster).insert(pose(z));
+            }
+            let (pixels, work) = scene.render(frame).unwrap();
+            budget.check(frame, work).unwrap();
+            assert_eq!(
+                work.issued_texture_write_calls,
+                steady.issued_texture_write_calls + u64::from(moved),
+                "{work:?}"
+            );
+            let green = scene.pixel(&pixels, Vec3::ZERO)[1];
+            if z == 0. {
+                assert!(green.saturating_add(12) < lit, "shadow={green} lit={lit}");
+            } else {
+                assert!(green.abs_diff(lit) < 5, "restored={green} lit={lit}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn detail_ridge_casts_a_far_shadow_onto_the_vista_ring() {
         let mut scene = Scene::new(vulkan(), None);
         sun(&mut scene, 4.);

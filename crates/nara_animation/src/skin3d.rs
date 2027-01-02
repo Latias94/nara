@@ -204,6 +204,25 @@ impl CompiledSkinLayout {
         })
     }
 
+    fn write_mapped(
+        &self,
+        mesh_from_world: Affine3A,
+        model: impl Fn(usize) -> Affine3A,
+        palette: &mut [Mat4],
+    ) -> bool {
+        for ((slot, bone), &bind) in palette
+            .iter_mut()
+            .zip(self.palette_bones())
+            .zip(self.inverse_bind())
+        {
+            *slot = Mat4::from(mesh_from_world * model(bone.index()) * bind);
+            if !slot.is_finite() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Creates a scene-level layout with no GPU skinning palette, sharing `scene` for whole-model
     /// [`SkinPoseBuffer3d`] writeback on an animation root entity.
     #[must_use]
@@ -423,6 +442,10 @@ impl CompiledSkinLayout {
 /// [`Self::with_ecs_sync_palette_joints`] or [`Self::mark_ecs_sync_palette_joint`] switches to
 /// selective writeback over the requested joints and all of their ancestors so world-space
 /// sockets and constraints always receive exact parent transforms.
+///
+/// Flat rendering applies `pose.root()` as a local offset relative to the pose owner
+/// (the mesh by default), or to `ModelPoseRoot` when the owner is a node inside the model.
+/// ECS writeback only copies bone locals. Keep the offset at `Affine3A::IDENTITY` for parity.
 #[derive(Clone, Debug, Component)]
 pub struct SkinPoseBuffer3d {
     layout: Arc<CompiledSkinLayout>,
@@ -488,8 +511,19 @@ fn clip_bindings_eq(a: Option<&prepose::ClipBinding>, b: Option<&prepose::ClipBi
     }
 }
 
-/// Scene nodes take precedence over palette bindings, including non-joint ancestors.
+#[cfg(feature = "runtime")]
 pub(crate) fn bone_entity(
+    buffer: Option<&SkinPoseBuffer3d>,
+    skin: Option<&MeshSkin3d>,
+    index: usize,
+) -> Option<Entity> {
+    let skin = skin.filter(|skin| buffer.is_none_or(|b| skin.can_map_bones(b)));
+    bound_bone_entity(buffer, skin, index)
+}
+
+/// Batch callers check scene compatibility once before walking the bones. Explicit scene
+/// entities take precedence, including non-joint ancestors outside the mesh palette.
+fn bound_bone_entity(
     buffer: Option<&SkinPoseBuffer3d>,
     skin: Option<&MeshSkin3d>,
     index: usize,
@@ -501,9 +535,10 @@ pub(crate) fn bone_entity(
         return Some(entity);
     }
     let skin = skin?;
-    let palette = match buffer
-        .map(SkinPoseBuffer3d::layout)
-        .or_else(|| skin.compiled_layout())
+    // The buffer supplies DFS indices, but only the mesh owns the order of its joints.
+    let palette = match skin
+        .compiled_layout()
+        .or_else(|| buffer.map(SkinPoseBuffer3d::layout))
     {
         Some(layout) => layout.dfs_to_palette(afterpose::BoneId(u16::try_from(index).ok()?))?,
         None => index,
@@ -585,8 +620,20 @@ impl SkinPoseBuffer3d {
     /// every ancestor bone up to the root so world transforms remain accurate.
     pub fn mark_ecs_sync_palette_joint(&mut self, palette_index: usize) {
         self.sync_all_ecs = false;
+        if let Some(bone) = self.layout.palette_to_dfs(palette_index) {
+            self.mark_ecs_sync_bone(bone);
+        }
+    }
+
+    /// Marks a DFS bone and its ancestors. For a shared scene with multiple palettes,
+    /// obtain the bone from the desired mesh's compiled layout via `palette_to_dfs`.
+    pub fn mark_ecs_sync_bone(&mut self, bone: afterpose::BoneId) {
+        if bone.index() >= self.layout.bone_count() {
+            return;
+        }
+        self.sync_all_ecs = false;
         let skeleton = self.layout.afterpose_skeleton();
-        let mut cursor = self.layout.palette_to_dfs(palette_index);
+        let mut cursor = Some(bone);
         while let Some(bone) = cursor {
             let Err(pos) = self.ecs_sync_bones.binary_search(&bone) else {
                 break;
@@ -630,6 +677,56 @@ impl SkinPoseBuffer3d {
     #[must_use]
     pub fn pose_mut(&mut self) -> &mut afterpose::Pose {
         &mut self.pose
+    }
+
+    /// Evaluates the pose in DFS order, including the afterpose root, without touching its cache.
+    /// Returns false and clears the output for an invalid pose.
+    pub fn compute_model_transforms_into(&self, model_scratch: &mut Vec<Affine3A>) -> bool {
+        self.compute_transforms_into(self.pose.root(), model_scratch, |_| None)
+    }
+
+    fn compute_transforms_into(
+        &self,
+        root: Affine3A,
+        scratch: &mut Vec<Affine3A>,
+        resolve: impl FnMut(usize) -> Option<Affine3A>,
+    ) -> bool {
+        scratch.resize(self.layout.bone_count(), Affine3A::IDENTITY);
+        if !self.evaluate_fk(root, scratch, std::convert::identity, resolve) {
+            scratch.clear();
+            return false;
+        }
+        true
+    }
+
+    // The compact palette API uses the tail of its Mat4 output as workspace. Extraction
+    // uses a persistent Affine3A slice and pays no conversion cost in the FK loop.
+    fn evaluate_fk<T: Copy + From<Affine3A>>(
+        &self,
+        root: Affine3A,
+        models: &mut [T],
+        affine: impl Fn(T) -> Affine3A,
+        mut resolve: impl FnMut(usize) -> Option<Affine3A>,
+    ) -> bool {
+        if self.pose.len() != models.len() || !root.is_finite() {
+            return false;
+        }
+        let parents = self.layout.afterpose_skeleton().parents();
+        for (i, (&parent, &local)) in parents.iter().zip(self.pose.locals()).enumerate() {
+            let model = resolve(i).unwrap_or_else(|| {
+                let basis = if parent.is_none() {
+                    root
+                } else {
+                    affine(models[parent.index()])
+                };
+                basis * local.to_affine3a()
+            });
+            if !model.is_finite() {
+                return false;
+            }
+            models[i] = model.into();
+        }
+        true
     }
 
     /// Samples a `prepose` `PCLIP` directly into this flat pose buffer with zero staging.
@@ -683,8 +780,9 @@ impl SkinPoseBuffer3d {
     }
 
     fn sync_transforms(&self, world: &mut World, skin: Option<&MeshSkin3d>) {
+        let skin = skin.filter(|skin| skin.can_map_bones(self));
         let mut write = |bone: afterpose::BoneId| {
-            let entity = bone_entity(Some(self), skin, bone.index());
+            let entity = bound_bone_entity(Some(self), skin, bone.index());
             if let Some(mut local) = entity.and_then(|e| world.get_mut::<Transform>(e))
                 && let Some(&value) = self.pose.locals().get(bone.index())
             {
@@ -783,6 +881,7 @@ pub struct MeshSkin3d {
     skeleton: Arc<SkeletonAsset>,
     joints: Arc<[Entity]>,
     compiled: Option<Arc<CompiledSkinLayout>>,
+    pose_owner: Option<Entity>,
 }
 
 impl MeshSkin3d {
@@ -807,7 +906,20 @@ impl MeshSkin3d {
             skeleton,
             joints,
             compiled,
+            pose_owner: None,
         }
+    }
+
+    /// Binds the mesh to a shared pose. Unbound meshes look for a buffer on themselves.
+    #[must_use]
+    pub fn with_pose_owner(mut self, owner: Entity) -> Self {
+        self.pose_owner = Some(owner);
+        self
+    }
+
+    #[must_use]
+    pub fn pose_owner(&self) -> Option<Entity> {
+        self.pose_owner
     }
 
     /// Replaces the compiled DFS layout with a custom or unified full-scene layout (such as one
@@ -940,14 +1052,102 @@ impl MeshSkin3d {
         true
     }
 
-    /// Fast-path palette writer directly from a [`SkinPoseBuffer3d`].
+    fn can_map_bones(&self, buffer: &SkinPoseBuffer3d) -> bool {
+        self.compiled_layout().is_none() || self.matching_layout(buffer).is_some()
+    }
+
+    /// Returns this mesh's palette layout if the buffer uses the same scene skeleton.
+    /// Independently compiled copies must agree on authored-node remapping as well as
+    /// the DFS hierarchy and rest transforms. Their palettes may differ.
+    #[must_use]
+    pub fn matching_layout(&self, buffer: &SkinPoseBuffer3d) -> Option<&CompiledSkinLayout> {
+        let layout = self.compiled_layout()?;
+        let a = &layout.scene;
+        let b = &buffer.layout.scene;
+        (Arc::ptr_eq(a, b)
+            || (a.parents_u16 == b.parents_u16
+                && a.remap.old_to_new == b.remap.old_to_new
+                && a.afterpose_skeleton.rest_locals() == b.afterpose_skeleton.rest_locals()))
+        .then_some(layout)
+    }
+
+    /// Computes world transforms in DFS order. Only mirrored bones consult the resolver.
+    /// A resolved world pose replaces the parent chain at that bone, so its children
+    /// inherit post-animation edits without inverting a potentially singular parent.
+    pub fn compute_world_transforms_into(
+        &self,
+        buffer: &SkinPoseBuffer3d,
+        world_from_root: Affine3A,
+        model_scratch: &mut Vec<Affine3A>,
+        mut resolve: impl FnMut(Entity) -> Option<Affine3A>,
+    ) -> bool {
+        if self.matching_layout(buffer).is_none() {
+            model_scratch.clear();
+            return false;
+        }
+        let mut synced = buffer.ecs_sync_bones().iter().copied().peekable();
+        buffer.compute_transforms_into(world_from_root * buffer.pose.root(), model_scratch, |i| {
+            if !buffer.is_full_ecs_sync() {
+                synced.next_if(|bone| bone.index() == i)?;
+            }
+            bound_bone_entity(Some(buffer), Some(self), i).and_then(&mut resolve)
+        })
+    }
+
+    /// Writes the flat pose with caller-owned FK storage. The pose root supplies the basis.
+    pub fn write_palette_from_buffer_readonly(
+        &self,
+        buffer: &SkinPoseBuffer3d,
+        mesh_from_world: Affine3A,
+        model_scratch: &mut Vec<Affine3A>,
+        matrices: &mut Vec<Mat4>,
+    ) -> bool {
+        matrices.clear();
+        if !mesh_from_world.is_finite() {
+            return false;
+        }
+        let Some(layout) = self.matching_layout(buffer) else {
+            return false;
+        };
+        if !buffer.compute_model_transforms_into(model_scratch) {
+            return false;
+        }
+        matrices.resize(self.joints.len(), Mat4::IDENTITY);
+        if !layout.write_mapped(mesh_from_world, |i| model_scratch[i], matrices) {
+            matrices.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Writes a flat pose using the output vector itself for temporary FK storage.
     pub fn write_palette_from_buffer(
         &self,
-        buffer: &mut SkinPoseBuffer3d,
+        buffer: &SkinPoseBuffer3d,
         mesh_from_world: Affine3A,
         matrices: &mut Vec<Mat4>,
     ) -> bool {
-        self.write_palette_from_afterpose(&mut buffer.pose, mesh_from_world, matrices)
+        matrices.clear();
+        if !mesh_from_world.is_finite() {
+            return false;
+        }
+        let Some(layout) = self.matching_layout(buffer) else {
+            return false;
+        };
+        matrices.resize(self.joints.len() + layout.bone_count(), Mat4::IDENTITY);
+        let (palette, scratch) = matrices.split_at_mut(self.joints.len());
+        if !buffer.evaluate_fk(buffer.pose.root(), scratch, Affine3A::from_mat4, |_| None)
+            || !layout.write_mapped(
+                mesh_from_world,
+                |i| Affine3A::from_mat4(scratch[i]),
+                palette,
+            )
+        {
+            matrices.clear();
+            return false;
+        }
+        matrices.truncate(self.joints.len());
+        true
     }
 
     /// Writes the palette in mesh space using the inverse of the host's completed world transform.

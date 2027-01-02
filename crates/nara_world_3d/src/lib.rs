@@ -256,7 +256,7 @@ struct TerrainTileGeometry {
     steps: [f32; 4],
     half_grids: [f32; 4],
     padded: Option<std::sync::Arc<[f32]>>,
-    // Word offsets for rects, rect count, hole bits and the coarse shadow directory.
+    // Rectangle word offset and count, hole bitset word offset, reserved.
     coverage: [u32; 4],
     has_apron: bool,
     pose: Option<([f64; 3], [f32; 3])>,

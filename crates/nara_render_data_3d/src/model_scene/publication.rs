@@ -187,18 +187,19 @@ pub(super) fn publish(
             .insert(nara_scene::spatial::ChildOf(target));
     }
     let animation_root = instance.animation_root();
-    let owned_pose_buffer = if let Some(layout) = scene_pose_layout
-        && world
-            .get::<nara_animation::SkinPoseBuffer3d>(animation_root)
-            .is_none()
-    {
-        let buffer = nara_animation::SkinPoseBuffer3d::from_layout(Arc::clone(&layout))
-            .with_scene_entities(instance.nodes());
-        world.entity_mut(animation_root).insert(buffer);
-        Some((animation_root, layout))
-    } else {
-        None
-    };
+    let owned_pose_buffer = sync_owned_pose_buffer(
+        world,
+        Some(animation_root),
+        instance.nodes(),
+        None,
+        scene_pose_layout,
+    );
+    if animation_root != root {
+        // The selected node's local pose is already part of the full-scene DFS.
+        world
+            .entity_mut(animation_root)
+            .insert(crate::skinning::ModelPoseRoot(root));
+    }
     let ownership = OwnedModelHierarchy {
         source,
         request,

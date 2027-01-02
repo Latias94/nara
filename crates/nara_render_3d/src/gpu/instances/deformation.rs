@@ -32,10 +32,12 @@ impl InstanceTable {
             &[][..]
         } else if let Some(binding) = entity.get::<MeshSkin3d>() {
             if let Some(host_from_world) = Mat4::from(world_from_host).try_inverse() {
-                nara_render_data_3d::skinning::write_presentation_palette(
+                nara_render_data_3d::skinning::write_presentation_palette_with_scratch(
                     binding,
                     world,
+                    Some(entity.id()),
                     host_from_world,
+                    &mut self.skin_model_scratch,
                     &mut self.skin_palette,
                 );
                 self.skin_palette.as_slice()
@@ -95,5 +97,85 @@ impl InstanceTable {
             morph,
             bounds,
         })
+    }
+}
+
+#[test]
+fn buffered_pose_refreshes_joint_upload_without_spatial_writes() {
+    use nara_animation::SkinPoseBuffer3d;
+    use nara_asset::model::{MeshAttributes, SkeletonAsset, SkeletonJoint, VertexSkin};
+    use nara_scene::spatial::Transform;
+
+    let mut world = World::new();
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes {
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [1, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0]
+                };
+                3
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let owner = world
+        .spawn(GlobalTransform::from_transform(Transform::from_xyz(
+            4.0, 0.0, 0.0,
+        )))
+        .id();
+    let joints = [world.spawn_empty().id(), world.spawn_empty().id()];
+    let skeleton = SkeletonAsset::new(vec![
+        SkeletonJoint {
+            name: "Root".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        },
+        SkeletonJoint {
+            name: "Tip".into(),
+            parent: Some(0),
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        },
+    ])
+    .unwrap();
+    let skin = MeshSkin3d::new(Arc::new(skeleton), joints)
+        .unwrap()
+        .with_pose_owner(owner);
+    let mut buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+    buffer.clear_ecs_sync_joints();
+    world.entity_mut(owner).insert(buffer);
+    let mesh = world
+        .spawn((Mesh3d::from_mesh(Arc::new(mesh)), skin, Transform::IDENTITY))
+        .id();
+    let mut poses = CameraPresentationPoses::default();
+    poses.insert_pose(mesh, Affine3A::from_translation(Vec3::X));
+    world.insert_resource(poses);
+    let mut table = InstanceTable::default();
+    for y in [1.0, 3.0] {
+        world.increment_change_tick();
+        world
+            .get_mut::<SkinPoseBuffer3d>(owner)
+            .unwrap()
+            .pose_mut()
+            .mutate_locals_all(|locals| locals[1].translation.y = y);
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        assert_eq!(table.joints.len(), 2);
+        assert_eq!(table.joints[1][3], [3.0, y, 0.0, 1.0]);
+        #[cfg(feature = "debug-draw")]
+        {
+            let mut draw = nara_render_core::DebugDraw3d::default();
+            crate::debug_draw::skeletons(&mut draw, &world);
+            assert_eq!(draw.lines().len(), 1);
+            assert_eq!(
+                draw.lines()[0].points,
+                [Vec3::X * 4.0, Vec3::new(4.0, y, 0.0)]
+            );
+        }
     }
 }
