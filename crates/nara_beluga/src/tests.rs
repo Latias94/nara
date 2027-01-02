@@ -1,9 +1,9 @@
 use crate::*;
 use beluga_core::{
     Affine2d, AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData,
-    ClipScope, Curve1D, CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits, LocalBonePose,
-    MixBlend, ParamData, RigData, SkinData, SkinEntry, SlotData, SocketPose2d, SpringChainData,
-    StateMachineData, StateNodeData, StateTransition, SubRigAnchorData, TrackData,
+    ClipMaskData, ClipScope, Curve1D, CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits,
+    LocalBonePose, MixBlend, ParamData, RigData, SkinData, SkinEntry, SlotData, SocketPose2d,
+    SpringChainData, StateMachineData, StateNodeData, StateTransition, SubRigAnchorData, TrackData,
     TransitionCondition, encode_blg1,
 };
 use nara_app::{App, FixedEventLog, FixedTime};
@@ -1670,5 +1670,259 @@ fn tier_c_masked_draw_binds_mask_texture_and_fails_closed_when_missing() {
         Err(BelugaError::UnsupportedClipScope(
             ClipScope::IsolatedGroup { group_id: 1 }
         ))
+    );
+}
+
+#[test]
+fn dynamic_mask_source_syncs_deformed_slots_aabb_and_lifecycle() {
+    let mut rig = build_rich_rig();
+    rig.clip_masks.push(ClipMaskData {
+        mask_id: 0,
+        source_slots: vec![0],
+        invert: false,
+        isolated_group: false,
+    });
+    let mask_rt = RenderImage2d::allocate_handle().unwrap();
+    let rt_bounds = [-100.0, -100.0, 100.0, 100.0];
+    let mut asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    asset.bind_dynamic_mask_rt(0, mask_rt, rt_bounds);
+    assert_eq!(
+        asset.mask_texture(0),
+        Some(&TextureRef::render_target(mask_rt))
+    );
+    assert_eq!(asset.mask_uv_bounds(0), Some(rt_bounds));
+
+    // Direct BelugaRenderScratch::sync_mask_source emits only source_slots (unlit, normal blend)
+    // and fails closed for undefined mask_id.
+    let sim = BelugaSim::new(asset.clone());
+    let mut scratch = BelugaRenderScratch::new();
+    let mut mask_mesh = DynamicMesh2d::default();
+    assert_eq!(
+        scratch.sync_mask_source(sim.rig(), 99, &asset, &mut mask_mesh),
+        Err(BelugaError::MissingMaskDefinition { mask_id: 99 })
+    );
+    let rest_bounds = scratch
+        .sync_mask_source(sim.rig(), 0, &asset, &mut mask_mesh)
+        .unwrap()
+        .expect("mask source slot 0 should produce non-empty AABB");
+    assert_eq!(mask_mesh.draws.len(), 1);
+    assert_eq!(mask_mesh.draws[0].blend, DynamicBlend2d::Normal);
+    assert!(!mask_mesh.draws[0].lit);
+    assert!(mask_mesh.draws[0].normal_texture.is_none());
+    assert!(mask_mesh.draws[0].mask_texture.is_none());
+    assert!(!mask_mesh.draws[0].two_color);
+
+    // End-to-end App sync: BelugaMaskSource follows owner bone animation every frame,
+    // skips redundant writes when idle, and clears when owner despawns.
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .insert_resource(FixedTime::from_hz(10.0).unwrap());
+
+    let world = app.world_mut().unwrap();
+    let pres = BelugaPresentation::from_sim(&sim);
+    let owner = world.spawn((sim, pres)).id();
+    let mask_entity = world.spawn(BelugaMaskSource::new(owner, 0)).id();
+
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    let (bounds_a, snap_a) = {
+        let world = app.world();
+        let src = world.get::<BelugaMaskSource>(mask_entity).unwrap();
+        let mesh = world.get::<DynamicMesh2d>(mask_entity).unwrap();
+        assert_eq!(src.owner(), owner);
+        assert_eq!(src.mask_id(), 0);
+        assert_eq!(mesh.draws.len(), 1);
+        (src.last_bounds().unwrap(), mesh.snapshot())
+    };
+    assert_eq!(bounds_a, rest_bounds);
+
+    // Play the "walk" clip which translates bone 0 along +X by +40 over 1.0s.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaSim>(owner)
+        .unwrap()
+        .set_clip(0, 0, false, 0.0, MixBlend::First);
+    for _ in 0..5 {
+        app.update_with_delta(Duration::from_millis(100)).unwrap();
+    }
+    let (bounds_b, snap_b) = {
+        let world = app.world();
+        let src = world.get::<BelugaMaskSource>(mask_entity).unwrap();
+        let mesh = world.get::<DynamicMesh2d>(mask_entity).unwrap();
+        (src.last_bounds().unwrap(), mesh.snapshot())
+    };
+    assert!(!Arc::ptr_eq(&snap_a, &snap_b));
+    assert!(
+        bounds_b[0] > bounds_a[0] + 10.0 && bounds_b[2] > bounds_a[2] + 10.0,
+        "expected mask AABB to translate +X with bone 0: before={bounds_a:?} after={bounds_b:?}"
+    );
+
+    // Despawning owner clears stale mask geometry on the next frame.
+    app.world_mut().unwrap().despawn(owner);
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    {
+        let world = app.world();
+        let src = world.get::<BelugaMaskSource>(mask_entity).unwrap();
+        let mesh = world.get::<DynamicMesh2d>(mask_entity).unwrap();
+        assert_eq!(src.last_bounds(), None);
+        assert!(mesh.draws.is_empty());
+        assert!(mesh.vertices.is_empty());
+    }
+}
+
+#[test]
+fn dynamic_mask_source_updates_on_matching_revision_asset_swap_and_preserves_host_mesh() {
+    let make_mask_asset = |offset_x: f32| {
+        let mut rig = build_rich_rig();
+        rig.spring_chains.clear();
+        rig.attachments[0] = AttachmentData::Region {
+            name: "shifted".into(),
+            atlas_page: 0,
+            normal_page: None,
+            corners: [
+                [offset_x - 10.0, 10.0],
+                [offset_x + 10.0, 10.0],
+                [offset_x + 10.0, -10.0],
+                [offset_x - 10.0, -10.0],
+            ],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            sequence: None,
+        };
+        rig.clip_masks.push(ClipMaskData {
+            mask_id: 0,
+            source_slots: vec![0],
+            invert: false,
+            isolated_group: false,
+        });
+        BelugaAsset::new(
+            Arc::new(rig),
+            vec![
+                BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+                BelugaPageTextures::new(make_render_target_texture()),
+            ],
+        )
+        .unwrap()
+    };
+
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .insert_resource(FixedTime::from_hz(10.0).unwrap());
+
+    let asset_a = make_mask_asset(0.0);
+    let sim_a = BelugaSim::new(asset_a);
+    let pres_a = BelugaPresentation::from_sim(&sim_a);
+
+    // Seed mask_entity with an existing host-authored DynamicMesh2d before attaching BelugaMaskSource.
+    let mut host_initial_mesh = DynamicMesh2d::default();
+    host_initial_mesh.begin_write();
+    host_initial_mesh.push_draw(nara_render_data::DynamicDraw2d::new(
+        make_image_texture(),
+        0,
+        3,
+    ));
+    host_initial_mesh.extend_vertices(&[
+        nara_render_data::DynamicVertex2d::default(),
+        nara_render_data::DynamicVertex2d::default(),
+        nara_render_data::DynamicVertex2d::default(),
+    ]);
+    host_initial_mesh.extend_indices(&[0, 1, 2]);
+    host_initial_mesh.finish_write().unwrap();
+    let initial_snapshot = host_initial_mesh.snapshot();
+
+    let world = app.world_mut().unwrap();
+    let owner = world.spawn((sim_a, pres_a)).id();
+    let mask_entity = world
+        .spawn((host_initial_mesh, BelugaMaskSource::new(owner, 0)))
+        .id();
+
+    // Update with dt = 0 so FixedUpdate does not tick; both sim_a and replacement sim_b have
+    // matching (pose_revision = 1, asset_revision = 1).
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let bounds_a = app
+        .world()
+        .get::<BelugaMaskSource>(mask_entity)
+        .unwrap()
+        .last_bounds()
+        .unwrap();
+    assert!((bounds_a[0] - (-10.0)).abs() < 1e-4 && (bounds_a[2] - 10.0).abs() < 1e-4);
+
+    // Replace owner's BelugaSim with a fresh asset at the exact same (1, 1) revisions.
+    let sim_b = BelugaSim::new(make_mask_asset(50.0));
+    assert_eq!(sim_b.pose_revision(), 1);
+    assert_eq!(sim_b.asset_revision(), 1);
+    app.world_mut().unwrap().entity_mut(owner).insert(sim_b);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let bounds_b = app
+        .world()
+        .get::<BelugaMaskSource>(mask_entity)
+        .unwrap()
+        .last_bounds()
+        .unwrap();
+    assert!(
+        (bounds_b[0] - 40.0).abs() < 1e-4 && (bounds_b[2] - 60.0).abs() < 1e-4,
+        "expected BelugaMaskSource to refresh via publish_seq on matching (1,1) asset swap, got {bounds_b:?}"
+    );
+
+    // Removing BelugaMaskSource restores the previous host-authored mesh via on_discard.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(mask_entity)
+        .remove::<BelugaMaskSource>();
+    let restored = app
+        .world()
+        .get::<DynamicMesh2d>(mask_entity)
+        .unwrap()
+        .snapshot();
+    assert!(Arc::ptr_eq(&restored, &initial_snapshot));
+
+    // Re-attach BelugaMaskSource, sync once, then let the host overwrite DynamicMesh2d before
+    // despawning the owner — the host's mesh must NOT be wiped!
+    app.world_mut()
+        .unwrap()
+        .entity_mut(mask_entity)
+        .insert(BelugaMaskSource::new(owner, 0));
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let mut host_override = DynamicMesh2d::default();
+    host_override.begin_write();
+    host_override.push_draw(nara_render_data::DynamicDraw2d::new(
+        make_image_texture(),
+        0,
+        3,
+    ));
+    host_override.extend_vertices(&[
+        nara_render_data::DynamicVertex2d::default(),
+        nara_render_data::DynamicVertex2d::default(),
+        nara_render_data::DynamicVertex2d::default(),
+    ]);
+    host_override.extend_indices(&[0, 1, 2]);
+    host_override.finish_write().unwrap();
+    let override_snapshot = host_override.snapshot();
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(mask_entity)
+        .insert(host_override);
+    app.world_mut().unwrap().despawn(owner);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let after_despawn = app
+        .world()
+        .get::<DynamicMesh2d>(mask_entity)
+        .unwrap()
+        .snapshot();
+    assert!(
+        Arc::ptr_eq(&after_despawn, &override_snapshot),
+        "owner despawn must not wipe a host-overwritten DynamicMesh2d"
     );
 }

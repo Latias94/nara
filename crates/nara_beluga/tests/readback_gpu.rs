@@ -2,15 +2,18 @@
 #![forbid(unsafe_code)]
 
 use beluga_core::{
-    AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipScope, InheritMode,
-    LocalBonePose, RigData, SlotData,
+    AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData, ClipMaskData,
+    ClipScope, Curve1D, CurveInterp, InheritMode, Keyframe, LocalBonePose, MixBlend, RigData,
+    SlotData, TrackData,
 };
 use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetSlot, Assets, add_asset,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
-use nara_beluga::{BelugaAsset, BelugaPageTextures, BelugaPlugins, BelugaPresentation, BelugaSim};
+use nara_beluga::{
+    BelugaAsset, BelugaMaskSource, BelugaPageTextures, BelugaPlugins, BelugaPresentation, BelugaSim,
+};
 use nara_core::{Color, Vec3};
 use nara_render_2d::{
     Camera, FlatViewPlugin,
@@ -18,10 +21,10 @@ use nara_render_2d::{
     sprite_render::SpriteRenderPlugin,
 };
 use nara_render_core::{
-    Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
-    image::ImagePreparePlugin,
+    Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
+    RenderTarget, image::ImagePreparePlugin,
 };
-use nara_render_data::CameraProjection;
+use nara_render_data::{CameraProjection, RenderLayers};
 use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
 use nara_scene::spatial::{SpatialPlugin, Transform};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -1017,6 +1020,357 @@ fn beluga_tier_c_gpu_clipping_mask_readback() {
         bot_cy - 16.0,
         expected_blend(56.0 / 60.0),
         10,
+    );
+
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn beluga_dynamic_moving_mask_source_gpu_readback() {
+    let backend = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("dx12") => wgpu::Backends::DX12,
+        _ if cfg!(target_os = "macos") => wgpu::Backends::METAL,
+        _ => wgpu::Backends::VULKAN,
+    };
+    let gpu = OffscreenRunner::request_gpu(Some(backend), None)
+        .expect("beluga_dynamic_moving_mask_source_gpu_readback requires a native WGPU adapter");
+    let info = gpu.adapter().get_info();
+    eprintln!(
+        "beluga_dynamic_moving_mask_source_gpu_readback running on {:?} {}",
+        info.backend, info.name
+    );
+
+    let bg_lin = [0.05_f32, 0.08_f32, 0.14_f32];
+    let bg_color = Color::rgb(bg_lin[0], bg_lin[1], bg_lin[2]);
+    let white_rgba = [255_u8, 255_u8, 255_u8, 255_u8];
+    let orange_rgba = [245_u8, 112_u8, 32_u8, 255_u8];
+    let orange_lin = [
+        f32::from(orange_rgba[0]) / 255.0,
+        f32::from(orange_rgba[1]) / 255.0,
+        f32::from(orange_rgba[2]) / 255.0,
+    ];
+
+    // Bone 0 ("mask_mover") starts at x = -40 (Frame A) and translates +80 to x = +40 (Frame B)
+    // when clip 0 ("move_right") is active.
+    // Slot 0 ("mask_src") is bound to bone 0 as a 56x56 white quad and declared as mask_id = 0's
+    // dynamic source_slots.
+    // Slot 1 ("masked_fill") is a full-width orange quad on root (bone 1) clipped by mask_id = 0.
+    let rig_data = Arc::new(RigData {
+        canvas_width: WIDTH,
+        canvas_height: HEIGHT,
+        pixels_per_unit: 1.0,
+        origin_px: [0.0, 0.0],
+        bones: vec![
+            BoneData {
+                name: "mask_mover".into(),
+                parent: None,
+                rest: LocalBonePose {
+                    x: -40.0,
+                    y: 0.0,
+                    ..LocalBonePose::IDENTITY
+                },
+                length: 1.0,
+                inherit: InheritMode::Normal,
+                parent_cage: None,
+            },
+            BoneData {
+                name: "root".into(),
+                parent: None,
+                rest: LocalBonePose::IDENTITY,
+                length: 1.0,
+                inherit: InheritMode::Normal,
+                parent_cage: None,
+            },
+        ],
+        slots: vec![
+            SlotData {
+                name: "mask_src".into(),
+                bone: 0,
+                default_attachment: Some(0),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::None,
+            },
+            SlotData {
+                name: "masked_fill".into(),
+                bone: 1,
+                default_attachment: Some(1),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::MaskedDraw {
+                    mask_id: 0,
+                    invert: false,
+                },
+            },
+        ],
+        atlas_pages: vec![
+            AtlasPageData {
+                width: 16,
+                height: 16,
+                alpha_encoding: AlphaEncoding::Straight,
+                has_normal: false,
+            },
+            AtlasPageData {
+                width: 16,
+                height: 16,
+                alpha_encoding: AlphaEncoding::Straight,
+                has_normal: false,
+            },
+        ],
+        attachments: vec![
+            AttachmentData::Region {
+                name: "mask_quad".into(),
+                atlas_page: 0,
+                normal_page: None,
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                corners: [[-68.0, 40.0], [-12.0, 40.0], [-12.0, -16.0], [-68.0, -16.0]],
+                sequence: None,
+            },
+            AttachmentData::Region {
+                name: "fill_quad".into(),
+                atlas_page: 1,
+                normal_page: None,
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                corners: [
+                    [-120.0, 60.0],
+                    [120.0, 60.0],
+                    [120.0, -60.0],
+                    [-120.0, -60.0],
+                ],
+                sequence: None,
+            },
+        ],
+        clips: vec![ClipData {
+            name: "move_right".into(),
+            duration: 0.1,
+            tracks: vec![TrackData::BoneTranslateX {
+                bone: 0,
+                curve: Curve1D {
+                    keys: vec![Keyframe {
+                        time: 0.0,
+                        value: 80.0,
+                        interp: CurveInterp::Linear,
+                    }],
+                },
+            }],
+            events: Vec::new(),
+        }],
+        clip_masks: vec![ClipMaskData {
+            mask_id: 0,
+            source_slots: vec![0],
+            invert: false,
+            isolated_group: false,
+        }],
+        ..RigData::default()
+    });
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        FlatViewPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+        BelugaPlugins,
+    ))
+    .unwrap();
+    app.init_resource::<RenderImageTargets>().unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.insert_resource(FixedTime::from_hz(60.0).unwrap());
+
+    let main_target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(WIDTH, HEIGHT).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(PostProcessMode::Disabled);
+
+    let mask_target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(WIDTH, HEIGHT).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(PostProcessMode::Disabled);
+    world
+        .resource_mut::<RenderImageTargets>()
+        .insert(mask_target);
+
+    let mask_layer = RenderLayers::layer(1);
+
+    // Offscreen mask camera renders BelugaMaskSource into `mask_target` with transparent clear.
+    world.spawn(
+        Camera::default()
+            .with_target(RenderTarget::Image(mask_target.image()))
+            .with_render_layers(mask_layer)
+            .with_order(-10)
+            .try_with_projection(CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
+            .with_clear_color(Color::rgba(0.0, 0.0, 0.0, 0.0)),
+    );
+
+    // Main camera renders the masked rig on the default layer (layer 0).
+    world.spawn(
+        Camera::default()
+            .with_target(RenderTarget::Image(main_target.image()))
+            .try_with_projection(CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
+            .with_clear_color(bg_color),
+    );
+
+    let white_handle = add_asset(world, solid_linear_rgba8_image(white_rgba)).unwrap();
+    let orange_handle = add_asset(world, solid_linear_rgba8_image(orange_rgba)).unwrap();
+
+    let half_w = WIDTH as f32 * 0.5;
+    let half_h = HEIGHT as f32 * 0.5;
+    let mask_bounds = [-half_w, -half_h, half_w, half_h];
+    let asset = BelugaAsset::new(
+        rig_data,
+        vec![
+            BelugaPageTextures::new(white_handle),
+            BelugaPageTextures::new(orange_handle),
+        ],
+    )
+    .unwrap()
+    .with_dynamic_mask_rt(0, mask_target.image(), mask_bounds);
+
+    let sim = BelugaSim::new(asset);
+    let pres = BelugaPresentation::from_sim(&sim);
+    let owner = world.spawn((sim, pres, Transform::default())).id();
+    world.spawn((
+        BelugaMaskSource::new(owner, 0),
+        mask_layer,
+        Transform::default(),
+    ));
+
+    let mut runner = OffscreenRunner::new(
+        gpu,
+        app,
+        Some(main_target),
+        OffscreenRunnerConfig {
+            warmup_frames: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let expected_orange: [u8; 3] = std::array::from_fn(|c| linear_to_srgb_u8(orange_lin[c]));
+    let expected_bg: [u8; 3] = std::array::from_fn(|c| linear_to_srgb_u8(bg_lin[c]));
+    let world_to_px = |wx: f32, wy: f32| -> (u32, u32) {
+        (
+            (WIDTH as f32 * 0.5 + wx).round() as u32,
+            (HEIGHT as f32 * 0.5 - wy).round() as u32,
+        )
+    };
+    let assert_px = |pixels: &[u8], label: &str, wx: f32, wy: f32, expected: [u8; 3]| {
+        let (sx, sy) = world_to_px(wx, wy);
+        let actual = sample_pixel(pixels, sx, sy);
+        for c in 0..3 {
+            assert!(
+                actual[c].abs_diff(expected[c]) <= 6,
+                "{label} at ({sx},{sy}) ch {c}: actual={actual:?} expected={expected:?}"
+            );
+        }
+    };
+
+    // Frame A: bone 0 at x = -40, mask quad shifted +12 Y (y in [-16, +40]):
+    // (-40, +30) is bright orange, (-40, -30) is background (strictly verifying Y-flip),
+    // and (+40, +30) is background.
+    let mut output_a = None;
+    for _ in 0..3 {
+        output_a = Some(runner.step(Duration::from_millis(16)).unwrap());
+    }
+    let output_a = output_a.unwrap();
+    let pixels_a = runner.readback_primary(&output_a).unwrap();
+    assert_px(
+        &pixels_a,
+        "Frame A left-upper (-40, +30) masked orange",
+        -40.0,
+        30.0,
+        expected_orange,
+    );
+    assert_px(
+        &pixels_a,
+        "Frame A left-lower (-40, -30) background (Y-flip check)",
+        -40.0,
+        -30.0,
+        expected_bg,
+    );
+    assert_px(
+        &pixels_a,
+        "Frame A right-upper (+40, +30) background",
+        40.0,
+        30.0,
+        expected_bg,
+    );
+
+    // Frame B: activate clip 0 to translate bone 0 to x = +40 and advance a SINGLE 17ms frame
+    // to prove zero-lag single-frame live sync!
+    runner
+        .runtime_mut()
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.get_mut::<BelugaSim>(owner).unwrap().set_clip(
+                    0,
+                    0,
+                    true,
+                    0.0,
+                    MixBlend::First,
+                );
+            });
+        })
+        .unwrap();
+
+    let output_b = runner.step(Duration::from_millis(17)).unwrap();
+    let pixels_b = runner.readback_primary(&output_b).unwrap();
+
+    if let Some(out_path) =
+        std::env::var_os("BELUGA_GPU_READBACK_MOVING_MASK_OUT").map(PathBuf::from)
+    {
+        if let Some(dir) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        runner.write_primary_png(&output_b, &out_path).unwrap();
+        eprintln!(
+            "Wrote Beluga dynamic moving mask GPU readback PNG to {}",
+            out_path.display()
+        );
+    }
+
+    assert_px(
+        &pixels_b,
+        "Frame B left-upper (-40, +30) now background",
+        -40.0,
+        30.0,
+        expected_bg,
+    );
+    assert_px(
+        &pixels_b,
+        "Frame B right-upper (+40, +30) now masked orange",
+        40.0,
+        30.0,
+        expected_orange,
+    );
+    assert_px(
+        &pixels_b,
+        "Frame B right-lower (+40, -30) background (Y-flip check)",
+        40.0,
+        -30.0,
+        expected_bg,
     );
 
     runner.finish().unwrap();

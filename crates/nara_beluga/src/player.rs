@@ -11,7 +11,7 @@ use nara_app::{
 };
 use nara_asset::{AssetLoadSet, AssetSlotRevision, Assets, Handle};
 use nara_ecs::{
-    Component, Entity, Local, Message, MessageWriter, Query, Res, World,
+    Component, Entity, Local, Message, MessageWriter, Query, Res, Without, World,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
@@ -1098,6 +1098,69 @@ fn restore_mesh(mut world: DeferredWorld<'_>, context: HookContext) {
     }
 }
 
+fn restore_mask_mesh(mut world: DeferredWorld<'_>, context: HookContext) {
+    if let Some(publication) = world
+        .get_mut::<BelugaMaskSource>(context.entity)
+        .and_then(|mut source| source.publication.take())
+        && let Some(mut mesh) = world.get_mut::<DynamicMesh2d>(context.entity)
+        && publication.owns(&mesh)
+    {
+        *mesh = publication.previous;
+    }
+}
+
+/// Tier 2 presentation entity component that automatically publishes the deformed `source_slots`
+/// of an owner rig's Tier C [`beluga_core::ClipMaskData`] into its own [`DynamicMesh2d`] every
+/// frame.
+///
+/// Spawn this on a dedicated entity with a mask [`nara_render_data::RenderLayers`] targeted by an
+/// offscreen mask [`nara_render_data::Camera`], then bind the rendered
+/// [`nara_asset::RenderImage2d`] back onto the owner's [`BelugaAsset`] via
+/// [`BelugaAsset::bind_dynamic_mask_rt`] or [`BelugaAsset::with_mask_texture_bounds`].
+#[derive(Component, Debug, Clone)]
+#[require(DynamicMesh2d)]
+#[component(on_discard = restore_mask_mesh)]
+pub struct BelugaMaskSource {
+    pub owner: Entity,
+    pub mask_id: u16,
+    last_bounds: Option<[f32; 4]>,
+    published_owner: Option<Entity>,
+    published_mask_id: Option<u16>,
+    published_seq: u64,
+    publication: Option<MeshPublication>,
+}
+
+impl BelugaMaskSource {
+    /// Creates a dynamic mask-source publisher targeting `mask_id` on `owner`.
+    pub fn new(owner: Entity, mask_id: u16) -> Self {
+        Self {
+            owner,
+            mask_id,
+            last_bounds: None,
+            published_owner: None,
+            published_mask_id: None,
+            published_seq: 0,
+            publication: None,
+        }
+    }
+
+    /// Returns the owner rig entity whose presentation pose drives this mask source.
+    pub fn owner(&self) -> Entity {
+        self.owner
+    }
+
+    /// Returns the Tier C clip mask ID published by this entity.
+    pub fn mask_id(&self) -> u16 {
+        self.mask_id
+    }
+
+    /// Returns the tight rig-local AABB `[min_x, min_y, max_x, max_y]` of the last published mask
+    /// geometry, or `None` when empty or not yet published.
+    pub fn last_bounds(&self) -> Option<[f32; 4]> {
+        self.last_bounds
+    }
+}
+
 /// Tier 2 visual presentation component owning secondary springs and a presentation [`RigInstance`].
 ///
 /// Automatically requires [`DynamicMesh2d`] on the same entity. Removing or replacing this component
@@ -1111,6 +1174,8 @@ pub struct BelugaPresentation {
     pres_rig: RigInstance,
     published_revision: u64,
     published_asset_revision: u64,
+    publish_seq: u64,
+    last_publish_ok: bool,
     publication: Option<MeshPublication>,
     pub wind: [f32; 2],
     pub gravity: [f32; 2],
@@ -1126,6 +1191,8 @@ impl BelugaPresentation {
             pres_rig,
             published_revision: 0,
             published_asset_revision: 0,
+            publish_seq: 0,
+            last_publish_ok: false,
             publication: None,
             wind: [0.0, 0.0],
             gravity: [0.0, 0.0],
@@ -1246,7 +1313,11 @@ impl Plugin for BelugaPresentationPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_systems(
             CoreStage::PostUpdate,
-            sync_beluga_presentation.in_set(BelugaPresentationSet),
+            (
+                sync_beluga_presentation,
+                sync_beluga_mask_sources.after(sync_beluga_presentation),
+            )
+                .in_set(BelugaPresentationSet),
         )?;
         Ok(())
     }
@@ -1328,6 +1399,7 @@ fn sync_beluga_presentation(
             pres.springs = SpringRigState::new(&pres.pres_rig);
             pres.published_revision = 0;
             pres.published_asset_revision = 0;
+            pres.last_publish_ok = false;
         }
 
         let has_springs = !sim.rig.data.spring_chains.is_empty();
@@ -1351,6 +1423,7 @@ fn sync_beluga_presentation(
 
         let Some(mut mesh) = mesh else {
             pres.publication = None;
+            pres.last_publish_ok = false;
             failures.write(BelugaFailure {
                 entity,
                 error: BelugaError::MissingMesh,
@@ -1367,6 +1440,8 @@ fn sync_beluga_presentation(
             Ok(()) => {
                 pres.published_revision = sim.pose_revision;
                 pres.published_asset_revision = sim.asset_revision;
+                pres.publish_seq = pres.publish_seq.wrapping_add(1).max(1);
+                pres.last_publish_ok = true;
                 let published = mesh.snapshot();
                 if let Some(previous) = previous {
                     pres.publication = Some(MeshPublication {
@@ -1374,6 +1449,99 @@ fn sync_beluga_presentation(
                         published,
                     });
                 } else if let Some(publication) = &mut pres.publication {
+                    publication.published = published;
+                }
+            }
+            Err(error) => {
+                pres.last_publish_ok = false;
+                failures.write(BelugaFailure { entity, error });
+            }
+        }
+    }
+}
+
+fn sync_beluga_mask_sources(
+    owners: Query<(&BelugaSim, &BelugaPresentation)>,
+    mut sources: Query<
+        (Entity, &mut BelugaMaskSource, Option<&mut DynamicMesh2d>),
+        Without<BelugaPresentation>,
+    >,
+    mut scratch: Local<BelugaRenderScratch>,
+    mut failures: MessageWriter<BelugaFailure>,
+) {
+    for (entity, mut source, mesh) in &mut sources {
+        let Some(mut mesh) = mesh else {
+            if source.publication.is_some()
+                || source.last_bounds.is_some()
+                || source.published_seq != 0
+            {
+                let src = source.as_mut();
+                src.publication = None;
+                src.last_bounds = None;
+                src.published_owner = None;
+                src.published_mask_id = None;
+                src.published_seq = 0;
+            }
+            failures.write(BelugaFailure {
+                entity,
+                error: BelugaError::MissingMesh,
+            });
+            continue;
+        };
+
+        let Ok((sim, pres)) = owners.get(source.owner) else {
+            if source.published_owner.is_some() {
+                let src = source.as_mut();
+                if src.publication.as_ref().is_some_and(|p| p.owns(&mesh)) {
+                    mesh.begin_write();
+                    if mesh.finish_write().is_ok()
+                        && let Some(publication) = &mut src.publication
+                    {
+                        publication.published = mesh.snapshot();
+                    }
+                } else {
+                    src.publication = None;
+                }
+                src.last_bounds = None;
+                src.published_owner = None;
+                src.published_mask_id = None;
+                src.published_seq = 0;
+            }
+            continue;
+        };
+
+        if !pres.last_publish_ok {
+            continue;
+        }
+
+        let mesh_replaced = source.publication.as_ref().is_some_and(|p| !p.owns(&mesh));
+        let needs_sync = source.published_owner != Some(source.owner)
+            || source.published_mask_id != Some(source.mask_id)
+            || source.published_seq != pres.publish_seq
+            || mesh_replaced;
+        if !needs_sync {
+            continue;
+        }
+
+        let src = source.as_mut();
+        if src.publication.as_ref().is_some_and(|p| !p.owns(&mesh)) {
+            src.publication = None;
+        }
+        let previous = src.publication.is_none().then(|| mesh.clone());
+
+        match scratch.sync_mask_source(&pres.pres_rig, src.mask_id, sim.asset(), &mut mesh) {
+            Ok(bounds) => {
+                src.last_bounds = bounds;
+                src.published_owner = Some(src.owner);
+                src.published_mask_id = Some(src.mask_id);
+                src.published_seq = pres.publish_seq;
+                let published = mesh.snapshot();
+                if let Some(previous) = previous {
+                    src.publication = Some(MeshPublication {
+                        previous,
+                        published,
+                    });
+                } else if let Some(publication) = &mut src.publication {
                     publication.published = published;
                 }
             }

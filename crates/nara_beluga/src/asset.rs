@@ -4,7 +4,7 @@ use beluga_core::{
 };
 use nara_asset::{
     AssetError, AssetLoadContext, AssetLoader, AssetProductRef, AssetSlot, Handle, NpakEntryKind,
-    TextureRef, image::ImageAsset,
+    RenderImage2d, TextureRef, image::ImageAsset,
 };
 use std::sync::Arc;
 
@@ -34,6 +34,8 @@ pub enum BelugaError {
     UnsupportedClipScope(ClipScope),
     #[error("missing mask texture binding for clip mask {mask_id}")]
     MissingMask { mask_id: u16 },
+    #[error("missing clip mask definition for clip mask {mask_id}")]
+    MissingMaskDefinition { mask_id: u16 },
     #[error(transparent)]
     Mesh(#[from] nara_render_data::DynamicMesh2dError),
     #[error("invalid animation delta {0}")]
@@ -232,6 +234,36 @@ impl BelugaAsset {
         }
         self.mask_textures[idx] = Some(texture.into());
         self.mask_uv_bounds[idx] = Some(uv_bounds);
+        self
+    }
+
+    /// Binds an offscreen [`RenderImage2d`] render target as a live per-frame Tier C clipping mask
+    /// for `mask_id` with entity-local projection bounds `[min_x, min_y, max_x, max_y]`.
+    pub fn bind_dynamic_mask_rt(
+        &mut self,
+        mask_id: u16,
+        render_target: Handle<RenderImage2d>,
+        uv_bounds: [f32; 4],
+    ) {
+        let idx = usize::from(mask_id);
+        if self.mask_textures.len() <= idx {
+            self.mask_textures.resize(idx + 1, None);
+        }
+        if self.mask_uv_bounds.len() <= idx {
+            self.mask_uv_bounds.resize(idx + 1, None);
+        }
+        self.mask_textures[idx] = Some(TextureRef::render_target(render_target));
+        self.mask_uv_bounds[idx] = Some(uv_bounds);
+    }
+
+    /// Builder variant of [`Self::bind_dynamic_mask_rt`].
+    pub fn with_dynamic_mask_rt(
+        mut self,
+        mask_id: u16,
+        render_target: Handle<RenderImage2d>,
+        uv_bounds: [f32; 4],
+    ) -> Self {
+        self.bind_dynamic_mask_rt(mask_id, render_target, uv_bounds);
         self
     }
 

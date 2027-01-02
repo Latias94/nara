@@ -1,7 +1,7 @@
 use crate::{BelugaAsset, BelugaError};
 use beluga_core::{
-    AlphaEncoding, AttachmentData, BlendMode, ClipScope, RenderTape, RenderVertex, RigInstance,
-    emit_render_tape,
+    AlphaEncoding, AttachmentData, BlendMode, ClipScope, RenderScratch, RenderTape, RenderVertex,
+    RigInstance, emit_render_tape, emit_slots_render_tape_with_scratch,
 };
 use nara_asset::TextureRef;
 use nara_render_data::{
@@ -19,11 +19,13 @@ const _: () = {
     assert!(offset_of!(RenderVertex, dark_color) == offset_of!(DynamicVertex2d, dark_color));
 };
 
-/// Reusable per-system scratch buffer holding a [`RenderTape`] for zero-steady-state-allocation
+/// Reusable per-system scratch buffer holding [`RenderTape`]s for zero-steady-state-allocation
 /// publication into Nara's [`DynamicMesh2d`].
 #[derive(Default)]
 pub struct BelugaRenderScratch {
     tape: RenderTape,
+    mask_tape: RenderTape,
+    render_scratch: RenderScratch,
 }
 
 impl BelugaRenderScratch {
@@ -32,9 +34,14 @@ impl BelugaRenderScratch {
         Self::default()
     }
 
-    /// Returns the last emitted [`RenderTape`].
+    /// Returns the last emitted main [`RenderTape`].
     pub fn tape(&self) -> &RenderTape {
         &self.tape
+    }
+
+    /// Returns the last emitted mask-source [`RenderTape`].
+    pub fn mask_tape(&self) -> &RenderTape {
+        &self.mask_tape
     }
 
     /// Emits `rig` into the reusable [`RenderTape`] and publishes a complete double-buffered
@@ -125,14 +132,131 @@ impl BelugaRenderScratch {
         mesh.finish_write()?;
         Ok(())
     }
+
+    /// Emits only the `source_slots` of Tier C clip mask `mask_id` in their current deformed pose
+    /// into the reusable mask [`RenderTape`] (preserving full `GlueData` seam parity with zero
+    /// steady-state allocations) and publishes them into `mask_mesh` as unlit normal-blended draws.
+    ///
+    /// Returns the tight rig-local AABB `[min_x, min_y, max_x, max_y]` of the emitted mask
+    /// geometry, or `None` when no active vertices were emitted. On error, the previous published
+    /// snapshot in `mask_mesh` remains intact.
+    pub fn sync_mask_source(
+        &mut self,
+        rig: &RigInstance,
+        mask_id: u16,
+        asset: &BelugaAsset,
+        mask_mesh: &mut DynamicMesh2d,
+    ) -> Result<Option<[f32; 4]>, BelugaError> {
+        let mask = rig
+            .data
+            .clip_masks
+            .iter()
+            .find(|m| m.mask_id == mask_id)
+            .ok_or(BelugaError::MissingMaskDefinition { mask_id })?;
+
+        if !rig.data.glues.is_empty() {
+            preflight_capacity(rig)?;
+        }
+        preflight_slots_capacity(rig, &mask.source_slots)?;
+        emit_slots_render_tape_with_scratch(
+            rig,
+            &mask.source_slots,
+            &mut self.render_scratch,
+            &mut self.mask_tape,
+        );
+
+        if self.mask_tape.vertices.len() > MAX_MESH2D_VERTICES
+            || self.mask_tape.indices.len() > MAX_MESH2D_INDICES
+        {
+            return Err(BelugaError::Capacity {
+                vertices: self.mask_tape.vertices.len(),
+                max_vertices: MAX_MESH2D_VERTICES,
+                indices: self.mask_tape.indices.len(),
+                max_indices: MAX_MESH2D_INDICES,
+            });
+        }
+
+        mask_mesh.begin_write();
+        for draw in &self.mask_tape.draws {
+            let page = asset
+                .page(draw.atlas_page)
+                .ok_or(BelugaError::MissingPage {
+                    index: draw.atlas_page,
+                })?;
+
+            if matches!(page.texture, TextureRef::RenderTarget(_))
+                && draw.alpha_encoding == AlphaEncoding::Straight
+            {
+                return Err(BelugaError::RenderTargetStraightAlpha {
+                    index: draw.atlas_page,
+                });
+            }
+
+            let mut batch =
+                DynamicDraw2d::new(page.texture.clone(), draw.first_index, draw.index_count);
+            batch.blend = DynamicBlend2d::Normal;
+            batch.alpha_encoding = match draw.alpha_encoding {
+                AlphaEncoding::Straight => AlphaEncoding2d::Straight,
+                AlphaEncoding::Premultiplied => AlphaEncoding2d::Premultiplied,
+            };
+            batch.two_color = false;
+            batch.normal_texture = None;
+            batch.lit = false;
+            batch.mask_texture = None;
+            batch.mask_invert = false;
+            batch.mask_uv_bounds = None;
+            mask_mesh.push_draw(batch);
+        }
+
+        let vertices: &[DynamicVertex2d] = bytemuck::cast_slice(&self.mask_tape.vertices);
+        mask_mesh.extend_vertices(vertices);
+        mask_mesh.extend_indices(&self.mask_tape.indices);
+        mask_mesh.finish_write()?;
+
+        Ok(compute_vertices_aabb(&self.mask_tape.vertices))
+    }
+}
+
+fn compute_vertices_aabb(vertices: &[RenderVertex]) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in vertices {
+        let [x, y] = v.position;
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        if x < min_x {
+            min_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    }
+    if min_x <= max_x && min_y <= max_y {
+        Some([min_x, min_y, max_x, max_y])
+    } else {
+        None
+    }
 }
 
 fn preflight_capacity(rig: &RigInstance) -> Result<(), BelugaError> {
+    preflight_slots_capacity(rig, rig.effective_draw_order())
+}
+
+fn preflight_slots_capacity(rig: &RigInstance, slots: &[u16]) -> Result<(), BelugaError> {
     let mut total_verts: usize = 0;
     let mut total_indices: usize = 0;
     let data = &rig.data;
 
-    for &slot_idx in rig.effective_draw_order() {
+    for &slot_idx in slots {
         let s_idx = slot_idx as usize;
         let (Some(slot_state), Some(slot_data)) =
             (rig.effective_slots().get(s_idx), data.slots.get(s_idx))
