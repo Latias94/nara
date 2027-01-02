@@ -260,39 +260,22 @@ pub(in crate::native_ui) fn route_world_ui(
                     .entry((window, seat))
                     .or_insert_with(|| NavigationRoute::new(window, seat));
                 route.sync_revision(settings.maps.evaluator().revision(seat));
+                let ime_client = windows
+                    .iter()
+                    .find(|(w, ..)| w.id == window)
+                    .map(|(_, _, _, client)| *client)
+                    .unwrap_or_default();
                 let keyboard = KeyboardBatch::new(
                     window,
                     seat,
                     world_stamp,
+                    ime_client,
                     seats,
                     settings.menus.as_deref(),
                     &projection.screen.order,
                 );
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
-                if matches!(
-                    edge.kind,
-                    InputEdgeKind::Ime(_) | InputEdgeKind::Text(_) | InputEdgeKind::Key { .. }
-                ) && !gamepad
-                    && !keyboard_targets
-                        .iter()
-                        .any(|id| surfaces.get(id).is_some_and(Surface::has_interactive_modal))
-                    && let Some((_, _, _, client)) = windows.iter().find(|(w, ..)| w.id == window)
-                    && let Some((&id, _)) = surfaces.iter().find(|(id, s)| {
-                        seats.pointer_seat(**id) == Some(seat)
-                            && settings
-                                .menus
-                                .as_deref()
-                                .is_none_or(|menus| menus.admits(window, seat, **id, true))
-                            && s.owns_world_ime(window, *client)
-                            && world_stamp.is_none_or(|stamp| {
-                                s.world_focus_presentation(window, stamp).is_none()
-                            })
-                    })
-                {
-                    keyboard_targets.clear();
-                    keyboard_targets.push(id);
-                }
                 let editing = !gamepad
                     && matches!(edge.kind, InputEdgeKind::Key { .. })
                     && keyboard_targets.iter().any(|id| {
@@ -478,10 +461,16 @@ pub(in crate::native_ui) fn route_world_ui(
             .pointer
             .presentation_stamp(window)
             .filter(|_| !stale.contains_key(&window));
+        let ime_client = windows
+            .iter()
+            .find(|(w, ..)| w.id == window)
+            .map(|(_, _, _, client)| *client)
+            .unwrap_or_default();
         let keyboard = KeyboardBatch::new(
             window,
             seat,
             world_stamp,
+            ime_client,
             seats,
             settings.menus.as_deref(),
             &projection.screen.order,
@@ -619,6 +608,10 @@ pub(in crate::native_ui) fn route_world_ui(
                 .or_else(|| world_mouse.map(|(_, cursor)| cursor));
             hint.set_if_neq(cursor.unwrap_or_default());
         }
+        let ui_owned = *client != WindowImeClient::default()
+            && surfaces
+                .values()
+                .any(|s| s.ime_client.is_some_and(|(_, _, c)| c == *client));
         let next_ime = if focused {
             window_ime(
                 &mut surfaces,
@@ -645,7 +638,7 @@ pub(in crate::native_ui) fn route_world_ui(
             ime_windows.insert(window_id);
             ime.set_if_neq(intent);
             client.set_if_neq(owner);
-        } else if ime_windows.remove(&window_id) || detached.contains(&window_id) {
+        } else if ime_windows.remove(&window_id) || detached.contains(&window_id) || ui_owned {
             ime.set_if_neq(WindowImeState::default());
             client.set_if_neq(WindowImeClient::default());
         }

@@ -79,16 +79,18 @@ impl RenderPass for History {
         let valid = pair.history_valid;
         let after = ctx.remaining_attachment_bytes().unwrap();
         let pair_bytes = 8 * u64::from(desc.size.width) * u64::from(desc.size.height);
-        let added = if valid { 0 } else { pair_bytes };
         let resized = matches!(frame % 16, 4 | 8 | 12);
         assert_eq!(valid, !resized && !cold);
-        assert_eq!(before - after, added + u64::from(first && new_image) * 64);
-        // Both outputs are planned up front. Late histories and decoded backing
-        // must be charged exactly once, including the first frame after recovery.
+        assert_eq!(
+            before - after,
+            pair_bytes + u64::from(first && new_image) * 64
+        );
+        // Both outputs are planned up front. Active history pairs and decoded backing
+        // stay charged against the attachment budget on both cold and warm frames.
         let outputs = 2 * 4 * u64::from(desc.size.width) * u64::from(desc.size.height);
         let depth = 4 * u64::from(desc.size.width) * u64::from(desc.size.height);
         let leases = outputs + depth + u64::from(cold) * 256;
-        let histories = if first { added } else { 2 * added };
+        let histories = if first { pair_bytes } else { 2 * pair_bytes };
         assert_eq!(
             ACTIVE - after,
             leases + histories + u64::from(new_image) * 64

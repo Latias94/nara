@@ -1,9 +1,13 @@
 use fret_core::{InputEvent, InputResponse, SeatId, input::KeyCode};
 use nara_input::InputSeatId;
 use nara_render_core::RenderPresentationStamp;
-use nara_window::WindowId;
+use nara_window::{WindowId, WindowImeClient};
 
-use crate::{UiId, surface::Surface};
+use crate::{
+    UiId, UiSurfaceMode,
+    overlay::{PrimaryImeResolution, resolve_primary_ime},
+    surface::Surface,
+};
 
 use super::{ActiveUiSeats, Output, Surfaces};
 
@@ -11,6 +15,7 @@ pub(super) struct KeyboardBatch<'a, 'w> {
     window: WindowId,
     seat: InputSeatId,
     world_stamp: Option<RenderPresentationStamp>,
+    ime_client: WindowImeClient,
     seats: &'a ActiveUiSeats<'w>,
     menus: Option<&'a crate::navigation::MenuScopes>,
     screens: &'a [UiId],
@@ -21,6 +26,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
         window: WindowId,
         seat: InputSeatId,
         world_stamp: Option<RenderPresentationStamp>,
+        ime_client: WindowImeClient,
         seats: &'a ActiveUiSeats<'w>,
         menus: Option<&'a crate::navigation::MenuScopes>,
         screens: &'a [UiId],
@@ -29,6 +35,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             window,
             seat,
             world_stamp,
+            ime_client,
             seats,
             menus,
             screens,
@@ -50,20 +57,49 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             (gamepad && tree.focused_for_seat(SeatId(self.seat.get())).is_some())
                 || (self.seats.pointer_seat(id) == Some(self.seat) && tree.focused().is_some())
         };
-        let screen_eligible = |id: UiId| {
+        let screen_eligible = |id: UiId, surface: &Surface| {
             eligible(id)
-                && surfaces.get(&id).is_some_and(|surface| {
-                    surface.routing.endpoint_available()
-                        && surface
-                            .route_owner
-                            .is_some_and(|(owner, _)| owner == self.window)
-                })
+                && surface.world.visible
+                && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                && surface.routing.endpoint_available()
+                && surface
+                    .route_owner
+                    .is_some_and(|(owner, _)| owner == self.window)
         };
-        if let Some(modal_screen) = self.screens.iter().copied().find(|&id| {
-            screen_eligible(id)
-                && surfaces
-                    .get(&id)
-                    .is_some_and(Surface::has_interactive_modal)
+        if !gamepad {
+            match resolve_primary_ime(
+                surfaces,
+                self.window,
+                self.world_stamp,
+                self.ime_client,
+                eligible,
+                screen_eligible,
+            ) {
+                PrimaryImeResolution::ModalScreen(id)
+                | PrimaryImeResolution::RetainedWorldIme(id)
+                | PrimaryImeResolution::PresentedWorldIme(id) => {
+                    targets.push(id);
+                    return;
+                }
+                PrimaryImeResolution::ScreenIme(id) => {
+                    targets.extend(self.screens.iter().copied().filter(|&screen| {
+                        surfaces
+                            .get(&screen)
+                            .is_some_and(|surface| screen_eligible(screen, surface))
+                    }));
+                    if let Some(index) = targets.iter().position(|&candidate| candidate == id) {
+                        targets[..=index].rotate_right(1);
+                    } else {
+                        targets.insert(0, id);
+                    }
+                    return;
+                }
+                PrimaryImeResolution::None => {}
+            }
+        } else if let Some(modal_screen) = self.screens.iter().copied().find(|&id| {
+            surfaces.get(&id).is_some_and(|surface| {
+                screen_eligible(id, surface) && surface.has_interactive_modal()
+            })
         }) {
             targets.push(modal_screen);
             return;
@@ -81,12 +117,11 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             targets.push(id);
             return;
         }
-        targets.extend(
-            self.screens
-                .iter()
-                .copied()
-                .filter(|&id| screen_eligible(id)),
-        );
+        targets.extend(self.screens.iter().copied().filter(|&id| {
+            surfaces
+                .get(&id)
+                .is_some_and(|surface| screen_eligible(id, surface))
+        }));
         if let Some(index) = targets.iter().position(|&id| {
             surfaces
                 .get(&id)

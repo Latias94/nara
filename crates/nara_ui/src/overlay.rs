@@ -44,8 +44,8 @@ use glyphs::{FretBudget, GlyphWakes, PrewarmCursor, apply_renderer_policy};
 #[cfg(test)]
 use gpu::release_peer_pins;
 use gpu::{BackdropFallback, RenderAdmission};
-pub(crate) use ime::window_ime;
-use ime::{clear_cursor, set_ime};
+pub(crate) use ime::{PrimaryImeResolution, resolve_primary_ime, window_ime};
+use ime::{clear_cursor, set_ime, window_is_focused};
 use resources::RenderResources;
 
 #[derive(Clone, Copy)]

@@ -356,13 +356,13 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
     let mut renderer = Renderer::new(gpu.clone());
     ui.install_overlays(renderer.passes_mut()).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let world = World::new();
+    let mut world = World::new();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         viewport: ViewportRect::from_extent(extent).unwrap(),
         ..view(Mat4::IDENTITY)
     });
-    let render = |renderer: &mut Renderer, index| {
+    let mut render = |renderer: &mut Renderer, index| {
         let packet = build_render_frame_packet_for_source(
             generation,
             index,
@@ -374,7 +374,8 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
         )
         .unwrap()
         .unwrap();
-        renderer
+        let target = packet.target();
+        let mut report = renderer
             .render_to_view(
                 &world,
                 &RenderInput::capture(&world, packet),
@@ -385,6 +386,14 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
                 },
             )
             .unwrap();
+        renderer
+            .present_window(&mut world, &mut report, target)
+            .unwrap();
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
         readback(&gpu, &color, extent)
     };
     let warm_pixels = render(&mut renderer, 1);
@@ -592,8 +601,9 @@ fn render_surface_pair(compact: bool) {
         )
         .unwrap()
         .unwrap();
+        let target = packet.target();
         let input = RenderInput::capture(&world, packet);
-        renderer
+        let mut report = renderer
             .render_to_view(
                 &world,
                 &input,
@@ -604,9 +614,13 @@ fn render_surface_pair(compact: bool) {
                 },
             )
             .unwrap();
+        renderer
+            .present_window(&mut world, &mut report, target)
+            .unwrap();
         gpu.device()
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+        renderer.poll_gpu().unwrap();
         renderer.check_errors().unwrap();
         let work = ui.work(panel).unwrap();
         assert!(work.draw_calls > 0 && work.glyphs > 0);
@@ -2276,5 +2290,274 @@ fn window_ime_does_not_let_non_text_focus_starve_sibling_text_input() {
         assert!(state.enabled);
         assert_eq!(surfaces[&screen_id].ime_client.unwrap().2, client);
         assert!(surfaces[&world_id].ime_client.is_none());
+    }
+}
+
+#[test]
+fn surface_detach_and_unfocused_presentation_clear_ime_client_and_observation() {
+    use fret_core::{InputEvent, Utf16Range};
+
+    let mut views = ExtractedViews::default();
+    views.push(view(Mat4::IDENTITY));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let make_packet = |window: &Window, index: u64| {
+        build_render_frame_packet_for_source(
+            source,
+            index,
+            Some(window.id),
+            [window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    // Case 1: on_surface_detached clears surface.ime_client, observation.ime, and window IME.
+    {
+        let window = Window {
+            focused: true,
+            resolution: WindowResolution::new(100, 100),
+            ..Default::default()
+        };
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                window.clone(),
+                WindowImeState::default(),
+                WindowImeClient::default(),
+            ))
+            .id();
+        let mut ui = Ui::default();
+        let (mut doc, _) = focusable_panel_doc(true);
+        doc.dispatch(InputEvent::ImePreedit {
+            text: "ni".into(),
+            selection_utf16: Some(Utf16Range::new(0, 2)),
+        });
+        let layout_revision = doc.settled_layout_revision();
+        let id = ui.mount_overlay(doc);
+        let mut overlay = FretOverlay::new(&ui, OverlayKind::Screen);
+        let packet = make_packet(&window, 1);
+        let stamp = packet.presentation_stamp();
+        overlay.pending.insert(
+            (window.id, stamp),
+            vec![RecordedSurface {
+                binding_generation: 0,
+                layout_revision,
+                id,
+                target: RenderTarget::Window(window.id),
+                stamp,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            }],
+        );
+        overlay.on_presented(&mut world, &packet).unwrap();
+        {
+            let surfaces = ui.surfaces.borrow();
+            let obs = surfaces[&id].document.inner.observation.ime;
+            assert!(surfaces[&id].ime_client.is_some());
+            assert!(obs.client_current && obs.composing && obs.enabled);
+        }
+
+        overlay.on_surface_detached(&mut world);
+        {
+            let surfaces = ui.surfaces.borrow();
+            let obs = surfaces[&id].document.inner.observation.ime;
+            assert!(surfaces[&id].ime_client.is_none());
+            assert!(!obs.client_current && !obs.composing && !obs.enabled);
+        }
+        assert_eq!(
+            *world.get::<WindowImeState>(entity).unwrap(),
+            WindowImeState::default()
+        );
+        assert_eq!(
+            *world.get::<WindowImeClient>(entity).unwrap(),
+            WindowImeClient::default()
+        );
+    }
+
+    // Case 2: Unfocused on_presented never populates observation.ime and clears any prior client.
+    {
+        let mut window = Window {
+            focused: false,
+            resolution: WindowResolution::new(100, 100),
+            ..Default::default()
+        };
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                window.clone(),
+                WindowImeState::default(),
+                WindowImeClient::default(),
+            ))
+            .id();
+        let mut ui = Ui::default();
+        let (mut doc, _) = focusable_panel_doc(true);
+        doc.dispatch(InputEvent::ImePreedit {
+            text: "ni".into(),
+            selection_utf16: Some(Utf16Range::new(0, 2)),
+        });
+        let layout_revision = doc.settled_layout_revision();
+        let id = ui.mount_overlay(doc);
+        let mut overlay = FretOverlay::new(&ui, OverlayKind::Screen);
+
+        // First presentation while unfocused must leave ime_client and observation.ime cleared.
+        let packet1 = make_packet(&window, 1);
+        let stamp1 = packet1.presentation_stamp();
+        overlay.pending.insert(
+            (window.id, stamp1),
+            vec![RecordedSurface {
+                binding_generation: 0,
+                layout_revision,
+                id,
+                target: RenderTarget::Window(window.id),
+                stamp: stamp1,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            }],
+        );
+        overlay.on_presented(&mut world, &packet1).unwrap();
+        {
+            let surfaces = ui.surfaces.borrow();
+            let obs = surfaces[&id].document.inner.observation.ime;
+            assert!(surfaces[&id].ime_client.is_none());
+            assert!(!obs.client_current && !obs.composing && !obs.enabled);
+        }
+
+        // Focus window, present -> IME enabled; then unfocus and present again -> cleared.
+        window.focused = true;
+        world.get_mut::<Window>(entity).unwrap().focused = true;
+        let packet2 = make_packet(&window, 2);
+        let stamp2 = packet2.presentation_stamp();
+        overlay.pending.insert(
+            (window.id, stamp2),
+            vec![RecordedSurface {
+                binding_generation: 0,
+                layout_revision,
+                id,
+                target: RenderTarget::Window(window.id),
+                stamp: stamp2,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            }],
+        );
+        overlay.on_presented(&mut world, &packet2).unwrap();
+        assert!(
+            ui.surfaces.borrow()[&id]
+                .document
+                .inner
+                .observation
+                .ime
+                .client_current
+        );
+
+        window.focused = false;
+        world.get_mut::<Window>(entity).unwrap().focused = false;
+        let packet3 = make_packet(&window, 3);
+        let stamp3 = packet3.presentation_stamp();
+        overlay.pending.insert(
+            (window.id, stamp3),
+            vec![RecordedSurface {
+                binding_generation: 0,
+                layout_revision,
+                id,
+                target: RenderTarget::Window(window.id),
+                stamp: stamp3,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            }],
+        );
+        overlay.on_presented(&mut world, &packet3).unwrap();
+        {
+            let surfaces = ui.surfaces.borrow();
+            let obs = surfaces[&id].document.inner.observation.ime;
+            assert!(surfaces[&id].ime_client.is_none());
+            assert!(!obs.client_current && !obs.composing && !obs.enabled);
+        }
+        assert_eq!(
+            *world.get::<WindowImeState>(entity).unwrap(),
+            WindowImeState::default()
+        );
+        assert_eq!(
+            *world.get::<WindowImeClient>(entity).unwrap(),
+            WindowImeClient::default()
+        );
+    }
+}
+
+#[test]
+fn causality_publish_refreshes_consecutive_invalid_geometry_screen_presentations() {
+    use crate::{UiCausalState, UiPlugin};
+    use nara_app::App;
+    use nara_input::InputPlugin;
+
+    let mut app = App::new();
+    app.add_plugins((nara_asset::AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let window = Window {
+        focused: true,
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    app.world_mut().unwrap().spawn(window.clone());
+
+    let (mut doc, _) = focusable_panel_doc(false);
+    let stale_layout = doc.settled_layout_revision();
+    doc.prepare(ViewportMetrics::new([220., 120.]), 1., 0.)
+        .unwrap();
+    assert_ne!(doc.settled_layout_revision(), stale_layout);
+    let id = app
+        .world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .mount_overlay(doc);
+
+    let mut overlay = FretOverlay::new(app.world().non_send::<Ui>(), OverlayKind::Screen);
+    let mut views = ExtractedViews::default();
+    views.push(view(Mat4::IDENTITY));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    for frame_index in [4_u64, 5_u64] {
+        let packet = build_render_frame_packet_for_source(
+            source,
+            frame_index,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let stamp = packet.presentation_stamp();
+        overlay.pending.insert(
+            (window.id, stamp),
+            vec![RecordedSurface {
+                binding_generation: 0,
+                layout_revision: stale_layout,
+                id,
+                target: RenderTarget::Window(window.id),
+                stamp,
+                work: Default::default(),
+                world: None,
+                world_input_revision: 0,
+            }],
+        );
+        overlay
+            .on_presented(app.world_mut().unwrap(), &packet)
+            .unwrap();
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+
+        let snap = app.world().resource::<UiCausalState>().snapshot();
+        assert!(app.world().non_send::<Ui>().presentation(id).is_none());
+        assert!(!snap.presentation.geometry_valid);
+        assert_eq!(snap.presentation.layout_revision, stale_layout);
+        assert_eq!(snap.presentation.frame_index, frame_index);
+        assert_eq!(snap.presentation.presentation_sequence, frame_index);
     }
 }
