@@ -708,3 +708,187 @@ fn indexed_undo_budget_includes_canonical_key_path_storage() {
     assert!(!tx.commit().unwrap().is_available());
     assert_eq!(caps.read_field(&world, entity, &id, &key), Ok(2u32.into()));
 }
+
+#[test]
+fn undo_geometric_growth_enforces_exact_budget_and_scales_on_large_batches() {
+    #[derive(Component, Schema)]
+    #[schema(id = "game.Counter", version = 1)]
+    struct Counter {
+        value: u32,
+    }
+    let id = ComponentTypeId::new(Counter::COMPONENT_ID);
+    let path: ComponentFieldPath = "value".parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Counter>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+
+    // Measure exact budget for 5 writes in one transaction (geometric growth would otherwise
+    // over-allocate capacity 8; bounded growth must clamp capacity to fit within the exact budget).
+    let mut world = World::new();
+    let entities: Vec<_> = (0..5)
+        .map(|i| world.spawn(Counter { value: i }).id())
+        .collect();
+    let mut probe_tx = caps.begin_transaction(&mut world);
+    for (i, &entity) in entities.iter().enumerate() {
+        probe_tx
+            .write_field(entity, &id, &path, (i as u32 + 100).into())
+            .unwrap();
+    }
+    let probe_undo = probe_tx.commit().unwrap();
+    // Exact budget for 5 writes with zero spare capacity: compute per-write delta from 1 vs 2 writes.
+    let mut one_tx = caps.begin_transaction(&mut world);
+    one_tx
+        .write_field(entities[0], &id, &path, 200u32.into())
+        .unwrap();
+    let one_bytes = one_tx.commit().unwrap().retained_bytes();
+    let mut two_tx = caps.begin_transaction(&mut world);
+    for (i, &entity) in entities[..2].iter().enumerate() {
+        two_tx
+            .write_field(entity, &id, &path, (300 + i as u32).into())
+            .unwrap();
+    }
+    let two_bytes = two_tx.commit().unwrap().retained_bytes();
+    let per_write = two_bytes - one_bytes;
+    let exact_five_budget = one_bytes + 4 * per_write;
+    assert!(probe_undo.retained_bytes() >= exact_five_budget);
+
+    // Exact budget for 5 writes succeeds and stays strictly within `exact_five_budget`.
+    let mut tight_tx = caps
+        .begin_transaction(&mut world)
+        .with_undo_budget(exact_five_budget);
+    for (i, &entity) in entities.iter().enumerate() {
+        tight_tx
+            .write_field(entity, &id, &path, (400 + i as u32).into())
+            .unwrap();
+        assert!(tight_tx.undo_available());
+        assert!(tight_tx.undo_retained_bytes() <= exact_five_budget);
+    }
+    let tight_undo = tight_tx.commit().unwrap();
+    assert!(tight_undo.is_available());
+    assert!(tight_undo.retained_bytes() <= exact_five_budget);
+
+    // One byte below the exact 5-write budget discards on the 5th write without exceeding budget.
+    let mut too_tight_tx = caps
+        .begin_transaction(&mut world)
+        .with_undo_budget(exact_five_budget - 1);
+    for (i, &entity) in entities.iter().enumerate() {
+        too_tight_tx
+            .write_field(entity, &id, &path, (500 + i as u32).into())
+            .unwrap();
+        assert!(too_tight_tx.undo_retained_bytes() < exact_five_budget);
+        assert_eq!(too_tight_tx.undo_available(), i < 4);
+    }
+    assert!(!too_tight_tx.commit().unwrap().is_available());
+
+    // Large-batch staging + `append` scaling: 1,000 entities x 2 batches -> fast linear scaling,
+    // accurate drift detection, and full atomic replay.
+    let mut big_world = World::new();
+    let big_entities: Vec<_> = (0..1_000)
+        .map(|i| big_world.spawn(Counter { value: i }).id())
+        .collect();
+    let start = std::time::Instant::now();
+    let mut tx1 = caps.begin_transaction(&mut big_world);
+    for (i, &entity) in big_entities.iter().enumerate() {
+        tx1.write_field(entity, &id, &path, (10_000 + i as u32).into())
+            .unwrap();
+    }
+    let mut combined = tx1.commit().unwrap();
+    let mut tx2 = caps.begin_transaction(&mut big_world);
+    for (i, &entity) in big_entities.iter().enumerate() {
+        tx2.write_field(entity, &id, &path, (20_000 + i as u32).into())
+            .unwrap();
+    }
+    let second = tx2.commit().unwrap();
+    let budget = combined.retained_bytes() + second.retained_bytes();
+    combined.append(second, &caps, &big_world, budget);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "large batch append took {:?}",
+        start.elapsed()
+    );
+    assert!(combined.is_available());
+    assert!(combined.retained_bytes() <= budget);
+    assert_eq!(combined.matches_current(&caps, &big_world), Ok(true));
+    let redo = combined.replay(&caps, &mut big_world).unwrap();
+    for (i, &entity) in big_entities.iter().enumerate() {
+        assert_eq!(big_world.get::<Counter>(entity).unwrap().value, i as u32);
+    }
+    redo.replay(&caps, &mut big_world).unwrap();
+    for (i, &entity) in big_entities.iter().enumerate() {
+        assert_eq!(
+            big_world.get::<Counter>(entity).unwrap().value,
+            20_000 + i as u32
+        );
+    }
+}
+
+#[test]
+fn append_hash_overlap_preserves_descendant_ancestor_and_sibling_drift_semantics() {
+    #[derive(Component, Schema)]
+    #[schema(id = "game.NestedItems", version = 1)]
+    struct NestedItems {
+        items: Vec<u32>,
+        other: Vec<u32>,
+    }
+    let id = ComponentTypeId::new(NestedItems::COMPONENT_ID);
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<NestedItems>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+
+    let mut world = World::new();
+    let e1 = world
+        .spawn(NestedItems {
+            items: vec![1, 2],
+            other: vec![10, 20],
+        })
+        .id();
+    let e2 = world
+        .spawn(NestedItems {
+            items: vec![3, 4],
+            other: vec![30, 40],
+        })
+        .id();
+
+    // Commit 1 writes ancestor `items` on e1 and sibling `other[0]` on e1 and `items[0]` on e2.
+    let mut tx1 = caps.begin_transaction(&mut world);
+    tx1.write_field(
+        e1,
+        &id,
+        &"items".parse().unwrap(),
+        ComponentValue::List(vec![11u32.into(), 22u32.into()]),
+    )
+    .unwrap();
+    tx1.write_field(e1, &id, &"other[0]".parse().unwrap(), 100u32.into())
+        .unwrap();
+    tx1.write_field(e2, &id, &"items[0]".parse().unwrap(), 33u32.into())
+        .unwrap();
+    let mut undo = tx1.commit().unwrap();
+
+    // Commit 2 writes descendant `items[1]` on e1 (overlapping ancestor `items` on e1),
+    // leaving `other[0]` on e1 and `items[0]` on e2 disjoint.
+    let mut tx2 = caps.begin_transaction(&mut world);
+    tx2.write_field(e1, &id, &"items[1]".parse().unwrap(), 99u32.into())
+        .unwrap();
+    undo.append(tx2.commit().unwrap(), &caps, &world, usize::MAX);
+
+    assert!(undo.is_available());
+    assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+
+    // External drift on untouched sibling `other[0]` on e1 MUST still be detected!
+    world.get_mut::<NestedItems>(e1).unwrap().other[0] = 777;
+    assert_eq!(undo.matches_current(&caps, &world), Ok(false));
+    world.get_mut::<NestedItems>(e1).unwrap().other[0] = 100;
+    assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+
+    // External drift on untouched entity `e2`'s `items[0]` MUST still be detected!
+    world.get_mut::<NestedItems>(e2).unwrap().items[0] = 888;
+    assert_eq!(undo.matches_current(&caps, &world), Ok(false));
+    world.get_mut::<NestedItems>(e2).unwrap().items[0] = 33;
+    assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+
+    // Replay restores both entities atomically.
+    undo.replay(&caps, &mut world).unwrap();
+    assert_eq!(world.get::<NestedItems>(e1).unwrap().items, [1, 2]);
+    assert_eq!(world.get::<NestedItems>(e1).unwrap().other, [10, 20]);
+    assert_eq!(world.get::<NestedItems>(e2).unwrap().items, [3, 4]);
+}

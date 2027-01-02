@@ -167,3 +167,62 @@ msgstr[1] "one"
             .contains("unsupported Plural-Forms expression")
     );
 }
+
+#[test]
+fn parse_po_entries_shares_exact_lexer_and_validation_rules() {
+    let po = "\u{feff}\
+msgid \"\"
+msgstr \"\"
+\"Content-Type: text/plain; charset=UTF-8\\n\"
+
+#, fuzzy
+msgid \"draft\"
+msgstr \"skip me\"
+
+#, fuzzy
+#~ msgid \"old\"
+#~ msgstr \"obsolete\"
+msgctxt \"ui\"
+msgid \"ok\"
+msgstr \"\\xC3\\251\\344\\270\\255\"
+
+msgid \"item\"
+msgid_plural \"items\"
+msgstr[1] \"many\"
+msgstr[0] \"one\"
+";
+    let entries = parse_po_entries(po).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].is_header());
+    assert_eq!(entries[1].context.as_deref(), Some("ui"));
+    assert_eq!(entries[1].id, "ok");
+    assert!(!entries[1].fuzzy);
+    assert_eq!(
+        entries[1].translation,
+        PoTranslation::Singular("é中".into())
+    );
+    assert_eq!(
+        entries[2].translation,
+        PoTranslation::Plural {
+            plural_id: "items".into(),
+            forms: std::collections::BTreeMap::from([(0, "one".into()), (1, "many".into())]),
+        }
+    );
+
+    // Malformed ordering, duplicates, missing msgstr, gaps, and byte overflow all fail cleanly.
+    for bad in [
+        "msgstr \"before_id\"\nmsgid \"a\"\n",
+        "msgid \"a\"\nmsgstr \"x\"\nmsgstr \"y\"\n",
+        "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"one\"\nmsgstr[2] \"gap\"\n",
+        "msgid \"a\"\nmsgid_plural \"b\"\n",
+        "msgid \"a\"\nmsgstr \"\\x100\"\n",
+    ] {
+        assert!(
+            matches!(
+                parse_po_entries(bad),
+                Err(LocalizationSourceError::Po { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+}
