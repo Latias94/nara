@@ -442,6 +442,10 @@ impl CompiledSkinLayout {
 /// [`Self::with_ecs_sync_palette_joints`] or [`Self::mark_ecs_sync_palette_joint`] switches to
 /// selective writeback over the requested joints and all of their ancestors so world-space
 /// sockets and constraints always receive exact parent transforms.
+///
+/// Flat rendering applies `pose.root()` as a local offset relative to the pose owner
+/// (the mesh by default), or to `ModelPoseRoot` when the owner is a node inside the model.
+/// ECS writeback only copies bone locals. Keep the offset at `Affine3A::IDENTITY` for parity.
 #[derive(Clone, Debug, Component)]
 pub struct SkinPoseBuffer3d {
     layout: Arc<CompiledSkinLayout>,
@@ -507,8 +511,19 @@ fn clip_bindings_eq(a: Option<&prepose::ClipBinding>, b: Option<&prepose::ClipBi
     }
 }
 
-/// Scene nodes take precedence over palette bindings, including non-joint ancestors.
+#[cfg(feature = "runtime")]
 pub(crate) fn bone_entity(
+    buffer: Option<&SkinPoseBuffer3d>,
+    skin: Option<&MeshSkin3d>,
+    index: usize,
+) -> Option<Entity> {
+    let skin = skin.filter(|skin| buffer.is_none_or(|b| skin.can_map_bones(b)));
+    bound_bone_entity(buffer, skin, index)
+}
+
+/// Batch callers check scene compatibility once before walking the bones. Explicit scene
+/// entities take precedence, including non-joint ancestors outside the mesh palette.
+fn bound_bone_entity(
     buffer: Option<&SkinPoseBuffer3d>,
     skin: Option<&MeshSkin3d>,
     index: usize,
@@ -520,9 +535,10 @@ pub(crate) fn bone_entity(
         return Some(entity);
     }
     let skin = skin?;
-    let palette = match buffer
-        .map(SkinPoseBuffer3d::layout)
-        .or_else(|| skin.compiled_layout())
+    // The buffer supplies DFS indices, but only the mesh owns the order of its joints.
+    let palette = match skin
+        .compiled_layout()
+        .or_else(|| buffer.map(SkinPoseBuffer3d::layout))
     {
         Some(layout) => layout.dfs_to_palette(afterpose::BoneId(u16::try_from(index).ok()?))?,
         None => index,
@@ -764,8 +780,9 @@ impl SkinPoseBuffer3d {
     }
 
     fn sync_transforms(&self, world: &mut World, skin: Option<&MeshSkin3d>) {
+        let skin = skin.filter(|skin| skin.can_map_bones(self));
         let mut write = |bone: afterpose::BoneId| {
-            let entity = bone_entity(Some(self), skin, bone.index());
+            let entity = bound_bone_entity(Some(self), skin, bone.index());
             if let Some(mut local) = entity.and_then(|e| world.get_mut::<Transform>(e))
                 && let Some(&value) = self.pose.locals().get(bone.index())
             {
@@ -1035,9 +1052,15 @@ impl MeshSkin3d {
         true
     }
 
-    // Different skins may share a scene. Independently compiled copies must agree on
-    // authored-node remapping as well as the DFS hierarchy and rest transforms.
-    fn matching_layout(&self, buffer: &SkinPoseBuffer3d) -> Option<&CompiledSkinLayout> {
+    fn can_map_bones(&self, buffer: &SkinPoseBuffer3d) -> bool {
+        self.compiled_layout().is_none() || self.matching_layout(buffer).is_some()
+    }
+
+    /// Returns this mesh's palette layout if the buffer uses the same scene skeleton.
+    /// Independently compiled copies must agree on authored-node remapping as well as
+    /// the DFS hierarchy and rest transforms. Their palettes may differ.
+    #[must_use]
+    pub fn matching_layout(&self, buffer: &SkinPoseBuffer3d) -> Option<&CompiledSkinLayout> {
         let layout = self.compiled_layout()?;
         let a = &layout.scene;
         let b = &buffer.layout.scene;
@@ -1067,7 +1090,7 @@ impl MeshSkin3d {
             if !buffer.is_full_ecs_sync() {
                 synced.next_if(|bone| bone.index() == i)?;
             }
-            bone_entity(Some(buffer), Some(self), i).and_then(&mut resolve)
+            bound_bone_entity(Some(buffer), Some(self), i).and_then(&mut resolve)
         })
     }
 
@@ -1080,6 +1103,9 @@ impl MeshSkin3d {
         matrices: &mut Vec<Mat4>,
     ) -> bool {
         matrices.clear();
+        if !mesh_from_world.is_finite() {
+            return false;
+        }
         let Some(layout) = self.matching_layout(buffer) else {
             return false;
         };
@@ -1102,6 +1128,9 @@ impl MeshSkin3d {
         matrices: &mut Vec<Mat4>,
     ) -> bool {
         matrices.clear();
+        if !mesh_from_world.is_finite() {
+            return false;
+        }
         let Some(layout) = self.matching_layout(buffer) else {
             return false;
         };

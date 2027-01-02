@@ -5049,6 +5049,89 @@ fn rounded_skeletal_endpoint_reaches_last_pose_scalar_and_root_frame() {
 }
 
 #[test]
+fn selective_sync_uses_each_mesh_palette_on_a_shared_skeleton_without_scene_entities() {
+    use nara_animation::CompiledSkinLayout;
+
+    let mut world = World::new();
+    let [root, elbow, hand] = std::array::from_fn(|_| world.spawn(Transform::IDENTITY).id());
+    let joint = |name: &str, parent| SkeletonJoint {
+        name: name.into(),
+        parent,
+        local_transform: Affine3A::IDENTITY,
+        inverse_bind: Affine3A::IDENTITY,
+    };
+    let skeleton_a = SkeletonAsset::new(vec![
+        joint("elbow", Some(1)),
+        joint("root", None),
+        joint("hand", Some(0)),
+    ])
+    .unwrap();
+    let skin_a = MeshSkin3d::new(Arc::new(skeleton_a), [elbow, root, hand]).unwrap();
+    let scene = skin_a.compiled_layout().unwrap().scene_skeleton();
+    let skeleton_b =
+        Arc::new(SkeletonAsset::new(vec![joint("hand", Some(1)), joint("elbow", None)]).unwrap());
+    let layout_b =
+        CompiledSkinLayout::from_shared_scene_skeleton(Arc::clone(scene), &[2, 0], &skeleton_b)
+            .unwrap();
+    let unrelated = MeshSkin3d::new(skeleton_b, [hand, elbow]).unwrap();
+    let skin_b = unrelated
+        .clone()
+        .with_compiled_layout(Arc::new(layout_b))
+        .unwrap();
+    let layout = skin_b.compiled_layout().unwrap();
+    let elbow_bone = layout.palette_to_dfs(1).unwrap();
+    let hand_bone = layout.palette_to_dfs(0).unwrap();
+    let scene_only = CompiledSkinLayout::from_scene_skeleton_only(Arc::clone(scene));
+    for mut buffer in [
+        SkinPoseBuffer3d::from_layout(Arc::new(scene_only)),
+        SkinPoseBuffer3d::from_skin(&skin_a).unwrap(),
+    ] {
+        assert!(buffer.scene_entities().is_none());
+        buffer.mark_ecs_sync_bone(elbow_bone);
+        buffer.pose_mut().mutate_locals_all(|locals| {
+            locals[0].translation = Vec3::Z;
+            locals[elbow_bone.index()].translation = Vec3::Y;
+            locals[hand_bone.index()].translation = Vec3::X;
+        });
+        buffer.sync_selected_ecs_transforms(&unrelated, &mut world);
+        for entity in [root, elbow, hand] {
+            assert_eq!(
+                *world.get::<Transform>(entity).unwrap(),
+                Transform::IDENTITY
+            );
+        }
+        buffer.sync_selected_ecs_transforms(&skin_b, &mut world);
+        assert_eq!(world.get::<Transform>(elbow).unwrap().translation, Vec3::Y);
+        for entity in [root, hand] {
+            assert_eq!(
+                *world.get::<Transform>(entity).unwrap(),
+                Transform::IDENTITY
+            );
+        }
+
+        let ik =
+            Affine3A::from_rotation_translation(Quat::from_rotation_z(FRAC_PI_2), Vec3::Y * 5.0);
+        let mut worlds = Vec::new();
+        assert!(skin_b.compute_world_transforms_into(
+            &buffer,
+            Affine3A::IDENTITY,
+            &mut worlds,
+            |entity| {
+                assert_eq!(entity, elbow);
+                Some(ik)
+            }
+        ));
+        assert_eq!(worlds[0], Affine3A::from_translation(Vec3::Z));
+        assert_eq!(worlds[elbow_bone.index()], ik);
+        assert_eq!(
+            worlds[hand_bone.index()],
+            ik * Affine3A::from_translation(Vec3::X)
+        );
+        world.entity_mut(elbow).insert(Transform::IDENTITY);
+    }
+}
+
+#[test]
 fn readonly_buffer_palette_matches_afterpose_bits_in_reordered_palette() {
     let mut world = World::new();
     let joints = [world.spawn_empty().id(), world.spawn_empty().id()];
@@ -5096,6 +5179,17 @@ fn readonly_buffer_palette_matches_afterpose_bits_in_reordered_palette() {
     }
     assert_eq!(scratch, cached.models_if_synced().unwrap());
     assert!(buffer.pose().models_if_synced().is_none());
+    let invalid = Affine3A::from_translation(Vec3::splat(f32::INFINITY));
+    scratch.clear();
+    assert!(!skin.write_palette_from_buffer_readonly(
+        &buffer,
+        invalid,
+        &mut scratch,
+        &mut readonly
+    ));
+    assert!(scratch.is_empty() && readonly.is_empty());
+    assert!(!skin.write_palette_from_buffer(&buffer, invalid, &mut compact));
+    assert!(compact.is_empty());
     assert!(skin.compute_world_transforms_into(
         &buffer,
         Affine3A::IDENTITY,

@@ -859,9 +859,11 @@ fn retire(world: &mut World, root: Entity) {
             .get::<nara_animation::SkinPoseBuffer3d>(pose_entity)
             .is_some_and(|buf| Arc::ptr_eq(buf.layout_arc(), &layout))
     {
-        world
-            .entity_mut(pose_entity)
-            .remove::<nara_animation::SkinPoseBuffer3d>();
+        let mut pose = world.entity_mut(pose_entity);
+        pose.remove::<nara_animation::SkinPoseBuffer3d>();
+        if pose_entity != root {
+            pose.remove::<crate::skinning::ModelPoseRoot>();
+        }
     }
     for child in ownership.roots {
         world.despawn(child);
