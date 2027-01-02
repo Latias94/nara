@@ -527,6 +527,7 @@ pub struct ViewGraph<'a> {
     submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
     packet: &'a RenderFramePacket,
     isolated: bool,
+    copy_reconstruct_output: bool,
     scene: ResourceId,
     device: &'a wgpu::Device,
     extent: Extent2d,

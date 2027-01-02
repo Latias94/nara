@@ -251,6 +251,10 @@ pub(super) fn declare_views(
                 submission,
                 submission_textures: &mut submission_textures,
                 isolated,
+                copy_reconstruct_output: packet.post_process_mode()
+                    == PostProcessMode::ReconstructOnly
+                    && replaces_raster
+                    && copy_output,
                 color: raster,
                 last,
             },
@@ -432,6 +436,7 @@ struct ViewDescription<'a> {
     submission: Option<&'a SubmissionPlan>,
     submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
     isolated: bool,
+    copy_reconstruct_output: bool,
     color: ResourceId,
     last: Option<PassIndex>,
 }
@@ -462,6 +467,7 @@ fn declare_one_view(
         submission,
         submission_textures,
         isolated,
+        copy_reconstruct_output,
         color,
         last,
     } = description;
@@ -483,6 +489,7 @@ fn declare_one_view(
         submission_textures,
         packet,
         isolated,
+        copy_reconstruct_output,
         scene: color,
         device: gpu.device(),
         extent,

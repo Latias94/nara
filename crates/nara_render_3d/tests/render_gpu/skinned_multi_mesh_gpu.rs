@@ -472,6 +472,11 @@ fn skinned_crowd_10000_agents_indirect_draws_and_visual_png() {
         }
         if frame == 4 {
             final_pixels = read_image(&gpu, &output);
+        } else {
+            // Let each submitted frame retire its pooled textures, ring buffers, and
+            // CSM history page before asserting steady-state zero allocations.
+            drop(output);
+            wait_for_submission(&gpu, report.submission);
         }
     }
 
@@ -698,7 +703,8 @@ fn skinned_multi_motion_history_shared_split_reshared_replacement_and_discard() 
 
     let gpu = request_gpu();
     let extent = Extent2d::new(128, 64).unwrap();
-    let row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    // Velocity is `TEMPORAL_VELOCITY_FORMAT` (`Rgba16Float`, 8 bytes/pixel).
+    let row = (extent.width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let read_buf = gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("w106d_vel_read"),
         size: u64::from(row) * u64::from(extent.height),
@@ -795,7 +801,7 @@ fn skinned_multi_motion_history_shared_split_reshared_replacement_and_discard() 
         let data = buf.slice(..).get_mapped_range().unwrap();
         let mut out = Vec::with_capacity((extent.width * extent.height) as usize);
         for line in data.chunks_exact(row as usize) {
-            for px in line[..extent.width as usize * 4].as_chunks::<4>().0 {
+            for px in line[..extent.width as usize * 8].as_chunks::<8>().0 {
                 let vx = decode_f16(u16::from_le_bytes([px[0], px[1]]));
                 let vy = decode_f16(u16::from_le_bytes([px[2], px[3]]));
                 out.push([vx, vy]);
@@ -1088,7 +1094,8 @@ fn skinned_multi_visible_prefix_n_to_k_to_n_preserves_pose_bounds_winding_and_mo
 
     let gpu = request_gpu();
     let extent = Extent2d::new(128, 128).unwrap();
-    let row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    // Velocity is `TEMPORAL_VELOCITY_FORMAT` (`Rgba16Float`, 8 bytes/pixel).
+    let row = (extent.width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let vel_buf = gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("w106_af3_prefix_vel"),
         size: u64::from(row) * u64::from(extent.height),
@@ -1222,7 +1229,7 @@ fn skinned_multi_visible_prefix_n_to_k_to_n_preserves_pose_bounds_winding_and_mo
         let data = buf.slice(..).get_mapped_range().unwrap();
         let mut out = Vec::with_capacity((extent.width * extent.height) as usize);
         for line in data.chunks_exact(row as usize) {
-            for px in line[..extent.width as usize * 4].as_chunks::<4>().0 {
+            for px in line[..extent.width as usize * 8].as_chunks::<8>().0 {
                 out.push([
                     decode_f16(u16::from_le_bytes([px[0], px[1]])),
                     decode_f16(u16::from_le_bytes([px[2], px[3]])),

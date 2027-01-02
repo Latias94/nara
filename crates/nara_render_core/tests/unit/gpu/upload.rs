@@ -220,3 +220,86 @@ fn metered_growth_tracks_epoch_bytes_bindings_and_in_flight_charges() {
     }
     assert_eq!(indirect.generation(), 2);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn uncached_upload_range_does_not_pin_slots_and_aligns_max_single_bytes() {
+    use crate::gpu::{FrameRingBuffer, GpuContext, WgpuNativeWorkStats};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+
+    // Unaligned `max_single_bytes = 31` must align cached arenas down to COPY_BUFFER_ALIGNMENT (4B)
+    // and treat > 28B uploads as uncached without consuming pinned slot budget.
+    let mut ring = FrameRingBuffer::with_budget(256, 31, 2);
+    let mut work = WgpuNativeWorkStats::default();
+    assert!(!ring.has_recording_ranges());
+
+    let (cached_buf, cached_range) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "aligned_range",
+            wgpu::BufferUsages::VERTEX,
+            &[1u8; 16],
+        )
+        .unwrap();
+    assert_eq!(cached_range, 0..16);
+    assert_eq!(cached_buf.size() % wgpu::COPY_BUFFER_ALIGNMENT, 0);
+    assert_eq!(cached_buf.size(), 28);
+    assert_eq!(ring.cached_bytes(), 28);
+    assert!(ring.has_recording_ranges());
+
+    // Retire the cached arena to idle so we can verify an uncached upload neither pins a slot
+    // nor evicts idle slots prematurely.
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    ring.end_frame(&gpu, &owner, Some(&ticket));
+    drop(owner);
+    let _ = gpu.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let _ = gpu.poll();
+    ring.begin_frame(gpu.epoch());
+    assert!(!ring.has_recording_ranges());
+    assert_eq!(ring.cached_bytes(), 28);
+
+    // Upload 40 bytes (> 28B aligned_max_single): uncached! Must NOT pin a slot or evict idle.
+    let (uncached_buf, uncached_range) = ring
+        .upload_range(
+            &gpu,
+            &mut work,
+            "uncached_range",
+            wgpu::BufferUsages::STORAGE,
+            &[2u8; 40],
+        )
+        .unwrap();
+    assert_eq!(uncached_range, 0..40);
+    assert_eq!(uncached_buf.size(), 40);
+    assert_eq!(ring.cached_bytes(), 28);
+    assert_eq!(ring.active_bytes(), 68);
+    assert!(ring.has_recording_ranges());
+
+    // Both pooled slots (max_slots == 2) must still be available for `upload_pooled_batch`.
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let batch = ring
+        .upload_pooled_batch(
+            &gpu,
+            &mut encoder,
+            &mut work,
+            [
+                ("a", wgpu::BufferUsages::VERTEX, &[3u8; 16]),
+                ("b", wgpu::BufferUsages::INDEX, &[4u8; 16]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    ring.end_frame(&gpu, &owner, Some(&ticket));
+    assert!(!ring.has_recording_ranges());
+}

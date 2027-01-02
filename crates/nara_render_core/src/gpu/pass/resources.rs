@@ -274,6 +274,7 @@ pub struct GpuFrameResources {
     pending_temporal: HashMap<RenderViewId, TemporalState>,
     in_flight_history: VecDeque<(u64, GpuSubmission)>,
     pub(super) view_exposure: HashMap<RenderViewId, wgpu::TextureView>,
+    pub(super) view_pre_exposure: HashMap<RenderViewId, f32>,
 }
 
 impl GpuFrameResources {
@@ -316,6 +317,7 @@ impl GpuFrameResources {
             pending_temporal: HashMap::new(),
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
+            view_pre_exposure: HashMap::new(),
         };
         resources.apply_budget(resources.budget);
         resources
@@ -326,6 +328,7 @@ impl GpuFrameResources {
         self.staged_targets.clear();
         self.view_frame_context_3d.clear();
         self.view_exposure.clear();
+        self.view_pre_exposure.clear();
         self.pending_temporal.clear();
         self.pending_persistent.clear();
         self.retained.clear();
@@ -480,6 +483,7 @@ impl GpuFrameResources {
         self.staged_pairs.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
+        self.view_pre_exposure.clear();
         self.staged_targets.clear();
         self.view_frame_context_3d.clear();
         self.committed_frames = 0;
@@ -510,6 +514,7 @@ impl GpuFrameResources {
         for view in frame.views() {
             self.pending_temporal.remove(&view.id);
             self.view_exposure.remove(&view.id);
+            self.view_pre_exposure.remove(&view.id);
             self.view_frame_context_3d.remove(&view.id);
         }
     }

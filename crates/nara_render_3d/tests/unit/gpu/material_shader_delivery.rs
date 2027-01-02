@@ -183,10 +183,15 @@ fn constrained_prewarm_keeps_depth_and_skips_unsupported_variants() {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
+        let buffers = if storage == 0 { 6 } else { 7 };
         let limits = wgpu::Limits {
             max_color_attachments: colors,
-            max_storage_buffers_per_shader_stage: if storage == 0 { 6 } else { 7 },
+            max_storage_buffers_per_shader_stage: buffers,
+            max_storage_buffers_in_vertex_stage: buffers,
+            max_storage_buffers_in_fragment_stage: buffers,
             max_storage_textures_per_shader_stage: storage,
+            max_storage_textures_in_vertex_stage: storage,
+            max_storage_textures_in_fragment_stage: storage,
             ..Default::default()
         };
         descriptor.backend_options.noop.limits = Some(limits.clone());
@@ -203,6 +208,14 @@ fn constrained_prewarm_keeps_depth_and_skips_unsupported_variants() {
             },
         )
         .unwrap();
+        assert_eq!(
+            gpu.device().limits().max_storage_buffers_per_shader_stage,
+            buffers
+        );
+        assert_eq!(
+            gpu.device().limits().max_storage_textures_per_shader_stage,
+            storage
+        );
         gpu.device()
             .on_uncaptured_error(std::sync::Arc::new(|error| panic!("{error}")));
         let mut pass = Gpu3dPass::default();
