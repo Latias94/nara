@@ -59,7 +59,7 @@ fn export_selects_typed_backup_and_preserves_storage_identity() {
     else {
         panic!()
     };
-    assert_eq!(source, SaveRecoverySource::Backup);
+    assert_eq!(source, SaveRecoverySource::Backup(1));
     assert_eq!(revision, receipt.revision);
     assert_eq!(bytes, good);
     assert_eq!(value, Progress::new(42, 1));

@@ -7,6 +7,8 @@ pub mod preview;
 #[cfg(feature = "runtime")]
 mod runtime;
 mod sampling;
+mod tactical;
+pub use tactical::TacticalActionSequence;
 #[cfg(feature = "authoring")]
 mod source;
 

@@ -1,4 +1,6 @@
 #[cfg(any(unix, windows))]
+mod campaign;
+#[cfg(any(unix, windows))]
 mod file;
 #[cfg(any(unix, windows))]
 mod io_pool;

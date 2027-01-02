@@ -12,7 +12,7 @@ mod node_constraint;
 mod order;
 mod socket;
 mod space;
-mod spring;
+pub mod spring;
 mod topology;
 mod two_bone;
 
@@ -227,6 +227,17 @@ pub(crate) fn rebase_ik(world: &mut World) {
         } else if !two && let Some(mut s) = world.get_mut::<FabrikIk3d>(e) {
             let s = &mut *s;
             adjust(&mut s.target, s.target_entity.is_some(), &mut s.pole);
+        }
+    }
+    // Volume centers are world points even when attached below a transform relay.
+    let volumes: Vec<_> =
+        query_including_disabled::<Entity, nara_ecs::With<spring::LocalWindVolume3d>>(world)
+            .iter(world)
+            .filter(|&entity| !is_origin_exempt(world, entity))
+            .collect();
+    for entity in volumes {
+        if let Some(mut volume) = world.get_mut::<spring::LocalWindVolume3d>(entity) {
+            volume.position -= delta;
         }
     }
     let look_at_entities: Vec<Entity> =

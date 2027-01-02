@@ -9,12 +9,12 @@ use nara_reflect::Schema;
 /// The raw copies and the baseline of a slot, including tombstones.
 #[derive(Debug)]
 pub struct LoadedSaveSlot {
-    pub(super) limits: SaveLimits,
+    pub(crate) limits: SaveLimits,
     pub revision: SaveRevision,
     pub capabilities: SaveCapabilities,
     primary: Option<Vec<u8>>,
     backup: Option<Vec<u8>>,
-    pub(super) location: SaveLocation,
+    pub(crate) location: SaveLocation,
 }
 
 /// A single storage observation. Only an unversioned absence has no incarnation.
@@ -53,7 +53,7 @@ impl LoadedSaveSlot {
         };
         let bytes = match source {
             SaveRecoverySource::Primary => self.primary,
-            SaveRecoverySource::Backup => self.backup,
+            SaveRecoverySource::Backup(_) => self.backup,
         }
         .ok_or(SaveError::NotFound(self.location))?;
         Ok(VerifiedExport::Snapshot {
@@ -107,6 +107,10 @@ impl LoadedSaveSlot {
 
     pub fn backup(&self) -> Option<&[u8]> {
         self.backup.as_deref()
+    }
+
+    pub(crate) fn into_backup(self) -> Option<Vec<u8>> {
+        self.backup
     }
 
     pub fn is_tombstone(&self) -> bool {
@@ -176,10 +180,22 @@ impl LoadedSaveSlot {
             return Ok(None);
         };
         let value = migrate(old)?;
+        self.prepare_migration(key, operation_id, value, schema, source)
+            .map(Some)
+    }
+
+    pub(crate) fn prepare_migration<T: Schema>(
+        self,
+        key: SaveSlotKey,
+        operation_id: SaveOperationId,
+        value: T,
+        schema: SaveSchema,
+        source: SaveRecoverySource,
+    ) -> Result<SaveCommitRequest, SaveError> {
         let primary = self.primary().map(blake3::hash);
         let bytes = match source {
             SaveRecoverySource::Primary => self.primary,
-            SaveRecoverySource::Backup => self.backup,
+            SaveRecoverySource::Backup(_) => self.backup,
         }
         .ok_or(SaveError::NotFound(self.location))?;
         SaveCommitRequest::from_migration(
@@ -195,10 +211,9 @@ impl LoadedSaveSlot {
                 primary_digest: primary,
             },
         )
-        .map(Some)
     }
 
-    pub(super) fn select_copy<'a, T>(
+    pub(crate) fn select_copy<'a, T>(
         &'a self,
         recover: bool,
         decode: impl Fn(SaveFile<'a>) -> Result<T, SaveError>,
@@ -224,7 +239,7 @@ impl LoadedSaveSlot {
                 | SaveError::Decode { .. }),
             ) if recover => {
                 let backup = self.backup().ok_or(error)?;
-                read(backup).map(|value| Some((value, SaveRecoverySource::Backup)))
+                read(backup).map(|value| Some((value, SaveRecoverySource::Backup(1))))
             }
             Err(error) => Err(error),
         }
@@ -265,7 +280,7 @@ impl LoadedSaveSlot {
 
     fn loaded<T>(&self, selected: SelectedCopy<T>) -> LoadedSave<Option<T>> {
         let (value, recovered) = match selected {
-            Some((value, source)) => (Some(value), source == SaveRecoverySource::Backup),
+            Some((value, source)) => (Some(value), matches!(source, SaveRecoverySource::Backup(_))),
             None => (None, false),
         };
         LoadedSave {
@@ -279,7 +294,7 @@ impl LoadedSaveSlot {
     pub fn into_verified_bytes(self) -> Result<Option<Vec<u8>>, SaveError> {
         Ok(match self.select_copy(true, |_| Ok(()))? {
             Some(((), SaveRecoverySource::Primary)) => self.primary,
-            Some(((), SaveRecoverySource::Backup)) => self.backup,
+            Some(((), SaveRecoverySource::Backup(_))) => self.backup,
             None => None,
         })
     }

@@ -402,6 +402,7 @@ fn p2_4_zero_cone_locks_tightly_and_micro_contact_correction_writes_back() {
         dt: 1.0 / 120.0,
         time: 0.0,
         wind: None,
+        volumes: &[],
         colliders: &colliders,
         collider_index: &collider_index,
     };

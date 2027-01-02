@@ -28,7 +28,8 @@ impl MigrationEvidence {
     fn matches_record(&self, record: &SaveSlotRecord) -> bool {
         let copy = match self.source {
             SaveRecoverySource::Primary => &record.primary,
-            SaveRecoverySource::Backup => &record.backup,
+            SaveRecoverySource::Backup(1) => &record.backup,
+            SaveRecoverySource::Backup(_) => return false,
         };
         record.primary.as_deref().map(blake3::hash) == self.primary_digest
             && copy.as_deref() == Some(self.verified_source.as_slice())
@@ -245,6 +246,40 @@ impl SaveCommitRequest {
 pub struct PreparedSaveCommit(SaveCommitRequest);
 
 impl PreparedSaveCommit {
+    #[cfg(any(unix, windows))]
+    pub(super) fn rotates_file_primary(&self, verified: Option<&VerifiedSavePrimary>) -> bool {
+        verified.is_some()
+            || self
+                .0
+                .migration_evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.source == SaveRecoverySource::Primary)
+    }
+
+    // Rolling file history can preserve earlier generations externally. Never
+    // promote a same-schema primary that just failed typed validation.
+    #[cfg(any(unix, windows))]
+    pub(super) fn raw_file_history(&self, record: &SaveSlotRecord) -> Option<VerifiedSavePrimary> {
+        if !self.may_rotate_primary() || self.0.expected_revision != Some(record.revision) {
+            return None;
+        }
+        let bytes = record.primary.as_deref()?;
+        let file =
+            SaveFile::parse_with_limits(bytes, self.0.limits, || self.key().location()).ok()?;
+        if self
+            .0
+            .typed
+            .as_ref()
+            .is_some_and(|typed| typed.schema == file.schema)
+        {
+            return None;
+        }
+        Some(VerifiedSavePrimary {
+            revision: record.revision,
+            digest: blake3::hash(bytes),
+        })
+    }
+
     pub fn key(&self) -> &SaveSlotKey {
         &self.0.key
     }
@@ -311,6 +346,11 @@ pub struct SaveSlotRecord {
 }
 
 impl SaveSlotRecord {
+    #[cfg(any(unix, windows))]
+    pub(super) fn copies(&self) -> (Option<&[u8]>, Option<&[u8]>) {
+        (self.primary.as_deref(), self.backup.as_deref())
+    }
+
     pub const MAX_ENCODED_BYTES: usize =
         PREFIX_BYTES + RECEIPT_LIMIT * RECEIPT_BYTES + DIGEST_BYTES + 2 * MAX_SAVE_BYTES;
 

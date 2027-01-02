@@ -4,7 +4,7 @@ use std::sync::Arc;
 use nara_reflect::Schema;
 
 use super::{
-    ManagedImportRequest, ManagedImportStatus, PrepareMigration, SaveLifecycleEvent,
+    ManagedImportRequest, ManagedImportStatus, MigrationPolicy, SaveLifecycleEvent,
     SaveManagerConfig, SaveMerge, SaveRequestState, SaveSlotStatus,
 };
 use crate::{
@@ -67,6 +67,7 @@ pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
             | SaveError::PayloadTooLarge(_)
             | SaveError::ContainerTooLarge(_)
             | SaveError::ElementBudgetExceeded { .. }
+            | SaveError::MigrationChain(_)
             | SaveError::InvalidSchemaVersion(_)
             | SaveError::Codec(_)
             | SaveError::UnsupportedFormatVersion(_)
@@ -134,7 +135,7 @@ pub(super) struct Session<T, B> {
     pub(super) key: SaveSlotKey,
     schema: Option<SaveSchema>,
     merge: Option<Arc<dyn SaveMerge<T>>>,
-    migration: Option<Arc<PrepareMigration>>,
+    pub(super) migration: Option<MigrationPolicy>,
     baseline: Baseline,
     opening_rejected: bool,
     pub(super) unsupported_database_version: bool,
@@ -802,12 +803,16 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     {
                         self.baseline = Baseline::Reload;
                         let revision = raw.revision;
-                        return match migration(
-                            raw,
-                            self.key.clone(),
-                            operation_id(self.store.backend())?,
-                            schema,
-                        ) {
+                        let operation = operation_id(self.store.backend())?;
+                        let request = match migration {
+                            MigrationPolicy::Typed(prepare) => {
+                                prepare(raw, self.key.clone(), operation, schema)
+                            }
+                            MigrationPolicy::Chain(chain) => {
+                                raw.migration_chain_request::<T>(self.key.clone(), operation, chain)
+                            }
+                        };
+                        return match request {
                             Ok(Some(request)) => Ok(Reload::Migration(request)),
                             Ok(None) => Err(error),
                             Err(error) => {
@@ -842,7 +847,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         receipt: SaveCommitReceipt,
         migration: Option<SaveRecoverySource>,
     ) {
-        if migration == Some(SaveRecoverySource::Backup) {
+        if matches!(migration, Some(SaveRecoverySource::Backup(_))) {
             self.view
                 .emit(SaveLifecycleEvent::Recovered(self.key.clone()));
         }
@@ -891,6 +896,32 @@ mod tests {
     #[schema(crate = "nara_reflect", id = "test.SessionProgress", version = 1)]
     struct Progress {
         level: u16,
+    }
+
+    #[test]
+    fn migration_gap_rejects_the_queued_write_without_retrying_it() {
+        #[derive(Schema)]
+        #[schema(crate = "nara_reflect", id = "test.SessionProgress", version = 2)]
+        struct Current {
+            level: u16,
+        }
+        let config = SaveManagerConfig::<Current>::for_app("game", "progress")
+            .unwrap()
+            .with_migration_chain(crate::SaveMigrationChain::new());
+        let store = SaveStore::with_backend(MemorySaveBackend::default());
+        store.save("progress", &Progress { level: 1 }).unwrap();
+        let mut session = Session::new(&config, store);
+        session.queue(Current { level: 2 }, false);
+        assert!(matches!(
+            block_on(session.advance(|_| Ok(SaveOperationId(7)), false)),
+            Err(SaveError::MigrationChain(crate::MigrationError::Gap { .. }))
+        ));
+        assert!(matches!(
+            session.view.request_state,
+            SaveRequestState::Rejected(_)
+        ));
+        assert!(!session.has_pending_write());
+        assert_eq!(session.store.load::<Progress>("progress").unwrap().level, 1);
     }
 
     #[test]

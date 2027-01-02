@@ -371,6 +371,7 @@ pub(crate) fn install(app: &mut App, ui: &Ui) -> Result<(), PluginError> {
         .init_resource::<UiInputSeats>()?
         .init_resource::<UiPointerState>()?
         .init_resource::<UiNavigationRepeatSettings>()?
+        .init_resource::<crate::overlay::UiGlyphPrewarmQueue>()?
         .init_resource::<ScreenRoutes>()?
         .init_resource::<world::WorldUiRoutes>()?
         .add_message::<UiCueEvent>()?

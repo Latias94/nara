@@ -10,12 +10,14 @@ use std::{io, path::PathBuf};
 use nara_core::vfs::VfsPath;
 use nara_reflect::ComponentCodecError;
 
+mod backup;
 #[cfg(any(unix, windows))]
 mod file;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 mod indexed_db;
 pub mod manager;
 mod memory;
+mod migration;
 mod record;
 #[cfg(any(
     all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"),
@@ -23,10 +25,12 @@ mod record;
 ))]
 mod resilient_web;
 mod settings;
+mod slot_class;
 mod snapshot;
 mod store;
 mod wire;
 
+pub use backup::{RecoveredSave, RollingBackupPolicy};
 #[cfg(any(unix, windows))]
 pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
@@ -36,6 +40,9 @@ pub use manager::{
     SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveReadiness,
 };
 pub use memory::{MemorySaveBackend, MemorySaveFault};
+pub use migration::{
+    MigrationError, MigrationOutcome, MigrationReport, SaveMigrationChain, SaveMigrationStep,
+};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use resilient_web::{
@@ -46,6 +53,7 @@ pub use settings::{
     EffectiveSetting, SettingClampReason, SettingConstraint, SettingDescriptor, SettingValue,
     SettingsError, SettingsGroup, SettingsLayer, SettingsRegistry, SettingsSnapshot,
 };
+pub use slot_class::{SaveSlotClass, ScopedSlotId, list_by_class};
 pub use snapshot::{
     SnapshotRecord, SnapshotRecords, decode_typed_snapshot, decode_typed_snapshot_with_limits,
     round_trip_typed_snapshot,
@@ -81,6 +89,11 @@ pub mod prelude {
         ManagedImportPolicy, ManagedImportRequest, ManagedImportStatus, VerifiedExport,
         decode_typed_snapshot_with_limits,
     };
+    pub use crate::{
+        MigrationError, MigrationOutcome, MigrationReport, RecoveredSave, RollingBackupPolicy,
+        SaveMigrationChain, SaveMigrationStep, SaveRecoverySource, SaveSlotClass, ScopedSlotId,
+        list_by_class,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -93,13 +106,26 @@ pub type SaveFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub struct SaveSlotKey(String);
 
 impl SaveSlotKey {
-    /// Accepts up to 246 ASCII letters, digits, underscores, and hyphens.
+    /// Accepts a portable name or a canonical [ScopedSlotId]. Names contain
+    /// up to 246 ASCII letters, digits, underscores, and hyphens.
     /// Windows device names are reserved on every platform.
     pub fn new(slot: &str) -> Result<Self, SaveError> {
+        if slot.contains('/') {
+            return slot.parse::<ScopedSlotId>().map(Into::into);
+        }
+        Self::component(slot)
+    }
+
+    fn component(slot: &str) -> Result<Self, SaveError> {
+        Self::validate_component(slot)?;
+        Ok(Self(slot.to_owned()))
+    }
+
+    fn validate_component(slot: &str) -> Result<(), SaveError> {
         if slot.len() > 246 || !is_portable_id(slot, b"_-") {
             return Err(SaveError::InvalidSlot(slot.to_owned()));
         }
-        Ok(Self(slot.to_owned()))
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
@@ -170,7 +196,8 @@ impl SaveOperationId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveRecoverySource {
     Primary,
-    Backup,
+    /// One-based generation, newest first. The embedded replica is generation one.
+    Backup(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +300,34 @@ pub trait SaveBackend {
         &'a self,
         key: &'a SaveSlotKey,
     ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>>;
+
+    /// External generations in addition to the transactional embedded replica.
+    fn rolling_backup_policy(&self) -> RollingBackupPolicy {
+        RollingBackupPolicy::new(0)
+    }
+
+    /// Read one external generation by its one-based index. The recovery reader
+    /// verifies the NSAV envelope before returning it to the caller.
+    fn load_backup<'a>(
+        &'a self,
+        _key: &'a SaveSlotKey,
+        _index: usize,
+    ) -> SaveFuture<'a, Result<Option<Vec<u8>>, SaveError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Read a verified NSAV envelope, trying intact backups on corruption only.
+    fn load_with_recovery<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<RecoveredSave, SaveError>>
+    where
+        Self: Sync,
+    {
+        Box::pin(backup::recover(self, key, None, move |bytes, limits| {
+            backup::envelope(key, bytes, limits)
+        }))
+    }
 
     fn commit(
         &self,
@@ -452,6 +507,8 @@ pub enum SaveError {
     },
     #[error("save migration failed: {0}")]
     Migration(String),
+    #[error(transparent)]
+    MigrationChain(#[from] MigrationError),
 }
 
 fn normalize_app_id(app: &str) -> Result<String, SaveError> {

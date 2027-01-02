@@ -3,7 +3,7 @@ use super::{
     collider::{Bounds, resolve_external_colliders},
     contact::enforce_cone_and_contact,
     rig::{self, Anchor, PreparedRig},
-    sample_world_wind,
+    wind_volume::sample_precise,
 };
 use crate::{pose::space::EPS, skeletal_clip::nara_to_afterpose_transform};
 use afterpose::{
@@ -28,6 +28,7 @@ pub(super) fn simulate(
         parent_a,
         position,
         absolute_position,
+        origin_exempt,
         max_chain_reach,
     } = rig::prepare(world, owner, spring, history, work)?;
     let root = work.joints[0];
@@ -124,11 +125,17 @@ pub(super) fn simulate(
         }
     }
 
-    let constant_wind = if let Some(wind) = frame.wind
-        && spring.wind_sensitivity > 0.0
-    {
-        let sampled =
-            sample_world_wind(wind, absolute_position, frame.time) * spring.wind_sensitivity;
+    let constant_wind = if spring.wind_sensitivity > 0.0 {
+        let sampled = sample_precise(
+            frame.wind.as_ref(),
+            frame
+                .volumes
+                .iter()
+                .filter_map(|(_, exempt, v)| (*exempt == origin_exempt).then_some(v)),
+            position,
+            absolute_position,
+            frame.time,
+        ) * spring.wind_sensitivity;
         if sampled.is_finite() {
             sampled
         } else {

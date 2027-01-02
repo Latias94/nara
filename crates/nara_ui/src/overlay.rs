@@ -41,6 +41,10 @@ mod presentation;
 mod resources;
 
 use glyphs::{FretBudget, GlyphWakes, PrewarmCursor, apply_renderer_policy};
+pub use glyphs::{
+    UiGlyphPrewarmBudget, UiGlyphPrewarmPlanTelemetry, UiGlyphPrewarmPriority, UiGlyphPrewarmQueue,
+    UiGlyphPrewarmReport, UiGlyphPrewarmStatus, UiGlyphWarmupPlan,
+};
 #[cfg(test)]
 use gpu::release_peer_pins;
 use gpu::{BackdropFallback, RenderAdmission};
@@ -87,6 +91,7 @@ pub(crate) struct FretOverlay {
     projected: HashMap<UiId, WorldProjection>,
     planned_views: std::cell::RefCell<density::PlannedViews>,
     prepared_views: Vec<ExtractedView>,
+    prewarm_queue: Option<UiGlyphPrewarmQueue>,
 }
 
 struct RecordedSurface {
@@ -102,6 +107,7 @@ struct RecordedSurface {
 
 struct SurfaceGpu {
     residency: Vec<nara_render_core::gpu::ResidentBytes>,
+    residency_generation: u64,
     epoch: GpuEpoch,
     device: wgpu::Device,
     renderer: WgpuUiRenderer,
@@ -176,6 +182,7 @@ impl FretOverlay {
             projected: HashMap::new(),
             planned_views: Default::default(),
             prepared_views: Vec::new(),
+            prewarm_queue: None,
         }
     }
 }
@@ -252,6 +259,11 @@ impl RenderPass for FretOverlay {
     }
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.host_budget = Some(FretBudget::from_world(world));
+        self.prewarm_queue = world.get_resource::<UiGlyphPrewarmQueue>().cloned();
+        if let Some(queue) = self.prewarm_queue.as_ref() {
+            let surfaces = self.surfaces.borrow();
+            queue.prune_unmounted_surfaces(|id| surfaces.contains_key(&id));
+        }
         self.primary = world
             .get_resource::<nara_window::PrimaryWindowId>()
             .map(|id| id.0);
@@ -343,6 +355,9 @@ impl RenderPass for FretOverlay {
                 .get(id)
                 .is_some_and(|surface| self.kind.owns(surface.mode))
         });
+        if let Some(queue) = self.prewarm_queue.as_ref() {
+            queue.prune_unmounted_surfaces(|id| surfaces.contains_key(&id));
+        }
         for gpu in self.gpu.values_mut() {
             gpu.prepared_targets = 0;
             gpu.density.begin_frame();

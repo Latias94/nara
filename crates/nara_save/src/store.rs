@@ -89,7 +89,10 @@ impl<B: SaveBackend> SaveStore<B> {
         self.limits
     }
 
-    async fn load_raw(&self, key: &SaveSlotKey) -> Result<Option<LoadedSaveSlot>, SaveError> {
+    pub(crate) async fn load_raw(
+        &self,
+        key: &SaveSlotKey,
+    ) -> Result<Option<LoadedSaveSlot>, SaveError> {
         Ok(self
             .backend
             .load_slot(key)

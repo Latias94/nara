@@ -35,6 +35,10 @@ mod runtime_prefab;
 mod skin3d;
 #[cfg(feature = "runtime")]
 mod soak;
+#[cfg(feature = "runtime")]
+mod tactical;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod tactical_spring;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod timeline;
 mod timeline_preview;

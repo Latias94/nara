@@ -166,7 +166,7 @@ impl ResilientWebSaveBackend {
         role: Arc<str>,
     ) -> Result<Self, SaveError> {
         if let LockedBackend::MemoryFallback { backend, .. } = &mut self.selected {
-            SaveSlotKey::new(&role)?;
+            SaveSlotKey::validate_component(&role)?;
             backend.bind_coordinates(namespace.clone(), role.clone());
             self.namespace = Some(namespace);
             self.role = Some(role);
