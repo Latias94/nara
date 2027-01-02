@@ -152,6 +152,8 @@ fn build_lit_two_color_rig() -> RigData {
         param_drivers: Vec::new(),
         skins: Vec::new(),
         clip_masks: Vec::new(),
+        state_machines: Vec::new(),
+        sub_rig_anchors: Vec::new(),
     }
 }
 
@@ -348,6 +350,283 @@ fn beluga_lit_normal_two_color_gpu_readback() {
         luminance(flat_upper_left) > luminance(dome_upper_left) + 25.0,
         "expected flat-normal left sample to be brighter than dome-normal left sample: flat={flat_upper_left:?}, dome={dome_upper_left:?}"
     );
+
+    runner.finish().unwrap();
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn solid_linear_rgba8_image(rgba: [u8; 4]) -> ImageAsset {
+    let size = 16u32;
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for _ in 0..(size * size) {
+        pixels.extend_from_slice(&rgba);
+    }
+    ImageAsset::new(
+        ImageExtent::new(size, size),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn beluga_blend_and_alpha_matrix_4x2_gpu_readback() {
+    let backend = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("dx12") => wgpu::Backends::DX12,
+        _ if cfg!(target_os = "macos") => wgpu::Backends::METAL,
+        _ => wgpu::Backends::VULKAN,
+    };
+    let gpu = OffscreenRunner::request_gpu(Some(backend), None)
+        .expect("beluga_blend_and_alpha_matrix_4x2_gpu_readback requires a native WGPU adapter");
+    let info = gpu.adapter().get_info();
+    eprintln!(
+        "beluga_blend_and_alpha_matrix_4x2_gpu_readback running on {:?} {}",
+        info.backend, info.name
+    );
+
+    let bg_u8 = 128u8;
+    let bg_lin = srgb_u8_to_linear(bg_u8);
+    let bg_color = Color::rgb(bg_lin, bg_lin, bg_lin);
+
+    // Distinct logical colors per row (alpha = 128/255 ≈ 0.502) so swapping or mis-binding
+    // Straight vs Premultiplied pages fails immediately with large RGB deltas:
+    // - Row 0 Straight RGBA8 Linear (warm coral [0.85, 0.35, 0.20]):       [217, 89,  51, 128]
+    // - Row 1 Premultiplied RGBA8 Linear (cool teal [0.20, 0.75, 0.85]*a): [ 26, 96, 109, 128]
+    let straight_rgba = [217u8, 89, 51, 128];
+    let premul_rgba = [26u8, 96, 109, 128];
+
+    let blend_modes = [
+        BlendMode::Normal,
+        BlendMode::Additive,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+    ];
+    let col_centers_x = [-120.0_f32, -40.0, 40.0, 120.0];
+    let row_centers_y = [50.0_f32, -50.0]; // row 0 = Straight (top), row 1 = Premultiplied (bottom)
+    let half = 28.0_f32;
+
+    let mut slots = Vec::with_capacity(8);
+    let mut attachments = Vec::with_capacity(8);
+    for (row, &cy) in row_centers_y.iter().enumerate() {
+        for (col, (&blend, &cx)) in blend_modes.iter().zip(&col_centers_x).enumerate() {
+            let idx = (row * 4 + col) as u16;
+            slots.push(SlotData {
+                name: format!("cell_{row}_{col}"),
+                bone: 0,
+                default_attachment: Some(idx),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend,
+                clip_scope: ClipScope::None,
+            });
+            attachments.push(AttachmentData::Region {
+                name: format!("quad_{row}_{col}"),
+                atlas_page: row as u16,
+                normal_page: None,
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                corners: [
+                    [cx - half, cy + half],
+                    [cx + half, cy + half],
+                    [cx + half, cy - half],
+                    [cx - half, cy - half],
+                ],
+                sequence: None,
+            });
+        }
+    }
+
+    let rig_data = Arc::new(RigData {
+        canvas_width: WIDTH,
+        canvas_height: HEIGHT,
+        pixels_per_unit: 1.0,
+        origin_px: [0.0, 0.0],
+        bones: vec![BoneData {
+            name: "root".into(),
+            parent: None,
+            rest: LocalBonePose::IDENTITY,
+            length: 1.0,
+            inherit: InheritMode::Normal,
+            parent_cage: None,
+        }],
+        slots,
+        atlas_pages: vec![
+            AtlasPageData {
+                width: 16,
+                height: 16,
+                alpha_encoding: AlphaEncoding::Straight,
+                has_normal: false,
+            },
+            AtlasPageData {
+                width: 16,
+                height: 16,
+                alpha_encoding: AlphaEncoding::Premultiplied,
+                has_normal: false,
+            },
+        ],
+        attachments,
+        ..RigData::default()
+    });
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        FlatViewPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+        BelugaPlugins,
+    ))
+    .unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.insert_resource(FixedTime::from_hz(60.0).unwrap());
+
+    let target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(WIDTH, HEIGHT).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(PostProcessMode::Disabled);
+
+    world.spawn(
+        Camera::default()
+            .with_target(RenderTarget::Image(target.image()))
+            .try_with_projection(CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
+            .with_clear_color(bg_color),
+    );
+
+    let straight_handle = add_asset(world, solid_linear_rgba8_image(straight_rgba)).unwrap();
+    let premul_handle = add_asset(world, solid_linear_rgba8_image(premul_rgba)).unwrap();
+
+    let asset = BelugaAsset::new(
+        rig_data,
+        vec![
+            BelugaPageTextures::new(straight_handle),
+            BelugaPageTextures::new(premul_handle),
+        ],
+    )
+    .unwrap();
+
+    let sim = BelugaSim::new(asset);
+    let pres = BelugaPresentation::from_sim(&sim);
+    world.spawn((sim, pres, Transform::default()));
+
+    let mut runner = OffscreenRunner::new(
+        gpu,
+        app,
+        Some(target),
+        OffscreenRunnerConfig {
+            warmup_frames: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut output = None;
+    for _ in 0..3 {
+        output = Some(runner.step(Duration::from_millis(16)).unwrap());
+    }
+    let output = output.unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+
+    if let Some(out_path) = std::env::var_os("BELUGA_GPU_READBACK_4X2_OUT").map(PathBuf::from) {
+        if let Some(dir) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        runner.write_primary_png(&output, &out_path).unwrap();
+        eprintln!(
+            "Wrote Beluga 4x2 GPU readback PNG to {}",
+            out_path.display()
+        );
+    }
+
+    // Verify clear background matches mid-gray [128, 128, 128].
+    let corner = sample_pixel(&pixels, 8, 8);
+    assert!(
+        corner[..3].iter().all(|&c| c.abs_diff(bg_u8) <= 3),
+        "expected mid-gray background [128, 128, 128] at (8,8), got {corner:?}"
+    );
+
+    // Verify all 8 cells (4 BlendModes × 2 AlphaEncodings) against exact analytical formulas.
+    for (row, &cy) in row_centers_y.iter().enumerate() {
+        let encoding = if row == 0 {
+            AlphaEncoding::Straight
+        } else {
+            AlphaEncoding::Premultiplied
+        };
+        let (src_rgb, src_a) = match encoding {
+            AlphaEncoding::Straight => {
+                let a = f32::from(straight_rgba[3]) / 255.0;
+                (
+                    [
+                        f32::from(straight_rgba[0]) / 255.0 * a,
+                        f32::from(straight_rgba[1]) / 255.0 * a,
+                        f32::from(straight_rgba[2]) / 255.0 * a,
+                    ],
+                    a,
+                )
+            }
+            AlphaEncoding::Premultiplied => (
+                [
+                    f32::from(premul_rgba[0]) / 255.0,
+                    f32::from(premul_rgba[1]) / 255.0,
+                    f32::from(premul_rgba[2]) / 255.0,
+                ],
+                f32::from(premul_rgba[3]) / 255.0,
+            ),
+        };
+
+        let sy = (HEIGHT as f32 * 0.5 - cy).round() as u32;
+        for (&blend, &cx) in blend_modes.iter().zip(&col_centers_x) {
+            let sx = (WIDTH as f32 * 0.5 + cx).round() as u32;
+            let actual = sample_pixel(&pixels, sx, sy);
+            let expected: [u8; 3] = std::array::from_fn(|c| {
+                let s = src_rgb[c];
+                let d = bg_lin;
+                let out_lin = match blend {
+                    BlendMode::Normal => s + d * (1.0 - src_a),
+                    BlendMode::Additive => (s + d).min(1.0),
+                    BlendMode::Multiply => s * d + d * (1.0 - src_a),
+                    BlendMode::Screen => s + d * (1.0 - s),
+                };
+                linear_to_srgb_u8(out_lin)
+            });
+
+            for c in 0..3 {
+                assert!(
+                    actual[c].abs_diff(expected[c]) <= 6,
+                    "blend={blend:?} alpha={encoding:?} at ({sx},{sy}) channel {c}: actual={actual:?} expected={expected:?}"
+                );
+            }
+        }
+    }
 
     runner.finish().unwrap();
 }

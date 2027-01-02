@@ -1,7 +1,8 @@
 use crate::{BelugaAsset, BelugaError, BelugaRenderScratch, BelugaSocket2d};
 use beluga_core::{
     AnimSnapshot, AnimationState, BlendMode, EventRecord, MixBlend, RigBounds, RigData,
-    RigInstance, RigSnapshot, SpringRigState, TrackLifecycleEvent,
+    RigInstance, RigSnapshot, SpringRigState, StateMachineInstance, StateMachineSnapshot,
+    TrackLifecycleEvent,
 };
 use nara_app::{
     App, CoreStage, FixedBytes, FixedCheckpoint, FixedTime, Plugin, PluginCategory,
@@ -63,6 +64,16 @@ pub enum BelugaCommand {
     },
     CombineSkins {
         skins: Vec<u16>,
+    },
+    SetClipInertial {
+        track: u16,
+        clip: u16,
+        looped: bool,
+        blend_duration: f32,
+    },
+    FireTrigger {
+        machine: u16,
+        trigger: u16,
     },
 }
 
@@ -143,6 +154,35 @@ impl BelugaCommand {
                 }
                 sim.rig.combine_skins(&skins);
             }
+            Self::SetClipInertial {
+                track,
+                clip,
+                looped,
+                blend_duration,
+            } => {
+                if usize::from(clip) >= data.clips.len() {
+                    return Err(BelugaError::InvalidClip(clip));
+                }
+                if !blend_duration.is_finite() || blend_duration < 0.0 {
+                    return Err(BelugaError::InvalidMixDuration(blend_duration));
+                }
+                let blend = if track == 0 {
+                    MixBlend::First
+                } else {
+                    MixBlend::Replace
+                };
+                sim.anim
+                    .set_animation_inertial(track, clip, looped, blend_duration, blend);
+            }
+            Self::FireTrigger { machine, trigger } => {
+                let Some(sm) = sim.state_machines.get_mut(usize::from(machine)) else {
+                    return Err(BelugaError::InvalidStateMachine(machine));
+                };
+                if usize::from(trigger) >= sm.triggers.len() {
+                    return Err(BelugaError::InvalidTrigger { machine, trigger });
+                }
+                sm.fire_trigger(trigger);
+            }
         }
         Ok(())
     }
@@ -202,6 +242,23 @@ impl BelugaCommand {
                 for &s in skins {
                     out.u64(u64::from(s));
                 }
+            }
+            Self::SetClipInertial {
+                track,
+                clip,
+                looped,
+                blend_duration,
+            } => {
+                out.tag(6);
+                out.u64(u64::from(*track));
+                out.u64(u64::from(*clip));
+                out.flag(*looped);
+                out.f32(*blend_duration);
+            }
+            Self::FireTrigger { machine, trigger } => {
+                out.tag(7);
+                out.u64(u64::from(*machine));
+                out.u64(u64::from(*trigger));
             }
         }
     }
@@ -271,18 +328,43 @@ impl BelugaCommand {
             ) => p0 == p1 && same_f32(*v0, *v1),
             (Self::SetSkin { skin: s0 }, Self::SetSkin { skin: s1 }) => s0 == s1,
             (Self::CombineSkins { skins: s0 }, Self::CombineSkins { skins: s1 }) => s0 == s1,
+            (
+                Self::SetClipInertial {
+                    track: t0,
+                    clip: c0,
+                    looped: l0,
+                    blend_duration: b0,
+                },
+                Self::SetClipInertial {
+                    track: t1,
+                    clip: c1,
+                    looped: l1,
+                    blend_duration: b1,
+                },
+            ) => t0 == t1 && c0 == c1 && l0 == l1 && same_f32(*b0, *b1),
+            (
+                Self::FireTrigger {
+                    machine: m0,
+                    trigger: t0,
+                },
+                Self::FireTrigger {
+                    machine: m1,
+                    trigger: t1,
+                },
+            ) => m0 == m1 && t0 == t1,
             _ => false,
         }
     }
 }
 
 /// Complete Tier 1 rollback snapshot for [`BelugaSim`], including rig identity, queued commands,
-/// base parameters, and pose revision.
+/// state machines, base parameters, and pose revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BelugaSimSnapshot {
     pub rig_data: Arc<RigData>,
     pub rig: RigSnapshot,
     pub anim: AnimSnapshot,
+    pub state_machines: Vec<StateMachineSnapshot>,
     pub base_params: Vec<f32>,
     pub commands: VecDeque<BelugaCommand>,
     pub pose_revision: u64,
@@ -319,6 +401,7 @@ pub struct BelugaSim {
     asset_revision: u64,
     rig: RigInstance,
     anim: AnimationState,
+    state_machines: Vec<StateMachineInstance>,
     bounds: RigBounds,
     base_params: Vec<f32>,
     commands: VecDeque<BelugaCommand>,
@@ -331,8 +414,16 @@ impl BelugaSim {
     /// Creates a new authoritative Beluga simulation instance initialized to its rest pose.
     pub fn new(asset: BelugaAsset) -> Self {
         let rig = RigInstance::new(asset.data().clone());
+        let state_machines = rig
+            .data
+            .state_machines
+            .iter()
+            .map(StateMachineInstance::new)
+            .collect();
         let base_params = rig.params.clone();
-        let anim = AnimationState::with_capacity(8, 32);
+        let mut anim = AnimationState::with_capacity(8, 32);
+        anim.prewarm_inertializers(rig.data.bones.len());
+        anim.set_mix_table(rig.data.mix_table.clone());
         let mut bounds = RigBounds::new();
         bounds.update(&rig);
         Self {
@@ -341,6 +432,7 @@ impl BelugaSim {
             asset_revision: 1,
             rig,
             anim,
+            state_machines,
             bounds,
             base_params,
             commands: VecDeque::new(),
@@ -391,6 +483,15 @@ impl BelugaSim {
         if rig_changed {
             self.rig = RigInstance::new(Arc::clone(self.asset.data()));
             self.anim = AnimationState::with_capacity(8, 32);
+            self.anim.prewarm_inertializers(self.rig.data.bones.len());
+            self.anim.set_mix_table(self.rig.data.mix_table.clone());
+            self.state_machines = self
+                .rig
+                .data
+                .state_machines
+                .iter()
+                .map(StateMachineInstance::new)
+                .collect();
             self.base_params = self.rig.params.clone();
             self.bounds = RigBounds::new();
             self.bounds.update(&self.rig);
@@ -435,6 +536,11 @@ impl BelugaSim {
         &self.base_params
     }
 
+    /// Returns the deterministic Tier 1 state machine instances owned by this simulation.
+    pub fn state_machines(&self) -> &[StateMachineInstance] {
+        &self.state_machines
+    }
+
     /// Extracts a bone socket pose in rig-local space.
     pub fn socket_pose(&self, bone: u16) -> Option<BelugaSocket2d> {
         BelugaSocket2d::from_bone(&self.rig, bone)
@@ -443,6 +549,12 @@ impl BelugaSim {
     /// Extracts an active `Point` attachment socket pose in rig-local space.
     pub fn point_socket_pose(&self, slot: u16) -> Option<BelugaSocket2d> {
         BelugaSocket2d::from_point_attachment(&self.rig, slot)
+    }
+
+    /// Extracts the rig-local mount socket pose for authored sub-rig anchor `anchor_idx`.
+    pub fn sub_rig_mount_pose(&self, anchor_idx: u16) -> Option<BelugaSocket2d> {
+        let anchor = self.rig.data.sub_rig_anchors.get(usize::from(anchor_idx))?;
+        BelugaSocket2d::from_bone(&self.rig, anchor.bone)
     }
 
     /// Queues a deterministic command to be applied on the next fixed simulation step.
@@ -507,16 +619,39 @@ impl BelugaSim {
         });
     }
 
+    pub fn set_clip_inertial(&mut self, track: u16, clip: u16, looped: bool, blend_duration: f32) {
+        self.queue(BelugaCommand::SetClipInertial {
+            track,
+            clip,
+            looped,
+            blend_duration,
+        });
+    }
+
+    pub fn fire_trigger(&mut self, machine: u16, trigger: u16) {
+        self.queue(BelugaCommand::FireTrigger { machine, trigger });
+    }
+
     /// Captures authoritative Tier 1 state into a fresh [`BelugaSimSnapshot`].
     pub fn capture_tier1(&self) -> BelugaSimSnapshot {
         let mut rig = RigSnapshot::default();
         let mut anim = AnimSnapshot::default();
         self.rig.capture_snapshot(&mut rig);
         self.anim.capture_snapshot(&mut anim);
+        let state_machines = self
+            .state_machines
+            .iter()
+            .map(|sm| {
+                let mut snap = StateMachineSnapshot::default();
+                sm.capture_snapshot(&mut snap);
+                snap
+            })
+            .collect();
         BelugaSimSnapshot {
             rig_data: Arc::clone(&self.rig.data),
             rig,
             anim,
+            state_machines,
             base_params: self.base_params.clone(),
             commands: self.commands.clone(),
             pose_revision: self.pose_revision,
@@ -529,6 +664,13 @@ impl BelugaSim {
         dst.rig_data = Arc::clone(&self.rig.data);
         self.rig.capture_snapshot(&mut dst.rig);
         self.anim.capture_snapshot(&mut dst.anim);
+        if dst.state_machines.len() != self.state_machines.len() {
+            dst.state_machines
+                .resize_with(self.state_machines.len(), StateMachineSnapshot::default);
+        }
+        for (sm, dst_sm) in self.state_machines.iter().zip(&mut dst.state_machines) {
+            sm.capture_snapshot(dst_sm);
+        }
         dst.base_params.clear();
         dst.base_params.extend_from_slice(&self.base_params);
         dst.commands.clear();
@@ -543,6 +685,23 @@ impl BelugaSim {
     pub fn restore_tier1(&mut self, snap: &BelugaSimSnapshot) -> bool {
         if !Arc::ptr_eq(&self.rig.data, &snap.rig_data)
             || snap.base_params.len() != self.base_params.len()
+            || snap.state_machines.len() != self.state_machines.len()
+            || self
+                .state_machines
+                .iter()
+                .zip(&snap.state_machines)
+                .zip(&self.rig.data.state_machines)
+                .any(|((sm, src), sm_data)| {
+                    let valid_state = if sm_data.states.is_empty() {
+                        src.current_state == 0
+                    } else {
+                        usize::from(src.current_state) < sm_data.states.len()
+                    };
+                    sm.triggers.len() != src.triggers.len()
+                        || !valid_state
+                        || !src.state_time.is_finite()
+                        || src.state_time < 0.0
+                })
         {
             return false;
         }
@@ -550,6 +709,10 @@ impl BelugaSim {
             return false;
         }
         self.anim.restore_snapshot(&snap.anim);
+        for (sm, src) in self.state_machines.iter_mut().zip(&snap.state_machines) {
+            let ok = sm.restore_snapshot(src);
+            debug_assert!(ok);
+        }
         self.base_params.clear();
         self.base_params.extend_from_slice(&snap.base_params);
         self.commands.clear();
@@ -588,6 +751,23 @@ impl BelugaSim {
             *dst = val;
         }
 
+        // Ensure any uninitialized state machine enters its initial state before advancing tracks.
+        for (sm, sm_data) in self
+            .state_machines
+            .iter_mut()
+            .zip(&self.asset.data().state_machines)
+        {
+            if !sm.initialized {
+                sm.step(
+                    sm_data,
+                    &self.asset.data().clips,
+                    &self.rig.params,
+                    0.0,
+                    &mut self.anim,
+                );
+            }
+        }
+
         self.events.clear();
         self.lifecycle.clear();
         self.anim.update_with_lifecycle(
@@ -596,6 +776,24 @@ impl BelugaSim {
             &mut self.events,
             &mut self.lifecycle,
         );
+
+        // Advance deterministic Tier 1 state machines after track update so outgoing clip-end
+        // events and Complete lifecycle signals fire through [t, t + dt], while ExitTime, Trigger,
+        // and Param transitions still take effect in anim.apply(&mut self.rig) on this same tick.
+        for (sm, sm_data) in self
+            .state_machines
+            .iter_mut()
+            .zip(&self.asset.data().state_machines)
+        {
+            sm.step(
+                sm_data,
+                &self.asset.data().clips,
+                &self.rig.params,
+                dt,
+                &mut self.anim,
+            );
+        }
+
         self.anim.apply(&mut self.rig);
         self.rig.update_world_transforms();
         self.bounds.update(&self.rig);
@@ -676,6 +874,17 @@ impl FixedCheckpoint for BelugaSim {
             cmd.encode(out);
         }
 
+        out.len_prefix(self.state_machines.len());
+        for sm in &self.state_machines {
+            out.u64(u64::from(sm.current_state));
+            out.f32(sm.state_time);
+            out.flag(sm.initialized);
+            out.len_prefix(sm.triggers.len());
+            for &trigger in &sm.triggers {
+                out.flag(trigger);
+            }
+        }
+
         out.text(&format!("{:?}", self.anim));
     }
 
@@ -730,6 +939,17 @@ impl FixedCheckpoint for BelugaSim {
                 .iter()
                 .zip(&saved.commands)
                 .all(|(a, b)| a.same_fixed_state(b))
+            && self.state_machines.len() == saved.state_machines.len()
+            && self
+                .state_machines
+                .iter()
+                .zip(&saved.state_machines)
+                .all(|(a, b)| {
+                    a.current_state == b.current_state
+                        && same_f32(a.state_time, b.state_time)
+                        && a.initialized == b.initialized
+                        && a.triggers == b.triggers
+                })
     }
 
     fn restore(&mut self, saved: &Self) {
@@ -848,6 +1068,16 @@ impl BelugaPresentation {
     /// Extracts an active `Point` attachment socket pose from the visual presentation rig.
     pub fn point_socket_pose(&self, slot: u16) -> Option<BelugaSocket2d> {
         BelugaSocket2d::from_point_attachment(&self.pres_rig, slot)
+    }
+
+    /// Extracts the visual presentation mount socket pose for authored sub-rig anchor `anchor_idx`.
+    pub fn sub_rig_mount_pose(&self, anchor_idx: u16) -> Option<BelugaSocket2d> {
+        let anchor = self
+            .pres_rig
+            .data
+            .sub_rig_anchors
+            .get(usize::from(anchor_idx))?;
+        BelugaSocket2d::from_bone(&self.pres_rig, anchor.bone)
     }
 
     /// Resets secondary springs so the next presentation step snaps cleanly to the Tier 1 pose.

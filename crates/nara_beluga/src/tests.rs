@@ -3,7 +3,8 @@ use beluga_core::{
     Affine2d, AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData,
     ClipScope, Curve1D, CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits, LocalBonePose,
     MixBlend, ParamData, RigData, SkinData, SkinEntry, SlotData, SocketPose2d, SpringChainData,
-    TrackData, encode_blg1,
+    StateMachineData, StateNodeData, StateTransition, SubRigAnchorData, TrackData,
+    TransitionCondition, encode_blg1,
 };
 use nara_app::{App, FixedEventLog, FixedTime};
 use nara_asset::{
@@ -302,6 +303,8 @@ fn build_rich_rig() -> RigData {
         mix_table: Default::default(),
         param_drivers: vec![],
         clip_masks: vec![],
+        state_machines: vec![],
+        sub_rig_anchors: vec![],
     }
 }
 
@@ -1071,4 +1074,393 @@ fn texture_only_hot_reload_preserves_fixed_checkpoint_and_republishes_mesh() {
     let after_mesh = app.world().get::<DynamicMesh2d>(entity).unwrap();
     assert!(after_mesh.revision > before_mesh_rev);
     assert_eq!(after_mesh.draws[0].texture, tex_b);
+}
+
+#[test]
+fn state_machine_triggers_exit_time_and_fixed_checkpoint_rollback() {
+    let mut rig = build_rich_rig();
+    rig.state_machines = vec![StateMachineData {
+        states: vec![
+            StateNodeData {
+                name: "idle".into(),
+                clip: 0,
+                looping: true,
+                speed: 1.0,
+                transitions: vec![StateTransition {
+                    to_state: 1,
+                    mix_duration: 0.1,
+                    conditions: vec![TransitionCondition::Trigger { trigger: 0 }],
+                }],
+            },
+            StateNodeData {
+                name: "action".into(),
+                clip: 1,
+                looping: false,
+                speed: 2.0,
+                transitions: vec![StateTransition {
+                    to_state: 0,
+                    mix_duration: 0.05,
+                    conditions: vec![TransitionCondition::ExitTime {
+                        normalized_time: 0.5,
+                    }],
+                }],
+            },
+        ],
+        initial_state: 0,
+        trigger_count: 1,
+        track_index: 0,
+    }];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(50))
+        .unwrap();
+
+    let sim = BelugaSim::new(asset);
+    assert_eq!(sim.state_machines().len(), 1);
+    assert_eq!(sim.state_machines()[0].current_state, 0);
+    let entity = app.world_mut().unwrap().spawn(sim).id();
+
+    // Tick 1: initializes state machine in state 0.
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<BelugaSim>(entity)
+            .unwrap()
+            .state_machines()[0]
+            .current_state,
+        0
+    );
+
+    // Queue FireTrigger BEFORE capturing fixed timeline snapshot.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaSim>(entity)
+        .unwrap()
+        .fire_trigger(0, 0);
+    let timeline_snap = app.capture_fixed_timeline().unwrap();
+    let tier1_snap = app
+        .world()
+        .get::<BelugaSim>(entity)
+        .unwrap()
+        .capture_tier1();
+
+    // Tick 2: trigger fires -> transitions to state 1 (clip 1, speed 2.0, duration 1.0).
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<BelugaSim>(entity)
+            .unwrap()
+            .state_machines()[0]
+            .current_state,
+        1
+    );
+
+    // Ticks 3..7 (5 * 50ms * speed 2.0 = 0.5s >= ExitTime 0.5) -> transitions back to state 0!
+    for _ in 0..5 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let expected = app.world().get::<BelugaSim>(entity).unwrap().clone();
+    assert_eq!(expected.state_machines()[0].current_state, 0);
+
+    // Restore via FixedCheckpoint timeline and replay all 6 ticks -> must be bit-exact!
+    app.restore_fixed_timeline(&timeline_snap).unwrap();
+    for _ in 0..6 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let replayed = app.world().get::<BelugaSim>(entity).unwrap();
+    assert_eq!(replayed.state_machines(), expected.state_machines());
+    assert_eq!(replayed.rig(), expected.rig());
+    assert_eq!(replayed.anim(), expected.anim());
+
+    // Also verify manual capture_tier1 / restore_tier1 roundtrip.
+    {
+        let world = app.world_mut().unwrap();
+        let mut sim_mut = world.get_mut::<BelugaSim>(entity).unwrap();
+        assert!(sim_mut.restore_tier1(&tier1_snap));
+    }
+    for _ in 0..6 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let replayed_manual = app.world().get::<BelugaSim>(entity).unwrap();
+    assert_eq!(replayed_manual.state_machines(), expected.state_machines());
+    assert_eq!(replayed_manual.rig(), expected.rig());
+}
+
+#[test]
+fn inertial_clip_command_and_invalid_state_machine_trigger_validation() {
+    let (asset, _) = build_rich_asset();
+    let mut sim = BelugaSim::new(asset);
+
+    // Start clip 0, advance halfway, then switch inertially to clip 1.
+    sim.set_clip(0, 0, true, 0.0, MixBlend::First);
+    sim.step(0.25, |_| {}, |_| {}, |e| panic!("unexpected error: {e}"))
+        .unwrap();
+    let x_before = sim.rig().local_bones[0].x;
+    assert!((x_before - 10.0).abs() < 1e-3);
+
+    sim.set_clip_inertial(0, 1, true, 0.2);
+    sim.step(0.05, |_| {}, |_| {}, |e| panic!("unexpected error: {e}"))
+        .unwrap();
+    // Inertialization decays smoothly from x=10 toward 0 rather than snapping instantly.
+    assert!(
+        sim.rig().local_bones[0].x > 1.0 && sim.rig().local_bones[0].x < x_before,
+        "expected smooth inertial decay from {x_before}, got {}",
+        sim.rig().local_bones[0].x
+    );
+
+    // Invalid machine/trigger/inertial args emit errors without aborting the tick.
+    sim.fire_trigger(0, 0);
+    sim.set_clip_inertial(0, 99, true, 0.2);
+    sim.set_clip_inertial(0, 0, true, -0.5);
+    let mut errors = Vec::new();
+    sim.step(0.05, |_| {}, |_| {}, |e| errors.push(e)).unwrap();
+    assert_eq!(errors.len(), 3);
+    assert!(matches!(errors[0], BelugaError::InvalidStateMachine(0)));
+    assert!(matches!(errors[1], BelugaError::InvalidClip(99)));
+    assert!(matches!(errors[2], BelugaError::InvalidMixDuration(_)));
+}
+
+#[test]
+fn sub_rig_anchors_and_mount_pose_follow_parent_bone() {
+    let mut rig = build_rich_rig();
+    rig.sub_rig_anchors = vec![SubRigAnchorData {
+        name: "weapon_hand".into(),
+        bone: 1,
+        draw_order_slot: 1,
+        mask_id_offset: 8,
+        group_id_offset: 4,
+    }];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(asset.sub_rig_anchors().len(), 1);
+    assert_eq!(asset.find_sub_rig_anchor_index("weapon_hand"), Some(0));
+    assert_eq!(asset.find_sub_rig_anchor_index("missing"), None);
+
+    let mut sim = BelugaSim::new(asset);
+    let rest_mount = sim.sub_rig_mount_pose(0).unwrap();
+    assert!((rest_mount.translation.x - 10.0).abs() < 1e-4);
+    assert!((rest_mount.translation.y - 5.0).abs() < 1e-4);
+    assert!(sim.sub_rig_mount_pose(1).is_none());
+
+    // Step walk clip (t = 0.25s => root.x = 10.0, arm rotates by 0.25 rad).
+    sim.set_clip(0, 0, true, 0.0, MixBlend::First);
+    sim.step(0.25, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    let moved_mount = sim.sub_rig_mount_pose(0).unwrap();
+    assert!((moved_mount.translation.x - 20.0).abs() < 1e-3);
+    assert!((moved_mount.rotation_rad - 0.25).abs() < 1e-3);
+}
+
+#[test]
+fn blg1_asset_loader_decodes_bundle_registers_image_deps_and_fails_closed() {
+    use nara_asset::{
+        AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        prepare_asset,
+        source::{MemoryAssetSource, asset_product_path},
+    };
+    use nara_core::AssetId;
+
+    let rig = build_rich_rig();
+    let blg_bytes = encode_blg1(&rig);
+
+    let rig_id = AssetId::try_from_bytes([1; 16]).unwrap();
+    let page0_albedo = AssetId::try_from_bytes([2; 16]).unwrap();
+    let page0_normal = AssetId::try_from_bytes([3; 16]).unwrap();
+    let page1_albedo = AssetId::try_from_bytes([4; 16]).unwrap();
+
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_product_path(AssetProductRef::primary(rig_id)),
+            blg_bytes,
+        )
+        .unwrap();
+    for img in [page0_albedo, page0_normal, page1_albedo] {
+        files
+            .insert(
+                &asset_product_path(AssetProductRef::primary(img)),
+                vec![0u8; 4],
+            )
+            .unwrap();
+    }
+    let source = RuntimeAssetSource::from_memory_products(
+        RuntimeAssetMode::Cooked,
+        files,
+        [
+            (AssetProductRef::primary(rig_id), NpakEntryKind::Raw),
+            (AssetProductRef::primary(page0_albedo), NpakEntryKind::Image),
+            (AssetProductRef::primary(page0_normal), NpakEntryKind::Image),
+            (AssetProductRef::primary(page1_albedo), NpakEntryKind::Image),
+        ],
+    );
+
+    // 1. Default loader without page resolver fails closed on multi-page rig.
+    let Err(err) = prepare_asset(&source, rig_id, &BelugaBlg1Loader::default()) else {
+        panic!("expected default BelugaBlg1Loader to reject multi-page rig without resolver");
+    };
+    assert!(matches!(err, AssetLoadError::Decode { .. }));
+
+    // 2. Configured page resolver decodes BLG1 and registers all 3 hard Image dependencies.
+    let loader = BelugaBlg1Loader::new().with_page_resolver(move |product_ref, page_idx, _page| {
+        assert_eq!(*product_ref, AssetProductRef::primary(rig_id));
+        match page_idx {
+            0 => Some(
+                BelugaPageTextures::new(AssetProductRef::primary(page0_albedo))
+                    .with_normal(AssetSlot::from(AssetProductRef::primary(page0_normal))),
+            ),
+            1 => Some(BelugaPageTextures::new(AssetProductRef::primary(
+                page1_albedo,
+            ))),
+            _ => None,
+        }
+    });
+    let prepared = prepare_asset(&source, rig_id, &loader).unwrap();
+    assert_eq!(prepared.value().data().bones.len(), 3);
+    assert_eq!(prepared.value().pages().len(), 2);
+    assert!(
+        prepared
+            .dependencies()
+            .contains(&AssetProductRef::primary(page0_albedo))
+    );
+    assert!(
+        prepared
+            .dependencies()
+            .contains(&AssetProductRef::primary(page0_normal))
+    );
+    assert!(
+        prepared
+            .dependencies()
+            .contains(&AssetProductRef::primary(page1_albedo))
+    );
+}
+
+#[test]
+fn exit_time_transition_preserves_outgoing_clip_events_and_transitions_cleanly() {
+    let mut rig = build_rich_rig();
+    // Clip 0 ("walk", duration 1.0) fires EventKey("step") at t = 0.25s.
+    rig.state_machines = vec![StateMachineData {
+        states: vec![
+            StateNodeData {
+                name: "walk".into(),
+                clip: 0,
+                looping: true,
+                speed: 1.0,
+                transitions: vec![StateTransition {
+                    to_state: 1,
+                    mix_duration: 0.0,
+                    conditions: vec![TransitionCondition::ExitTime {
+                        normalized_time: 0.25,
+                    }],
+                }],
+            },
+            StateNodeData {
+                name: "nudge".into(),
+                clip: 1,
+                looping: true,
+                speed: 1.0,
+                transitions: vec![],
+            },
+        ],
+        initial_state: 0,
+        trigger_count: 0,
+        track_index: 0,
+    }];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    let mut sim = BelugaSim::new(asset);
+
+    let mut fired_events = Vec::new();
+    for _ in 0..5 {
+        sim.step(
+            0.05,
+            |ev| fired_events.push(ev),
+            |_| {},
+            |e| panic!("unexpected error: {e}"),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(sim.state_machines()[0].current_state, 1);
+    assert_eq!(
+        fired_events.len(),
+        1,
+        "expected 'step' event at t=0.25s to fire before ExitTime=0.25 replaced walk"
+    );
+    assert_eq!(fired_events[0].clip, 0);
+    assert_eq!(fired_events[0].event_index, 0);
+}
+
+#[test]
+fn restore_tier1_rejects_invalid_state_machine_snapshot_atomically() {
+    let mut rig = build_rich_rig();
+    rig.state_machines = vec![StateMachineData {
+        states: vec![StateNodeData {
+            name: "idle".into(),
+            clip: 0,
+            looping: true,
+            speed: 1.0,
+            transitions: vec![],
+        }],
+        initial_state: 0,
+        trigger_count: 1,
+        track_index: 0,
+    }];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    let mut sim = BelugaSim::new(asset);
+    sim.set_param(0, 0.42);
+    sim.step(0.1, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+
+    let expected_rev = sim.pose_revision();
+    let expected_sm = sim.state_machines().to_vec();
+    let expected_params = sim.base_params().to_vec();
+
+    // Out-of-bounds current_state must be rejected without mutating BelugaSim.
+    let mut bad_state = sim.capture_tier1();
+    bad_state.pose_revision = 999;
+    bad_state.base_params[0] = -0.9;
+    bad_state.state_machines[0].current_state = 7;
+    assert!(!sim.restore_tier1(&bad_state));
+    assert_eq!(sim.pose_revision(), expected_rev);
+    assert_eq!(sim.state_machines(), expected_sm.as_slice());
+    assert_eq!(sim.base_params(), expected_params.as_slice());
+
+    // Non-finite (NaN) or negative state_time must also be rejected atomically.
+    for bad_time in [f32::NAN, f32::INFINITY, -0.01] {
+        let mut bad_snap = sim.capture_tier1();
+        bad_snap.pose_revision = 777;
+        bad_snap.state_machines[0].state_time = bad_time;
+        assert!(!sim.restore_tier1(&bad_snap));
+        assert_eq!(sim.pose_revision(), expected_rev);
+        assert_eq!(sim.state_machines(), expected_sm.as_slice());
+    }
 }
