@@ -121,6 +121,7 @@ pub(super) struct RoutingSettings<'w> {
     repeat: Res<'w, UiNavigationRepeatSettings>,
     maps: Res<'w, nara_input::ActionMaps>,
     menus: Option<Res<'w, crate::navigation::MenuScopes>>,
+    tooltips: Option<Res<'w, crate::TooltipStackState>>,
     capture: Res<'w, nara_input::InputCapture>,
 }
 

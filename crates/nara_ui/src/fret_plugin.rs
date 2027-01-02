@@ -52,6 +52,7 @@ impl Plugin for UiPlugin {
         #[cfg(feature = "a11y")]
         crate::accessibility::install(app)?;
         crate::navigation::install(app)?;
+        crate::tooltip_stack::install(app)?;
         let ui = Ui::default();
         #[cfg(feature = "wgpu")]
         crate::native_ui::install(app, &ui)?;

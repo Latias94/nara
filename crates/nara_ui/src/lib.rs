@@ -29,6 +29,14 @@ pub mod dialogue;
 #[cfg(feature = "runtime")]
 pub use dialogue::*;
 #[cfg(feature = "runtime")]
+pub mod tooltip_stack;
+#[cfg(feature = "runtime")]
+pub use tooltip_stack::*;
+#[cfg(feature = "runtime")]
+pub mod vertical_text;
+#[cfg(feature = "runtime")]
+pub use vertical_text::*;
+#[cfg(feature = "runtime")]
 mod causality;
 #[cfg(feature = "runtime")]
 pub use causality::*;
@@ -175,6 +183,10 @@ pub use {
         SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSeatFocusState,
         WORLD_UI_PASS,
     },
+    overlay::{
+        UiGlyphPrewarmBudget, UiGlyphPrewarmPlanTelemetry, UiGlyphPrewarmPriority,
+        UiGlyphPrewarmQueue, UiGlyphPrewarmReport, UiGlyphPrewarmStatus, UiGlyphWarmupPlan,
+    },
     surface::WorldUiPresentation,
 };
 
@@ -182,15 +194,20 @@ pub use {
 pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
-        FloatingText, FontFace, FretAction, FretHostBindings, ProjectedWorldHud,
-        ProjectedWorldHudItem, Ui, UiActionEvent, UiBinding, UiDocument, UiDocumentAsset, UiId,
-        UiMount, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode,
-        UiSurfaceMode, UiValue, WorldBar, WorldHudContent, WorldHudOverlayConfig,
-        WorldHudOverlayMode, WorldHudSyncSet, WorldLabel,
+        FloatingText, FontFace, FretAction, FretHostBindings, GlossaryLinkSpan, GlossaryParsedText,
+        GlossarySegment, ProjectedWorldHud, ProjectedWorldHudItem, TooltipEvalContext,
+        TooltipFrame, TooltipGlossaryCatalog, TooltipGlossaryEntry, TooltipPlacementConfig,
+        TooltipPlacementResult, TooltipPlacementSide, TooltipRect, TooltipSpawnOutcome,
+        TooltipStackConfig, TooltipStackState, TooltipStatField, TooltipStatTone, Ui,
+        UiActionEvent, UiBinding, UiDocument, UiDocumentAsset, UiId, UiMount, UiOverlay,
+        UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode, UiSurfaceMode, UiValue,
+        VerticalGlyphSlot, VerticalPunctuationMode, VerticalTextLayout, VerticalTextStyle,
+        VerticalUiNode, WorldBar, WorldHudContent, WorldHudOverlayConfig, WorldHudOverlayMode,
+        WorldHudSyncSet, WorldLabel,
         binding::{
             UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
             UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
         },
-        mount_ui_asset,
+        extract_glossary_links, mount_ui_asset, solve_tooltip_rect,
     };
 }

@@ -152,6 +152,7 @@ impl SurfaceGpu {
             self.applied_settings = settings;
             if shrinking {
                 self.renderer.reclaim_unused_glyph_pages();
+                self.residency_generation = glyphs::next_residency_generation();
             }
         }
     }
@@ -202,6 +203,7 @@ impl SurfaceGpu {
         apply_renderer_policy(context.device(), &mut renderer, settings, budget);
         Ok(Self {
             epoch: context.epoch(),
+            residency_generation: glyphs::next_residency_generation(),
             device: context.device().clone(),
             renderer,
             budget,
@@ -340,6 +342,7 @@ impl FretOverlay {
                 gpu.prewarm = None;
                 gpu.wakes.reset_stalls();
                 gpu.renderer.reclaim_unused_glyph_pages();
+                gpu.residency_generation = glyphs::next_residency_generation();
             }
             let elapsed = context
                 .frame
@@ -407,12 +410,26 @@ impl FretOverlay {
             }
             let state = &mut gpu.states[slot];
             admission.configure_state(state);
+            let deferred = !atlas::drawable(settings);
+            if !deferred
+                && slot == 0
+                && let Some(queue) = self.prewarm_queue.as_ref()
+            {
+                let has_more = queue.step_surface(
+                    id,
+                    gpu.residency_generation,
+                    &mut surface.document,
+                    &mut gpu.renderer,
+                    context.queue,
+                    admission,
+                );
+                redraw |= has_more;
+            }
             let list = gpu.backdrop_fallback.draw_list(
                 surface.document.draw_list(),
                 admission.allows_backdrop(&gpu.renderer),
             );
             let fonts = surface.document.fonts();
-            let deferred = !atlas::drawable(settings);
             if !deferred
                 && slot == 0
                 && let Some(batch) = surface.prewarm_batch

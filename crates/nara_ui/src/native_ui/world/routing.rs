@@ -638,6 +638,19 @@ pub(in crate::native_ui) fn route_world_ui(
             client.set_if_neq(WindowImeClient::default());
         }
     }
+    if let Some(tooltips) = settings.tooltips.as_ref()
+        && tooltips.is_pointer_captured()
+    {
+        if let Some((window, seat)) = tooltips.owner() {
+            state.seat_mut(window, seat).pointer_capture = true;
+            state.pointer_capture = true;
+        } else {
+            state.pointer_capture = true;
+            if let Some((window, ..)) = windows.iter().find(|(w, ..)| w.focused) {
+                state.seat_mut(window.id, seats.single.0).pointer_capture = true;
+            }
+        }
+    }
     if let Some(causal) = settings.causal.as_mut() {
         causal.update_pointer_capture(|w, s| {
             state

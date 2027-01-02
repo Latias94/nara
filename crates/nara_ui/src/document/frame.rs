@@ -505,6 +505,55 @@ impl UiDocument {
         &self.inner.text
     }
 
+    /// Shapes an explicit prewarm string (such as a common/rare CJK character set) through this
+    /// document's active font stack, fallback chain, and CJK locale so prewarmed glyphs match
+    /// live draw lookups exactly.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn shape_prewarm_glyphs(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_family: Option<&str>,
+        locale: Option<&str>,
+        scale_factor: f32,
+    ) -> (fret_render::FontScope, Vec<fret_render::PositionedGlyph>) {
+        use fret_core::{
+            layout::Length,
+            text::{ParagraphShapeRequest, ShapedParagraph, TextStyle},
+        };
+        let mut style = TextStyle::default();
+        style.font_size = Length::Px(if font_size.is_finite() && font_size > 0.0 {
+            font_size
+        } else {
+            16.0
+        });
+        if let Some(family) = font_family.filter(|f| !f.trim().is_empty()) {
+            style.font_family = family.into();
+        } else if let Some(family) = self
+            .inner
+            .language
+            .as_ref()
+            .and_then(|profile| profile.font_family.as_deref())
+            .filter(|f| !f.trim().is_empty())
+        {
+            style.font_family = family.into();
+        }
+        if let Some(locale) = locale.filter(|l| !l.trim().is_empty()) {
+            style.locale = Some(locale.into());
+        } else if let Some(profile) = &self.inner.language {
+            style.locale = Some(profile.locale.as_str().into());
+        }
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let mut shaped = ShapedParagraph::default();
+        let request = ParagraphShapeRequest::new(text, style).with_scale_factor(scale);
+        self.inner.text.shape_paragraph(&request, &mut shaped);
+        (shaped.font_scope(), shaped.glyphs().to_vec())
+    }
+
     /// Resolves a glyph font ID from this document's draw list.
     pub fn font(&self, id: u32) -> Option<FontSource<'_>> {
         self.inner.text.resolve_font(id)
