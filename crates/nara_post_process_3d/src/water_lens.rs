@@ -1051,7 +1051,10 @@ impl PostProcessPass for WaterLensPass3d {
         } else {
             (Vec3::new(0.6, 0.72, 0.85), 0.25)
         };
-        let exposure = prepared.pre_exposure;
+        let exposure = context
+            .view_pre_exposure(view_id)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(prepared.pre_exposure);
 
         let uniform_data = WaterLensUniform {
             display_region,
