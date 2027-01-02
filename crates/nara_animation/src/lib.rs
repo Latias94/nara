@@ -49,6 +49,10 @@ pub mod skeletal_clip;
 mod skin3d;
 #[cfg(feature = "runtime")]
 mod targets;
+#[cfg(feature = "runtime")]
+pub mod time_scale;
+#[cfg(feature = "runtime")]
+pub use time_scale::{HitStopRequest, TimeScaleBank, TimeScaleBankSnapshot, TimeScaleChannel};
 pub mod timeline;
 #[cfg(feature = "skeletal-3d")]
 pub use afterpose::SpatialQuery;
@@ -59,6 +63,11 @@ pub use crowd::{
 };
 #[cfg(feature = "skeletal-3d")]
 pub use model_instance::ModelInstance3d;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use pose::spring::{
+    AutoColliderRule, AutoSpringBindError, AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet,
+    LocalWindKind, LocalWindVolume3d, build_spring_rig_from_joints, sample_combined_wind,
+};
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 pub use pose::{
     POSE_POST_PROCESS_PLUGIN_ID, PoseConstraintStatus, PosePostProcessPlugin, PosePostProcessSet,
@@ -143,8 +152,8 @@ pub use tween::{
 /// Common types for authoring clips, graphs, tweens, and timelines.
 pub mod prelude {
     pub use crate::timeline::{
-        ActivationInterval, AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset,
-        TimelineInterpolation, TimelineKeyframe, TimelineTarget, TimelineTrack,
+        ActivationInterval, AudioCueMarker, CameraCutMarker, SignalMarker, TacticalActionSequence,
+        TimelineAsset, TimelineInterpolation, TimelineKeyframe, TimelineTarget, TimelineTrack,
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub use crate::{
@@ -161,9 +170,10 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
         AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
-        AnimationTargetEntities, AnimationTargetScope, Pose2dPlugin, Pose2dSet,
-        PropertyAnimationEvent, SimClock, SpringBone2dState, Tween2d, Tween3d, TweenEvent, TweenId,
-        TweenPlugin, TweenRepeat, TweenSequence, Tweens,
+        AnimationTargetEntities, AnimationTargetScope, HitStopRequest, Pose2dPlugin, Pose2dSet,
+        PropertyAnimationEvent, SimClock, SpringBone2dState, TimeScaleBank, TimeScaleBankSnapshot,
+        TimeScaleChannel, Tween2d, Tween3d, TweenEvent, TweenId, TweenPlugin, TweenRepeat,
+        TweenSequence, Tweens,
         graph::{
             AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimationEvent,
             AnimationGraph, AnimationGraphPlayer, AnimationPlayId, AnimationRootMotionSet,
@@ -180,8 +190,10 @@ pub mod prelude {
     pub use crate::{
         AnimationRetarget3d, AnimationRetargetBindFailed, AnimationRetargetClock,
         AnimationRetargetError, AnimationRetargetPlugin, AnimationRetargetSet,
-        AnimationRetargetSource, PosePostProcessPlugin, PosePostProcessSet, SkeletalAnimationClip,
-        graph::GraphClipHandle,
+        AnimationRetargetSource, AutoColliderRule, AutoSpringBindError, AutoSpringBindReport,
+        AutoSpringRule, AutoSpringRuleSet, LocalWindKind, LocalWindVolume3d, PosePostProcessPlugin,
+        PosePostProcessSet, SkeletalAnimationClip, build_spring_rig_from_joints,
+        graph::GraphClipHandle, sample_combined_wind,
     };
     #[cfg(feature = "skeletal-3d")]
     pub use crate::{

@@ -65,10 +65,33 @@ fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
         Transform::from_translation(Vec3::X),
     ));
     world.spawn(WorldWind3d::default());
-    world.spawn(SpringBone3d {
-        wind_sensitivity: 1.0,
-        ..SpringBone3d::new([root, tip])
+    for strength in [1.0, 2.0] {
+        world.spawn(LocalWindVolume3d::new(
+            LocalWindKind::DirectionalGust {
+                direction: Vec3::Z,
+                strength,
+            },
+            Vec3::ZERO,
+            2.0,
+        ));
+    }
+    let actor = world.spawn_empty().id();
+    world.spawn((
+        ChildOf(actor),
+        SpringBone3d {
+            wind_sensitivity: 1.0,
+            ..SpringBone3d::new([root, tip])
+        },
+    ));
+    let mut bank = TimeScaleBank::default();
+    bank.request(crate::HitStopRequest {
+        channel: TimeScaleChannel::Actor,
+        entity: Some(actor),
+        scale: 0.75,
+        duration_secs: 1.0,
+        priority: 1,
     });
+    world.insert_resource(bank);
     let mut system = IntoSystem::<(), (), _>::into_system(solve);
     system.initialize(&mut world);
     for _ in 0..8 {
@@ -145,6 +168,7 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         dt: 1. / 60.,
         time: 0.,
         wind: None,
+        volumes: &[],
         colliders: &colliders,
         collider_index: &collider_index,
     };
@@ -250,6 +274,7 @@ fn gershgorin_bounds_and_contacts_match_for_automatic_and_explicit_colliders() {
                 dt: 1. / 60.,
                 time: 0.,
                 wind: None,
+                volumes: &[],
                 colliders: &colliders,
                 collider_index: &collider_index,
             };

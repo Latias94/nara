@@ -1,12 +1,20 @@
+mod auto_bind;
+mod wind_volume;
+pub use auto_bind::{
+    AutoColliderRule, AutoSpringBindError, AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet,
+    build_spring_rig_from_joints,
+};
+pub use wind_volume::{LocalWindKind, LocalWindVolume3d, sample_combined_wind};
 mod collider;
 mod contact;
 mod rig;
 mod simulation;
 
 use super::{PoseState, SpringBone3d, SpringCollider3d, hierarchy_into, set_rotation, socket};
+use crate::{TimeScaleBank, TimeScaleChannel, time_scale::playback_channel};
 use collider::ColliderWorld;
 use nara_app::VirtualTime;
-use nara_core::{Vec2, Vec3};
+use nara_core::Vec3;
 use nara_ecs::{
     Disabled, Entity, Local, QueryState, World,
     bevy_ecs::{
@@ -34,6 +42,7 @@ struct Frame<'a> {
     dt: f32,
     time: f64,
     wind: Option<WorldWind3d>,
+    volumes: &'a [(Entity, bool, LocalWindVolume3d)],
     colliders: &'a [(Entity, ColliderWorld)],
     collider_index: &'a EntityHashMap<usize>,
 }
@@ -44,7 +53,8 @@ pub(super) struct SpringWork {
     time: f64,
     removed: RemovedComponentReader<SpringBone3d>,
     histories: EntityHashMap<History>,
-    owners: Vec<(Entity, usize)>,
+    owners: Vec<(Entity, usize, f32)>,
+    volumes: Vec<(Entity, bool, LocalWindVolume3d)>,
     colliders: Vec<(Entity, ColliderWorld)>,
     collider_index: EntityHashMap<usize>,
     path: Vec<Entity>,
@@ -95,33 +105,12 @@ pub(super) fn collect_socket_dependencies(world: &mut World, sockets: &mut BTree
     }
 }
 
-/// Samples Nara's `WorldWind3d` at exact f64 world coordinates with periodic spatial phase
-/// wrapping so springs at `1_000_000_000.0` match springs near the origin.
-fn sample_world_wind(wind: WorldWind3d, abs_pos: [f64; 3], time: f64) -> Vec3 {
-    let dir2 = wind.direction.try_normalize().unwrap_or(Vec2::X);
-    let dir = Vec3::new(dir2.x, 0.0, dir2.y);
-    let side = Vec3::new(-dir2.y, 0.0, dir2.x);
-    let base_speed = wind.speed.max(0.0);
-
-    let scale = f64::from(wind.noise_scale.max(1e-3));
-    let phase_x = ((abs_pos[0] / scale).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
-    let phase_z = ((abs_pos[2] / scale).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
-    let spatial = (phase_x + phase_z * 1.37).sin();
-
-    let gust_freq = f64::from(wind.gust_frequency.max(0.0));
-    let gust_phase = ((time * gust_freq).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
-    let gust = wind.gust_strength * (0.5 + 0.5 * (gust_phase + spatial).sin());
-
-    let turb = wind.turbulence * (phase_x * 1.7 - phase_z * 2.1 + (time as f32) * 2.3).cos();
-    let speed = (base_speed * (1.0 + gust)).max(0.0);
-    dir * speed + side * (speed * turb)
-}
-
 pub(super) fn solve(
     world: &mut World,
     owners_query: &mut SpringOwners,
     colliders_query: &mut SpringColliders,
     wind_query: &mut SceneWind,
+    volume_query: &mut QueryState<(Entity, &'static LocalWindVolume3d)>,
     mut work: Local<SpringWork>,
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
@@ -145,14 +134,13 @@ pub(super) fn solve(
         .get_resource::<VirtualTime>()
         .map_or(0.0, |t| t.delta.as_secs_f32())
         .max(0.0);
-    work.time += f64::from(dt);
+    let bank = world.get_resource::<TimeScaleBank>();
+    let world_scale = bank.map_or(1.0, |bank| bank.scale(TimeScaleChannel::World, None));
+    work.time += f64::from(dt) * f64::from(world_scale);
     let sim_time = work.time;
 
     // Gather WorldWind3d (deterministic lowest Entity if multiple exist).
-    let wind = wind_query
-        .iter(world)
-        .min_by_key(|&(e, _)| e)
-        .map(|(_, w)| *w);
+    let wind = WorldWind3d::select(wind_query.iter(world));
 
     // Gather active SpringBone3d owners sorted by root depth, then Entity.
     work.owners.clear();
@@ -160,18 +148,31 @@ pub(super) fn solve(
         if !spring.enabled || spring.joints.len() < 2 {
             continue;
         }
+        work.path.clear();
         let depth = spring
             .joints
             .first()
             .and_then(|j| j.resolve(world, owner))
             .and_then(|root| {
-                work.path.clear();
                 super::chain::append_path_with_scratch(world, root, &mut work.path, &mut work.seen)
                     .ok()?;
                 Some(work.path.len())
             })
             .unwrap_or(usize::MAX);
-        work.owners.push((owner, depth));
+        // An owner can live on the joint, elsewhere under the actor, or on a separate
+        // driver. Resolve all applicable scopes together so priority still wins.
+        let scale = bank.map_or(1.0, |bank| {
+            let owner_path = &mut work.chain.path;
+            owner_path.clear();
+            if !work.path.contains(&owner) && !hierarchy_into(world, owner, owner_path) {
+                owner_path.clear();
+                owner_path.push(owner);
+            }
+            bank.scale_for(playback_channel(world, owner), |e| {
+                work.path.contains(&e) || owner_path.contains(&e)
+            })
+        });
+        work.owners.push((owner, depth, scale));
     }
     // Clear history when a spring is removed, disabled, or invalid (< 2 joints) so
     // re-enabling starts cleanly without inheriting stale momentum.
@@ -186,7 +187,17 @@ pub(super) fn solve(
         return;
     }
     work.owners
-        .sort_unstable_by_key(|&(owner, depth)| (depth, crate::animation_order(world, owner)));
+        .sort_unstable_by_key(|&(owner, depth, _)| (depth, crate::animation_order(world, owner)));
+
+    work.volumes.clear();
+    work.volumes.extend(
+        volume_query
+            .iter(world)
+            .filter(|(_, v)| v.enabled)
+            .map(|(e, v)| (e, nara_scene::spatial::is_origin_exempt(world, e), *v)),
+    );
+    work.volumes
+        .sort_unstable_by_key(|&(e, _, _)| crate::animation_order(world, e));
 
     // Gather all world colliders once per frame (sorted by authored EntityIdentity for determinism).
     work.colliders.clear();
@@ -211,15 +222,18 @@ pub(super) fn solve(
         dt,
         time: sim_time,
         wind,
+        volumes: &work.volumes,
         colliders: &work.colliders,
         collider_index: &work.collider_index,
     };
 
-    for &(owner, _) in &work.owners {
+    for &(owner, _, scale) in &work.owners {
         let Some(spring) = world.get::<SpringBone3d>(owner) else {
             continue;
         };
         let history = work.histories.entry(owner).or_default();
+        let mut frame = frame;
+        frame.dt = (dt * scale).min(f32::MAX);
         if simulate(world, owner, spring, frame, history, &mut work.chain).is_none() {
             work.histories.remove(&owner);
             continue;
