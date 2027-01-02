@@ -68,21 +68,24 @@ impl nara_reflect::Schema for AiSnapshot {
 
 const HOST_VERSION: u16 = 2;
 const HOST: SectionKind = SectionKind(u32::from_be_bytes(*b"NARA"));
-fn supported(k: SectionKind, v: u16) -> bool {
-    match k {
-        SectionKind::CORE => v == CORE_SCHEMA_VERSION,
-        HOST => v == HOST_VERSION,
+fn section_version(kind: SectionKind) -> Option<u16> {
+    match kind {
+        SectionKind::CORE => Some(CORE_SCHEMA_VERSION),
+        HOST => Some(HOST_VERSION),
         #[cfg(feature = "spatial")]
         SectionKind::SPATIAL_GRID
         | SectionKind::SPATIAL_FLOW_FIELD
         | SectionKind::SPATIAL_GRAPH
-        | SectionKind::SPATIAL_EQS => v == SPATIAL_SCHEMA_VERSION,
+        | SectionKind::SPATIAL_EQS => Some(SPATIAL_SCHEMA_VERSION),
         #[cfg(feature = "htn")]
-        SectionKind::HTN_PLANNER_SET => v == HTN_SCHEMA_VERSION,
+        SectionKind::HTN_PLANNER_SET => Some(HTN_SCHEMA_VERSION),
         #[cfg(feature = "crowd")]
-        SectionKind::CROWD_STATE => v == CROWD_SCHEMA_VERSION,
-        _ => false,
+        SectionKind::CROWD_STATE => Some(CROWD_SCHEMA_VERSION),
+        _ => None,
     }
+}
+fn supported(k: SectionKind, v: u16) -> bool {
+    section_version(k) == Some(v)
 }
 /// Integrity of encoded sections, independent of local and peer state digests.
 fn checksum<'a>(sections: impl Iterator<Item = (SectionKind, &'a [u8])>, host: &[u8]) -> [u8; 32] {
@@ -169,7 +172,7 @@ impl AiSnapshot {
         let mut bytes = vec![0; total];
         let mut writer = SectionWriter::new(&mut bytes, KRISIXCP_MAGIC, count)?;
         for (kind, payload) in parts {
-            let version = if kind == HOST { HOST_VERSION } else { 1 };
+            let version = section_version(kind).ok_or(AiError::InvalidSnapshot)?;
             writer.push(kind, version, SectionFlags::REQUIRED, &payload)?;
         }
         Self::from_bytes(writer.finish()?)
@@ -518,4 +521,107 @@ fn validate_units(data: &[u8], host: &HostState) -> Result<(), AiError> {
     }
     r.finish()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_version_ssot_matches_constants_and_snapshot_roundtrip() {
+        let expected: &[(SectionKind, u16)] = &[
+            (SectionKind::CORE, CORE_SCHEMA_VERSION),
+            (HOST, HOST_VERSION),
+            #[cfg(feature = "spatial")]
+            (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION),
+            #[cfg(feature = "spatial")]
+            (SectionKind::SPATIAL_FLOW_FIELD, SPATIAL_SCHEMA_VERSION),
+            #[cfg(feature = "spatial")]
+            (SectionKind::SPATIAL_GRAPH, SPATIAL_SCHEMA_VERSION),
+            #[cfg(feature = "spatial")]
+            (SectionKind::SPATIAL_EQS, SPATIAL_SCHEMA_VERSION),
+            #[cfg(feature = "htn")]
+            (SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION),
+            #[cfg(feature = "crowd")]
+            (SectionKind::CROWD_STATE, CROWD_SCHEMA_VERSION),
+        ];
+
+        for &(kind, version) in expected {
+            assert_eq!(section_version(kind), Some(version));
+            assert!(supported(kind, version));
+            assert!(!supported(kind, version.wrapping_add(1)));
+        }
+        assert_eq!(section_version(SectionKind::DEBUG_SYMBOLS), None);
+        assert!(!supported(SectionKind::DEBUG_SYMBOLS, 1));
+
+        let mut rt = crate::tests::simple();
+        rt.sync_agents([crate::tests::agent(1)]).unwrap();
+        #[cfg(feature = "spatial")]
+        rt.attach_spatial(crate::tests::spatial(1)).unwrap();
+        #[cfg(feature = "crowd")]
+        rt.attach_crowd(crate::tests::crowd(4, 1)).unwrap();
+        #[cfg(feature = "htn")]
+        {
+            use krisix_htn::prelude::*;
+            let domain = std::sync::Arc::new(
+                CompiledDomain::bind_owned(DomainSpec {
+                    facts: &[FactDef {
+                        kind: FactKind::Bool,
+                        default: FactValue::Bool(false),
+                    }],
+                    tasks: &[TaskDef::Primitive {
+                        action: ActionId(0),
+                        default_target: TargetKey::None,
+                        target_fact: None,
+                        precond_start: 0,
+                        precond_len: 0,
+                        exec_cond_start: 0,
+                        exec_cond_len: 0,
+                        effect_start: 0,
+                        effect_len: 0,
+                    }],
+                    methods: &[],
+                    subtasks: &[],
+                    conditions: &[],
+                    effects: &[],
+                })
+                .unwrap(),
+            );
+            rt.configure_htn(
+                domain,
+                PlannerLimits {
+                    max_depth: 4,
+                    max_frames: 8,
+                    max_facts: 1,
+                    max_expansions: 16,
+                    max_plan_steps: 4,
+                    max_undo_entries: 4,
+                },
+            )
+            .unwrap();
+            rt.planner_mut(AgentId(1))
+                .unwrap()
+                .begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
+                .unwrap();
+        }
+        rt.step(Tick(0), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap();
+        let digest = rt.checkpoint().unwrap().simulation_digest();
+
+        let snap = AiSnapshot::capture(&rt).unwrap();
+        let bytes = snap.bytes().unwrap();
+        let view =
+            EnvelopeView::parse_with_support(&bytes, &WireLimits::default(), supported).unwrap();
+        let mut seen = BTreeMap::new();
+        for entry in view.entries() {
+            assert_eq!(Some(entry.schema_version), section_version(entry.kind));
+            seen.insert(entry.kind, entry.schema_version);
+        }
+        for &(kind, version) in expected {
+            assert_eq!(seen.get(&kind), Some(&version));
+        }
+
+        snap.restore(&mut rt).unwrap();
+        assert_eq!(rt.checkpoint().unwrap().simulation_digest(), digest);
+    }
 }

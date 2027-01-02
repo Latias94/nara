@@ -135,6 +135,7 @@ pub struct SpinePlayer {
     publication: Option<MeshPublication>,
     source: Option<(Handle<SpineAsset>, Option<AssetSlotRevision>)>,
     bindings_dirty: bool,
+    pose_dirty: bool,
     pose_revision: u64,
     published_mesh_revision: u64,
     publish_attempted: bool,
@@ -157,6 +158,7 @@ impl SpinePlayer {
             publication: None,
             source: None,
             bindings_dirty: false,
+            pose_dirty: true,
             pose_revision: 0,
             published_mesh_revision: 0,
             publish_attempted: false,
@@ -249,6 +251,7 @@ impl SpinePlayer {
         self.skeleton = skeleton;
         self.state = state;
         self.asset = asset;
+        self.pose_dirty = true;
         Ok(())
     }
 
@@ -263,6 +266,22 @@ impl SpinePlayer {
         }
         self.frame_clock = Some((frame, self.clock));
         self.clock
+    }
+
+    fn owns_mesh(&self, mesh: &DynamicMesh2d) -> bool {
+        self.publication.as_ref().is_some_and(|p| p.owns(mesh))
+    }
+
+    fn is_idle_at_zero_delta(&self, delta: f32, mesh: Option<&DynamicMesh2d>) -> bool {
+        delta.is_finite()
+            && delta >= 0.0
+            && delta * self.time_scale() == 0.0
+            && !self.pose_dirty
+            && self.commands.is_empty()
+            && !self.bindings_dirty
+            && self.pose_revision > 0
+            && self.published_mesh_revision == self.pose_revision
+            && mesh.is_some_and(|mesh| self.owns_mesh(mesh))
     }
 
     fn publish(
@@ -296,6 +315,7 @@ impl SpinePlayer {
         &self.skeleton
     }
     pub fn skeleton_mut(&mut self) -> &mut Skeleton {
+        self.pose_dirty = true;
         &mut self.skeleton
     }
     pub fn state(&self) -> &AnimationState {
@@ -315,13 +335,16 @@ impl SpinePlayer {
     /// per-pair mix overrides as edited (preserving $O(1)$ hot-reload).
     pub fn set_default_mix(&mut self, duration: f32) -> Result<(), SpineError> {
         self.state.data_mut().set_default_mix(duration)?;
+        self.pose_dirty = true;
         Ok(())
     }
     pub fn mix_data_mut(&mut self) -> spine2d::AnimationStateDataMut<'_> {
         self.mix_data_edited = true;
+        self.pose_dirty = true;
         self.state.data_mut()
     }
     pub fn queue(&mut self, command: SpineCommand) {
+        self.pose_dirty = true;
         self.commands.push_back(command);
     }
     pub fn set_animation(&mut self, track: usize, animation: impl Into<String>, looped: bool) {
@@ -383,6 +406,7 @@ impl SpinePlayer {
         self.skeleton.update(scaled_delta);
         self.skeleton.update_world_transform(Physics::Update);
         self.pose_revision += 1;
+        self.pose_dirty = false;
         Ok(())
     }
 }
@@ -597,6 +621,9 @@ fn advance_players<const FIXED: bool>(
             SimClock::Real => real.delta_seconds(),
             SimClock::Virtual => scaled.delta_seconds(),
         };
+        if player.is_idle_at_zero_delta(delta, mesh.as_deref()) {
+            continue;
+        }
         let result = player
             .step(delta, |record| {
                 events.write(SpineEvent { entity, record });
