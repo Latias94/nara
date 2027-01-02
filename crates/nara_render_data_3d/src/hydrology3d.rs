@@ -224,24 +224,74 @@ pub fn freeze_potential(frame: EnvironmentFrame3d) -> f32 {
         * clamp_finite(frame.surface_targets.frost, 0.0, 1.0)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HydrologySample3d {
-    pub submerged: bool,
+/// Canonical world-space water surface evaluation shared by hydrology fields, buoyancy physics,
+/// and CPU water samplers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterSample3d {
+    /// World-space Y elevation of the water surface.
     pub surface_y: f64,
-    /// Water column below the surface at this horizontal position.
+    /// Upward-facing unit surface normal in world space.
+    pub normal: Vec3,
+    /// World-space 3D surface velocity (m/s), combining wave orbital velocity and river/ambient current.
+    pub velocity: Vec3,
+    /// Water column depth below the surface at this horizontal position (m).
     pub depth: f32,
-    /// Distance to the bank in meters, positive inside the channel.
+    /// Distance to the bank in meters, positive inside the channel (`f32::INFINITY` for infinite ocean).
     pub bank_distance: f32,
-    pub flow_velocity: Vec2,
+    /// Surface ice thickness in meters (`0.0` when unfrozen).
     pub ice_thickness: f32,
-    pub ice_coverage: f32,
+    /// Breaking-crest or rapids foam coverage in `[0.0, 1.0]`.
+    pub foam: f32,
 }
 
-impl HydrologySample3d {
+impl Default for WaterSample3d {
+    fn default() -> Self {
+        Self {
+            surface_y: 0.0,
+            normal: Vec3::Y,
+            velocity: Vec3::ZERO,
+            depth: 0.0,
+            bank_distance: 0.0,
+            ice_thickness: 0.0,
+            foam: 0.0,
+        }
+    }
+}
+
+impl WaterSample3d {
     pub const SOLID_ICE_THICKNESS: f32 = 0.08;
     pub const ICE_FREEBOARD_RATIO: f32 = 0.1;
 
+    /// Returns `true` when `world_y` is at or below the water surface.
+    #[must_use]
+    pub fn is_submerged(self, world_y: f64) -> bool {
+        world_y.is_finite() && self.surface_y.is_finite() && world_y <= self.surface_y
+    }
+
+    /// Vertical submersion depth below the surface (`(surface_y - world_y).max(0.0)`).
+    #[must_use]
+    pub fn submersion(self, world_y: f64) -> f64 {
+        if world_y.is_finite() && self.surface_y.is_finite() {
+            (self.surface_y - world_y).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` when the surface ice crust is thick enough to support solid loads.
+    #[must_use]
+    pub fn is_solid_ice(self) -> bool {
+        self.ice_thickness.is_finite() && self.ice_thickness >= Self::SOLID_ICE_THICKNESS
+    }
+
+    /// Horizontal `(x, z)` velocity component.
+    #[must_use]
+    pub fn horizontal_velocity(self) -> Vec2 {
+        Vec2::new(self.velocity.x, self.velocity.z)
+    }
+
     /// Fraction of the animated surface displacement retained through the ice.
+    #[must_use]
     pub fn wave_transmission(self) -> f32 {
         1.0 - (self.ice_thickness / 0.18).clamp(0.0, 1.0)
     }
@@ -250,20 +300,91 @@ impl HydrologySample3d {
         let potential = clamp_finite(potential, 0.0, 1.0);
         let bias = clamp_finite(bias, 0.0, 1.0);
         self.depth = nonneg_finite(self.depth);
-        if !self.flow_velocity.is_finite() {
-            self.flow_velocity = Vec2::ZERO;
+        if !self.velocity.is_finite() {
+            self.velocity = Vec3::ZERO;
         }
-        let stillness = (1.0 - self.flow_velocity.length() / 1.2).clamp(0.0, 1.0);
+        let stillness = (1.0 - self.horizontal_velocity().length() / 1.2).clamp(0.0, 1.0);
         let shallow = (1.0 - self.depth / 0.85).clamp(0.0, 1.0);
         let cold = potential * stillness * shallow * (0.7 + 0.3 * bias);
-        self.ice_coverage = ((cold - 0.15) / 0.55).clamp(0.0, 1.0);
-        self.ice_thickness = (0.22 * self.ice_coverage).min(self.depth);
-        self.flow_velocity *= (1.0 - 0.6 * potential) * (1.0 - self.ice_coverage);
+        let ice_coverage = ((cold - 0.15) / 0.55).clamp(0.0, 1.0);
+        self.ice_thickness = (0.22 * ice_coverage).min(self.depth);
+        self.velocity *= (1.0 - 0.6 * potential) * (1.0 - ice_coverage);
+        self.foam = clamp_finite(self.foam, 0.0, 1.0) * (1.0 - ice_coverage);
     }
 }
 
+fn heightfield_slope_xz(normal: Vec3) -> Vec2 {
+    let unit = if normal.is_finite() {
+        let u = normal.normalize_or(Vec3::Y);
+        if u.y < 0.0 { -u } else { u }
+    } else {
+        Vec3::Y
+    };
+    let ny = unit.y.max(1.0e-4);
+    Vec2::new(unit.x / ny, unit.z / ny)
+}
+
+/// Composes a local heightfield perturbation (such as ripples or wakes) onto a base water sample,
+/// summing heights, velocities, and exact heightfield gradients `(nx/ny, nz/ny)`.
+#[must_use]
+pub fn compose_water_sample(base: WaterSample3d, local: WaterSample3d) -> WaterSample3d {
+    let slope = heightfield_slope_xz(base.normal) + heightfield_slope_xz(local.normal);
+    let normal = Vec3::new(slope.x, 1.0, slope.y).normalize_or(Vec3::Y);
+    WaterSample3d {
+        surface_y: base.surface_y + local.surface_y,
+        normal,
+        velocity: base.velocity + local.velocity,
+        depth: (nonneg_finite(base.depth) + local.depth).max(0.0),
+        bank_distance: base.bank_distance,
+        ice_thickness: nonneg_finite(base.ice_thickness).max(nonneg_finite(local.ice_thickness)),
+        foam: clamp_finite(
+            clamp_finite(base.foam, 0.0, 1.0) + clamp_finite(local.foam, 0.0, 1.0),
+            0.0,
+            1.0,
+        ),
+    }
+}
+
+/// Computes world-space bank clearance for a finite water body (`f32::INFINITY` for infinite
+/// ocean), returning `None` when outside the footprint or when the transform is horizontally
+/// singular. Shared by [`PreparedHydrologyWaterBody3d`] and `WaterSurfaceSampler3d`.
+#[must_use]
+pub fn finite_water_bank_distance(
+    water: &crate::Water3d,
+    world_from_local: Affine3A,
+    local_xz: Vec2,
+) -> Option<f32> {
+    if water.infinite_ocean {
+        return Some(f32::INFINITY);
+    }
+    let distance = water.size.abs() * 0.5 - local_xz.abs();
+    let x = horizontal(world_from_local.transform_vector3(Vec3::X));
+    let z = horizontal(world_from_local.transform_vector3(Vec3::Z));
+    let axes = Vec2::new(z.length(), x.length());
+    if !axes.is_finite() || axes.min_element() <= 0.0 {
+        return None;
+    }
+    let width_scale = x.perp_dot(z).abs() / axes;
+    if !width_scale.is_finite() || width_scale.min_element() <= 0.0 {
+        return None;
+    }
+    let bank = (distance * width_scale).min_element();
+    (bank.is_finite() && bank >= 0.0).then_some(bank)
+}
+
+/// Parabolic cross-section attenuation profile (`1 - (across / half_width)^2`) shared by
+/// [`HydrologyField3d`] and `WaterSurfaceSampler3d` for river depth and flow velocity.
+#[must_use]
+pub fn river_channel_profile(across: f32, half_width: f32) -> f32 {
+    if !across.is_finite() || !half_width.is_finite() || half_width <= 0.0 {
+        return 0.0;
+    }
+    let frac = (across / half_width.max(0.01)).clamp(0.0, 1.0);
+    (1.0 - frac * frac).max(0.0)
+}
+
 pub trait WaterSurfaceQuery {
-    fn sample_water(&self, world: [f64; 3]) -> Option<HydrologySample3d>;
+    fn sample_water(&self, world: [f64; 3]) -> Option<WaterSample3d>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,8 +397,8 @@ pub struct HydrologyWaterBody3d {
 }
 
 impl WaterSurfaceQuery for HydrologyWaterBody3d {
-    fn sample_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
-        self.evaluate(world).map(|(sample, _)| sample)
+    fn sample_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
+        self.evaluate(world)
     }
 }
 
@@ -334,10 +455,7 @@ impl HydrologyWaterBody3d {
         })
     }
 
-    pub fn evaluate(
-        &self,
-        world: [f64; 3],
-    ) -> Option<(HydrologySample3d, crate::WaterSurfaceSample)> {
+    pub fn evaluate(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         self.prepare()?.evaluate(world)
     }
 }
@@ -350,13 +468,13 @@ pub struct PreparedHydrologyWaterBody3d {
 }
 
 impl WaterSurfaceQuery for PreparedHydrologyWaterBody3d {
-    fn sample_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
-        self.evaluate(world).map(|(sample, _)| sample)
+    fn sample_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
+        self.evaluate(world)
     }
 }
 
 impl PreparedHydrologyWaterBody3d {
-    fn sample_frozen(&self, world: [f64; 3], potential: f32) -> Option<(HydrologySample3d, f32)> {
+    fn sample_frozen(&self, world: [f64; 3], potential: f32) -> Option<WaterSample3d> {
         let frozen = (potential > 0.0)
             .then(|| {
                 let mut mean = self.body.calm().sample_water(world)?;
@@ -365,67 +483,65 @@ impl PreparedHydrologyWaterBody3d {
             })
             .flatten();
         let Some(mut sample) = frozen else {
-            return self.evaluate(world).map(|(mut sample, wave)| {
-                sample.flow_velocity *= 1.0 - 0.6 * potential;
-                (sample, wave.velocity.y)
+            return self.evaluate(world).map(|mut sample| {
+                let horiz = 1.0 - 0.6 * potential;
+                sample.velocity.x *= horiz;
+                sample.velocity.z *= horiz;
+                sample
             });
         };
         let transmission = sample.wave_transmission();
-        let mut vertical_speed = 0.0;
         if let Some((_, wave)) = self.evaluate_wave(world) {
             let animated_y = f64::from(wave.height) + self.body.origin_offset[1];
             sample.surface_y += (animated_y - sample.surface_y) * f64::from(transmission);
-            sample.flow_velocity += Vec2::new(wave.velocity.x, wave.velocity.z)
-                * ((1.0 - 0.6 * potential) * transmission);
-            vertical_speed = wave.velocity.y * transmission;
+            let wave_normal = if wave.normal.y < 0.0 {
+                -wave.normal
+            } else {
+                wave.normal
+            }
+            .normalize_or(Vec3::Y);
+            sample.normal = sample
+                .normal
+                .lerp(wave_normal, transmission)
+                .normalize_or(Vec3::Y);
+            let horiz_scale = (1.0 - 0.6 * potential) * transmission;
+            sample.velocity.x += wave.velocity.x * horiz_scale;
+            sample.velocity.y += wave.velocity.y * transmission;
+            sample.velocity.z += wave.velocity.z * horiz_scale;
+            sample.foam = (sample.foam + wave.foam * transmission).clamp(0.0, 1.0);
         }
         sample.surface_y +=
-            f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
-        sample.submerged = world[1] <= sample.surface_y;
-        Some((sample, vertical_speed))
+            f64::from(sample.ice_thickness) * f64::from(WaterSample3d::ICE_FREEBOARD_RATIO);
+        Some(sample)
     }
 
-    /// Also returns wave geometry and vertical velocity for physics probes.
-    pub fn evaluate(
-        &self,
-        world: [f64; 3],
-    ) -> Option<(HydrologySample3d, crate::WaterSurfaceSample)> {
+    /// Evaluates exact wave geometry, normal, 3D orbital velocity, and foam for this body.
+    pub fn evaluate(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         let (local, wave) = self.evaluate_wave(world)?;
         let surface_y = f64::from(wave.height) + self.body.origin_offset[1];
-        let distance = self.body.water.size * 0.5 - local.abs();
-        let x = horizontal(self.body.world_from_local.transform_vector3(Vec3::X));
-        let z = horizontal(self.body.world_from_local.transform_vector3(Vec3::Z));
-        let axes = Vec2::new(z.length(), x.length());
-        if !surface_y.is_finite() || !axes.is_finite() || axes.min_element() <= 0.0 {
+        if !surface_y.is_finite() {
             return None;
         }
-        let width_scale = x.perp_dot(z).abs() / axes;
-        if !width_scale.is_finite() || width_scale.min_element() <= 0.0 {
-            return None;
+        let bank = finite_water_bank_distance(&self.body.water, self.body.world_from_local, local)?;
+        let normal = if wave.normal.y < 0.0 {
+            -wave.normal
+        } else {
+            wave.normal
         }
-        let bank = (distance * width_scale).min_element();
-        if !self.body.water.infinite_ocean && (!bank.is_finite() || bank < 0.0) {
-            return None;
-        }
-        Some((
-            HydrologySample3d {
-                submerged: world[1] <= surface_y,
-                surface_y,
-                depth: if self.body.water.infinite_ocean {
-                    64.0
-                } else {
-                    bank.clamp(0.0, 4.0)
-                },
-                bank_distance: if self.body.water.infinite_ocean {
-                    f32::INFINITY
-                } else {
-                    bank
-                },
-                flow_velocity: Vec2::new(wave.velocity.x, wave.velocity.z),
-                ..Default::default()
+        .normalize_or(Vec3::Y);
+        Some(WaterSample3d {
+            surface_y,
+            normal,
+            velocity: wave.velocity,
+            depth: if self.body.water.infinite_ocean {
+                64.0
+            } else {
+                bank.clamp(0.0, 4.0)
             },
-            wave,
-        ))
+            bank_distance: bank,
+            ice_thickness: 0.0,
+            foam: clamp_finite(wave.foam, 0.0, 1.0),
+        })
     }
     fn evaluate_wave(&self, world: [f64; 3]) -> Option<(Vec2, crate::WaterSurfaceSample)> {
         if !world.into_iter().all(f64::is_finite) {
@@ -604,7 +720,7 @@ impl HydrologyField3d {
     }
 
     /// Highest non-excluded surface at this absolute world point.
-    pub fn sample(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+    pub fn sample(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         self.sample_water(world)
     }
 
@@ -624,7 +740,7 @@ impl HydrologyField3d {
         })
     }
 
-    pub fn sample_river(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+    pub fn sample_river(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
@@ -635,11 +751,10 @@ impl HydrologyField3d {
         &self,
         world: [f64; 3],
         excluded: nara_render_data::RenderLayers,
-    ) -> Option<HydrologySample3d> {
+    ) -> Option<WaterSample3d> {
         let mut sample = self.sample_channel(world, excluded)?;
         sample.surface_y +=
-            f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
-        sample.submerged = world[1] <= sample.surface_y;
+            f64::from(sample.ice_thickness) * f64::from(WaterSample3d::ICE_FREEBOARD_RATIO);
         Some(sample)
     }
 
@@ -647,7 +762,7 @@ impl HydrologyField3d {
         &self,
         world: [f64; 3],
         excluded: nara_render_data::RenderLayers,
-    ) -> Option<HydrologySample3d> {
+    ) -> Option<WaterSample3d> {
         let point = [world[0], world[2]];
         if self.resolution == 0 || !(0..2).all(|i| (self.min[i]..=self.max[i]).contains(&point[i]))
         {
@@ -666,9 +781,9 @@ impl HydrologyField3d {
         world: [f64; 3],
         excluded: nara_render_data::RenderLayers,
         candidates: impl Iterator<Item = usize>,
-    ) -> Option<HydrologySample3d> {
+    ) -> Option<WaterSample3d> {
         let point = [world[0], world[2]];
-        let mut nearest: Option<(f32, usize, HydrologySample3d)> = None;
+        let mut nearest: Option<(f32, usize, WaterSample3d)> = None;
         for index in candidates {
             let segment = self.segments[index];
             if self.channel_layers[segment.river].intersects(excluded) {
@@ -703,18 +818,26 @@ impl HydrologyField3d {
             {
                 continue;
             }
-            let across = distance / width;
-            let profile = (1.0 - across * across).max(0.0);
+            let profile = river_channel_profile(distance, width);
             let surface_y = anchor_y
                 + f64::from(a.position.y)
                 + f64::from(t) * (f64::from(b.position.y) - f64::from(a.position.y));
-            let mut sample = HydrologySample3d {
-                submerged: world[1] <= surface_y,
+            let tangent = (b.position - a.position)
+                .try_normalize()
+                .unwrap_or(Vec3::new(segment.dir.x, 0.0, segment.dir.y));
+            let side = Vec3::new(-tangent.z, 0.0, tangent.x).normalize_or(Vec3::X);
+            let mut normal = side.cross(tangent).normalize_or(Vec3::Y);
+            if normal.y < 0.0 {
+                normal = -normal;
+            }
+            let mut sample = WaterSample3d {
                 surface_y,
+                normal,
+                velocity: tangent * (lerp(a.flow_speed, b.flow_speed) * profile),
                 depth: lerp(a.bed_depth, b.bed_depth).max(0.0) * profile,
                 bank_distance: width - distance,
-                flow_velocity: segment.dir * (lerp(a.flow_speed, b.flow_speed) * profile),
-                ..Default::default()
+                ice_thickness: 0.0,
+                foam: clamp_finite(lerp(a.rapids, b.rapids), 0.0, 1.0),
             };
             sample.apply_freeze(
                 self.potential,
@@ -726,7 +849,7 @@ impl HydrologyField3d {
     }
 
     /// Evaluates the calm column used to construct the renderer's hydrology field.
-    pub fn sample_mean_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+    pub fn sample_mean_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
@@ -747,29 +870,20 @@ impl HydrologyField3d {
             .chain(self.sample_channel(world, excluded))
             .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
     }
+}
 
-    /// Includes the vertical surface speed of animated water bodies for buoyancy.
-    pub fn sample_with_vertical_speed(&self, world: [f64; 3]) -> Option<(HydrologySample3d, f32)> {
+impl WaterSurfaceQuery for HydrologyField3d {
+    fn sample_water(&self, world: [f64; 3]) -> Option<WaterSample3d> {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
         let excluded = self.excluded_layers(world);
-        let river = self
-            .frozen_channel(world, excluded)
-            .map(|sample| (sample, 0.0));
         self.bodies
             .iter()
             .filter(|body| !body.body.water.render_layers.intersects(excluded))
             .filter_map(|body| body.sample_frozen(world, self.potential))
-            .chain(river)
-            .max_by(|(a, _), (b, _)| a.surface_y.total_cmp(&b.surface_y))
-    }
-}
-
-impl WaterSurfaceQuery for HydrologyField3d {
-    fn sample_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
-        self.sample_with_vertical_speed(world)
-            .map(|(sample, _)| sample)
+            .chain(self.frozen_channel(world, excluded))
+            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
     }
 }
 
@@ -933,12 +1047,58 @@ mod tests {
         let mut phase = WaterPhase3d::default();
         phase.advance(f64::MAX, 1.0, 2.0);
         assert_eq!(phase, WaterPhase3d::default());
-        let mut sample = HydrologySample3d {
-            flow_velocity: Vec2::X,
+        let mut sample = WaterSample3d {
+            velocity: Vec3::X,
             depth: 2.0,
             ..Default::default()
         };
         sample.apply_freeze(10.0, f32::NAN);
-        assert!(sample.flow_velocity.x > 0.0 && sample.ice_coverage.is_finite());
+        assert!(sample.velocity.x > 0.0 && sample.ice_thickness.is_finite());
+    }
+
+    #[test]
+    fn compose_water_sample_preserves_exact_slope_additivity() {
+        // h_base(x, z) = 0.25 x - 0.15 z -> normal proportional to (-0.25, 1, 0.15)
+        // h_local(x, z) = -0.10 x + 0.35 z -> normal proportional to (0.10, 1, -0.35)
+        // h_sum(x, z) = 0.15 x + 0.20 z -> normal proportional to (-0.15, 1, -0.20)
+        let base = WaterSample3d {
+            surface_y: 4.5,
+            normal: Vec3::new(-0.25, 1.0, 0.15).normalize(),
+            velocity: Vec3::new(1.2, -0.3, 0.4),
+            depth: 2.0,
+            bank_distance: 3.5,
+            ice_thickness: 0.02,
+            foam: 0.3,
+        };
+        let local = WaterSample3d {
+            surface_y: 0.25,
+            normal: Vec3::new(0.10, 1.0, -0.35).normalize(),
+            velocity: Vec3::new(-0.2, 0.5, 0.6),
+            depth: 0.0,
+            bank_distance: 0.0,
+            ice_thickness: 0.0,
+            foam: 0.4,
+        };
+        let composed = compose_water_sample(base, local);
+        let expected_normal = Vec3::new(-0.15, 1.0, -0.20).normalize();
+        assert!((composed.surface_y - 4.75).abs() < 1.0e-12);
+        assert!(
+            composed.normal.distance(expected_normal) < 1.0e-6,
+            "composed={:?} vs expected={:?}",
+            composed.normal,
+            expected_normal
+        );
+        assert!(composed.velocity.distance(Vec3::new(1.0, 0.2, 1.0)) < 1.0e-6);
+        assert_eq!(composed.depth, 2.0);
+        assert_eq!(composed.bank_distance, 3.5);
+        assert_eq!(composed.ice_thickness, 0.02);
+        assert!((composed.foam - 0.7).abs() < 1.0e-6);
+
+        // Right-identity check.
+        let identity = compose_water_sample(base, WaterSample3d::default());
+        assert_eq!(identity.surface_y, base.surface_y);
+        assert!(identity.normal.distance(base.normal) < 1.0e-6);
+        assert_eq!(identity.velocity, base.velocity);
+        assert_eq!(identity.bank_distance, base.bank_distance);
     }
 }

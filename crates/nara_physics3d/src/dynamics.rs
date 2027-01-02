@@ -147,7 +147,7 @@ pub struct LockedAxes3d {
 
 #[cfg(feature = "rapier")]
 impl LockedAxes3d {
-    fn native(self) -> LockedAxes {
+    pub(crate) fn native(self) -> LockedAxes {
         let mut axes = LockedAxes::empty();
         axes.set(LockedAxes::TRANSLATION_LOCKED_X, self.lock_translation_x);
         axes.set(LockedAxes::TRANSLATION_LOCKED_Y, self.lock_translation_y);
@@ -277,7 +277,7 @@ impl MassProperties3d {
     }
 
     #[cfg(feature = "rapier")]
-    pub(super) fn native(
+    pub(crate) fn native(
         self,
         shape: &dyn Shape,
         local_pose: &Pose,

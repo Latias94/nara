@@ -140,22 +140,25 @@ fn spawn_boat(world: &mut World, water: Water3d, route: Route) -> Entity {
                 angular: 0.78,
             },
             WaterFloater3d {
-                sample_points: [
-                    (-0.85, -2.54),
-                    (0.85, -2.54),
-                    (-1.18, 0.0),
-                    (1.18, 0.0),
-                    (-0.68, 2.45),
-                    (0.68, 2.45),
-                ]
-                .map(|(x, z)| Vec3::new(x, -0.48, z) * size)
-                .to_vec(),
-                buoyancy_force: mass * 35.0,
-                fluid_density: 1.025,
-                linear_drag: mass * 0.19,
-                angular_drag: mass * 0.82,
-                max_submersion_depth: 1.40 * size,
-                enabled: true,
+                fluid_density: WaterFloater3d::SEAWATER_DENSITY,
+                linear_drag: 0.35,
+                quadratic_drag: 0.45,
+                angular_drag: 1.8,
+                ..WaterFloater3d::from_pontoons(
+                    [
+                        (-0.85, -2.54),
+                        (0.85, -2.54),
+                        (-1.18, 0.0),
+                        (1.18, 0.0),
+                        (-0.68, 2.45),
+                        (0.68, 2.45),
+                    ]
+                    .map(|(x, z)| BuoyancyPontoon3d {
+                        offset: Vec3::new(x, -0.18, z) * size,
+                        radius: 0.34 * size,
+                    })
+                    .to_vec(),
+                )
             },
         ))
         .id()

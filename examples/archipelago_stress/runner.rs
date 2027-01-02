@@ -280,8 +280,8 @@ fn verify_floating(world: &World, scene: &SceneHandles, hull: Entity) -> DemoRes
         .ok_or("missing ocean pose")?;
     let time = world.resource::<FixedTime>().elapsed().as_secs_f64();
     let wind = WorldWind3d::from_world(world).ok_or("missing world wind")?;
-    let (height_sum, samples) = floater
-        .sample_points
+    let offsets = floater.probe_offsets();
+    let (height_sum, samples) = offsets
         .iter()
         .filter_map(|point| {
             let probe = pose.translation + pose.rotation * *point;
@@ -295,7 +295,7 @@ fn verify_floating(world: &World, scene: &SceneHandles, hull: Entity) -> DemoRes
         .fold((0.0, 0), |(sum, count), sample| {
             (sum + sample.height, count + 1)
         });
-    if samples == 0 || samples < floater.sample_points.len().div_ceil(2) {
+    if samples == 0 || samples < offsets.len().div_ceil(2) {
         return Err(format!(
             "hull {hull:?} has only {samples} solvable flotation probes at {time:.3} s ({:?})",
             pose.translation

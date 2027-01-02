@@ -1,4 +1,4 @@
-use nara_core::Vec3;
+use nara_core::{Mat3, Vec3};
 use nara_ecs::{Entity, EntityHashSet, Resource, bevy_ecs::change_detection::Tick};
 use nara_physics::{ContactManifold, ContactPair, PhysicsProvenance};
 use nara_scene::EntityOrderKey;
@@ -6,8 +6,9 @@ use nara_scene::EntityOrderKey;
 #[cfg(all(test, feature = "rapier"))]
 use crate::backend::rapier::RapierWorld3d;
 use crate::{
-    Collider3d, CompoundCollider3d, PhysicsBackend, PhysicsError3d, PhysicsPose3d,
-    PhysicsQueryFilter3d, RigidBody3d, backend::WorldInner3d,
+    Collider3d, ColliderOffset3d, CompoundCollider3d, LockedAxes3d, MassProperties3d,
+    PhysicsBackend, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, RigidBody3d,
+    backend::WorldInner3d,
 };
 
 mod areas;
@@ -62,6 +63,33 @@ pub(crate) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrd
 #[require(nara_app::FixedCheckpointRequirement("PhysicsWorld3d (nara_net/physics-3d)"))]
 pub struct PhysicsWorld3d {
     pub(crate) inner: WorldInner3d,
+}
+
+/// Current-step ECS inputs for computing a dynamic body's exact world-space mass properties
+/// directly through the active physics backend's shape, offset, compound, and inertia rules.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyMassInput3d<'a> {
+    pub body: RigidBody3d,
+    pub pose: PhysicsPose3d,
+    pub collider: Option<&'a Collider3d>,
+    pub compound: Option<&'a CompoundCollider3d>,
+    pub collider_offset: Option<ColliderOffset3d>,
+    pub mass: Option<MassProperties3d>,
+    pub locked_axes: Option<LockedAxes3d>,
+}
+
+/// Committed world-space mass, effective inverse mass, effective inverse inertia, and center of
+/// mass of a body from the last completed step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyMassProperties3d {
+    /// Total mass in kg (`0.0` for static or kinematic bodies).
+    pub mass: f32,
+    /// Per-axis effective inverse mass in world space (`0.0` on locked translation axes).
+    pub effective_inv_mass: Vec3,
+    /// Effective world-space inverse inertia tensor (`0.0` on locked rotation axes).
+    pub effective_world_inv_inertia: Mat3,
+    /// World-space center of mass.
+    pub center_of_mass: Vec3,
 }
 
 /// The shape, world pose, and body type of a collider from the last completed step.
@@ -227,6 +255,33 @@ impl PhysicsWorld3d {
             WorldInner3d::Rapier(world) => world.body_pose(entity),
             #[cfg(feature = "baryx")]
             WorldInner3d::Baryx(world) => world.body_pose(entity),
+        }
+    }
+
+    /// Committed world-space mass properties of a registered body from the last completed step.
+    #[must_use]
+    pub fn body_mass_properties(&self, entity: Entity) -> Option<BodyMassProperties3d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.body_mass_properties(entity),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.body_mass_properties(entity),
+        }
+    }
+
+    /// Computes exact world-space mass properties for a dynamic body from its current-step ECS
+    /// inputs (including collider offset, compound shapes, mass overrides, locked axes, and
+    /// rigid pose) using the active backend's exact inertia calculation.
+    #[must_use]
+    pub fn compute_body_mass_properties(
+        &self,
+        input: BodyMassInput3d<'_>,
+    ) -> Option<BodyMassProperties3d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(_) => crate::backend::rapier::compute_body_mass_properties(input),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(_) => crate::backend::baryx::compute_body_mass_properties(input),
         }
     }
 

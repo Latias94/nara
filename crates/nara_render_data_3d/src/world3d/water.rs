@@ -13,61 +13,6 @@ use nara_scene::{
 };
 use std::f32::consts::TAU;
 
-/// Samples water under a dynamic hull and applies hydrostatic buoyancy and drag through
-/// the physics step force accumulator.
-#[derive(Clone, Debug, Component, Schema)]
-#[schema(
-    id = "nara.WaterFloater3d",
-    version = 1,
-    group = "World",
-    default,
-    authoring_initial
-)]
-#[require(Transform)]
-pub struct WaterFloater3d {
-    pub sample_points: Vec<Vec3>,
-    /// Total buoyancy at the maximum draft, per unit fluid density.
-    pub buoyancy_force: f32,
-    /// Fluid density multiplier (1.0 for fresh water).
-    pub fluid_density: f32,
-    /// Point drag coefficient. It scales a combination of linear and quadratic drag.
-    pub linear_drag: f32,
-    pub angular_drag: f32,
-    pub max_submersion_depth: f32,
-    pub enabled: bool,
-}
-
-impl Default for WaterFloater3d {
-    fn default() -> Self {
-        Self {
-            sample_points: vec![Vec3::ZERO],
-            buoyancy_force: 30.0,
-            fluid_density: 1.0,
-            linear_drag: 5.0,
-            angular_drag: 2.0,
-            max_submersion_depth: 1.0,
-            enabled: true,
-        }
-    }
-}
-
-impl WaterFloater3d {
-    /// Four probes on a rectangle at local Y = `draft_offset_y`.
-    pub fn hull_box(half_extents: Vec3, draft_offset_y: f32) -> Self {
-        Self {
-            sample_points: [-1.0, 1.0]
-                .into_iter()
-                .flat_map(|x| {
-                    [-1.0, 1.0].into_iter().map(move |z| {
-                        Vec3::new(x * half_extents.x, draft_offset_y, z * half_extents.z)
-                    })
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-}
-
 /// Local dimensions before applying the full affine transform. Cylinders follow local Y.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub enum WaterExclusionShape3d {

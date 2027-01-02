@@ -113,8 +113,8 @@ pub use query::{PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d, ShapeH
 pub(crate) use simulation::ColliderSpec;
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use simulation::{
-    ColliderGeometry3d, ColliderSpec as CommittedCollider3d, CompoundColliderGeometry3d,
-    PhysicsCheckpoint3d, PhysicsWorld3d,
+    BodyMassInput3d, BodyMassProperties3d, ColliderGeometry3d, ColliderSpec as CommittedCollider3d,
+    CompoundColliderGeometry3d, PhysicsCheckpoint3d, PhysicsWorld3d,
 };
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
@@ -127,22 +127,22 @@ pub mod prelude {
         Ragdoll3dSet, RagdollBodies3d, RagdollMode,
     };
     pub use crate::{
-        Buoyancy3d, Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d,
-        CharacterMotor3d, CharacterMovement3d, CharacterPosture, CharacterPush, CharacterState3d,
-        Collider3d, ColliderGeometry3d, ColliderMass3d, ColliderMesh3d, ColliderOffset3d,
-        CollisionEvent3d, CollisionGroups3d, CollisionLayerMask, CompoundCollider3d,
-        CompoundColliderGeometry3d, ContactEvent3d, ContactForceEvent3d, ContactManifold,
-        ContactPair, ContactPoint, CoyoteTimer, Damping3d, Dominance3d, ExternalForce3d,
-        ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d,
-        ImpactEvent3d, Joint3d, JointKind3d, JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d,
-        MassProperties3d, ModelColliderFailure3d, ModelColliderProvider, Physics3dBackendPlugin,
-        Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-        PhysicsBackend, PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation,
-        PhysicsInterpolationSettings, PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d,
-        PhysicsWorld3d, PointGravity3d, PointProjection3d, PreparedShape3d, RayHit3d,
-        RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d, SensorEvent3d, ShapeHit3d,
-        Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d,
-        Velocity3d,
+        BodyMassInput3d, BodyMassProperties3d, Buoyancy3d, Ccd3d, CharacterAutostep3d,
+        CharacterConfig3d, CharacterController3d, CharacterMotor3d, CharacterMovement3d,
+        CharacterPosture, CharacterPush, CharacterState3d, Collider3d, ColliderGeometry3d,
+        ColliderMass3d, ColliderMesh3d, ColliderOffset3d, CollisionEvent3d, CollisionGroups3d,
+        CollisionLayerMask, CompoundCollider3d, CompoundColliderGeometry3d, ContactEvent3d,
+        ContactForceEvent3d, ContactManifold, ContactPair, ContactPoint, CoyoteTimer, Damping3d,
+        Dominance3d, ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d,
+        ExternalImpulseAtPoint3d, GravityScale3d, ImpactEvent3d, Joint3d, JointKind3d,
+        JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d, MassProperties3d,
+        ModelColliderFailure3d, ModelColliderProvider, Physics3dBackendPlugin, Physics3dPlugin,
+        Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode, PhysicsBackend,
+        PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
+        PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
+        PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
+        Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
+        VehicleWheel3d, VehicleWheelState3d, Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};

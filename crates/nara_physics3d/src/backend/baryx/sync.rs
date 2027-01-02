@@ -171,7 +171,7 @@ impl BaryxWorld3d {
         self.scratch.vehicle_woken_this_step.remove(&e);
     }
 
-    fn compute_collider_mass_props(
+    pub(super) fn compute_collider_mass_props(
         (unit_mass, unit_com, unit_inertia): MassProps,
         col_local: Transform3,
         mass: Option<MassProperties3d>,

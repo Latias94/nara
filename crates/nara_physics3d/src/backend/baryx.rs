@@ -45,12 +45,12 @@ use nara_scene::{
 #[cfg(not(feature = "rapier"))]
 use crate::stateless::StaticAabb3d;
 use crate::{
-    CharacterConfig3d, CharacterMovement3d, CharacterPush, Collider3d, ColliderGeometry3d,
-    ColliderMass3d, ColliderSpec, CollisionGroups3d, CompoundColliderGeometry3d,
-    ContactForceEvent3d, ExternalImpulse3d, ImpactEvent3d, Joint3d, JointKind3d, JointMotor3d,
-    LockedAxes3d, MassProperties3d, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsError3d,
-    PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d,
-    RayHit3d, RigidBody3d, ShapeHit3d, Sleeping3d, StepForce3d, Velocity3d,
+    BodyMassInput3d, BodyMassProperties3d, CharacterConfig3d, CharacterMovement3d, CharacterPush,
+    Collider3d, ColliderGeometry3d, ColliderMass3d, ColliderSpec, CollisionGroups3d,
+    CompoundColliderGeometry3d, ContactForceEvent3d, ExternalImpulse3d, ImpactEvent3d, Joint3d,
+    JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d, PhysicsArea3d, PhysicsAreaEvent3d,
+    PhysicsError3d, PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PointProjection3d,
+    PreparedShape3d, RayHit3d, RigidBody3d, ShapeHit3d, Sleeping3d, StepForce3d, Velocity3d,
     collider::collider_from_mesh_pose,
     dynamics::ConsumedImpulses,
     events::PhysicsMessages3d,
@@ -256,6 +256,87 @@ impl Default for BaryxWorld3d {
     }
 }
 
+fn assemble_baryx_mass_properties(
+    pose: PhysicsPose3d,
+    mass: f32,
+    local_com: Vec3,
+    local_inertia: SymMat3,
+    locks: LockedAxes3d,
+) -> BodyMassProperties3d {
+    let inv_m = if mass > 0.0 { 1.0 / mass } else { 0.0 };
+    let effective_inv_mass = Vec3::new(
+        if locks.lock_translation_x { 0.0 } else { inv_m },
+        if locks.lock_translation_y { 0.0 } else { inv_m },
+        if locks.lock_translation_z { 0.0 } else { inv_m },
+    );
+    let effective_world_inv_inertia = if mass > 0.0 {
+        if let Some(local_inv) = shapes::invert_spd_sym_mat3_scale_aware(local_inertia) {
+            let r = Mat3::from_quat(pose.rotation);
+            let world_inv = r * local_inv * r.transpose();
+            let rot_mask = Vec3::new(
+                if locks.lock_rotation_x { 0.0 } else { 1.0 },
+                if locks.lock_rotation_y { 0.0 } else { 1.0 },
+                if locks.lock_rotation_z { 0.0 } else { 1.0 },
+            );
+            Mat3::from_cols(
+                world_inv.x_axis * rot_mask * rot_mask.x,
+                world_inv.y_axis * rot_mask * rot_mask.y,
+                world_inv.z_axis * rot_mask * rot_mask.z,
+            )
+        } else {
+            Mat3::ZERO
+        }
+    } else {
+        Mat3::ZERO
+    };
+    let center_of_mass = pose.translation + pose.rotation * local_com;
+    BodyMassProperties3d {
+        mass,
+        effective_inv_mass,
+        effective_world_inv_inertia,
+        center_of_mass,
+    }
+}
+
+pub(crate) fn compute_body_mass_properties(
+    input: BodyMassInput3d<'_>,
+) -> Option<BodyMassProperties3d> {
+    if input.body != RigidBody3d::Dynamic {
+        return None;
+    }
+    let pose = input.pose.validated().ok()?;
+    let col_local = shapes::to_bx_tf3(
+        input
+            .collider_offset
+            .map_or(PhysicsPose3d::IDENTITY, |offset| offset.0),
+    )
+    .ok()?;
+    let unit_props = match (input.collider, input.compound) {
+        (Some(collider), None) => {
+            if collider.is_concave() {
+                return None;
+            }
+            let bx_shape = BaryxShape3d::from_collider(collider).ok()?;
+            let tf = shapes::compose_tf3(col_local, bx_shape.local_offset);
+            BaryxShape3d::shape_mass(&bx_shape.shape, tf)
+        }
+        (None, Some(compound)) => {
+            let bx_compound = compound.inner.baryx_compound(compound.parts()).ok()?;
+            bx_compound.unit_mass_properties(col_local)
+        }
+        _ => return None,
+    };
+    let (mass, local_com, local_inertia) =
+        BaryxWorld3d::compute_collider_mass_props(unit_props, col_local, input.mass, true).ok()?;
+    Some(assemble_baryx_mass_properties(
+        pose,
+        mass,
+        local_com,
+        local_inertia,
+        input.locked_axes.unwrap_or_default(),
+    ))
+}
+
 impl BaryxWorld3d {
     pub(crate) fn enable_per_contact_friction(&mut self) {
         self.state.per_contact_friction = true;
@@ -327,6 +408,25 @@ impl BaryxWorld3d {
         let entry = self.state.bodies.get(&entity)?;
         let pose = self.storage.world().body_transform(entry.body_id)?;
         Some(from_bx_pose3(pose))
+    }
+
+    pub(crate) fn body_mass_properties(&self, entity: Entity) -> Option<BodyMassProperties3d> {
+        let entry = self.state.bodies.get(&entity)?;
+        let bx_pose = self.storage.world().body_transform(entry.body_id)?;
+        let pose = from_bx_pose3(bx_pose);
+        let is_dynamic = entry.motion == RigidBodyMode::Dynamic;
+        let mass = if is_dynamic && entry.cached_mass.is_finite() && entry.cached_mass > 0.0 {
+            entry.cached_mass
+        } else {
+            0.0
+        };
+        Some(assemble_baryx_mass_properties(
+            pose,
+            mass,
+            entry.cached_local_com,
+            entry.cached_local_inertia,
+            entry.locked_axes,
+        ))
     }
 
     pub(crate) fn entity_order(&self, entity: Entity) -> EntityOrderKey {

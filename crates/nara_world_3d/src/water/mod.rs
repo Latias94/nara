@@ -52,7 +52,7 @@ use self::{
     reflection::{CachedReflectionOutput, PlanarReflection, ReflectionHistoryCache},
 };
 
-pub use crate::water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler3d};
+pub use crate::water_presets::{WaterPreset3d, WaterSurfaceSampler3d};
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
 pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
