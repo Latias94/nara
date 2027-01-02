@@ -286,3 +286,555 @@ fn two_dimensional_camera_reports_an_unsupported_scene_texture() {
             .is_empty()
     );
 }
+
+mod gpu_native {
+    use std::time::{Duration, Instant};
+
+    use nara_asset::{
+        AssetSlot, Assets, Handle, allocate_anonymous_handle,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use nara_post_process::PostBlendMode;
+    use nara_render_core::shader::PostProcessShaderAsset;
+
+    use super::*;
+
+    fn solid_image(rgba: [u8; 4]) -> ImageAsset {
+        ImageAsset::new(
+            ImageExtent::new(2, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba.into_iter().cycle().take(16).collect(),
+        )
+        .unwrap()
+    }
+
+    fn expected_blend(mode: PostBlendMode, dst: [f32; 4], src: [f32; 4], opacity: f32) -> [u8; 4] {
+        let t = opacity.clamp(0.0, 1.0);
+        let out = match mode {
+            PostBlendMode::Replace => std::array::from_fn(|i| dst[i] + (src[i] - dst[i]) * t),
+            PostBlendMode::Alpha => {
+                let s = src.map(|c| c * t);
+                let inv = 1.0 - s[3].clamp(0.0, 1.0);
+                std::array::from_fn(|i| s[i] + dst[i] * inv)
+            }
+            PostBlendMode::Add => [
+                dst[0] + src[0] * t,
+                dst[1] + src[1] * t,
+                dst[2] + src[2] * t,
+                (dst[3] + src[3] * t * (1.0 - dst[3].clamp(0.0, 1.0))).clamp(0.0, 1.0),
+            ],
+            PostBlendMode::Screen
+            | PostBlendMode::Multiply
+            | PostBlendMode::Overlay
+            | PostBlendMode::SoftLight => {
+                if dst[3] <= 0.0 {
+                    [0.0; 4]
+                } else if src[3] <= 0.0 {
+                    dst
+                } else {
+                    let d = [dst[0] / dst[3], dst[1] / dst[3], dst[2] / dst[3]];
+                    let s = [src[0] / src[3], src[1] / src[3], src[2] / src[3]];
+                    let blended: [f32; 3] = std::array::from_fn(|i| match mode {
+                        PostBlendMode::Screen => d[i] + s[i] * (1.0 - d[i]).max(0.0),
+                        PostBlendMode::Multiply => d[i] * s[i],
+                        PostBlendMode::Overlay => {
+                            let dc = d[i].clamp(0.0, 1.0);
+                            let sc = s[i].clamp(0.0, 1.0);
+                            let excess = (d[i] - 1.0).max(0.0);
+                            let b = if dc <= 0.5 {
+                                2.0 * dc * sc
+                            } else {
+                                1.0 - 2.0 * (1.0 - dc) * (1.0 - sc)
+                            };
+                            b + excess
+                        }
+                        PostBlendMode::SoftLight => {
+                            let dc = d[i].clamp(0.0, 1.0);
+                            let sc = s[i].clamp(0.0, 1.0);
+                            let excess = (d[i] - 1.0).max(0.0);
+                            let b = if sc <= 0.5 {
+                                dc - (1.0 - 2.0 * sc) * dc * (1.0 - dc)
+                            } else {
+                                let g = if dc <= 0.25 {
+                                    ((16.0 * dc - 12.0) * dc + 4.0) * dc
+                                } else {
+                                    dc.sqrt()
+                                };
+                                dc + (2.0 * sc - 1.0) * (g - dc)
+                            };
+                            b + excess
+                        }
+                        _ => unreachable!(),
+                    });
+                    let w = t * src[3].clamp(0.0, 1.0);
+                    [
+                        (d[0] + (blended[0] - d[0]) * w) * dst[3],
+                        (d[1] + (blended[1] - d[1]) * w) * dst[3],
+                        (d[2] + (blended[2] - d[2]) * w) * dst[3],
+                        dst[3],
+                    ]
+                }
+            }
+        };
+        let a = out[3].clamp(0.0, 1.0);
+        [
+            (out[0].clamp(0.0, a) * 255.0).round() as u8,
+            (out[1].clamp(0.0, a) * 255.0).round() as u8,
+            (out[2].clamp(0.0, a) * 255.0).round() as u8,
+            (a * 255.0).round() as u8,
+        ]
+    }
+
+    fn assert_pixel_close(actual: [u8; 4], expected: [u8; 4], label: &str) {
+        assert!(
+            actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 2),
+            "{label}: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn custom_post_process_binds_user_textures_on_2d_with_white_fallback_and_hotswap() {
+        let extent = Extent2d::new(8, 8).unwrap();
+        let mut renderer = vulkan_renderer();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let mut world = World::new();
+
+        let shader_handle = allocate_anonymous_handle().unwrap();
+        let shader = PostProcessShaderAsset::from_wgsl(
+            r"
+                @group(0) @binding(0) var source: texture_2d<f32>;
+                @group(0) @binding(1) var linear_sampler: sampler;
+                @group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+                @group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+                @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                    let uv = pixel.xy / vec2f(textureDimensions(source));
+                    let base = textureLoad(source, vec2i(pixel.xy), 0);
+                    let t0 = textureSample(user_tex_0, linear_sampler, uv);
+                    let t1 = textureSample(user_tex_1, linear_sampler, uv);
+                    return vec4f(base.rgb * t0.rgb * t1.rgb, base.a);
+                }
+            ",
+        )
+        .unwrap();
+        world
+            .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+            .insert(shader_handle, shader);
+
+        let img0 = allocate_anonymous_handle().unwrap();
+        let img1 = allocate_anonymous_handle().unwrap();
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(img0, solid_image([255, 128, 255, 255]));
+
+        let stage = PostProcessStage::AfterToneMapping;
+        // Slot 0 is bound; slot 1 is unset and must fall back to 1x1 linear white.
+        let camera = world
+            .spawn((
+                HdrSettings::linear(),
+                CustomPostProcess::new(shader_handle, stage).with_texture(0, img0),
+            ))
+            .id();
+        let packet = window_camera_packet(extent, None, Color::WHITE, camera);
+        let draw = |renderer: &mut Renderer, world: &World| {
+            target.draw_with_world(
+                renderer,
+                world,
+                &RenderInput::capture(world, packet.clone()),
+            )
+        };
+
+        let (pixels, _) = draw(&mut renderer, &world);
+        assert_pixel_close(pixels[0], [255, 128, 255, 255], "slot1 white fallback");
+
+        // Bind slot 1 (initially missing -> still white fallback), then insert asset.
+        world
+            .get_mut::<CustomPostProcess>(camera)
+            .unwrap()
+            .set_texture(1, img1);
+        let (pixels, _) = draw(&mut renderer, &world);
+        assert_pixel_close(pixels[0], [255, 128, 255, 255], "slot1 missing fallback");
+
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(img1, solid_image([128, 255, 64, 255]));
+        let (pixels, _) = draw(&mut renderer, &world);
+        assert_pixel_close(pixels[0], [128, 128, 64, 255], "both slots bound");
+
+        // Hot-swap slot 0's image asset and verify immediate rebind + zero steady-state allocations.
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(img0, solid_image([255, 64, 255, 255]));
+        for frame in 0..6 {
+            let (pixels, report) = draw(&mut renderer, &world);
+            assert_pixel_close(pixels[0], [128, 64, 64, 255], "hotswapped slot0");
+            if frame >= 2 {
+                assert_no_native_creates(report.work);
+                assert_eq!(report.work.created_post_process_bind_group_calls, 0);
+            }
+        }
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn custom_post_process_all_blend_modes_opacity_and_zero_alpha_preservation() {
+        let extent = Extent2d::new(16, 8).unwrap();
+        let mut renderer = vulkan_renderer();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let mut world = World::new();
+
+        // Exercises every branch of Overlay and W3C SoftLight:
+        // dst = (0.2, 0.8, 0.4, 1.0), src = premultiplied (0.75, 0.25, 0.8) with alpha 0.8
+        // -> src_premul = (0.6, 0.2, 0.64, 0.8)
+        let dst = [0.2f32, 0.8, 0.4, 1.0];
+        let src = [0.6f32, 0.2, 0.64, 0.8];
+
+        let shader_handle = allocate_anonymous_handle().unwrap();
+        let shader = PostProcessShaderAsset::from_wgsl(
+            r"
+                @group(0) @binding(0) var source: texture_2d<f32>;
+                @group(0) @binding(1) var linear_sampler: sampler;
+                @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                    let _ = textureLoad(source, vec2i(pixel.xy), 0);
+                    return vec4f(0.6, 0.2, 0.64, 0.8);
+                }
+            ",
+        )
+        .unwrap();
+        world
+            .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+            .insert(shader_handle, shader);
+
+        let stage = PostProcessStage::AfterToneMapping;
+        let opaque_cam = world
+            .spawn((
+                HdrSettings::linear(),
+                CustomPostProcess::new(shader_handle, stage),
+            ))
+            .id();
+        let transparent_cam = world
+            .spawn((
+                HdrSettings::linear(),
+                CustomPostProcess::new(shader_handle, stage),
+            ))
+            .id();
+
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let window = Window::new(
+            "blend test",
+            WindowResolution::new(extent.width, extent.height),
+        );
+        let left_vp = ViewportRect::new(0, 0, 8, 8).unwrap();
+        let right_vp = ViewportRect::new(8, 0, 8, 8).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: opaque_cam,
+            target: RenderTarget::Window(window.id),
+            order: 0,
+            viewport: left_vp,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, left_vp)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::ClearViewport(Color::rgba(dst[0], dst[1], dst[2], dst[3])),
+        });
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: transparent_cam,
+            target: RenderTarget::Window(window.id),
+            order: 1,
+            viewport: right_vp,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, right_vp)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::ClearViewport(Color::rgba(0.0, 0.0, 0.0, 0.0)),
+        });
+        let packet = build_render_frame_packet_with_world_canvas(
+            runtime.generation(),
+            1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        runtime.finish().unwrap();
+
+        let all_modes = [
+            PostBlendMode::Replace,
+            PostBlendMode::Alpha,
+            PostBlendMode::Add,
+            PostBlendMode::Screen,
+            PostBlendMode::Multiply,
+            PostBlendMode::Overlay,
+            PostBlendMode::SoftLight,
+        ];
+
+        for mode in all_modes {
+            for opacity in [0.0f32, 0.5, 1.0] {
+                for cam in [opaque_cam, transparent_cam] {
+                    let mut effect = world.get_mut::<CustomPostProcess>(cam).unwrap();
+                    effect.blend_mode = mode;
+                    effect.opacity = opacity;
+                }
+                let (pixels, report) = target.draw_with_world(
+                    &mut renderer,
+                    &world,
+                    &RenderInput::capture(&world, packet.clone()),
+                );
+                let left_pixel = pixels[0];
+                let right_pixel = pixels[8];
+                if opacity == 0.0 {
+                    assert!(
+                        !report
+                            .pass_ids(packet.target())
+                            .contains(&CustomPostProcess::pass_id(stage)),
+                        "opacity=0 must skip pass for {mode:?}"
+                    );
+                    assert_pixel_close(
+                        left_pixel,
+                        expected_blend(PostBlendMode::Replace, dst, dst, 1.0),
+                        "opacity=0 opaque",
+                    );
+                    assert_eq!(right_pixel, [0, 0, 0, 0], "opacity=0 transparent");
+                } else {
+                    assert_pixel_close(
+                        left_pixel,
+                        expected_blend(mode, dst, src, opacity),
+                        &format!("{mode:?} opacity={opacity} opaque"),
+                    );
+                    assert_pixel_close(
+                        right_pixel,
+                        expected_blend(mode, [0.0; 4], src, opacity),
+                        &format!("{mode:?} opacity={opacity} alpha0"),
+                    );
+                    if matches!(
+                        mode,
+                        PostBlendMode::Screen
+                            | PostBlendMode::Multiply
+                            | PostBlendMode::Overlay
+                            | PostBlendMode::SoftLight
+                    ) {
+                        assert_eq!(
+                            right_pixel,
+                            [0, 0, 0, 0],
+                            "{mode:?} must preserve alpha==0 as zero"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Steady-state blended path (2 draws with scratch RT + BlendPass) must allocate nothing.
+        for cam in [opaque_cam, transparent_cam] {
+            let mut effect = world.get_mut::<CustomPostProcess>(cam).unwrap();
+            effect.blend_mode = PostBlendMode::SoftLight;
+            effect.opacity = 0.5;
+        }
+        for frame in 0..6 {
+            let (_, report) = target.draw_with_world(
+                &mut renderer,
+                &world,
+                &RenderInput::capture(&world, packet.clone()),
+            );
+            if frame >= 2 {
+                assert_no_native_creates(report.work);
+                assert_eq!(report.work.created_post_process_bind_group_calls, 0);
+            }
+        }
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn fullscreen_material_trait_supports_user_textures_blend_mode_and_opacity() {
+        #[derive(Component)]
+        struct TexturedOverlay {
+            tex: Handle<ImageAsset>,
+            opacity: f32,
+            mode: PostBlendMode,
+        }
+
+        impl FullscreenMaterial for TexturedOverlay {
+            const STAGE: PostProcessStage = PostProcessStage::AfterToneMapping;
+            const SHADER: FullscreenShader = FullscreenShader::Wgsl(
+                r"
+                    @group(0) @binding(0) var source: texture_2d<f32>;
+                    @group(0) @binding(1) var linear_sampler: sampler;
+                    @group(0) @binding(7) var overlay_tex: texture_2d<f32>;
+                    @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                        let uv = pixel.xy / vec2f(textureDimensions(source));
+                        return textureSample(overlay_tex, linear_sampler, uv);
+                    }
+                ",
+            );
+            type Uniform = ();
+
+            fn uniform(&self) {}
+
+            fn texture(&self, slot: usize) -> Option<AssetSlot<ImageAsset>> {
+                (slot == 0).then(|| AssetSlot::from(self.tex))
+            }
+
+            fn opacity(&self) -> f32 {
+                self.opacity
+            }
+
+            fn blend_mode(&self) -> PostBlendMode {
+                self.mode
+            }
+        }
+
+        let extent = Extent2d::new(8, 8).unwrap();
+        let mut renderer = vulkan_renderer();
+        renderer
+            .passes_mut()
+            .register_fullscreen_material::<TexturedOverlay>()
+            .unwrap();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+
+        let mut world = World::new();
+        let tex = allocate_anonymous_handle().unwrap();
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(tex, solid_image([102, 204, 51, 255]));
+        let camera = world
+            .spawn((
+                HdrSettings::linear(),
+                TexturedOverlay {
+                    tex,
+                    opacity: 0.5,
+                    mode: PostBlendMode::Add,
+                },
+            ))
+            .id();
+        let packet = window_camera_packet(extent, None, Color::rgba(0.2, 0.2, 0.2, 1.0), camera);
+
+        for frame in 0..6 {
+            let (pixels, report) = target.draw_with_world(
+                &mut renderer,
+                &world,
+                &RenderInput::capture(&world, packet.clone()),
+            );
+            // dst = (0.2, 0.2, 0.2, 1.0), src = (0.4, 0.8, 0.2, 1.0), Add @ 0.5 -> (0.4, 0.6, 0.3, 1.0)
+            assert_pixel_close(pixels[0], [102, 153, 77, 255], "typed Add 0.5");
+            if frame >= 2 {
+                assert_no_native_creates(report.work);
+                assert_eq!(report.work.created_post_process_bind_group_calls, 0);
+            }
+        }
+
+        let target_id = packet.target();
+        world.get_mut::<TexturedOverlay>(camera).unwrap().opacity = 0.0;
+        let (pixels, report) =
+            target.draw_with_world(&mut renderer, &world, &RenderInput::capture(&world, packet));
+        assert!(
+            !report
+                .pass_ids(target_id)
+                .contains(&PassId(std::any::type_name::<TexturedOverlay>()))
+        );
+        assert_pixel_close(pixels[0], [51, 51, 51, 255], "typed opacity=0 skip");
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn custom_post_process_hot_reload_adding_and_removing_user_texture_binding() {
+        let extent = Extent2d::new(8, 8).unwrap();
+        let mut renderer = vulkan_renderer();
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let mut world = World::new();
+
+        let no_user_tex = PostProcessShaderAsset::from_wgsl(
+            r"
+                @group(0) @binding(0) var source: texture_2d<f32>;
+                @group(0) @binding(1) var linear_sampler: sampler;
+                @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                    return textureLoad(source, vec2i(pixel.xy), 0) * vec4f(1.0, 0.0, 0.0, 1.0);
+                }
+            ",
+        )
+        .unwrap();
+        let with_user_tex = PostProcessShaderAsset::from_wgsl(
+            r"
+                @group(0) @binding(0) var source: texture_2d<f32>;
+                @group(0) @binding(1) var linear_sampler: sampler;
+                @group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+                @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                    let uv = pixel.xy / vec2f(textureDimensions(source));
+                    return textureSample(user_tex_0, linear_sampler, uv);
+                }
+            ",
+        )
+        .unwrap();
+
+        let shader_handle = allocate_anonymous_handle().unwrap();
+        world
+            .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+            .insert(shader_handle, no_user_tex.clone());
+        let img0 = allocate_anonymous_handle().unwrap();
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(img0, solid_image([0, 255, 0, 255]));
+
+        let stage = PostProcessStage::AfterToneMapping;
+        let camera = world
+            .spawn((
+                HdrSettings::linear(),
+                CustomPostProcess::new(shader_handle, stage).with_texture(0, img0),
+            ))
+            .id();
+        let packet = window_camera_packet(extent, None, Color::WHITE, camera);
+        let draw = |renderer: &mut Renderer, world: &World| {
+            target
+                .draw_with_world(
+                    renderer,
+                    world,
+                    &RenderInput::capture(world, packet.clone()),
+                )
+                .0
+        };
+
+        assert_pixel_close(draw(&mut renderer, &world)[0], [255, 0, 0, 255], "initial");
+
+        // Hot-reload to add @binding(7).
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(shader_handle, with_user_tex);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pixel = draw(&mut renderer, &world)[0];
+            if pixel[1] >= 250 && pixel[0] <= 5 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out adding @binding(7): {pixel:?}"
+            );
+            std::thread::yield_now();
+        }
+
+        // Hot-reload back to remove @binding(7).
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(shader_handle, no_user_tex);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pixel = draw(&mut renderer, &world)[0];
+            if pixel[0] >= 250 && pixel[1] <= 5 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out removing @binding(7): {pixel:?}"
+            );
+            std::thread::yield_now();
+        }
+        renderer.check_errors().unwrap();
+    }
+}

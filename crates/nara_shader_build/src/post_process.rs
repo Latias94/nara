@@ -16,6 +16,7 @@ pub struct ShaderInterface<P> {
 
 pub const POST_VIEW_BINDING: u32 = 6;
 pub const POST_VIEW_SIZE: u32 = 128;
+pub const POST_USER_TEXTURE_BINDINGS: [u32; 2] = [7, 8];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostProcessSceneTexture {
@@ -46,13 +47,23 @@ impl PostProcessSceneTexture {
 pub struct PostProcessSceneInputs {
     pub textures: [bool; 3],
     pub view_uniform: bool,
+    pub user_textures: [bool; 2],
 }
 
 impl PostProcessSceneInputs {
+    pub const USER_TEXTURE_BINDINGS: [u32; 2] = POST_USER_TEXTURE_BINDINGS;
+
     pub fn textures(self) -> impl Iterator<Item = PostProcessSceneTexture> {
         PostProcessSceneTexture::ALL
             .into_iter()
             .filter(move |texture| self.textures[*texture as usize])
+    }
+
+    pub fn user_texture_slots(self) -> impl Iterator<Item = (usize, u32)> {
+        Self::USER_TEXTURE_BINDINGS
+            .into_iter()
+            .enumerate()
+            .filter(move |&(slot, _)| self.user_textures[slot])
     }
 }
 
@@ -213,6 +224,22 @@ pub fn validate_abi<P>(
             ) if !scene_inputs.view_uniform && view_uniform_matches(module, members) => {
                 scene_inputs.view_uniform = true;
             }
+            (
+                0,
+                binding @ 7..=8,
+                AddressSpace::Handle,
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class:
+                        ImageClass::Sampled {
+                            kind: ScalarKind::Float,
+                            multi: false,
+                        },
+                },
+            ) if !scene_inputs.user_textures[(binding - 7) as usize] => {
+                scene_inputs.user_textures[(binding - 7) as usize] = true;
+            }
             _ => {
                 let reason = match (binding.group, binding.binding) {
                     (0, 0) => "expected exactly one texture_2d<f32> at @group(0) @binding(0)",
@@ -230,7 +257,9 @@ pub fn validate_abi<P>(
                     (0, POST_VIEW_BINDING) => {
                         "expected the post-process view uniform at @group(0) @binding(6)"
                     }
-                    _ => "only @group(0) bindings 0 through 6 are allowed",
+                    (0, 7) => "expected at most one user texture_2d<f32> at @group(0) @binding(7)",
+                    (0, 8) => "expected at most one user texture_2d<f32> at @group(0) @binding(8)",
+                    _ => "only @group(0) bindings 0 through 8 are allowed",
                 };
                 return Err(AbiError::new(reason, span));
             }
@@ -344,4 +373,138 @@ fn is_vec4f(ty: &TypeInner) -> bool {
             scalar: Scalar::F32,
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+";
+    const FRAG: &str = "
+@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return textureLoad(scene, vec2i(pos.xy), 0);
+}
+";
+
+    fn reflect(source: &str) -> Result<ShaderInterface<()>, String> {
+        let module = wgsl::parse_wgsl(source)?;
+        let info = wgsl::validate_authored(&module, source, |_| None)?;
+        validate_abi(&module, &info, |_, _, _| Ok(()))
+            .map_err(|err| err.diagnostic(source, |_| None))
+    }
+
+    #[test]
+    fn reflects_optional_user_textures_at_bindings_7_and_8() {
+        let none = reflect(&format!("{BASE}{FRAG}")).unwrap();
+        assert_eq!(none.scene_inputs.user_textures, [false, false]);
+        assert_eq!(none.scene_inputs.user_texture_slots().count(), 0);
+
+        let slot0 = reflect(&format!(
+            "{BASE}\n@group(0) @binding(7) var user_tex_0: texture_2d<f32>;\n{FRAG}"
+        ))
+        .unwrap();
+        assert_eq!(slot0.scene_inputs.user_textures, [true, false]);
+        assert_eq!(
+            slot0.scene_inputs.user_texture_slots().collect::<Vec<_>>(),
+            vec![(0, 7)]
+        );
+
+        let slot1 = reflect(&format!(
+            "{BASE}\n@group(0) @binding(8) var user_tex_1: texture_2d<f32>;\n{FRAG}"
+        ))
+        .unwrap();
+        assert_eq!(slot1.scene_inputs.user_textures, [false, true]);
+        assert_eq!(
+            slot1.scene_inputs.user_texture_slots().collect::<Vec<_>>(),
+            vec![(1, 8)]
+        );
+
+        let both = reflect(&format!(
+            "{BASE}
+@group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+@group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {{
+    let uv = pos.xy / vec2f(textureDimensions(scene));
+    return textureSample(user_tex_0, linear_sampler, uv)
+        * textureSample(user_tex_1, linear_sampler, uv);
+}}"
+        ))
+        .unwrap();
+        assert_eq!(both.scene_inputs.user_textures, [true, true]);
+        assert_eq!(
+            both.scene_inputs.user_texture_slots().collect::<Vec<_>>(),
+            vec![(0, 7), (1, 8)]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_user_texture_types_duplicates_and_bindings_above_8() {
+        let cases = [
+            (
+                format!("{BASE}\n@group(0) @binding(7) var t: texture_2d<u32>;\n{FRAG}"),
+                "@binding(7)",
+            ),
+            (
+                format!("{BASE}\n@group(0) @binding(7) var t: texture_depth_2d;\n{FRAG}"),
+                "@binding(7)",
+            ),
+            (
+                format!("{BASE}\n@group(0) @binding(7) var t: texture_3d<f32>;\n{FRAG}"),
+                "@binding(7)",
+            ),
+            (
+                format!("{BASE}\n@group(0) @binding(7) var t: texture_2d_array<f32>;\n{FRAG}"),
+                "@binding(7)",
+            ),
+            (
+                format!(
+                    "{BASE}\n@group(0) @binding(8) var t: texture_multisampled_2d<f32>;\n{FRAG}"
+                ),
+                "@binding(8)",
+            ),
+            (
+                format!("{BASE}\n@group(0) @binding(8) var s: sampler;\n{FRAG}"),
+                "@binding(8)",
+            ),
+            (
+                format!(
+                    "{BASE}
+@group(0) @binding(7) var a: texture_2d<f32>;
+@group(0) @binding(7) var b: texture_2d<f32>;
+{FRAG}"
+                ),
+                "@binding(7)",
+            ),
+            (
+                format!("{BASE}\n@group(0) @binding(9) var extra: texture_2d<f32>;\n{FRAG}"),
+                "bindings 0 through 8",
+            ),
+            (
+                format!("{BASE}\n@group(1) @binding(7) var wrong_group: texture_2d<f32>;\n{FRAG}"),
+                "only @group(0)",
+            ),
+            (
+                format!(
+                    "{BASE}
+@group(0) @binding(7) var user_tex_0: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4f {{
+    let w = f32(textureDimensions(user_tex_0).x);
+    return vec4f(w, f32(idx), 0.0, 1.0);
+}}
+{FRAG}"
+                ),
+                "vs_main cannot access fragment resources",
+            ),
+        ];
+        for (source, expected) in cases {
+            let err = reflect(&source).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in diagnostic: {err}"
+            );
+        }
+    }
 }

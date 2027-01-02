@@ -46,6 +46,7 @@ impl MaterialPass {
             last_inputs: Cell::default(),
             prepared: HashMap::new(),
             bytes: Vec::new(),
+            blend: BlendPass::default(),
             frame: 0,
             access: Cell::new(0),
         }
@@ -75,9 +76,12 @@ impl MaterialPass {
                 #[cfg(feature = "shader-reflect")]
                 shader,
                 source: |world, camera, include_disabled| {
-                    let material = world
-                        .get::<M>(camera)
-                        .filter(|material| include_disabled || material.enabled())?;
+                    let material = world.get::<M>(camera).filter(|material| {
+                        include_disabled
+                            || (material.enabled()
+                                && classify_blend(material.blend_mode(), material.opacity())
+                                    != BlendPlan::Skip)
+                    })?;
                     match M::SHADER {
                         #[cfg(feature = "shader-reflect")]
                         FullscreenShader::Wgsl(_) => Some(ShaderSource::Wgsl),
@@ -90,6 +94,16 @@ impl MaterialPass {
                     if let Some(material) = world.get::<M>(camera) {
                         output.extend_from_slice(bytemuck::bytes_of(&material.uniform()));
                     }
+                },
+                blend: |world, camera| {
+                    world.get::<M>(camera).map_or(BlendPlan::Skip, |material| {
+                        classify_blend(material.blend_mode(), material.opacity())
+                    })
+                },
+                textures: |world, camera| {
+                    world.get::<M>(camera).map_or([None, None], |material| {
+                        [material.texture(0), material.texture(1)]
+                    })
                 },
             },
         ))
@@ -105,24 +119,42 @@ impl MaterialPass {
         )
     }
 
-    fn source(&self, world: &World, camera: Entity, invocation: usize) -> Option<MaterialSource> {
+    pub(super) fn source(
+        &self,
+        world: &World,
+        camera: Entity,
+        invocation: usize,
+    ) -> Option<MaterialSource> {
         match &self.kind {
             MaterialKind::Typed {
                 source,
                 uniform_size,
                 layout,
+                blend,
                 ..
-            } => Some(MaterialSource {
-                shader: source(world, camera, false)?,
-                uniform: UniformContract {
-                    size: *uniform_size,
-                    layout: layout.borrow().clone(),
-                },
-            }),
+            } => {
+                let shader = source(world, camera, false)?;
+                let blend = blend(world, camera);
+                if blend == BlendPlan::Skip {
+                    return None;
+                }
+                Some(MaterialSource {
+                    shader,
+                    uniform: UniformContract {
+                        size: *uniform_size,
+                        layout: layout.borrow().clone(),
+                    },
+                    blend,
+                })
+            }
             MaterialKind::Custom => {
                 let effect = custom_effects(world, camera)
                     .nth(invocation)
-                    .filter(|effect| effect.enabled && effect.stage == self.stage)?;
+                    .filter(|effect| {
+                        effect.enabled
+                            && effect.stage == self.stage
+                            && classify_blend(effect.blend_mode, effect.opacity) != BlendPlan::Skip
+                    })?;
                 Some(MaterialSource {
                     shader: ShaderSource::Asset(effect.shader),
                     uniform: effect.parameters.as_ref().map_or_else(
@@ -132,6 +164,7 @@ impl MaterialPass {
                             layout: Some(Arc::clone(&parameters.layout)),
                         },
                     ),
+                    blend: classify_blend(effect.blend_mode, effect.opacity),
                 })
             }
         }
@@ -370,7 +403,9 @@ impl PostProcessPass for MaterialPass {
                             {
                                 if e.stage == self.stage {
                                     touch(ShaderSource::Asset(e.shader), index);
-                                    active |= e.enabled;
+                                    active |= e.enabled
+                                        && classify_blend(e.blend_mode, e.opacity)
+                                            != BlendPlan::Skip;
                                 }
                             }
                             active
@@ -404,6 +439,7 @@ impl PostProcessPass for MaterialPass {
         let Some(source) = self.source(world, view.camera_entity, invocation.index) else {
             return Ok(None);
         };
+        let blend = source.blend;
         let key = self.key(view, source.shader, invocation.index);
         let mut programs = self.programs.borrow_mut();
         if programs.len() == MAX_MATERIAL_PROGRAMS && !programs.contains_key(&key) {
@@ -443,8 +479,11 @@ impl PostProcessPass for MaterialPass {
             });
         }
         let inputs = result?;
+        if inputs.is_some() && matches!(blend, BlendPlan::Blended { .. }) {
+            BlendPass::admit(gpu, output.format)?;
+        }
         self.last_inputs.set(inputs.unwrap_or_default());
-        Ok(inputs.map(|_| Vec::new()))
+        Ok(inputs.map(|_| blend::scratch_descriptors(output, blend)))
     }
 
     fn required_view_transients(&self) -> &[&'static str] {
@@ -463,6 +502,7 @@ impl PostProcessPass for MaterialPass {
         self.prepared.clear();
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
+        self.blend.begin_frame();
         let programs = self.programs.get_mut();
         self.compiled.get_mut().retain(|_, p| {
             self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
@@ -518,9 +558,25 @@ impl PostProcessPass for MaterialPass {
             // No compatible parameters for the retained shader. Skip this invocation only.
             return;
         }
+        let textures = match &self.kind {
+            MaterialKind::Typed { textures, .. } => {
+                resolve_user_textures(world, textures(world, camera), active.scene_inputs)
+            }
+            MaterialKind::Custom => {
+                let slots = custom_effects(world, camera)
+                    .nth(invocation.index)
+                    .map_or([None, None], |effect| effect.textures.clone());
+                resolve_user_textures(world, slots, active.scene_inputs)
+            }
+        };
         self.prepared.insert(
             (frame.logical_target(), view.id, invocation.index),
-            (key, std::mem::take(&mut self.bytes)),
+            PreparedInvocation {
+                key,
+                bytes: std::mem::take(&mut self.bytes),
+                textures,
+                blend: source.blend,
+            },
         );
     }
 
@@ -540,24 +596,23 @@ impl PostProcessPass for MaterialPass {
         let Some(view) = context.active_view_id() else {
             return Ok(());
         };
-        let Some((key, bytes)) =
+        let Some(prepared) =
             self.prepared
                 .remove(&(context.frame.logical_target(), view, invocation))
         else {
             return Ok(());
         };
-        self.bytes = bytes;
-        let state = self
-            .programs
-            .get_mut()
-            .get_mut(&key)
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "unplanned fullscreen invocation",
-            ))?;
+        self.bytes = prepared.bytes;
+        if prepared.blend == BlendPlan::Skip {
+            return Ok(());
+        }
+        let state = self.programs.get_mut().get_mut(&prepared.key).ok_or(
+            WgpuRenderError::InvalidTarget("unplanned fullscreen invocation"),
+        )?;
         let Some(active) = &state.active else {
             return Ok(());
         };
-        let scene = scene::bindings(active.scene_inputs, context, pass)?;
+        let scene = scene::bindings(active.scene_inputs, &prepared.textures, context, pass)?;
         if self.bytes.len() != active.uniform_size() {
             return Err(WgpuRenderError::InvalidTarget(
                 "fullscreen parameter size mismatch",
@@ -572,6 +627,7 @@ impl PostProcessPass for MaterialPass {
                 &self.bytes,
             )?)
         };
+        let source = pass.read(0)?;
         let mut gpu = active
             .program
             .gpu
@@ -581,18 +637,48 @@ impl PostProcessPass for MaterialPass {
             gpu.bindings.begin_frame();
             gpu.bindings_frame = self.frame;
         }
-        let group = gpu.bind_source(context, pass.read(0)?, scene, uniform)?;
+        let group = gpu.bind_source(context, source, scene, uniform)?;
         let pipeline = gpu.pipeline.clone().ok_or(WgpuRenderError::InvalidTarget(
             "unavailable fullscreen pipeline",
         ))?;
         drop(gpu);
-        let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        context.record_draw_calls(1);
-        Ok(())
+        match prepared.blend {
+            BlendPlan::Skip => Ok(()),
+            BlendPlan::Direct => {
+                let mut render_pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
+                render_pass.set_pipeline(&pipeline);
+                render_pass.set_bind_group(0, &group, &[]);
+                render_pass.draw(0..3, 0..1);
+                drop(render_pass);
+                context.record_draw_calls(1);
+                Ok(())
+            }
+            BlendPlan::Blended { mode, opacity } => {
+                let scratch = pass.write(1)?;
+                let viewport = context.active_viewport();
+                {
+                    let mut render_pass = begin_color_pass(
+                        context,
+                        scratch.target.view,
+                        LABEL,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    );
+                    if let Some(viewport) = viewport {
+                        render_pass.set_scissor_rect(
+                            viewport.physical_x,
+                            viewport.physical_y,
+                            viewport.physical_width,
+                            viewport.physical_height,
+                        );
+                    }
+                    render_pass.set_pipeline(&pipeline);
+                    render_pass.set_bind_group(0, &group, &[]);
+                    render_pass.draw(0..3, 0..1);
+                }
+                context.record_draw_calls(1);
+                self.blend.record(context, source, scratch, mode, opacity)
+            }
+        }
     }
 
     fn collect_diagnostics(&self, errors: &mut Vec<PostProcessShaderDiagnostic>) {
@@ -604,5 +690,21 @@ impl PostProcessPass for MaterialPass {
         self.programs.get_mut().clear();
         self.errors.get_mut().clear();
         self.prepared.clear();
+        self.blend.clear();
     }
+}
+
+pub(super) fn resolve_user_textures(
+    world: &World,
+    slots: [Option<AssetSlot<ImageAsset>>; 2],
+    inputs: PostProcessSceneInputs,
+) -> [Option<ImageAsset>; 2] {
+    std::array::from_fn(|slot| {
+        if !inputs.user_textures[slot] {
+            return None;
+        }
+        AssetResolver::resolve(world, slots[slot].as_ref())
+            .value
+            .cloned()
+    })
 }

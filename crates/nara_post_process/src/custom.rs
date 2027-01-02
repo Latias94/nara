@@ -1,8 +1,11 @@
+mod blend;
 mod scene;
 
 mod pass;
 #[cfg(test)]
 mod tests;
+
+pub use blend::PostBlendMode;
 
 use std::{
     any::type_name,
@@ -14,17 +17,20 @@ use std::{
 
 use bytemuck::NoUninit;
 use nara_app::{App, PluginError, PluginId};
-use nara_asset::{AssetSlotRevision, Assets, Handle, image::SamplerDescriptor};
+use nara_asset::{
+    AssetResolver, AssetSlot, AssetSlotRevision, Assets, Handle,
+    image::{ImageAsset, SamplerDescriptor},
+};
 use nara_ecs::{Component, Entity, World};
 
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         BindGroupKind, GpuAllocationId, GpuCallbackHub, GpuContext, GraphPass, GraphTexture,
-        PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
+        PhysicalImageRevision, PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
         PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, RenderPassContext,
-        RenderPassRegistry, ResidencyBindGroupCache, WgpuRenderError, bind_group_with_kind,
-        binding,
+        RenderPassRegistry, ResidencyBindGroupCache, WgpuRenderError, begin_color_pass,
+        bind_group_with_kind, binding,
         post_process::{MOTION_VECTORS_DEMAND, buffer_layout, create_fullscreen_pipeline},
         sampler_layout_entry, texture_layout_entry,
     },
@@ -36,6 +42,7 @@ use nara_render_core::{
     },
 };
 
+use blend::{BlendPass, BlendPlan, classify_blend};
 use scene::SceneBindings;
 
 #[cfg(target_family = "wasm")]
@@ -82,6 +89,22 @@ pub trait FullscreenMaterial: Component {
     fn enabled(&self) -> bool {
         true
     }
+
+    /// Optional user texture for `@group(0) @binding(7)` (`slot == 0`) or `@binding(8)` (`slot == 1`).
+    /// Unset or loading slots fall back to a 1x1 linear white texture.
+    fn texture(&self, _slot: usize) -> Option<AssetSlot<ImageAsset>> {
+        None
+    }
+
+    /// Blend opacity in `[0.0, 1.0]`. Values `<= 0.0` or non-finite skip the pass completely.
+    fn opacity(&self) -> f32 {
+        1.0
+    }
+
+    /// How the shader output combines with the pre-effect scene color.
+    fn blend_mode(&self) -> PostBlendMode {
+        PostBlendMode::Replace
+    }
 }
 
 /// Registers camera material types during app setup or on a later frame.
@@ -124,14 +147,20 @@ pub trait PostProcessRegistryExt {
 /// Bindings 3 through 6 optionally supply reverse-Z depth, view-space normals, unjittered
 /// current-minus-previous viewport UV velocity, and the 128-byte `nara::post::PostProcessView`
 /// uniform. Binding 6 works on 2D and 3D cameras. Bindings 3 through 5 require 3D;
-/// declaring binding 5 requests motion vectors. A pending or rejected shader revision retains the
-/// latest validated effect while its asset generation remains resident.
+/// declaring binding 5 requests motion vectors. Bindings 7 and 8 optionally supply user
+/// `texture_2d<f32>` slots (`0` and `1`) on both 2D and 3D cameras, sampled via binding 1
+/// and falling back to a 1x1 linear white texture when unset or still loading.
+/// A pending or rejected shader revision retains the latest validated effect while its asset
+/// generation remains resident.
 #[derive(Clone, Component)]
 pub struct CustomPostProcess {
     pub shader: Handle<PostProcessShaderAsset>,
     pub stage: PostProcessStage,
     pub enabled: bool,
+    pub opacity: f32,
+    pub blend_mode: PostBlendMode,
     parameters: Option<Parameters>,
+    textures: [Option<AssetSlot<ImageAsset>>; 2],
 }
 
 impl CustomPostProcess {
@@ -152,8 +181,60 @@ impl CustomPostProcess {
             shader,
             stage,
             enabled: true,
+            opacity: 1.0,
+            blend_mode: PostBlendMode::Replace,
             parameters: None,
+            textures: [None, None],
         }
+    }
+
+    /// Sets the blend opacity in `[0.0, 1.0]`. Values `<= 0.0` or non-finite skip the pass.
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// Sets how the shader output blends with the pre-effect scene color.
+    #[must_use]
+    pub const fn with_blend_mode(mut self, mode: PostBlendMode) -> Self {
+        self.blend_mode = mode;
+        self
+    }
+
+    /// Binds an image asset to user texture slot `0` (`@binding(7)`) or `1` (`@binding(8)`).
+    ///
+    /// # Panics
+    /// Panics if `slot >= 2`.
+    #[must_use]
+    pub fn with_texture(mut self, slot: usize, image: impl Into<AssetSlot<ImageAsset>>) -> Self {
+        self.set_texture(slot, image);
+        self
+    }
+
+    /// Replaces the image asset bound to user texture slot `0` (`@binding(7)`) or `1` (`@binding(8)`).
+    ///
+    /// # Panics
+    /// Panics if `slot >= 2`.
+    pub fn set_texture(&mut self, slot: usize, image: impl Into<AssetSlot<ImageAsset>>) {
+        assert!(
+            slot < self.textures.len(),
+            "post-process user texture slot {slot} out of bounds (expected 0 or 1)"
+        );
+        self.textures[slot] = Some(image.into());
+    }
+
+    /// Clears user texture slot `0` or `1` so shaders declaring that binding receive the white fallback.
+    pub fn clear_texture(&mut self, slot: usize) {
+        if let Some(entry) = self.textures.get_mut(slot) {
+            *entry = None;
+        }
+    }
+
+    /// Returns the image slot assigned to user texture slot `0` or `1`, if any.
+    #[must_use]
+    pub fn texture(&self, slot: usize) -> Option<&AssetSlot<ImageAsset>> {
+        self.textures.get(slot).and_then(Option::as_ref)
     }
 
     pub fn with_parameters(
@@ -254,6 +335,7 @@ impl ShaderSource {
 struct MaterialSource {
     shader: ShaderSource,
     uniform: UniformContract,
+    blend: BlendPlan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -264,6 +346,13 @@ struct ProgramKey {
     invocation: usize,
 }
 
+struct PreparedInvocation {
+    key: ProgramKey,
+    bytes: Vec<u8>,
+    textures: [Option<ImageAsset>; 2],
+    blend: BlendPlan,
+}
+
 enum MaterialKind {
     Typed {
         #[cfg(feature = "shader-reflect")]
@@ -272,6 +361,8 @@ enum MaterialKind {
         uniform_size: usize,
         layout: RefCell<Option<Arc<MaterialParameterLayout>>>,
         encode: fn(&World, Entity, &mut Vec<u8>),
+        blend: fn(&World, Entity) -> BlendPlan,
+        textures: fn(&World, Entity) -> [Option<AssetSlot<ImageAsset>>; 2],
     },
     Custom,
 }
@@ -286,8 +377,9 @@ pub struct MaterialPass {
     errors: RefCell<Vec<PostProcessShaderDiagnostic>>,
     last_inputs: Cell<PostProcessSceneInputs>,
     // Planning can freeze multiple cameras and multiple entries of the same stack.
-    prepared: HashMap<(RenderTarget, RenderViewId, usize), (ProgramKey, Vec<u8>)>,
+    prepared: HashMap<(RenderTarget, RenderViewId, usize), PreparedInvocation>,
     bytes: Vec<u8>,
+    blend: BlendPass,
     frame: u64,
     access: Cell<u64>,
 }
@@ -374,6 +466,8 @@ impl CustomState {
         self.last_error = None;
     }
 }
+// Only 3D scene textures (bindings 3..=5) require a 3D camera.
+// Binding 6 (view uniform) and bindings 7..=8 (user textures) work on both 2D and 3D.
 fn compatible(dimension: ViewDimension, inputs: PostProcessSceneInputs) -> bool {
     dimension == ViewDimension::ThreeD || !inputs.textures.into_iter().any(|used| used)
 }
@@ -404,6 +498,10 @@ fn layouts_match(authored: &MaterialParameterLayout, provided: &MaterialParamete
 }
 
 type PipelineKey = (blake3::Hash, wgpu::TextureFormat);
+type CustomBindingKey = (
+    [Option<GpuAllocationId>; 6],
+    [(Option<GpuAllocationId>, Option<PhysicalImageRevision>); 2],
+);
 
 struct CustomGpu {
     device: wgpu::Device,
@@ -414,7 +512,7 @@ struct CustomGpu {
     pipeline_layout: wgpu::PipelineLayout,
     parameter_size: Option<u32>,
     bindings_frame: u64,
-    bindings: ResidencyBindGroupCache<[Option<GpuAllocationId>; 6]>,
+    bindings: ResidencyBindGroupCache<CustomBindingKey>,
 }
 
 impl CustomGpu {
@@ -574,7 +672,8 @@ impl CustomGpu {
             "fullscreen material source is not pooled",
         ))?;
         let [depth, normal, velocity, view_uniform] = scene.allocations();
-        let key = [
+        let user = scene.user_residency();
+        let base = [
             Some(source_id),
             depth,
             normal,
@@ -582,7 +681,11 @@ impl CustomGpu {
             view_uniform,
             uniform.as_ref().map(|(_, id)| *id),
         ];
-        Ok(self.bindings.optional(key, key, || {
+        let key = (base, user);
+        let tokens = [
+            base[0], base[1], base[2], base[3], base[4], base[5], user[0].0, user[1].0,
+        ];
+        Ok(self.bindings.optional(key, tokens, || {
             let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
             let mut entries = vec![
                 binding(0, wgpu::BindingResource::TextureView(source.target.view)),

@@ -1,12 +1,14 @@
-use std::mem::size_of;
+use std::{mem::size_of, sync::OnceLock};
 
 use nara_app::VirtualTime;
+use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::{Mat4, Vec4};
 
 use nara_render_core::{
     ViewMapping2d, ViewportRect,
     gpu::{
-        GpuAllocationId, GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+        GpuAllocationId, GraphPass, PhysicalImageRevision, RenderPassContext, ViewFrameContext3d,
+        WgpuRenderError,
         post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL},
         texture_layout_entry,
     },
@@ -44,20 +46,46 @@ pub(super) fn validate(
             "custom post-process view uniform",
         ));
     }
+    let scene_texture_count = inputs.textures().count() as u32;
+    let user_texture_count = inputs.user_texture_slots().count() as u32;
     if inputs
         .textures()
         .any(|texture| texture.binding() >= limits.max_bindings_per_bind_group)
-        || inputs.textures().count() as u32 + 1 > limits.max_sampled_textures_per_shader_stage
+        || scene_texture_count + 1 > limits.max_sampled_textures_per_shader_stage
     {
         return Err(WgpuRenderError::Capacity(
             "custom post-process scene textures",
         ));
     }
+    if inputs
+        .user_texture_slots()
+        .any(|(_, binding)| binding >= limits.max_bindings_per_bind_group)
+        || scene_texture_count + user_texture_count + 1
+            > limits.max_sampled_textures_per_shader_stage
+    {
+        return Err(WgpuRenderError::Capacity(
+            "custom post-process user textures",
+        ));
+    }
     Ok(())
+}
+
+pub(super) fn fallback_white_image() -> &'static ImageAsset {
+    static WHITE: OnceLock<ImageAsset> = OnceLock::new();
+    WHITE.get_or_init(|| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, 255],
+        )
+        .expect("1x1 linear RGBA8 white fallback image is valid")
+    })
 }
 
 pub(super) fn bindings(
     inputs: PostProcessSceneInputs,
+    user_images: &[Option<ImageAsset>; 2],
     context: &mut RenderPassContext<'_>,
     pass: GraphPass<'_>,
 ) -> Result<SceneBindings, WgpuRenderError> {
@@ -93,6 +121,12 @@ pub(super) fn bindings(
             ))?;
         bindings.textures[texture as usize] = Some((resource.target.view.clone(), allocation));
     }
+    for (slot, _) in inputs.user_texture_slots() {
+        let image = user_images[slot]
+            .as_ref()
+            .unwrap_or_else(|| fallback_white_image());
+        bindings.user_textures[slot] = Some(context.sampled_image_with_residency(image)?);
+    }
     Ok(bindings)
 }
 
@@ -121,12 +155,16 @@ pub(super) fn append_layout(
             VIEW_SIZE,
         ));
     }
+    for (_, binding) in inputs.user_texture_slots() {
+        entries.push(texture_layout_entry(binding));
+    }
 }
 
 #[derive(Default)]
 pub(super) struct SceneBindings {
     textures: [Option<(wgpu::TextureView, GpuAllocationId)>; 3],
     view_uniform: Option<(wgpu::Buffer, GpuAllocationId)>,
+    user_textures: [Option<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision)>; 2],
 }
 
 impl SceneBindings {
@@ -141,6 +179,15 @@ impl SceneBindings {
             velocity,
             self.view_uniform.as_ref().map(|(_, id)| *id),
         ]
+    }
+
+    pub(super) fn user_residency(
+        &self,
+    ) -> [(Option<GpuAllocationId>, Option<PhysicalImageRevision>); 2] {
+        self.user_textures.each_ref().map(|slot| {
+            slot.as_ref()
+                .map_or((None, None), |(_, id, rev)| (Some(*id), Some(*rev)))
+        })
     }
 
     pub(super) fn append_entries<'a>(&'a self, entries: &mut Vec<wgpu::BindGroupEntry<'a>>) {
@@ -161,6 +208,17 @@ impl SceneBindings {
                     size: VIEW_SIZE,
                 }),
             ));
+        }
+        for (binding_index, slot) in PostProcessSceneInputs::USER_TEXTURE_BINDINGS
+            .into_iter()
+            .zip(&self.user_textures)
+        {
+            if let Some((view, _, _)) = slot {
+                entries.push(binding(
+                    binding_index,
+                    wgpu::BindingResource::TextureView(view),
+                ));
+            }
         }
     }
 }
