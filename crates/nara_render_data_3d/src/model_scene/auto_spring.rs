@@ -4,12 +4,9 @@ use std::{
 };
 
 use nara_animation::{
-    AutoColliderRule, AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet, MeshSkin3d,
-    ModelInstance3d, PoseEntity3d, SpringBone3d, SpringCollider3d, TimeScaleChannel,
-    build_spring_rig_from_joints,
+    AutoSpringBindReport, AutoSpringRule, AutoSpringRuleSet, MeshSkin3d, ModelInstance3d,
+    PoseEntity3d, SpringBone3d, SpringCollider3d, TimeScaleChannel, build_spring_rig_from_joints,
 };
-use nara_asset::model::SkeletonJoint;
-use nara_core::Vec3;
 use nara_ecs::{
     Added, Changed, Commands, Component, Disabled, Entity, Has, Query, RemovedComponents, World,
     bevy_ecs::{
@@ -235,7 +232,9 @@ pub(super) fn bind(world: &mut World, root: Entity) {
     };
     let mut owned = std::mem::take(&mut live.auto_spring_entities);
     for child in owned.drain(..) {
-        world.despawn(child);
+        if world.get_entity(child).is_ok() {
+            world.despawn(child);
+        }
     }
     let Some(applied) = next else {
         world.entity_mut(root).remove::<ModelAutoSpringState3d>();
@@ -246,67 +245,6 @@ pub(super) fn bind(world: &mut World, root: Entity) {
         live.auto_spring_entities = owned;
         world.entity_mut(root).insert(state);
     }
-}
-
-fn humanoid_name(name: &str) -> String {
-    let base = name.rsplit([':', '|']).next().unwrap_or(name);
-    let cleaned: String = base
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    match cleaned.as_str() {
-        "pelvis" => "hips",
-        "headtopend" => "headend",
-        "spine01" | "jbipcspine" => "spine",
-        "spine1" | "spine001" | "spine02" | "jbipcchest" => "chest",
-        "jbipchips" => "hips",
-        "jbipchead" => "head",
-        "leftupleg" | "leftupperleg" | "leftthigh" | "thighl" | "lthigh" | "jbiplupperleg" => {
-            "thigh_l"
-        }
-        "rightupleg" | "rightupperleg" | "rightthigh" | "thighr" | "rthigh" | "jbiprupperleg" => {
-            "thigh_r"
-        }
-        "leftleg" | "leftlowerleg" | "leftcalf" | "calfl" | "lcalf" | "shinl" | "lshin"
-        | "jbipllowerleg" => "calf_l",
-        "rightleg" | "rightlowerleg" | "rightcalf" | "calfr" | "rcalf" | "shinr" | "rshin"
-        | "jbiprlowerleg" => "calf_r",
-        _ => return cleaned,
-    }
-    .into()
-}
-
-fn matched_collider_rule_index(
-    joints: &[SkeletonJoint],
-    bone: usize,
-    rules: &[AutoColliderRule],
-) -> usize {
-    let Some(joint) = joints.get(bone) else {
-        return rules.len();
-    };
-    let name = humanoid_name(&joint.name);
-    if name.is_empty() {
-        return rules.len();
-    }
-    rules
-        .iter()
-        .position(|rule| {
-            if humanoid_name(&rule.start) != name {
-                return false;
-            }
-            let Some(end) = rule.end.as_deref() else {
-                return true;
-            };
-            let end_name = humanoid_name(end);
-            joints.iter().any(|child| {
-                child.parent == Some(bone as u32) && humanoid_name(&child.name) == end_name && {
-                    let len = Vec3::from(child.local_transform.translation).length_squared();
-                    len.is_finite() && len > 1e-12
-                }
-            })
-        })
-        .unwrap_or(rules.len())
 }
 
 fn spawn(
@@ -350,16 +288,14 @@ fn spawn(
         let joints = skin.skeleton().joints();
         let report = build_spring_rig_from_joints(joints, &applied.0);
         let palette = skin.joints();
-        for (index, collider) in report.rig().colliders.iter().enumerate() {
+        for index in 0..report.rig().colliders.len() {
             if let Some((joint, shape)) = report.collider(index, palette)
                 && let Some(rig) = group(world, joint)
             {
                 let is_sphere_fallback = matches!(shape, SpringCollider3d::Sphere { .. });
-                let rule_index = matched_collider_rule_index(
-                    joints,
-                    usize::from(collider.bone),
-                    &applied.0.colliders,
-                );
+                let rule_index = report
+                    .collider_rule_index(index)
+                    .unwrap_or(applied.0.colliders.len());
                 collider_candidates.push((
                     (
                         is_sphere_fallback,

@@ -137,11 +137,15 @@ fn water_equilibrium() -> vec3f {
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
     var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
     if below_water {
-        // Match water_equilibrium()'s diffuse sky weighting (0.35) and attenuate
-        // ambient underwater scatter with depth below the surface so CSM shadows carve
-        // crisp volumetric godray contrast.
-        let water_sky = fog.sky_zenith.rgb * 0.35;
-        incoming = (fog.ambient_sky.rgb + view.ambient.rgb + water_sky * fog.ambient_sky.w)
+        // Match water_equilibrium()'s diffuse sky weighting without injecting air-fog's
+        // synthetic ambient_inscatter floor so unlit night water decays to true zero and
+        // never retains daytime history via temporal reprojection.
+        var water_sky = fog.sky_zenith.rgb * 0.35;
+        if view.counts.y != 0u {
+            water_sky = diffuse_environment(vec3f(0.0, 1.0, 0.0))
+                * select(1.0, 0.35, view.counts.y == 2u);
+        }
+        incoming = (view.ambient.rgb + water_sky * fog.ambient_sky.w)
             * exp(-fog.origin_exposure.xyz * depth_below);
     }
     let local_range = cluster_lights(pixel, relative);

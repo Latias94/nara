@@ -104,6 +104,7 @@ pub struct AutoSpringBindReport {
     rig: SpringBoneRig,
     // Only values that cannot be recovered exactly from SpringJoint.
     settings: Vec<RuntimeSettings>,
+    collider_rules: Vec<usize>,
     joint_count: usize,
 }
 
@@ -147,6 +148,12 @@ impl AutoSpringBindReport {
                 .collect(),
             ..SpringBone3d::new(chain.joints.iter().map(|j| palette[usize::from(j.bone)]))
         })
+    }
+
+    /// Returns the [`AutoColliderRule`] index that produced `self.rig().colliders[index]`.
+    #[must_use]
+    pub fn collider_rule_index(&self, index: usize) -> Option<usize> {
+        self.collider_rules.get(index).copied()
     }
 
     /// The entity already has the joint transform. Collider offsets are local to it.
@@ -264,9 +271,9 @@ fn colliders(
     joints: &[SkeletonJoint],
     children: &[Vec<usize>],
     rules: &[AutoColliderRule],
-) -> Vec<SpringCollider> {
+) -> (Vec<SpringCollider>, Vec<usize>) {
     if rules.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let names: Vec<_> = joints.iter().map(|j| humanoid_name(&j.name)).collect();
     let rules: Vec<_> = rules
@@ -279,35 +286,45 @@ fn colliders(
             )
         })
         .collect();
-    names
-        .iter()
-        .enumerate()
-        .filter_map(|(i, name)| {
-            rules.iter().find_map(|(start, end, radius)| {
-                if start != name || name.is_empty() {
-                    return None;
-                }
-                let offset = [0.; 3];
-                let radius = *radius;
-                let shape = if let Some(end) = end {
-                    let child = children[i].iter().find(|&&c| &names[c] == end)?;
-                    let tail = link_offset(&joints[*child])?.to_array();
-                    SpringColliderShape::Capsule {
-                        offset,
-                        tail,
-                        radius,
+    let mut out_colliders = Vec::new();
+    let mut out_rule_indices = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if let Some((rule_index, collider)) =
+            rules
+                .iter()
+                .enumerate()
+                .find_map(|(rule_index, (start, end, radius))| {
+                    if start != name || name.is_empty() {
+                        return None;
                     }
-                } else {
-                    SpringColliderShape::Sphere { offset, radius }
-                };
-                Some(SpringCollider {
-                    bone: i as u16,
-                    shape,
-                    extended_fallback: None,
+                    let offset = [0.; 3];
+                    let radius = *radius;
+                    let shape = if let Some(end) = end {
+                        let child = children[i].iter().find(|&&c| &names[c] == end)?;
+                        let tail = link_offset(&joints[*child])?.to_array();
+                        SpringColliderShape::Capsule {
+                            offset,
+                            tail,
+                            radius,
+                        }
+                    } else {
+                        SpringColliderShape::Sphere { offset, radius }
+                    };
+                    Some((
+                        rule_index,
+                        SpringCollider {
+                            bone: i as u16,
+                            shape,
+                            extended_fallback: None,
+                        },
+                    ))
                 })
-            })
-        })
-        .collect()
+        {
+            out_colliders.push(collider);
+            out_rule_indices.push(rule_index);
+        }
+    }
+    (out_colliders, out_rule_indices)
 }
 
 /// Split maximal runs at a fork or a rule change. A fork may be the passive tip of the
@@ -349,7 +366,9 @@ pub fn build_spring_rig_from_joints(
     };
     let rig = &mut report.rig;
     rig.spec_version = "1.0".into();
-    rig.colliders = colliders(joints, &children, &rules.colliders);
+    let (built_colliders, built_collider_rules) = colliders(joints, &children, &rules.colliders);
+    rig.colliders = built_colliders;
+    report.collider_rules = built_collider_rules;
     if !rig.colliders.is_empty() {
         rig.collider_groups.push(SpringColliderGroup {
             name: None,

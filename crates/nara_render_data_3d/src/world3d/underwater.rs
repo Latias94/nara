@@ -694,11 +694,12 @@ impl CameraWaterlineEvaluator {
                 let world_from_local =
                     poses.map_or_else(|| global.affine(), |p| p.resolve(entity, global));
                 let det = world_from_local.matrix3.determinant();
-                if !world_from_local.is_finite() || !det.is_finite() || det.abs() <= 1e-7 {
+                if !world_from_local.is_finite() || !det.is_finite() || det == 0.0 {
                     continue;
                 }
                 let inverse = world_from_local.inverse();
-                if !inverse.is_finite() {
+                let inv_det = inverse.matrix3.determinant();
+                if !inverse.is_finite() || !inv_det.is_finite() || inv_det == 0.0 {
                     continue;
                 }
                 self.exclusions.push(CapturedExclusion {
@@ -716,7 +717,6 @@ impl CameraWaterlineEvaluator {
             for (entity, hull, global, vis, vis_local) in hull_query.iter_manual(world) {
                 if vis.is_some_and(|v| !v.get())
                     || vis_local.is_some_and(|v| *v == Visibility::Hidden)
-                    || !hull.is_valid()
                     || hull.render_layers == RenderLayers::NONE
                 {
                     continue;
@@ -729,12 +729,12 @@ impl CameraWaterlineEvaluator {
                     poses.map_or_else(|| global.affine(), |p| p.resolve(entity, global));
                 let world_from_local = hull.world_transform(entity_xform);
                 let det = world_from_local.matrix3.determinant();
-                if !world_from_local.is_finite() || !det.is_finite() || det.abs() <= 1e-7 {
+                if !world_from_local.is_finite() || !det.is_finite() || det == 0.0 {
                     continue;
                 }
                 let inverse = world_from_local.inverse();
                 let inv_det = inverse.matrix3.determinant();
-                if !inverse.is_finite() || !inv_det.is_finite() || inv_det.abs() <= 1e-7 {
+                if !inverse.is_finite() || !inv_det.is_finite() || inv_det == 0.0 {
                     continue;
                 }
                 self.exclusions.push(CapturedExclusion {
@@ -1880,5 +1880,53 @@ mod tests {
         });
         assert_eq!(sub.state, SubmersionState3d::FullySubmerged);
         assert!((sub.water_y_center - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hull_exclusion_capture_matches_hydrology_determinant_and_extents_contract() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        world.spawn((
+            Water3d {
+                infinite_ocean: true,
+                wave_amplitude: 0.0,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        // Large scaled hull whose inverse determinant is ~1e-9 (< 1e-7) yet finite and non-zero,
+        // plus sub-0.05 half_beam that `as_exclusion().half_extents()` still admits.
+        world.spawn((
+            super::super::HullProfile3d {
+                half_length: 0.04,
+                half_beam: 0.04,
+                keel_y: -0.02,
+                deck_y: 0.02,
+                wall_inset: 0.001,
+                exclude_interior: true,
+                enabled: true,
+                ..Default::default()
+            },
+            GlobalTransform::from(nara_scene::spatial::Transform::from_scale(Vec3::splat(
+                1000.0,
+            ))),
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ));
+        let proj = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(50.0),
+        };
+        let probe_view = make_probe(cam, proj, Vec3::new(0.0, -5.0, 0.0), Quat::IDENTITY);
+        let mut eval = CameraWaterlineEvaluator::default();
+        eval.capture(&world, EnvironmentSnapshot3d::capture(&world), 0.0);
+        let profile = eval.probe_near_plane(&world, probe_view, |_, _| true);
+        assert_eq!(
+            profile.state,
+            SubmersionState3d::Dry,
+            "large-scale HullProfile3d with finite non-zero det/inv_det must exclude water matching hydrology/mod.rs"
+        );
     }
 }

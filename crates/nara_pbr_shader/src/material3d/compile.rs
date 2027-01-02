@@ -211,7 +211,17 @@ fn compile(
             .and_then(|range| range.start.checked_sub(offset))
             .map_or_else(|| wgsl_location(&source, span), &authored_location)
     };
-    let module = wgsl::parse(&source, assembled_origin).map_err(ShaderCompileError::Invalid)?;
+    let module = match wgsl::parse(&source, assembled_origin) {
+        Ok(module) => module,
+        Err(error) => {
+            if let Some(signature_error) =
+                diagnose_hook_signatures(authored, layout, options, hooks)
+            {
+                return Err(signature_error);
+            }
+            return Err(ShaderCompileError::Invalid(error));
+        }
+    };
     let expected = MATERIAL_ENTRY_POINTS
         .as_ref()
         .map_err(|error| ShaderCompileError::Invalid(error.clone()))?;
@@ -349,6 +359,76 @@ fn wgsl_location(source: &str, span: Span) -> String {
     )
 }
 
+fn diagnose_hook_signatures(
+    authored: &str,
+    layout: Option<&MaterialParameterLayout>,
+    options: Material3dOptions,
+    hooks: Material3dHooks,
+) -> Option<ShaderCompileError> {
+    if hooks == Material3dHooks::default() {
+        return None;
+    }
+    let mut renames: Vec<(usize, usize, String)> = Vec::new();
+    for (declaration, name, offset) in tokens::declarations(authored) {
+        if declaration == "fn" && Hook::ALL.iter().any(|hook| hook.name() == name) {
+            renames.push((
+                offset,
+                offset + name.len(),
+                format!("nara_probe_hook_{name}"),
+            ));
+        }
+    }
+    if renames.is_empty() {
+        return None;
+    }
+    let mut renamed = String::with_capacity(authored.len() + renames.len() * 18);
+    let mut cursor = 0;
+    for (start, end, replacement) in renames {
+        renamed.push_str(&authored[cursor..start]);
+        renamed.push_str(&replacement);
+        cursor = end;
+    }
+    renamed.push_str(&authored[cursor..]);
+
+    let probe_hooks = Material3dHooks {
+        shadow_coverage: hooks.shadow_coverage,
+        ..Default::default()
+    };
+    let probe_base = options.shader_base(probe_hooks);
+    let mut probe_source = String::with_capacity(probe_base.len() + renamed.len() + 2048);
+    probe_source.push_str(&probe_base);
+    if let Some(layout) = layout {
+        write_parameter_uniform(&mut probe_source, layout, 3, 0).ok()?;
+    }
+    if options.uses_scene_color && !options.supports_transmission() {
+        probe_source.push_str(SCENE_COLOR_BINDINGS);
+    }
+    for &(_, default) in PBR_MATERIAL_FULL_DEFAULT_HOOKS {
+        probe_source.push_str(default);
+        probe_source.push('\n');
+    }
+    if hooks.shadow_coverage
+        && !PBR_MATERIAL_FULL_DEFAULT_HOOKS
+            .iter()
+            .any(|(name, _)| *name == Hook::ShadowCoverage.name())
+    {
+        probe_source.push_str(
+            "fn shadow_coverage(input: ShadowCoverageInput) -> f32 { return input.base_color_alpha; }\n",
+        );
+    }
+    probe_source.push('\n');
+    probe_source.push_str(&renamed);
+
+    let probe_module = wgsl::parse(&probe_source, |_| None).ok()?;
+    for hook in Hook::ALL.into_iter().filter(|&hook| hooks.contains(hook)) {
+        let probe_name = format!("nara_probe_hook_{}", hook.name());
+        if let Err(err) = hook.check_signature_named(&probe_module, &probe_name) {
+            return Some(err);
+        }
+    }
+    None
+}
+
 fn write_shader(
     writer: &mut impl fmt::Write,
     authored: &str,
@@ -410,6 +490,14 @@ impl Hook {
     }
 
     fn check_signature(self, module: &Module) -> Result<Handle<Function>, ShaderCompileError> {
+        self.check_signature_named(module, self.name())
+    }
+
+    fn check_signature_named(
+        self,
+        module: &Module,
+        fn_name: &str,
+    ) -> Result<Handle<Function>, ShaderCompileError> {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
@@ -422,7 +510,7 @@ impl Hook {
         if let Some((handle, function)) = module
             .functions
             .iter()
-            .find(|(_, function)| function.name.as_deref() == Some(self.name()))
+            .find(|(_, function)| function.name.as_deref() == Some(fn_name))
             && let [input] = function.arguments.as_slice()
             && input.binding.is_none()
             && module.types[input.ty].name.as_deref() == Some(input_name)

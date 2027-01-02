@@ -55,7 +55,7 @@ fn composite(position: vec4f, depth: f32) -> nara_surface_Medium {
         let grad_uv = evaluate_waterline_grad(fog, uv);
         let grad_cell = grad_uv / grid_xy;
         let grad_cell_len = length(grad_cell);
-        let normal_cell = select(vec2f(0.0, -1.0), grad_cell / grad_cell_len, grad_cell_len > 1e-5);
+        let normal_cell = select(vec2f(0.0, -1.0), grad_cell / max(grad_cell_len, 1e-5), grad_cell_len > 1e-5);
         let d_cells = phi / max(grad_cell_len, 1e-5);
         let shift_cells = max(1.5 - abs(d_cells), 0.0);
         let uv_offset = select(vec2f(0.0), (normal_cell * shift_cells) / grid_xy, abs(d_cells) < 1.5);
