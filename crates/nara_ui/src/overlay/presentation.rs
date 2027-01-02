@@ -229,12 +229,19 @@ impl RenderPresentationHook for FretOverlay {
             .find(|(w, _)| w.id == window.id)
             .map(|(_, c)| *c)
             .unwrap_or_default();
+        let menus = world.get_resource::<crate::navigation::MenuScopes>();
+        let single = world
+            .get_resource::<crate::UiInputSeat>()
+            .map_or(nara_input::InputSeatId::PRIMARY, |seat| seat.0);
+        let multiple = world.get_resource::<crate::UiInputSeats>();
         let ime = window_ime(
             &mut surfaces,
             window.id,
             Some(stamp),
             window.resolution.scale_factor as f32,
             current,
+            menus,
+            (single, multiple),
         );
         set_ime(world, window.id, ime.unwrap_or_default());
         // The screen hook runs first. The world hook settles the cursor once its views are published.

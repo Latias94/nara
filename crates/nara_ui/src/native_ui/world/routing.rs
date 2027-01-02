@@ -260,8 +260,14 @@ pub(in crate::native_ui) fn route_world_ui(
                     .entry((window, seat))
                     .or_insert_with(|| NavigationRoute::new(window, seat));
                 route.sync_revision(settings.maps.evaluator().revision(seat));
-                let keyboard =
-                    KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
+                let keyboard = KeyboardBatch::new(
+                    window,
+                    seat,
+                    world_stamp,
+                    seats,
+                    settings.menus.as_deref(),
+                    &projection.screen.order,
+                );
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
                 if matches!(
@@ -274,6 +280,10 @@ pub(in crate::native_ui) fn route_world_ui(
                     && let Some((_, _, _, client)) = windows.iter().find(|(w, ..)| w.id == window)
                     && let Some((&id, _)) = surfaces.iter().find(|(id, s)| {
                         seats.pointer_seat(**id) == Some(seat)
+                            && settings
+                                .menus
+                                .as_deref()
+                                .is_none_or(|menus| menus.admits(window, seat, **id, true))
                             && s.owns_world_ime(window, *client)
                             && world_stamp.is_none_or(|stamp| {
                                 s.world_focus_presentation(window, stamp).is_none()
@@ -282,9 +292,6 @@ pub(in crate::native_ui) fn route_world_ui(
                 {
                     keyboard_targets.clear();
                     keyboard_targets.push(id);
-                }
-                if let Some(menus) = &settings.menus {
-                    keyboard_targets.retain(|id| menus.admits(window, seat, *id, true));
                 }
                 let editing = !gamepad
                     && matches!(edge.kind, InputEdgeKind::Key { .. })
@@ -471,8 +478,14 @@ pub(in crate::native_ui) fn route_world_ui(
             .pointer
             .presentation_stamp(window)
             .filter(|_| !stale.contains_key(&window));
-        let keyboard =
-            KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
+        let keyboard = KeyboardBatch::new(
+            window,
+            seat,
+            world_stamp,
+            seats,
+            settings.menus.as_deref(),
+            &projection.screen.order,
+        );
         let mut target_for_polarity: [Option<Option<UiId>>; 2] = [None, None];
         route.repeat(
             settings.time.elapsed,
@@ -481,9 +494,6 @@ pub(in crate::native_ui) fn route_world_ui(
                 let slot = usize::from(is_gamepad);
                 let target = *target_for_polarity[slot].get_or_insert_with(|| {
                     keyboard.find_targets(&surfaces, is_gamepad, keyboard_targets);
-                    if let Some(menus) = &settings.menus {
-                        keyboard_targets.retain(|id| menus.admits(window, seat, *id, true));
-                    }
                     keyboard_targets.first().copied()
                 });
                 if target != Some(owner) {
@@ -616,6 +626,8 @@ pub(in crate::native_ui) fn route_world_ui(
                 world_stamp,
                 window.resolution.scale_factor as f32,
                 *client,
+                settings.menus.as_deref(),
+                (seats.single.0, Some(&*seats.multiple)),
             )
         } else {
             None
