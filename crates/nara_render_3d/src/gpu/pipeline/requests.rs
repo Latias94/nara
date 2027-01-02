@@ -189,6 +189,7 @@ impl MaterialRequests {
         let plain = (wireframe, false, view.view_reflected);
         let depth = DrawPass::Depth(samples, wireframe);
         let outline = DrawPass::Outline(samples);
+        let xray = DrawPass::XRaySilhouette(format, samples);
         if self.concrete.is_some() {
             let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
             for batch in view.all() {
@@ -220,6 +221,9 @@ impl MaterialRequests {
                     self.add_stock(scene, batch, outline, plain);
                 }
             }
+            for batch in &view.xray_silhouettes {
+                self.add_stock(scene, batch, xray, plain);
+            }
         }
         for sample in &view.materials {
             let indirect = sample.mesh.indirect;
@@ -236,6 +240,9 @@ impl MaterialRequests {
             for &index in view.outline_materials.values() {
                 self.add(scene, index, outline, plain, false);
             }
+        }
+        for &index in view.xray_materials.values() {
+            self.add(scene, index, xray, plain, false);
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
             let shadow = (wireframe, false, false);
@@ -280,6 +287,17 @@ impl MaterialRequests {
                         .materials
                         .get(lod.material)
                         .has_mtoon_outline()
+                {
+                    continue;
+                }
+                if matches!(pass, DrawPass::XRaySilhouette(..))
+                    && scene
+                        .instances
+                        .materials
+                        .get(lod.material)
+                        .alpha
+                        .blend()
+                        .is_some()
                 {
                     continue;
                 }

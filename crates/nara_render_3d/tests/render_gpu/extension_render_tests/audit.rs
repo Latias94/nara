@@ -101,7 +101,7 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
         let (slots, bytes) = if width == 32 {
             (2, 2 * DRAW_DATA_BYTES)
         } else {
-            (1, 224)
+            (1, DRAW_DATA_SIZE)
         };
         assert_eq!(output.report.work.dirty_draw_slots, slots);
         assert_eq!(output.report.work.draw_data_uploaded_bytes, bytes);

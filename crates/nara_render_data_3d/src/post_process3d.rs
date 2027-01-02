@@ -480,6 +480,15 @@ pub struct InkCreaseSettings3d {
     pub crease_weight: f32,
     pub distance_fade_start: f32,
     pub distance_fade_end: f32,
+    /// Residual opacity multiplier at and beyond [`Self::distance_fade_end`] (`0.0..=1.0`).
+    #[schema(default)]
+    pub far_opacity_scale: f32,
+    /// Stroke width multiplier at and beyond [`Self::distance_fade_end`] (`0.0..=1.0`).
+    #[schema(default = 0.35)]
+    pub far_width_scale: f32,
+    /// Suppresses high-frequency bilateral depth/normal chatter on thin foliage (`0.0..=1.0`).
+    #[schema(default = 0.55)]
+    pub foliage_chatter_suppression: f32,
 }
 
 impl Default for InkCreaseSettings3d {
@@ -495,6 +504,9 @@ impl Default for InkCreaseSettings3d {
             crease_weight: 0.7,
             distance_fade_start: 24.0,
             distance_fade_end: 95.0,
+            far_opacity_scale: 0.0,
+            far_width_scale: 0.35,
+            foliage_chatter_suppression: 0.55,
         }
     }
 }
@@ -509,6 +521,9 @@ impl InkCreaseSettings3d {
         with_normal_threshold(normal_threshold: f32),
         with_depth_weight(depth_weight: f32),
         with_crease_weight(crease_weight: f32),
+        with_far_opacity_scale(far_opacity_scale: f32),
+        with_far_width_scale(far_width_scale: f32),
+        with_foliage_chatter_suppression(foliage_chatter_suppression: f32),
     );
 
     /// Sets the start and end distances for attenuation in world units.
@@ -517,6 +532,22 @@ impl InkCreaseSettings3d {
     pub const fn with_distance_fade(mut self, start: f32, end: f32) -> Self {
         self.distance_fade_start = start;
         self.distance_fade_end = end;
+        self
+    }
+
+    /// Configures distance-attenuated calligraphy stroke opacity and width taper.
+    #[must_use]
+    pub const fn with_calligraphy_fade(
+        mut self,
+        start: f32,
+        end: f32,
+        far_opacity_scale: f32,
+        far_width_scale: f32,
+    ) -> Self {
+        self.distance_fade_start = start;
+        self.distance_fade_end = end;
+        self.far_opacity_scale = far_opacity_scale;
+        self.far_width_scale = far_width_scale;
         self
     }
 
@@ -540,6 +571,13 @@ impl InkCreaseSettings3d {
             ("ink_color.g", self.ink_color.g, 0.0..=1.0),
             ("ink_color.b", self.ink_color.b, 0.0..=1.0),
             ("ink_color.a", self.ink_color.a, 0.0..=1.0),
+            ("far_opacity_scale", self.far_opacity_scale, 0.0..=1.0),
+            ("far_width_scale", self.far_width_scale, 0.0..=1.0),
+            (
+                "foliage_chatter_suppression",
+                self.foliage_chatter_suppression,
+                0.0..=1.0,
+            ),
         ])?;
         validate_distance_fade(self.distance_fade_start, self.distance_fade_end)
     }

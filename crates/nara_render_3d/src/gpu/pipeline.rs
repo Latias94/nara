@@ -339,6 +339,7 @@ pub(super) enum PassPipeline {
         DrawLayer,
         bool,
     ),
+    XRaySilhouette(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Shadow(MeshPipeline),
 }
 
@@ -403,6 +404,7 @@ impl PassPipeline {
                 outline_layer,
                 false,
             ),
+            DrawPass::XRaySilhouette(format, samples) => Self::XRaySilhouette(key, format, samples),
             DrawPass::Shadow => Self::Shadow(key),
         }
     }
@@ -450,9 +452,10 @@ impl PassPipeline {
     pub(super) fn uses_material_group(self) -> bool {
         match self {
             Self::Mesh(..) | Self::SurfaceReplay(..) | Self::MToonOutline(..) => true,
-            Self::Depth(key, ..) | Self::Motion(key, ..) | Self::Shadow(key) => {
-                key.alpha == PsoAlphaMode::Mask
-            }
+            Self::Depth(key, ..)
+            | Self::Motion(key, ..)
+            | Self::Shadow(key)
+            | Self::XRaySilhouette(key, ..) => key.alpha == PsoAlphaMode::Mask,
             Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
             Self::Wireframe(..) | Self::Sky(..) => false,
         }
@@ -505,7 +508,9 @@ impl PassPipeline {
                     key.alpha == PsoAlphaMode::Mask
                         && (hooks.surface_override || hooks.shadow_coverage)
                 }
-                Self::Motion(key, ..) => hooks.surface_override && key.alpha == PsoAlphaMode::Mask,
+                Self::Motion(key, ..) | Self::XRaySilhouette(key, ..) => {
+                    hooks.surface_override && key.alpha == PsoAlphaMode::Mask
+                }
                 Self::Outline(key, ..) => {
                     hooks.surface_override && key.alpha != PsoAlphaMode::Opaque
                 }

@@ -183,6 +183,7 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
         ("fs_mask", ShaderStage::Fragment),
         ("fs_blend", ShaderStage::Fragment),
         ("fs_shadow_mask", ShaderStage::Fragment),
+        ("fs_shadow_lod", ShaderStage::Fragment),
         ("fs_opaque_lod", ShaderStage::Fragment),
         ("fs_mask_lod", ShaderStage::Fragment),
         ("fs_blend_lod", ShaderStage::Fragment),
@@ -197,6 +198,10 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
         ("fs_outline", ShaderStage::Fragment),
         ("fs_outline_mask", ShaderStage::Fragment),
         ("fs_outline_blend", ShaderStage::Fragment),
+        ("fs_xray", ShaderStage::Fragment),
+        ("fs_xray_lod", ShaderStage::Fragment),
+        ("fs_xray_mask", ShaderStage::Fragment),
+        ("fs_xray_mask_lod", ShaderStage::Fragment),
     ];
     for source in [
         material.shader().source(),
@@ -222,7 +227,11 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                 entry_info.may_kill,
                 matches!(
                     entry.name.as_str(),
-                    "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask"
+                    "fs_mask"
+                        | "fs_shadow_mask"
+                        | "fs_depth_mask"
+                        | "fs_outline_mask"
+                        | "fs_xray_mask"
                 ) || entry.name.ends_with("_lod"),
                 "{}",
                 entry.name,
@@ -607,7 +616,7 @@ fn pbr_buffer_structs_match_host_sizes() {
         };
         assert_eq!(span as usize, bytes, "{name}");
         if name == "ViewData" {
-            assert_eq!(bytes, 928);
+            assert_eq!(bytes, 960);
             let TypeInner::Struct { members, .. } = &ty.inner else {
                 unreachable!()
             };

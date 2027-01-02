@@ -7,9 +7,12 @@ pub(super) const REFLECTED_SKIN: u32 = 1 << 3;
 pub(super) const NO_DECAL_RECEIVER: u32 = 1 << 6;
 pub(super) const NO_SHADOW_RECEIVER: u32 = 1 << 4;
 pub(super) const USES_SCENE_COLOR: u32 = 1 << 5;
-// Bit 6 belongs to decal exclusion. Bits 16..31 hold the occlusion loss.
+// Bit 6 belongs to decal exclusion. Bits 10..11 belong to tactical cutaway receivers.
+// Bits 16..31 hold the occlusion loss.
 const DRAW_LOD_SHIFT: u32 = 7;
 pub(super) const DRAW_IS_IMPOSTOR: u32 = 1 << 9;
+pub(super) const CUTAWAY_FLOOR_RECEIVER: u32 = 1 << 10;
+pub(super) const CUTAWAY_SIGHTLINE_RECEIVER: u32 = 1 << 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -28,6 +31,7 @@ pub(in crate::gpu) struct DrawData {
     pub(in crate::gpu) lightmap_meta: [u32; 3],
     pub(super) outline_color: u32,
     pub(in crate::gpu) shadowmask_lights: [[u32; 4]; 4],
+    pub(super) xray_params: [u32; 4],
 }
 
 #[repr(C)]
@@ -127,4 +131,13 @@ pub(in crate::gpu) fn pack_outline_color(color: Color) -> u32 {
     } else {
         u32::from_le_bytes(bytes)
     }
+}
+
+pub(in crate::gpu) fn pack_xray_params(
+    silhouette: nara_render_data_3d::OccludedSilhouette3d,
+) -> [u32; 4] {
+    let color = pack_outline_color(silhouette.color);
+    let rim = ((silhouette.rim_power.clamp(0.5, 16.0) / 16.0) * 65535.0).round() as u32;
+    let fill = (silhouette.fill_opacity.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    [color, (rim & 0xffff) | ((fill & 0xffff) << 16), 0, 0]
 }

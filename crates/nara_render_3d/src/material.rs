@@ -32,6 +32,7 @@ pub use resources::{CustomResource, binding_kind_name};
 pub use nara_pbr_shader::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
     Material3dResourceLayout, MaterialLayoutTier, Shader3dAsset, ShaderCompileError,
+    StylizedInkMaterialPreset3d,
 };
 #[doc(hidden)]
 pub use nara_render_core::material::__macro_support;
@@ -120,6 +121,21 @@ impl ShaderMaterial3d {
         options: Material3dOptions,
     ) -> Result<Self, ShaderCompileError> {
         Ok(Self::new(compile_material_3d(source, None, options)?, None))
+    }
+
+    /// Builds a zero-extra-binding Stylized PBR-Ink material from [`StylizedInkMaterialPreset3d`].
+    #[cfg(feature = "shader-reflect")]
+    pub fn stylized_ink(preset: StylizedInkMaterialPreset3d) -> Result<Self, ShaderCompileError> {
+        Self::stylized_ink_with_options(preset, Material3dOptions::default())
+    }
+
+    /// Builds a zero-extra-binding Stylized PBR-Ink material with custom layout options.
+    #[cfg(feature = "shader-reflect")]
+    pub fn stylized_ink_with_options(
+        preset: StylizedInkMaterialPreset3d,
+        options: Material3dOptions,
+    ) -> Result<Self, ShaderCompileError> {
+        Ok(Self::new(preset.compile_wgsl(options)?, None))
     }
 
     /// Compiles WGSL with `material_parameters` generated from [`MaterialParameters`].

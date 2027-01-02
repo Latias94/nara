@@ -47,6 +47,7 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
+    BuiltinShader::stock("XRAY_COMPOSITE", "pbr::xray_composite"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
         features: &motion_features(false),

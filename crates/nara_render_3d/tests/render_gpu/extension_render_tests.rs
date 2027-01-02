@@ -32,8 +32,10 @@ mod transparent_state;
 #[cfg(feature = "shader-reflect")]
 mod wind;
 
-// Full instance upload combines DrawData (224 bytes) and DrawAppearance (32 bytes).
-const DRAW_DATA_BYTES: u64 = 256;
+// Full instance upload combines DrawData (240 bytes) and DrawAppearance (32 bytes).
+const DRAW_DATA_SIZE: u64 = 240;
+const DRAW_APPEARANCE_SIZE: u64 = 32;
+const DRAW_DATA_BYTES: u64 = DRAW_DATA_SIZE + DRAW_APPEARANCE_SIZE;
 
 #[cfg(feature = "shader-reflect")]
 fn constrained_graph_preserves_shared_surfaces_without_ssr_targets() {

@@ -1,4 +1,6 @@
-import package::pbr::mesh_output::{blend_output, clip_lod, outline_color, coverage_threshold};
+import package::pbr::mesh_output::{
+    blend_output, clip_lod, clip_lod_only, coverage_threshold, outline_color, xray_silhouette_color,
+};
 @if(PBR_LIT) import package::pbr::decals::apply_clustered_decals;
 @if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
 @if(PBR_LIT) import package::pbr::view_lighting::cloud_shadow_visibility;
@@ -692,7 +694,12 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
             discard;
         }
     }
-    clip_lod(input);
+    clip_lod_only(input);
+}
+
+@fragment
+fn fs_shadow_lod(input: Varyings) {
+    clip_lod_only(input);
 }
 
 @fragment
@@ -758,6 +765,30 @@ fn fs_outline_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> 
     let alpha = coverage_surface(input, front).base_color.a;
     clip_lod(input);
     return outline_color(input, alpha);
+}
+
+@fragment
+fn fs_xray(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return xray_silhouette_color(input, front);
+}
+
+@fragment
+fn fs_xray_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_lod(input);
+    return xray_silhouette_color(input, front);
+}
+
+@fragment
+fn fs_xray_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_alpha(coverage_surface(input, front));
+    return xray_silhouette_color(input, front);
+}
+
+@fragment
+fn fs_xray_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    clip_alpha(coverage_surface(input, front));
+    clip_lod(input);
+    return xray_silhouette_color(input, front);
 }
 
 @if(!CUSTOM_MATERIAL)

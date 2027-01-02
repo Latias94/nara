@@ -896,7 +896,9 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             | "fs_outline_mask"
             | "fs_outline_mask_lod"
             | "fs_outline_blend"
-            | "fs_outline_blend_lod" => &[0],
+            | "fs_outline_blend_lod"
+            | "fs_xray_mask"
+            | "fs_xray_mask_lod" => &[0],
             _ => &[],
         };
         assert_eq!(used, expected, "{}", entry.name);
@@ -1184,6 +1186,10 @@ fn hdr_finalization_covers_opaque_mrt_and_blend_but_leaves_oit_radiance_linear()
                     | "fs_opaque_lod"
                     | "fs_mask_lod"
                     | "fs_blend_lod"
+                    | "fs_xray"
+                    | "fs_xray_lod"
+                    | "fs_xray_mask"
+                    | "fs_xray_mask_lod"
                     | "fs_sky"
             );
             assert_eq!(calls.contains("hdr_output"), color, "{}", entry.name);

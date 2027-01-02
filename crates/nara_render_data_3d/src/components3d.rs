@@ -154,6 +154,116 @@ impl Outline3d {
     }
 }
 
+/// Renders a Fresnel-weighted X-Ray silhouette strictly where this mesh or model subtree is
+/// occluded behind foreground geometry (Reverse-Z `CompareFunction::Less`, read-only depth).
+///
+/// Unoccluded fragments retain normal PBR shading. Works on both static and skinned meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.OccludedSilhouette3d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial,
+    validate = Self::validate_schema
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct OccludedSilhouette3d {
+    pub enabled: bool,
+    /// Linear RGBA tint of the occluded silhouette. Alpha scales overall visibility.
+    pub color: Color,
+    /// Fresnel exponent controlling rim sharpness (`0.5..=16.0`).
+    pub rim_power: f32,
+    /// Interior fill weight relative to the bright Fresnel rim (`0.0..=1.0`).
+    pub fill_opacity: f32,
+}
+
+impl Default for OccludedSilhouette3d {
+    fn default() -> Self {
+        Self::ally()
+    }
+}
+
+impl OccludedSilhouette3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_color(color: Color),
+        with_rim_power(rim_power: f32),
+        with_fill_opacity(fill_opacity: f32),
+    );
+
+    /// Creates an enabled occluded silhouette with the given linear RGBA tint.
+    #[must_use]
+    pub const fn new(color: Color) -> Self {
+        Self {
+            enabled: true,
+            color,
+            rim_power: 2.4,
+            fill_opacity: 0.28,
+        }
+    }
+
+    /// Preset cyan X-Ray silhouette for allied units.
+    #[must_use]
+    pub const fn ally() -> Self {
+        Self::new(Color::rgba(0.18, 0.85, 0.96, 0.85))
+    }
+
+    /// Preset crimson X-Ray silhouette for hostile units.
+    #[must_use]
+    pub const fn enemy() -> Self {
+        Self::new(Color::rgba(0.95, 0.22, 0.20, 0.88))
+    }
+
+    /// Preset amber X-Ray silhouette for neutral or objective units.
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self::new(Color::rgba(0.96, 0.72, 0.18, 0.85))
+    }
+
+    /// Returns whether this silhouette will emit visible fragments.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && self.validate_schema().is_ok()
+            && self.color.a > 0.0
+            && (self.color.r > 0.0 || self.color.g > 0.0 || self.color.b > 0.0)
+    }
+
+    pub fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        for (name, value) in [
+            ("color.r", self.color.r),
+            ("color.g", self.color.g),
+            ("color.b", self.color.b),
+            ("color.a", self.color.a),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(ComponentCodecError::invalid_field(
+                    name,
+                    "a finite color component in 0.0..=1.0",
+                ));
+            }
+        }
+        if !(0.5..=16.0).contains(&self.rim_power) {
+            return Err(ComponentCodecError::invalid_field(
+                "rim_power",
+                "a finite exponent in 0.5..=16.0",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.fill_opacity) {
+            return Err(ComponentCodecError::invalid_field(
+                "fill_opacity",
+                "a finite fill opacity in 0.0..=1.0",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Linear sky and ground colors for a camera, with world `+Y` up.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(

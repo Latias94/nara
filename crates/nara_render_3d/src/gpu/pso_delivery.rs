@@ -79,6 +79,7 @@ pub(super) enum Auxiliary {
     Driven(usize),
     ShadowCull(ShadowCullStage),
     OitComposite(wgpu::TextureFormat, u32),
+    XRayComposite(wgpu::TextureFormat, u32),
     SurfaceResolve(SurfaceReplay),
     SsrDelta,
     Gtao(usize),
@@ -123,6 +124,7 @@ impl Auxiliary {
             Driven(i) => driven.prewarm_variant(d, cache, i),
             ShadowCull(stage) => driven.prewarm_shadow_cull(d, cache, stage),
             OitComposite(f, s) => device.oit.composite(d, cache, f, s).1,
+            XRayComposite(f, s) => device.xray.composite(d, cache, f, s).1,
             SsrDelta => pipelines.ssr_delta_pipelines(d, cache).1,
             SurfaceResolve(output) => {
                 output

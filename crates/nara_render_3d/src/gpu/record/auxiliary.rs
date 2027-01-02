@@ -131,6 +131,24 @@ impl AuxiliaryPass<'_> {
         };
         let input = |key| pass.has_read(key).then(|| pass.read(key)).transpose();
         match step {
+            schedule::XRAY_COMPOSITE => {
+                let preserve_msaa = !pass.write_is_discardable(texture::COLOR);
+                gpu.xray.record(
+                    context,
+                    view.viewport,
+                    (
+                        pass.read(texture::XRAY_COLOR)?,
+                        pass.read(texture::XRAY_DEPTH)?,
+                        pass.read(texture::DEPTH)?,
+                    ),
+                    (
+                        pass.write(texture::COLOR)?.target,
+                        output(texture::RESOLVE_COLOR)?,
+                    ),
+                    (samples.count(), raster::resolve_store(preserve_msaa)),
+                );
+                return Ok(true);
+            }
             schedule::OIT_COMPOSITE | schedule::OIT_REACTIVE => {
                 let mask = nara_render_core::gpu::REACTIVE_MASK;
                 let reactive = step == schedule::OIT_REACTIVE;

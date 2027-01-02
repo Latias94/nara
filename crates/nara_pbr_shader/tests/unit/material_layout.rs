@@ -72,6 +72,8 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     | "fs_outline_mask_lod"
                     | "fs_outline_blend"
                     | "fs_outline_blend_lod"
+                    | "fs_xray_mask"
+                    | "fs_xray_mask_lod"
             ) {
                 let coverage = if name == "fs_shadow_mask" {
                     "material_surface"
@@ -188,16 +190,22 @@ fn assert_group_zero(
             "vs_shadow" | "vs_shadow_aux" | "vs_shadow_indirect" | "vs_shadow_indirect_aux" => {
                 vec![0, 6]
             }
-            "vs_sky" | "fs_depth_lod" | "fs_wireframe" | "fs_wireframe_lod" => vec![],
+            "vs_sky" | "fs_shadow_lod" | "fs_wireframe" => vec![],
             "fs_sky" => vec![0, 2, 3, 10, 12, 16],
-            "fs_depth_mask"
+            "fs_depth_lod"
+            | "fs_wireframe_lod"
+            | "fs_depth_mask"
             | "fs_depth_mask_lod"
             | "fs_outline"
             | "fs_outline_lod"
             | "fs_outline_mask"
             | "fs_outline_mask_lod"
             | "fs_outline_blend"
-            | "fs_outline_blend_lod" => vec![0],
+            | "fs_outline_blend_lod"
+            | "fs_xray"
+            | "fs_xray_lod"
+            | "fs_xray_mask"
+            | "fs_xray_mask_lod" => vec![0],
             "fs_shadow_mask" => surface_hook
                 .then_some(0)
                 .into_iter()

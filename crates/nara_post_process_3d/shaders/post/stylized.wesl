@@ -11,6 +11,7 @@ struct Settings {
     parameters: vec4f,
     extra: vec4f,
     ink: vec4f,
+    calligraphy: vec4f,
     geometry: ImageRegionUniform,
 };
 
@@ -254,17 +255,41 @@ fn ink_at(p: vec2i, distance: f32, normal: vec4f, radius: i32) -> f32 {
     let axes = array<vec2i, 4>(vec2i(1, 0), vec2i(0, 1), vec2i(1, 1), vec2i(-1, 1));
     var depth_amount = 0.0;
     var crease_amount = 0.0;
+    var bilateral_depth = 0.0;
+    var bilateral_normal = 0.0;
+    var active_normal_axes = 0.0;
     for (var i = 0u; i < 4u; i += 1u) {
         let tap = ink_geometry(p + axes[i] * radius);
         let opposite = ink_geometry(p - axes[i] * radius);
         let a = depth_at(tap);
         let b = depth_at(opposite);
         let coverage = select(1.0, 0.707, i >= 2u);
-        depth_amount = max(depth_amount, coverage * max(depth_edge(a, b, distance), depth_edge(b, a, distance)));
-        crease_amount = max(crease_amount, coverage * max(normal_edge(normal, tap, a), normal_edge(normal, opposite, b)));
+        let d_a = depth_edge(a, b, distance);
+        let d_b = depth_edge(b, a, distance);
+        let n_a = normal_edge(normal, tap, a);
+        let n_b = normal_edge(normal, opposite, b);
+        depth_amount = max(depth_amount, coverage * max(d_a, d_b));
+        crease_amount = max(crease_amount, coverage * max(n_a, n_b));
+        bilateral_depth += coverage * min(d_a, d_b);
+        bilateral_normal += coverage * min(n_a, n_b);
+        active_normal_axes += max(n_a, n_b);
     }
     let silhouette = depth_amount * settings.parameters.w;
-    return mix(silhouette, 1.0, crease_amount * settings.extra.x);
+    let raw_ink = mix(silhouette, 1.0, crease_amount * settings.extra.x);
+    let suppression = clamp(settings.calligraphy.z, 0.0, 1.0);
+    if suppression <= 0.0 {
+        return raw_ink;
+    }
+    // Bilateral depth spikes and isotropic multi-axis normal chatter mark thin foliage blades;
+    // crisp architectural creases and silhouettes remain one-sided and coherent.
+    let chatter = clamp(
+        bilateral_depth * 0.72
+            + bilateral_normal * 0.40
+            + max(0.0, active_normal_axes - 2.1) * 0.40,
+        0.0,
+        1.0,
+    );
+    return raw_ink * (1.0 - suppression * smoothstep(0.16, 0.72, chatter));
 }
 
 fn ink_coverage_at(display: vec2i) -> f32 {
@@ -274,18 +299,22 @@ fn ink_coverage_at(display: vec2i) -> f32 {
         return 0.0;
     }
     let distance = view_distance(z);
-    let fade = distance_fade(distance);
-    if fade <= 0.0 {
+    let fade_t = smoothstep(settings.jitter_and_fade.z, settings.jitter_and_fade.w, distance);
+    let opacity_scale = mix(1.0, settings.calligraphy.x, fade_t);
+    if opacity_scale <= 0.0 {
         return 0.0;
     }
     let normal = normal_at(geometry);
-    let width = settings.parameters.x;
+    let width = settings.parameters.x * mix(1.0, settings.calligraphy.y, fade_t);
+    if width <= 0.0 {
+        return 0.0;
+    }
     let radius = i32(floor(max(1.0, width)));
     var coverage = ink_at(display, distance, normal, radius) * min(1.0, width);
     if width > f32(radius) {
         coverage = mix(coverage, ink_at(display, distance, normal, radius + 1), fract(width));
     }
-    return coverage * fade;
+    return coverage * opacity_scale;
 }
 
 @fragment
