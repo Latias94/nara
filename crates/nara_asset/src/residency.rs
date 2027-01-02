@@ -35,6 +35,11 @@ impl<K: Ord + Copy> AssetResidencyTracker<K> {
         self.0.remove(key)
     }
 
+    #[must_use]
+    pub fn is_pressured(&self, policy: AssetResidencyPolicy) -> bool {
+        self.0.is_pressured(policy)
+    }
+
     /// Preview the shortest LRU prefix, breaking ties by key. No storage is changed.
     pub fn collect_eviction_candidates(&self, frame: u64, policy: AssetResidencyPolicy) -> Vec<K> {
         self.0.collect_eviction_candidates(frame, policy)
@@ -140,6 +145,21 @@ mod pressure {
         generation: u64,
         tracker: AssetResidencyTracker<AssetHandleId>,
         revisions: BTreeMap<AssetHandleId, (AssetSlotRevision, u64)>,
+        scratch_changed: Vec<AssetHandleId>,
+        scratch_stale: Vec<AssetHandleId>,
+        #[cfg(test)]
+        slot_checks: usize,
+    }
+
+    #[cfg(test)]
+    impl TypedResidency {
+        pub(crate) fn stats(&self) -> AssetResidencyStats {
+            self.tracker.stats()
+        }
+
+        pub(crate) fn slot_checks(&self) -> usize {
+            self.slot_checks
+        }
     }
 
     pub(crate) fn record(
@@ -169,6 +189,34 @@ mod pressure {
             cache.tracker.touch(id, frame, entry.bytes, false);
         }
     }
+
+    fn reconcile_ids(
+        world: &World,
+        current: u64,
+        revisions: &mut BTreeMap<AssetHandleId, (AssetSlotRevision, u64)>,
+        tracker: &mut AssetResidencyTracker<AssetHandleId>,
+        ids: &mut Vec<AssetHandleId>,
+        #[cfg(test)] slot_checks: &mut usize,
+    ) {
+        for id in ids.drain(..) {
+            if let Some(&(slot, source)) = revisions.get(&id) {
+                let stale = if source != current {
+                    true
+                } else {
+                    #[cfg(test)]
+                    {
+                        *slot_checks += 1;
+                    }
+                    crate::runtime_asset_slot_revision(world, id) != Some(slot)
+                };
+                if stale {
+                    revisions.remove(&id);
+                    tracker.remove(id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn sweep(world: &mut World, policy: AssetResidencyPolicy) {
         world.resource_scope(|world, mut cache: Mut<TypedResidency>| {
             let TypedResidency {
@@ -177,33 +225,51 @@ mod pressure {
                 generation,
                 tracker,
                 revisions,
+                scratch_changed,
+                scratch_stale,
+                #[cfg(test)]
+                slot_checks,
             } = &mut *cache;
             let current = world
                 .resource::<crate::AssetServer>()
                 .runtime_source_generation();
-            let mut changed = Vec::new();
+            scratch_changed.clear();
+            scratch_stale.clear();
             let events = world.resource::<crate::AssetEvents>();
             let lost = events.any_since(cursor, |id| {
-                changed.push(id);
+                scratch_changed.push(id);
                 false
             });
-            if lost || current != *generation || policy.bytes.is_some() || policy.count.is_some() {
-                // Direct Assets mutations can invalidate a revision without raising an event.
-                // Remove stale accounting before selecting the LRU prefix.
-                changed.clear();
-                changed.extend(revisions.keys().copied());
+            let full_scanned = lost || current != *generation;
+            if full_scanned {
+                scratch_changed.clear();
+                scratch_changed.extend(revisions.keys().copied());
             }
             *generation = current;
-            for id in changed {
-                if let Some(&(slot, source)) = revisions.get(&id)
-                    && (source != current
-                        || crate::runtime_asset_slot_revision(world, id) != Some(slot))
-                {
-                    revisions.remove(&id);
-                    tracker.remove(id);
-                }
+            reconcile_ids(
+                world,
+                current,
+                revisions,
+                tracker,
+                scratch_changed,
+                #[cfg(test)]
+                slot_checks,
+            );
+            if !full_scanned && tracker.is_pressured(policy) {
+                // Direct Assets mutations can invalidate a revision without raising an event.
+                // Remove stale accounting right before selecting the LRU prefix under pressure.
+                scratch_changed.clear();
+                scratch_changed.extend(revisions.keys().copied());
+                reconcile_ids(
+                    world,
+                    current,
+                    revisions,
+                    tracker,
+                    scratch_changed,
+                    #[cfg(test)]
+                    slot_checks,
+                );
             }
-            let mut stale = Vec::new();
             let Ok(()) = tracker.evict_with(*frame, policy, |id| {
                 let (slot, generation) = revisions[&id];
                 match crate::runtime::evict_tracked(world, id, slot, generation) {
@@ -213,12 +279,12 @@ mod pressure {
                     }
                     Some(false) => Ok(false),
                     None => {
-                        stale.push(id);
+                        scratch_stale.push(id);
                         Ok(false)
                     }
                 }
             });
-            for id in stale {
+            for id in scratch_stale.drain(..) {
                 revisions.remove(&id);
                 tracker.remove(id);
             }
@@ -245,4 +311,132 @@ fn pressure_uses_immutable_watermarks_and_caps_unlimited_caches() {
     assert_eq!(effective(policy, Critical).bytes, Some((0, 0)));
     assert_eq!(effective(policy, Nominal), policy);
     assert!(effective(Default::default(), Elevated).bytes.is_some());
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn lazy_sweep_skips_idle_slot_scans_and_reconciles_direct_removals_before_eviction() {
+    use crate::{
+        AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, AssetServer, Assets,
+        NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_app::App;
+    use nara_core::AssetId;
+
+    struct RawBytes;
+    impl AssetLoader for RawBytes {
+        type Asset = Vec<u8>;
+        type Error = std::convert::Infallible;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    const COUNT: usize = 1_000;
+    let mut memory = MemoryAssetSource::new();
+    let mut ids = Vec::with_capacity(COUNT);
+    for index in 1..=COUNT {
+        let id: AssetId = format!("0193a100-1111-7000-8000-{index:012x}")
+            .parse()
+            .unwrap();
+        memory.insert(&asset_id_path(id), b"x").unwrap();
+        ids.push(id);
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        memory,
+    ))
+    .unwrap();
+    app.register_asset_loader(RawBytes).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(AssetResidencyPolicy {
+            bytes: Some((10_000, 5_000)),
+            count: Some((2_000, 1_500)),
+            grace_frames: 0,
+        });
+
+    let mut handles = Vec::with_capacity(COUNT);
+    for id in ids {
+        handles.push(load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), id).unwrap());
+    }
+    // Drain initial load events into the cursor.
+    app.update().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<TypedResidency>()
+            .stats()
+            .resident_count,
+        COUNT
+    );
+
+    let checks_before_idle = app.world().resource::<TypedResidency>().slot_checks();
+    for _ in 0..5 {
+        app.update().unwrap();
+    }
+    assert_eq!(
+        app.world().resource::<TypedResidency>().slot_checks(),
+        checks_before_idle,
+        "idle non-pressured frames must perform 0 slot revision checks"
+    );
+
+    // Directly remove 500 assets from typed storage without emitting AssetEvents.
+    {
+        let mut assets = app.world_mut().unwrap().resource_mut::<Assets<Vec<u8>>>();
+        for &handle in &handles[..500] {
+            assert!(assets.remove(handle).is_some());
+        }
+    }
+    app.update().unwrap();
+    assert_eq!(
+        app.world().resource::<TypedResidency>().slot_checks(),
+        checks_before_idle
+    );
+
+    // Tighten the ceiling to 600 (high) / 550 (low): stale accounting thinks 1,000 > 600,
+    // so sweep reconciles direct removals first, discovers only 500 live entries, and evicts 0.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(AssetResidencyPolicy {
+            bytes: None,
+            count: Some((600, 550)),
+            grace_frames: 0,
+        });
+    app.update().unwrap();
+    assert!(
+        app.world().resource::<TypedResidency>().slot_checks() > checks_before_idle,
+        "pressured sweep must reconcile stale revisions before eviction"
+    );
+    let stats = app.world().resource::<TypedResidency>().stats();
+    assert_eq!(stats.resident_count, 500);
+    assert_eq!(stats.evicted_count, 0);
+    {
+        let assets = app.world().resource::<Assets<Vec<u8>>>();
+        assert!(handles[500..].iter().all(|&h| assets.contains(h)));
+    }
+
+    // Genuine pressure below the live count evicts down to the low watermark.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(AssetResidencyPolicy {
+            bytes: None,
+            count: Some((400, 300)),
+            grace_frames: 0,
+        });
+    app.update().unwrap();
+    let stats = app.world().resource::<TypedResidency>().stats();
+    assert_eq!(stats.resident_count, 300);
+    assert_eq!(stats.evicted_count, 200);
 }

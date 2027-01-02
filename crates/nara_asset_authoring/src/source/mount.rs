@@ -174,7 +174,12 @@ impl ProjectMount {
                 catalogue.ignore_rules.has_exceptions(),
             )
         };
-        if folder_event || file_ignored != directory_ignored && path.is_dir() {
+        let is_real_dir = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|metadata| metadata.is_dir() && !nara_core::fs::is_link(&metadata))
+        };
+        if folder_event || file_ignored != directory_ignored && is_real_dir(path) {
             directory_ignored && !has_exceptions
         } else {
             file_ignored
@@ -362,4 +367,54 @@ fn input_observer_runs_outside_catalogue_lock() {
         assert!(mount.catalogue.try_write().is_ok());
         changed == &input
     }));
+}
+
+#[cfg(all(test, feature = "hot-reload", any(unix, windows)))]
+#[test]
+fn ignores_project_watch_path_does_not_follow_directory_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    let real_ignored = assets.join("ignored_dir");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&real_ignored).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+
+    let mount = ProjectMount::new(
+        nara_core::vfs::DirAssetSource::new(dir.path()).unwrap(),
+        AssetSourcePath::new("assets").unwrap(),
+        crate::AssetScanOptions {
+            ignore_patterns: vec![
+                "assets/ignored_dir/".to_owned(),
+                "assets/linked_dir/".to_owned(),
+            ],
+        },
+        None,
+    )
+    .unwrap();
+
+    let linked = mount.directory().root().join("assets/linked_dir");
+    let real_ignored = mount.directory().root().join("assets/ignored_dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                linked.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    assert!(mount.ignores_project_watch_path(&real_ignored, false));
+    assert!(
+        !mount.ignores_project_watch_path(&linked, false),
+        "directory-only ignore check must not follow symlinks or junctions"
+    );
 }

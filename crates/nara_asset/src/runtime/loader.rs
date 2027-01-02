@@ -112,6 +112,11 @@ impl AssetLoadError {
                     limits: *limits,
                 };
             }
+            if let Some(Self::IoBusy { reference }) = cause.downcast_ref::<Self>() {
+                return Self::IoBusy {
+                    reference: *reference,
+                };
+            }
             if let Some(Self::NotResident { reference }) = cause.downcast_ref::<Self>() {
                 return Self::NotResident {
                     reference: *reference,
@@ -413,11 +418,17 @@ impl AssetLoadContext<'_> {
     }
 
     fn reserve_dependency(&mut self, reference: AssetProductRef) -> Result<u64, AssetLoadError> {
-        let Some(permit) = &mut self.permit else {
-            return Ok(0);
-        };
         let bytes = super::io_scheduler::charge(self.source, reference);
-        permit.try_reserve_additional(reference, bytes)?;
+        if let Some(permit) = &mut self.permit {
+            if let Err(error) = permit.try_reserve_additional(reference, bytes) {
+                if let AssetLoadError::IoBusy { reference } = &error {
+                    self.io_busy = Some(*reference);
+                }
+                return Err(error);
+            }
+            self.io_busy = None;
+        }
+        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         Ok(bytes)
     }
 
@@ -438,10 +449,19 @@ impl AssetLoadContext<'_> {
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         let payload = self.fetch_payload(reference, expected)?;
         // A compressed pack or an unindexed source can expand beyond the quote.
-        if let Some(permit) = &mut self.permit
-            && (payload.bytes.len() as u64) > reserved
-        {
-            permit.try_reserve_additional(reference, payload.bytes.len() as u64 - reserved)?;
+        let actual = payload.bytes.len() as u64;
+        if actual > reserved {
+            let extra = actual - reserved;
+            if let Some(permit) = &mut self.permit {
+                if let Err(error) = permit.try_reserve_additional(reference, extra) {
+                    if let AssetLoadError::IoBusy { reference } = &error {
+                        self.io_busy = Some(*reference);
+                    }
+                    return Err(error);
+                }
+                self.io_busy = None;
+            }
+            self.estimated_bytes = self.estimated_bytes.saturating_add(extra);
         }
         Ok(payload)
     }
@@ -491,10 +511,16 @@ impl AssetLoadContext<'_> {
     ) -> AssetLoadError {
         // Some loader error adapters erase the original cause. The context still knows which
         // resident read failed, so a retry can keep using the parent's existing handle.
-        match self.not_resident {
-            Some(reference) => AssetLoadError::NotResident { reference },
-            None => AssetLoadError::from_loader(reference, source),
+        if let Some(reference) = self.not_resident {
+            return AssetLoadError::NotResident { reference };
         }
+        let error = AssetLoadError::from_loader(reference, source);
+        if matches!(error, AssetLoadError::Decode { .. })
+            && let Some(reference) = self.io_busy
+        {
+            return AssetLoadError::IoBusy { reference };
+        }
+        error
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -690,12 +716,14 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     let (catalogue, stamp) = source.project_snapshot().unzip();
     let mut context = AssetLoadContext {
         permit,
+        estimated_bytes: 0,
         reference,
         mode: source.backend().mode(),
         source,
         dependencies: Vec::new(),
         active_decodes: Vec::new(),
         not_resident: None,
+        io_busy: None,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         staged_imports: reload,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -708,10 +736,11 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         registry: _registry,
     };
     let result = catch_asset_load(reference, || {
-        let root_bytes = context
-            .permit
-            .as_deref()
-            .map_or(0, super::io_scheduler::Permit::bytes);
+        let root_bytes = context.permit.as_deref().map_or_else(
+            || super::io_scheduler::charge(source, reference),
+            super::io_scheduler::Permit::bytes,
+        );
+        context.estimated_bytes = root_bytes;
         let kind = loader.cooked_kind();
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         let allow_streaming = context.catalogue.is_none() || source.has_product_override(reference);
@@ -764,6 +793,8 @@ fn prepare_asset_product_inner<L: AssetLoader>(
                 value,
                 dependencies,
                 dependency_edges: context.dependencies,
+                #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+                estimated_bytes: context.estimated_bytes,
                 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
                 project: project.clone(),
             }

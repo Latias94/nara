@@ -374,6 +374,7 @@ impl<T: Asset> ReloadAsset for ReloadValue<T> {
         // Keep this commit free of resource hooks and observer callbacks. All values in the batch
         // must be in place before the watcher notifies consumers.
         let ticket = self.ticket;
+        let handle = ticket.handle();
         let previous = crate::plugin::with_publication(world, None, |publication| {
             publication.replace(
                 ticket,
@@ -384,7 +385,20 @@ impl<T: Asset> ReloadAsset for ReloadValue<T> {
                 },
             )
         })?;
+        let slot = world.resource::<Assets<T>>().slot_revision(handle);
         record_project_import_observations(world, event.handle, prepared.project, false);
+        if let Some(server) = world.get_resource::<AssetServer>()
+            && !server.is_typed_residency_externally_governed::<T>()
+        {
+            let generation = server.runtime_source_generation();
+            crate::residency::record(
+                world,
+                event.handle,
+                slot,
+                generation,
+                prepared.estimated_bytes,
+            );
+        }
         Ok(previous.map(|value| Box::new(value) as Box<dyn Asset>))
     }
 }
