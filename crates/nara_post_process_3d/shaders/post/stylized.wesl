@@ -2,6 +2,8 @@ import package::post::fullscreen::fullscreen_position;
 import package::post::finite::{finite_pair, finite_vector, unit_interval};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 
+import package::core::region::{ImageRegionUniform, region_clamp_uv, region_clamp_texel, region_uv_from_display_uv};
+
 struct Settings {
     viewport: vec4f,
     projection_z: vec4f,
@@ -9,6 +11,7 @@ struct Settings {
     parameters: vec4f,
     extra: vec4f,
     ink: vec4f,
+    geometry: ImageRegionUniform,
 };
 
 @group(0) @binding(0) var<uniform> settings: Settings;
@@ -34,12 +37,18 @@ fn scene_at(pixel: vec2i) -> vec4f {
     return sanitize_post_color(textureLoad(source, clamp_pixel(pixel), 0), 0.0);
 }
 
+fn raster_index(pixel: vec2i) -> vec2f {
+    let r = settings.geometry;
+    let uv = (vec2f(pixel) + 0.5 - settings.viewport.xy) / settings.viewport.zw;
+    let mapped = region_uv_from_display_uv(r, uv, settings.jitter_and_fade.xy);
+    return region_clamp_uv(r, mapped) * vec2f(r.allocation.xy) - 0.5;
+}
 fn geometry_pixel(pixel: vec2i) -> vec2i {
-    return clamp_pixel(vec2i(floor(vec2f(pixel) + 0.5 + settings.jitter_and_fade.xy)));
+    return region_clamp_texel(settings.geometry, vec2i(floor(raster_index(pixel) + 0.5)));
 }
 
 fn reactive_at(pixel: vec2i) -> f32 {
-    return unit_interval(textureLoad(reactive_mask, clamp_pixel(pixel), 0).r);
+    return unit_interval(textureLoad(reactive_mask, region_clamp_texel(settings.geometry, pixel), 0).r);
 }
 
 fn depth_at(pixel: vec2i) -> f32 {
@@ -53,8 +62,7 @@ fn normal_at(pixel: vec2i) -> vec4f {
 
 fn jittered_reactivity(pixel: vec2i) -> f32 {
     if settings.extra.y == 0.0 || settings.extra.w == 0.0 { return 0.0; }
-    if all(settings.jitter_and_fade.xy == vec2f(0.0)) { return reactive_at(pixel); }
-    let index = vec2f(pixel) + settings.jitter_and_fade.xy;
+    let index = raster_index(pixel);
     let lo = vec2i(floor(index));
     let hi = vec2i(ceil(index));
     return max(max(reactive_at(lo), reactive_at(vec2i(hi.x, lo.y))),
@@ -233,13 +241,22 @@ fn normal_edge(center: vec4f, p: vec2i, z: f32) -> f32 {
     return smoothstep(threshold * 0.75, threshold * 1.25, 1.0 - dot(center.xyz, tap.xyz));
 }
 
+// Ink offsets are measured in display pixels. The caller interpolates jittered
+// display centers, so these taps need only the stable D-to-R transform.
+fn ink_geometry(display: vec2i) -> vec2i {
+    let r = settings.geometry;
+    let uv = (vec2f(clamp_pixel(display)) + 0.5 - settings.viewport.xy) / settings.viewport.zw;
+    let mapped = region_clamp_uv(r, region_uv_from_display_uv(r, uv, vec2f(0.0)));
+    return region_clamp_texel(r, vec2i(mapped * vec2f(r.allocation.xy)));
+}
+
 fn ink_at(p: vec2i, distance: f32, normal: vec4f, radius: i32) -> f32 {
     let axes = array<vec2i, 4>(vec2i(1, 0), vec2i(0, 1), vec2i(1, 1), vec2i(-1, 1));
     var depth_amount = 0.0;
     var crease_amount = 0.0;
     for (var i = 0u; i < 4u; i += 1u) {
-        let tap = clamp_pixel(p + axes[i] * radius);
-        let opposite = clamp_pixel(p - axes[i] * radius);
+        let tap = ink_geometry(p + axes[i] * radius);
+        let opposite = ink_geometry(p - axes[i] * radius);
         let a = depth_at(tap);
         let b = depth_at(opposite);
         let coverage = select(1.0, 0.707, i >= 2u);
@@ -250,7 +267,8 @@ fn ink_at(p: vec2i, distance: f32, normal: vec4f, radius: i32) -> f32 {
     return mix(silhouette, 1.0, crease_amount * settings.extra.x);
 }
 
-fn ink_coverage_at(geometry: vec2i) -> f32 {
+fn ink_coverage_at(display: vec2i) -> f32 {
+    let geometry = ink_geometry(display);
     let z = depth_at(geometry);
     if z == 0.0 {
         return 0.0;
@@ -263,9 +281,9 @@ fn ink_coverage_at(geometry: vec2i) -> f32 {
     let normal = normal_at(geometry);
     let width = settings.parameters.x;
     let radius = i32(floor(max(1.0, width)));
-    var coverage = ink_at(geometry, distance, normal, radius) * min(1.0, width);
+    var coverage = ink_at(display, distance, normal, radius) * min(1.0, width);
     if width > f32(radius) {
-        coverage = mix(coverage, ink_at(geometry, distance, normal, radius + 1), fract(width));
+        coverage = mix(coverage, ink_at(display, distance, normal, radius + 1), fract(width));
     }
     return coverage * fade;
 }
@@ -278,13 +296,13 @@ fn fs_ink_crease(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if depth_at(geometry) == 0.0 {
         return scene;
     }
-    if all(abs(settings.jitter_and_fade.xy) < vec2f(1e-4)) {
-        let alpha = ink_coverage_at(geometry) * settings.ink.a;
+    let jitter_d = settings.jitter_and_fade.xy * settings.viewport.zw / vec2f(settings.geometry.active_rect.zw);
+    if all(abs(jitter_d) < vec2f(1e-4)) {
+        let alpha = ink_coverage_at(p) * settings.ink.a;
         return sanitize_post_color(vec4f(mix(scene.rgb, settings.ink.rgb * scene.a, alpha), scene.a), 0.0);
     }
-    let raster = vec2f(p) + settings.jitter_and_fade.xy;
-    let base = vec2i(floor(raster));
-    let fraction = fract(raster);
+    let base = p + vec2i(floor(jitter_d));
+    let fraction = fract(jitter_d);
     var coverage = 0.0;
     // Resample the ink coverage back onto the same unjittered grid as TAA color.
     // The center depth test keeps interpolated ink inside the geometry silhouette.
@@ -293,7 +311,7 @@ fn fs_ink_crease(@builtin(position) position: vec4f) -> @location(0) vec4f {
             let offset = vec2i(x, y);
             let weight = mix(1.0 - fraction, fraction, vec2f(offset));
             if weight.x * weight.y > 0.0 {
-                coverage += weight.x * weight.y * ink_coverage_at(clamp_pixel(base + offset));
+                coverage += weight.x * weight.y * ink_coverage_at(base + offset);
             }
         }
     }

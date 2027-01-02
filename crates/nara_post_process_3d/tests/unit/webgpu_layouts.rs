@@ -12,7 +12,7 @@ fn webgpu_core_post_process_layouts() {
         ray_tracing::scene_layout_entries,
     };
     for kind in [
-        Kernel::Taa,
+        Kernel::Rcas,
         Kernel::MotionBlur,
         Kernel::DepthOfField,
         Kernel::Ssr,
@@ -62,6 +62,45 @@ fn webgpu_core_post_process_layouts() {
             assert_webgpu_core(name, source, false);
         }
     }
+    let reconstruction = assert_webgpu_core("reconstruction", crate::builtin::RECONSTRUCT(), false);
+    for (name, sampled) in [("fs_tier0", 7), ("fs_tier1", 8), ("fs_spatial", 1)] {
+        assert_eq!(
+            reconstruction
+                .iter()
+                .find(|(entry, _)| entry.ends_with(name))
+                .unwrap()
+                .1,
+            [sampled, 1, 0, 0, 1]
+        );
+    }
+    let entries = super::reconstruction::ENTRIES;
+    for slot in [6, 8] {
+        assert!(matches!(
+            entries[slot].ty,
+            BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                ..
+            }
+        ));
+    }
+    let formats = [
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureFormat::R32Float,
+        wgpu::TextureFormat::Rgba16Float,
+    ];
+    for (count, first) in [(2, "Restricted-2"), (3, "Mali-like-3")] {
+        check(
+            Raster {
+                colors: &formats[..count],
+                depth: None,
+                samples: 1,
+                vertex_buffers: 0,
+            },
+            &[&entries[..count + 7]],
+            (0, 0),
+            first,
+        );
+    }
     let camera = assert_webgpu_core("camera", crate::builtin::CAMERA_POST(), false);
     for (name, counts) in [
         ("fs_ssr", [6, 0, 0, 0, 1]),
@@ -94,8 +133,8 @@ fn webgpu_core_post_process_layouts() {
     );
     let layouts = [
         (
-            "TAA, motion blur and depth of field",
-            raster_entries(Kernel::Taa).to_vec(),
+            "motion blur and depth of field",
+            raster_entries(Kernel::MotionBlur).to_vec(),
         ),
         ("SSR", ssr_layout_entries().to_vec()),
     ];

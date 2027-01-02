@@ -3,9 +3,18 @@
 //! this a lifecycle contract, not a sandbox for untrusted implementations.
 pub use nara_render_core::gpu::external_upscaler::*;
 use nara_render_core::gpu::{GpuEpoch, RenderPassRegistry, WgpuRenderError};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+mod lifecycle;
+pub use lifecycle::ExternalSession;
 
 impl NativeReconstructionDispatcher for ExternalUpscalerRegistry {
+    fn explicit_recovery(
+        &self,
+        view: nara_render_core::gpu::TemporalViewId,
+        backend: u64,
+    ) -> Option<UpscalerRecovery> {
+        self.session.as_ref()?.recovery(view, backend)
+    }
     fn backend(&mut self, id: u64) -> Option<&mut dyn ExternalUpscalerBackend> {
         self.get_mut(id)
     }
@@ -17,13 +26,15 @@ impl NativeReconstructionDispatcher for ExternalUpscalerRegistry {
 /// Device-local adapters live with the registered camera pipeline. No Send bound is required.
 #[derive(Default)]
 pub struct ExternalUpscalerRegistry {
-    backends: BTreeMap<u64, Box<dyn ExternalUpscalerBackend>>,
+    backends: BTreeMap<u64, lifecycle::Adapter>,
+    session: Option<ExternalSession>,
 }
 
 impl ExternalUpscalerRegistry {
     pub const fn new() -> Self {
         Self {
             backends: BTreeMap::new(),
+            session: None,
         }
     }
 
@@ -44,15 +55,20 @@ impl ExternalUpscalerRegistry {
         let std::collections::btree_map::Entry::Vacant(entry) = self.backends.entry(id) else {
             return Err(ExternalUpscalerError::DuplicateBackend(id));
         };
-        entry.insert(backend);
+        entry.insert(lifecycle::Adapter(Rc::new(RefCell::new(backend))));
         Ok(())
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut dyn ExternalUpscalerBackend> {
-        self.backends.get_mut(&id).map(Box::as_mut)
+        self.backends
+            .get_mut(&id)
+            .map(|b| b as &mut dyn ExternalUpscalerBackend)
     }
 
     pub fn reset_device(&mut self, epoch: GpuEpoch) {
+        if let Some(session) = &self.session {
+            session.reset(epoch);
+        }
         for backend in self.backends.values_mut() {
             backend.reset_device(epoch);
         }

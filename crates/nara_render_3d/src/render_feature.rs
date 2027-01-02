@@ -80,7 +80,7 @@ impl Render3dShared {
     /// Produced when a shadow-casting directional light and shadow casters are active.
     pub const CSM_LABEL: &str = "3d.cascades";
 
-    /// 1× `Rg16Float` at the same raster extent as [`Self::DEPTH_LABEL`].
+    /// 1× Rgba16Float. Z stores log2 previous view depth. W is 0 for invalid, 1 for geometry or 2 for sky.
     /// XY stores `curr_uv - prev_uv` from **unjittered** clip positions. Viewport-local UV
     /// is `ndc * vec2(0.5, -0.5) + 0.5`, so reproject with `prev_uv = curr_uv - velocity`.
     /// For jittered raster UVs, also add `(previous_pixels - current_pixels) / viewport_size`
@@ -94,9 +94,8 @@ impl Render3dShared {
 }
 
 /// Auxiliary surface outputs drawn against read-only reverse-Z depth.
-/// `Normals` and `ReactiveMask` render at 1× against final resolved depth.
-/// `Velocity` renders at the camera's raster sample count (`1× Rg16Float` or `4× Rgba16Float`
-/// before `MOTION_RESOLVE`), so velocity shaders should output `vec4f(vx, vy, 0.0, 0.0)` and
+/// Normals and velocity replay at the raster sample count before nearest-depth resolve.
+/// Reactive coverage uses the resolved depth. Pipelines must
 /// specialize on `view.color_format` and `view.sample_count`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureSurfaceOutputs {
@@ -752,6 +751,7 @@ pub use nara_render_data_3d::local_shadows::ShadowProjection;
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
+    pub plan: nara_render_core::gpu::ResolvedViewPlan,
     pub view: &'a ExtractedView,
     /// The captured camera belongs to an origin-exempt spatial domain.
     pub camera_origin_exempt: bool,
@@ -803,6 +803,24 @@ pub struct RenderFeature3dView<'a> {
 }
 
 impl<'a> RenderFeature3dView<'a> {
+    /// Validated physical texel bounds of the raster attachments.
+    pub fn render_region(&self) -> nara_render_core::gpu::RegionUniform {
+        nara_render_core::gpu::RegionUniform::try_from(nara_render_core::ImageRegion {
+            active: self.plan.resolution.render_rect,
+            allocation: self.plan.resolution.render_allocation,
+        })
+        .expect("validated render region")
+    }
+
+    /// Gradient bias for reconstructed material surfaces only.
+    pub fn temporal_mip_bias(&self) -> f32 {
+        use nara_render_core::gpu::ReconstructionMode::*;
+        match self.plan.reconstruction {
+            BuiltinTier0 | BuiltinTier1 | External(_) => self.plan.sampling.current.mip_lod_bias,
+            _ => 0.0,
+        }
+    }
+
     /// Local origin of `raster_relative_world_to_clip`.
     #[must_use]
     pub fn raster_origin(&self) -> Vec3 {
@@ -908,6 +926,14 @@ macro_rules! raster_hooks {
 pub trait RenderFeature3d: Send + Sync + 'static {
     crate::render_effects::effect_pso_hooks!();
 
+    /// Stage CPU history once per admitted camera, including frames without visible draws.
+    fn stage_view_history(
+        &mut self,
+        _handle: nara_render_core::gpu::HistoryTransactionHandle,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Resolve device-dependent demand before extraction and graph resource declarations.
     fn prepare_device(
         &mut self,
@@ -953,6 +979,9 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     /// Settle CPU observations after GPU settlement. Only published destinations may
     /// advance visible history. Window picks still wait for a presentation receipt.
+    fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
+        None
+    }
     fn finish_target_publication(&mut self, _frame: &RenderFramePacket, _published: bool) {}
 
     /// Drop one outstanding window receipt without retiring the destination.

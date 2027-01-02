@@ -70,8 +70,7 @@ impl RenderFeature3d for SsrCommits {
     }
 }
 
-// Keep the 272-byte camera ABI. All eight mask bits fit exactly below the
-// integer march count. Match the collector's high-only layer encoding.
+// Pack the mask below the integer march count using the collector's high-only layer encoding.
 fn steps_and_mask(steps: u32, bits: u64) -> f32 {
     let mask = match bits as u8 {
         0 if bits != 0 => u8::MAX,
@@ -223,18 +222,17 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
     type Settings = SsrSettings;
     const KIND: Kernel = Kernel::Ssr;
     const LABEL: &'static str = "3d.ssr";
-    fn resolve<'a>(
-        world: &'a World,
-        _: &RenderFramePacket,
-        view: &nara_render_core::ExtractedView,
-    ) -> Option<&'a SsrSettings> {
-        use nara_render_3d::{Camera, MsaaSamples};
-        let settings = world.get::<SsrSettings>(view.camera_entity)?;
-        let msaa = world
-            .get::<Camera>(view.camera_entity)
-            .and_then(Camera::pbr)
-            .is_some_and(|c| c.msaa == MsaaSamples::X4);
-        ssr_admitted(world, view.viewport.extent(), msaa).then_some(settings)
+    fn plan_reconstruction(
+        &self,
+        world: &World,
+        _: &nara_render_core::ExtractedView,
+        plan: &ResolvedViewPlan,
+    ) -> bool {
+        ssr_admitted(
+            world,
+            plan.resolution.render_allocation,
+            plan.sample_count > 1,
+        )
     }
     fn active(settings: &SsrSettings) -> bool {
         settings.is_active()
@@ -271,12 +269,21 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
         let intensity = bounded(settings.intensity, 0.0, 8.0);
         let distance = bounded(settings.max_distance, 0.0, 1e5);
         let extent = view.viewport.extent();
+        let scaled = context
+            .resolved_view_plan()
+            .filter(|p| p.reconstruction != ReconstructionMode::Identity);
+        let capacity = context
+            .resolved_view_plan()
+            .map_or(extent, |p| p.resolution.render_allocation);
+        let previous_size = scaled
+            .and_then(|p| p.sampling.previous)
+            .map_or(extent, |s| s.resolution.render_rect.extent());
         let (current, current_id, previous, previous_id, valid) = {
             let [pair] = context.prepare_history_group(
                 id,
                 [(
                     SSR_HISTORY,
-                    ssr_storage(extent),
+                    ssr_storage(capacity),
                     view.temporal.reset_geometry || view.temporal.reset_lighting,
                 )],
             )?;
@@ -285,7 +292,8 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
                 pair.current_residency,
                 pair.prev.cloned(),
                 pair.prev_residency,
-                pair.history_valid,
+                pair.history_valid
+                    && scaled.is_none_or(|p| p.sampling.previous.is_some() && !p.reset.lighting),
             )
         };
         let gpu = context.gpu_context();
@@ -319,6 +327,15 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
             ],
             [intensity, f32::from(valid), 0.0, 0.0],
         );
+        // SSR stores local texels at (0,0) in the maximum R allocation. The projection
+        // already includes previous jitter, so only the previous active size changes.
+        uniform.previous = nara_render_core::ImageRegion::new(
+            ViewportRect::from_extent(previous_size)
+                .ok_or(WgpuRenderError::InvalidTarget("empty SSR history"))?,
+            capacity,
+        )
+        .and_then(|r| r.try_into().ok())
+        .ok_or(WgpuRenderError::InvalidTarget("invalid SSR region"))?;
         if rt.is_ok() {
             // Use the captured camera basis to avoid cancellation far from the origin.
             let pose = context

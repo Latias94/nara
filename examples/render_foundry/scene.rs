@@ -253,7 +253,7 @@ pub fn setup_foundry(
         registry.register_post_process(
             TacticalEdgePostProcess::PASS_ID,
             PostProcessStage::BeforeToneMapping,
-            TacticalEdgePostProcess::new(main_target),
+            TacticalEdgePostProcess::new(main_target, custom_pipeline),
         )?;
     }
 
@@ -374,6 +374,8 @@ pub fn setup_foundry(
             ..Camera::pbr_3d()
         },
         main_cam_transform,
+        MotionVectors3d { enabled: true },
+        TemporalUpscaler::default(),
         Skybox {
             color: Color::rgb(0.02, 0.03, 0.05),
             image: None,

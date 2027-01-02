@@ -75,8 +75,10 @@ GPU display exposure. External mode allocates no built-in candidate or previous 
 Depth, motion and normal share one winning sample. Never replay simulation for reactive writes.
 Tier 0 group 0 binds uniform, filtering sampler, HDR, depth, motion, mask, exposure, previous
 HDR and previous depth at 0 through 8. Use depth sampling for reverse-Z and unfilterable loads
-for exposure and previous depth. Store HDR and depth in two outputs (12 bytes per sample).
-Tier 1 adds statistics at binding 9 and a third output (20 bytes) after device admission.
+for exposure and previous depth. Store HDR and R16Float reverse-Z depth in two outputs (10 bytes per sample).
+Tier 1 adds RGBA8Unorm statistics at binding 9. Encode the log-luminance mean divided by
+16, standard deviation divided by 8, confidence and lock. The three outputs occupy 14 bytes per
+pixel. The WebGPU attachment cost is 18 bytes per sample for device admission.
 
 ### Transactional history
 

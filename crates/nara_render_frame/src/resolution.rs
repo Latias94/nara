@@ -154,6 +154,54 @@ pub fn temporal_mip_lod_bias(render_width: u32, display_width: u32) -> f32 {
     (render_width as f32 / display_width as f32).log2() - 1.0
 }
 
+/// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.
+/// Each cycle starts at Halton index one and repeats after `sample_count.max(1)` samples.
+#[must_use]
+pub fn halton_2_3(frame_index: u32, sample_count: u32) -> Vec2 {
+    fn radical_inverse(mut index: u32, base: u32) -> f32 {
+        let mut fraction = 1.0;
+        let mut value = 0.0;
+        while index != 0 {
+            fraction /= base as f32;
+            value += (index % base) as f32 * fraction;
+            index /= base;
+        }
+        value
+    }
+
+    let index = frame_index % sample_count.max(1) + 1;
+    Vec2::new(radical_inverse(index, 2), radical_inverse(index, 3)) - 0.5
+}
+
+/// Automatic reconstruction uses the accepted history ordinal, independent of update ticks.
+pub fn temporal_sampling_point(resolution: ViewResolution, accepted_ordinal: u64) -> SamplingPoint {
+    let r = resolution.render_rect.physical_width;
+    let d = resolution.display_rect.physical_width;
+    let phase_count = temporal_phase_count(r, d);
+    let phase_index = (accepted_ordinal % u64::from(phase_count)) as u32;
+    SamplingPoint {
+        resolution,
+        phase_index,
+        phase_count,
+        jitter_pixels: halton_2_3(phase_index, phase_count),
+        mip_lod_bias: temporal_mip_lod_bias(r, d),
+    }
+}
+
+impl ViewResolutionRequest {
+    pub fn resolve(self, display: ImageRegion) -> Option<ViewResolution> {
+        if !(0.25..=1.).contains(&self.maximum_scale)
+            || !(0.25..=self.maximum_scale).contains(&self.requested_scale)
+        {
+            return None;
+        }
+        let size = display.active.extent();
+        let active = ViewportRect::from_extent(quantize_render_extent(size, self.requested_scale))?;
+        let allocation = quantize_render_extent(size, self.maximum_scale);
+        ViewResolution::new(display, ImageRegion { active, allocation })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +286,32 @@ mod tests {
                     extent
                 )
                 .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn e07_odd_split_views_keep_display_origin_and_local_capacity() {
+    let allocation = Extent2d::new(27, 11).unwrap();
+    for (x, y, w, h) in [(1, 3, 1, 1), (3, 1, 5, 7), (1, 1, 13, 9), (14, 1, 13, 9)] {
+        let active = ViewportRect::new(x, y, w, h).unwrap();
+        let display = ImageRegion::new(active, allocation).unwrap();
+        for requested_scale in [1., 0.75, 0.5, 0.25] {
+            let resolution = ViewResolutionRequest {
+                role: ViewTargetRole::PrimaryWindow,
+                requested_scale,
+                maximum_scale: 1.,
+            }
+            .resolve(display)
+            .unwrap();
+            assert_eq!(resolution.display_rect, active);
+            assert_eq!(resolution.render_allocation, active.extent());
+            assert_eq!(resolution.render_rect.physical_x, 0);
+            assert_eq!(resolution.render_rect.physical_y, 0);
+            assert_eq!(
+                resolution.render_rect.extent(),
+                quantize_render_extent(active.extent(), requested_scale)
             );
         }
     }

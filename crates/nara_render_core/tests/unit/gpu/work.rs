@@ -354,6 +354,7 @@ fn failed_proof_retires_without_another_submission_after_queue_drains() {
             assert!(weak.upgrade().is_some());
         }
         queue.hub.owner().unwrap().verify(rejected.ticket(), false);
+        assert_eq!(rejected.retired(), drain_first);
         if !drain_first {
             assert!(weak.upgrade().is_some());
             drain();
@@ -361,6 +362,7 @@ fn failed_proof_retires_without_another_submission_after_queue_drains() {
         queue.collect().unwrap();
         assert_eq!(rejected.status(), GpuWorkStatus::Failed);
         assert_eq!(readback.status(epoch), GpuWorkStatus::Failed);
+        assert!(rejected.retired());
         assert!(weak.upgrade().is_none());
         assert!(!queue.hub.has_pending_work());
     }

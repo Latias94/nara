@@ -83,6 +83,7 @@ pub(super) enum SurfaceReplay {
     Reflectance,
     Normals,
     Center,
+    Reactive,
 }
 
 pub(super) struct ResolvePipeline {
@@ -92,7 +93,7 @@ pub(super) struct ResolvePipeline {
 
 impl SurfaceReplay {
     pub(super) fn samples(self, raster: crate::MsaaSamples) -> crate::MsaaSamples {
-        if self == Self::Center {
+        if matches!(self, Self::Center | Self::Reactive) {
             crate::MsaaSamples::Off
         } else {
             raster
@@ -102,7 +103,7 @@ impl SurfaceReplay {
     pub(super) const fn target_count(self) -> usize {
         match self {
             Self::Reflectance | Self::Center => 3,
-            Self::Normals => 1,
+            Self::Normals | Self::Reactive => 1,
         }
     }
 
@@ -131,6 +132,7 @@ impl SurfaceReplay {
                 texture::SSR_ENVIRONMENT,
             ],
             Self::Normals => &[texture::NORMAL],
+            Self::Reactive => &[nara_render_core::gpu::REACTIVE_MASK],
         }
     }
 }
@@ -232,18 +234,18 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
         output: SurfaceReplay,
+        final_surface: bool,
     ) -> GpuResult {
-        let mut batches = record.batches.all_opaque();
-        if output == SurfaceReplay::Center {
-            // Glass has not been drawn yet and must not populate the SSR depth.
-            batches = &batches[..batches.len() - record.batches.transmission_opaque().len()];
-        }
+        // Early SSR cannot see glass or depth-writing transparencies, including equal-depth ties.
+        let batches = record
+            .batches
+            .surface_replay(final_surface, output == SurfaceReplay::Reactive);
         let scene_color =
             super::raster::opaque_scene_color(graph, record.plan.steps.scene_color_opaque)?;
         self.prepare_commands(
             context,
             record,
-            batches,
+            batches.clone(),
             DrawPass::SurfaceReplay(output.samples(record.samples), output),
             (scene_color, None),
         )?;
@@ -260,7 +262,10 @@ impl DeviceData {
         let attachments = attachments(
             graph,
             output,
-            if output == SurfaceReplay::Normals && record.samples == crate::MsaaSamples::Off {
+            if (output == SurfaceReplay::Normals && record.samples == crate::MsaaSamples::Off)
+                || (output == SurfaceReplay::Reactive
+                    && graph.has_read(nara_render_core::gpu::REACTIVE_MASK))
+            {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
@@ -331,7 +336,7 @@ impl DeviceData {
         );
         // The normal resolve discards uncovered samples, preserving reconstructed normals.
         let load = match output {
-            SurfaceReplay::Normals => wgpu::LoadOp::Load,
+            SurfaceReplay::Normals | SurfaceReplay::Reactive => wgpu::LoadOp::Load,
             SurfaceReplay::Reflectance | SurfaceReplay::Center => {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             }

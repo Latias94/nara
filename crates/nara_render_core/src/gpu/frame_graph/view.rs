@@ -156,9 +156,18 @@ impl ViewGraph<'_> {
     }
 
     fn shared_scope(&self, label: &'static str) -> Option<usize> {
-        (self.isolated
-            && self.shared_consumers.contains(&label)
-            && !self.target_consumers.contains(&label))
+        let reconstruction_input = self.plan.reconstruction
+            != crate::gpu::ReconstructionMode::Identity
+            && matches!(
+                label,
+                crate::gpu::post_process::DEPTH_LABEL
+                    | crate::gpu::post_process::VELOCITY_LABEL
+                    | crate::gpu::post_process::NORMAL_LABEL
+            );
+        (reconstruction_input
+            || (self.isolated
+                && self.shared_consumers.contains(&label)
+                && !self.target_consumers.contains(&label)))
         .then_some(self.view)
     }
 
@@ -329,6 +338,7 @@ impl ViewGraph<'_> {
         reads.extend(self.depth);
         append_overlay_scratch(self.graph, &mut writes, scratch);
         let mask = if reactive {
+            self.final_reactive_mask()?;
             let write = self.reactive_mask_write()?;
             reads.extend(write.previous().map(|p| p.texture.resource));
             writes.push(write.output().texture.resource);

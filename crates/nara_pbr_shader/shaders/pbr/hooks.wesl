@@ -1,6 +1,6 @@
 import package::pbr::bindings::view;
 import package::pbr::relative_space::relative_eye;
-@if(PBR_TRANSMISSION) import package::pbr::transmission::scene_color_image;
+@if(PBR_TRANSMISSION) import package::pbr::transmission::{active_size, scene_color_image};
 
 struct VertexDisplaceInput {
     local_position: vec3f,
@@ -218,12 +218,11 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 
 fn clamp_scene_color_uv(uv: vec2f) -> vec2f {
     @if(PBR_TRANSMISSION) {
-        // The same custom shader can receive an attachment snapshot or viewport-local mips.
-        let size = textureDimensions(scene_color_image);
-        let attachment_size = vec2u(round(1.0 / max(view.attachment_inverse_size.xy, vec2f(1e-8))));
-        if any(size != attachment_size) {
-            let inset = 0.5 / vec2f(size);
-            return clamp(uv, inset, 1.0 - inset);
+        // A transmission chain starts at the origin even when its capacity matches
+        // the full attachment. Plain attachment snapshots retain the viewport offset.
+        if textureNumLevels(scene_color_image) > 1u {
+            let size = vec2f(textureDimensions(scene_color_image));
+            return clamp(uv, 0.5 / size, (vec2f(active_size()) - 0.5) / size);
         }
     }
     return clamp(uv, view.scene_color_bounds.xy, max(view.scene_color_bounds.xy, view.scene_color_bounds.zw));

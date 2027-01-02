@@ -71,7 +71,7 @@ struct BackgroundPair {
 struct BackgroundTriple {
     @location(0) color: vec4f,
     @location(1) normal: vec4f,
-    @location(2) velocity: vec2f,
+    @location(2) velocity: vec4f,
 };
 
 @fragment fn fs_sky(input: SkyVertex) -> @location(0) vec4f {
@@ -82,17 +82,17 @@ struct BackgroundTriple {
     return BackgroundPair(atmosphere_color(input), vec4f(0.0));
 }
 @fragment fn fs_sky_triple(input: SkyVertex) -> BackgroundTriple {
-    return BackgroundTriple(atmosphere_color(input), vec4f(0.0), vec2f(0.0));
+    return BackgroundTriple(atmosphere_color(input), vec4f(0.0), vec4f(0.0));
 }
 @fragment fn fs_box_pair(input: SkyVertex) -> BackgroundPair {
     return BackgroundPair(skybox_color(input), vec4f(0.0));
 }
 @fragment fn fs_box_triple(input: SkyVertex) -> BackgroundTriple {
-    return BackgroundTriple(skybox_color(input), vec4f(0.0), vec2f(0.0));
+    return BackgroundTriple(skybox_color(input), vec4f(0.0), vec4f(0.0));
 }
 @fragment fn fs_clear_pair() -> BackgroundPair {
     return BackgroundPair(clear_color, vec4f(0.0));
 }
 @fragment fn fs_clear_triple() -> BackgroundTriple {
-    return BackgroundTriple(clear_color, vec4f(0.0), vec2f(0.0));
+    return BackgroundTriple(clear_color, vec4f(0.0), vec4f(0.0));
 }

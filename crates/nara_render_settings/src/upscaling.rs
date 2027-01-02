@@ -82,6 +82,20 @@ impl UpscalerRequest {
     }
 }
 
+/// Whether this camera stays in the local basis during a floating-origin shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraOriginExempt(pub bool);
+
+/// Packet-local inputs for joint camera coverage and reconstruction admission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalCameraRequest {
+    pub samples: u32,
+    pub taa: Option<bool>,
+    pub motion: bool,
+    pub jitter: bool,
+    pub sharpen_strength: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

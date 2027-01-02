@@ -91,6 +91,7 @@ impl Telemetry {
             PassPipeline::Mesh(..) => "mesh",
             PassPipeline::Depth(..) => "depth",
             PassPipeline::Shadow(..) => "shadow",
+            PassPipeline::SurfaceReplay(_, _, SurfaceReplay::Reactive, _) => "reactive",
             PassPipeline::SurfaceReplay(_, _, SurfaceReplay::Normals, _) => "normals",
             PassPipeline::SurfaceReplay(
                 _,

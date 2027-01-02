@@ -1,13 +1,35 @@
 use super::*;
 
+impl FramePlan {
+    pub(in crate::gpu) fn persistent_bindings(
+        &self,
+        resources: &mut crate::gpu::GpuFrameResources,
+        gpu: &GpuContext,
+        work: &mut crate::gpu::WgpuNativeWorkStats,
+    ) -> Result<Vec<(ResourceId, Arc<TextureLease>)>, WgpuRenderError> {
+        let mut leases = Vec::new();
+        for &(resource, key, desc, previous) in &self.declaration.extras.histories {
+            if !previous {
+                resources.prepare_history_group(gpu, work, &[(key, desc, false)])?;
+                resources.mark_persistent_written(key);
+            }
+            if let Some(lease) = resources.history_lease(key, previous) {
+                leases.push((resource, lease));
+            }
+        }
+        Ok(leases)
+    }
+}
 impl<'a> GraphBindings<'a> {
     pub fn new(
+        histories: &'a [(ResourceId, Arc<TextureLease>)],
         plan: &'a FramePlan,
         slots: &'a [Arc<TextureLease>],
         output: RenderTargetView<'a>,
         submission: &'a SubmissionBindings,
     ) -> Self {
         Self {
+            histories,
             plan,
             slots,
             output_root: plan.declaration.output,
@@ -29,6 +51,13 @@ impl<'a> GraphBindings<'a> {
             let lease = self.slots.get(slot).ok_or(WgpuRenderError::InvalidTarget(
                 "render graph slot has no texture lease",
             ))?;
+            Ok(GraphTexture {
+                target: lease.target(),
+                texture: lease.texture(),
+                allocation_id: Some(lease.allocation_id()),
+            })
+        } else if let Some((_, lease)) = self.histories.iter().find(|(resource, _)| *resource == id)
+        {
             Ok(GraphTexture {
                 target: lease.target(),
                 texture: lease.texture(),

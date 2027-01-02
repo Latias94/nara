@@ -50,6 +50,49 @@ impl FeatureSurfaceOutputs {
     }
 }
 
+// Named post effects request an export independently of reconstruction.
+pub(super) fn export_mask(renderer: &Gpu3dPass, graph: &mut ViewGraph<'_>) -> GpuResult {
+    let (_, label, format) = REACTIVE;
+    if graph.has_shared_transient_consumer(label) {
+        let mask = graph.final_reactive_mask()?;
+        let desc = PooledTextureDescriptor::target(mask.region.allocation, format);
+        let (published, prior) =
+            plan_attachment(graph, label, texture::COPY_DESTINATION, desc, true, true)?;
+        let mut reads = vec![mask.texture.with_key(texture::COPY_SOURCE)];
+        reads.extend(prior);
+        renderer.plan_step(Auxiliary::Color(format, 1, None));
+        graph.add_pass(
+            PassId("3d.export_reactive"),
+            EXPORT_REACTIVE,
+            &reads,
+            &[published],
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn reconstruction_surfaces(
+    graph: &mut ViewGraph<'_>,
+) -> GpuResult<(GraphTextureHandle, GraphTextureHandle)> {
+    let extent = graph.render_region().allocation;
+    let (depth, missing_depth) = graph.shared_transient(
+        Render3dShared::DEPTH_LABEL,
+        texture::DEPTH,
+        depth_descriptor(extent, MsaaSamples::Off, true),
+    )?;
+    let (motion, missing_motion) = graph.shared_transient(
+        Render3dShared::VELOCITY_LABEL,
+        texture::VELOCITY,
+        PooledTextureDescriptor::target(extent, super::motion::FORMAT),
+    )?;
+    if missing_depth || missing_motion {
+        return Err(WgpuRenderError::InvalidTarget(
+            "missing 3D reconstruction surfaces",
+        ));
+    }
+    Ok((depth, motion))
+}
+
 fn surface_passes(
     writes: FeatureFlags,
     requested: [bool; 3],
@@ -118,7 +161,23 @@ pub(super) fn plan(
     graph: &mut ViewGraph<'_>,
     view: &ExtractedView,
 ) -> GpuResult {
-    let extent = graph.extent();
+    let admitted = *graph.resolved_view_plan();
+    let temporal = super::scene::temporal_kernel(&admitted);
+    nara_render_core::gpu::RegionUniform::try_from(graph.render_region())
+        .map_err(|_| WgpuRenderError::InvalidTarget("invalid render region"))?;
+    let raster = ExtractedView {
+        viewport: admitted.resolution.render_rect,
+        ..*view
+    };
+    let capacity = ExtractedView {
+        viewport: nara_render_core::ViewportRect::from_extent(
+            admitted.resolution.render_allocation,
+        )
+        .required("invalid raster allocation")?,
+        ..*view
+    };
+    let view = &raster;
+    let extent = admitted.resolution.render_allocation;
     validate_viewport(view.viewport, extent)?;
     let target = renderer.target_captures.active();
     let scene = renderer.scene.view(&target.scene);
@@ -131,7 +190,7 @@ pub(super) fn plan(
         requests.concrete = renderer.starting_pso().then(Default::default);
     }
     let settings = scene.views.get(&view.id);
-    let motion = settings.is_some_and(|settings| settings.motion_vectors);
+    let motion = temporal || settings.is_some_and(|settings| settings.motion_vectors);
     let background = settings.and_then(|settings| settings.background.as_ref());
     let preserves_outside = view.load.preserves_outside();
     // HDR 3D cameras with inherited post processing render to an isolated layer.
@@ -166,13 +225,16 @@ pub(super) fn plan(
             feature.publish_view_metadata(view, &mut metadata);
         }
     }
-    let mut shared_plan =
-        SharedPlan::with_submission_textures(feature_stages, view, has_csm, metadata, |key| {
-            graph.has_submission_texture(key)
-        })?;
+    let mut shared_plan = SharedPlan::with_submission_textures(
+        feature_stages,
+        &capacity,
+        has_csm,
+        metadata,
+        |key| graph.has_submission_texture(key),
+    )?;
     for feature in feature_stages.into_iter().flatten() {
         if feature_active(feature.as_ref(), view, has_csm) {
-            feature.declare_history(view, graph);
+            feature.declare_history(&capacity, graph);
         }
     }
     let [opaque, before, composite, after] = shared_plan.stages;
@@ -200,32 +262,48 @@ pub(super) fn plan(
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
     let transmission_depth = batches.transmission_writes_depth();
     let keep_depth = graph.has_view_overlays();
-    let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
-    let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+    let publish_depth =
+        temporal || graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
+    let publish_normal =
+        temporal || graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
     let reflectance = graph.format() == reflectance::FORMAT
         && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
-        && settings.is_some_and(|settings| settings.ssr)
+        && settings.is_some_and(|settings| settings.produces_ssr(admitted.sample_count))
         && !batches.all_opaque().is_empty();
 
     let reflection_depth = graph.has_shared_transient_consumer(Render3dShared::SSR_DEPTH_LABEL);
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
-        && !batches.all_opaque().is_empty();
+        && !batches.surface_batches(true).is_empty();
     let mut surface_passes = surface_passes(
         shared_plan.surface_writes,
         [
             publish_normal,
             motion,
-            graph.has_shared_transient_consumer(REACTIVE.1),
+            temporal || graph.has_shared_transient_consumer(REACTIVE.1),
         ],
     )
     .peekable();
+    let reactive_materials = (temporal || graph.has_shared_transient_consumer(REACTIVE.1))
+        && !batches.reactive_materials().is_empty();
     let surface_depth = publish_depth
+        || reactive_materials
         || publish_normal
         || surface_passes.peek().is_some()
         || (reflection_depth && !reflectance);
     let needs_final_depth = keep_depth || surface_depth;
-    let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
+    let samples = match super::scene::admitted_samples(
+        &admitted,
+        settings.map_or(MsaaSamples::Off, |s| s.samples),
+    ) {
+        1 => MsaaSamples::Off,
+        4 => MsaaSamples::X4,
+        _ => {
+            return Err(WgpuRenderError::InvalidTarget(
+                "unsupported admitted sample count",
+            ));
+        }
+    };
     let indirect = batches.indirect_arguments != 0;
     let empty = batches.is_empty()
         && !(has_csm && publish_csm)
@@ -251,7 +329,8 @@ pub(super) fn plan(
         surface_depth,
         opaque_history,
         feature_needs_opaque_depth,
-        fuse_surfaces: samples == MsaaSamples::Off
+        fuse_surfaces: !has_transparent_z_write
+            && samples == MsaaSamples::Off
             && batches.shading != crate::CameraShading3d::Wireframe
             && !batches.all_opaque().is_empty(),
         steps: RasterSteps {
@@ -291,7 +370,8 @@ pub(super) fn plan(
                 .insert("opaque_mrt", reason);
         });
     let steps = topology.steps;
-    topology.color.surface_replay |= steps.shading_normals && !topology.mrt.normal;
+    topology.color.surface_replay |=
+        reactive_materials || (steps.shading_normals && !topology.mrt.normal);
     let continues_after_opaque = topology.color.continues_after_opaque;
     let prior_scene = graph.scene_color();
     let replace_outline = (matches!(view.load, ViewLoadOp::ClearViewport(_))
@@ -405,6 +485,7 @@ pub(super) fn plan(
             );
             graph.set_scene_color(destination);
         }
+
         return finish(shared_plan);
     }
 
@@ -488,7 +569,7 @@ pub(super) fn plan(
         plan_gtao(
             graph,
             resolved_depth,
-            gtao::raw_extent(view.viewport, graph.extent(), settings.and_then(|s| s.gtao)),
+            gtao::raw_extent(capacity.viewport, extent, settings.and_then(|s| s.gtao)),
         )
     });
 
@@ -514,6 +595,7 @@ pub(super) fn plan(
         surface_depth,
         publish_depth,
         replace_outline,
+        reactive_scratch: Default::default(),
     };
     let mrt = topology.mrt;
     renderer.plan_auxiliary(batches, needs_gtao, opaque_history);
@@ -593,6 +675,10 @@ pub(super) fn plan(
         && shared_plan
             .surface_writes
             .contains(FeatureFlags::WRITE_SURFACE_VELOCITY);
+    let msaa_feature_normal = multisampled
+        && shared_plan
+            .surface_writes
+            .contains(FeatureFlags::WRITE_SURFACE_NORMALS);
     let replay_normal = publish_normal && !mrt.normal;
     let opaque_normal = replay_normal && graph.has_opaque_consumer(Render3dShared::NORMAL_LABEL);
     let velocity_pass =
@@ -612,11 +698,19 @@ pub(super) fn plan(
         };
     let normal_pass = |graph: &mut ViewGraph<'_>, raster_depth, final_depth, step| -> GpuResult {
         let normals = plan_normals(renderer, graph, final_depth, preserves_outside)?;
-        if steps.shading_normals {
+        if steps.shading_normals || msaa_feature_normal {
             let mut reads = replay_reads(raster_depth, step).collect::<Vec<_>>();
             if multisampled {
                 renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Normals));
-                plan_shading_normals(graph, step, raster_depth, normals, &reads);
+                plan_shading_normals(
+                    graph,
+                    step,
+                    raster_depth,
+                    normals,
+                    &reads,
+                    msaa_feature_normal,
+                    steps.shading_normals,
+                );
             } else {
                 reads.push(normals);
                 let shaded = graph.next_version(normals);
@@ -769,21 +863,47 @@ pub(super) fn plan(
     if replay_normal && (!opaque_normal || raster_depth != boundary_depth) {
         normal_pass(graph, raster_depth, final_depth, FINAL_SHADING_NORMALS)?;
     }
+    if reactive_materials {
+        let write = graph.reactive_mask_write()?;
+        let mut inputs = replay_reads(final_depth, MATERIAL_REACTIVE).collect::<Vec<_>>();
+        inputs.extend(write.previous().map(|p| p.texture));
+        graph.add_pass(
+            PassId("3d.material_reactive"),
+            MATERIAL_REACTIVE,
+            &inputs,
+            &[write.output().texture],
+        );
+        capture(
+            DrawPass::SurfaceReplay(MsaaSamples::Off, SurfaceReplay::Reactive),
+            cloud,
+        );
+    }
     for (id, (output, label, format)) in surface_passes {
+        if msaa_feature_normal && output == FeatureSurfaceOutputs::Normals {
+            continue;
+        }
         if msaa_feature_velocity && output == FeatureSurfaceOutputs::Velocity {
             // Already recorded at 4× MSAA into `VELOCITY_SAMPLES` before `MOTION_RESOLVE`.
             continue;
         }
         let key = GraphResourceKey::new("nara.3d", label);
-        let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
-        let preserve = output != FeatureSurfaceOutputs::ReactiveMask || preserves_outside;
-        let (target, prior) = plan_attachment(graph, label, key, descriptor, true, preserve)?;
-        if output == FeatureSurfaceOutputs::ReactiveMask && prior.is_some() {
-            renderer.plan_step(Auxiliary::Color(format, 1, Some(false)));
+        let (target, prior) = if output == FeatureSurfaceOutputs::ReactiveMask {
+            let write = graph.reactive_mask_write()?;
+            (
+                write.output().texture.with_key(key),
+                write.previous().map(|p| p.texture.with_key(key)),
+            )
+        } else {
+            let descriptor = PooledTextureDescriptor::target(extent, format);
+            plan_attachment(graph, label, key, descriptor, true, true)?
+        };
+        let mut reads: Vec<_> = std::iter::once(final_depth).chain(prior).collect();
+        if output == FeatureSurfaceOutputs::ReactiveMask {
+            reads.append(&mut planner.reactive_scratch.borrow_mut());
         }
-        let reads: Vec<_> = std::iter::once(final_depth).chain(prior).collect();
         graph.add_pass(id, ViewStepId::new(label), &reads, &[target]);
     }
+
     let mut materials = target.material_requests.borrow_mut();
     materials.specialization = spec;
     materials.indirect_shadows = renderer.driven.shadow_limits().is_some();
@@ -829,6 +949,7 @@ struct ViewPlanner<'a> {
     surface_depth: bool,
     publish_depth: bool,
     replace_outline: bool,
+    reactive_scratch: std::cell::RefCell<Vec<GraphTextureHandle>>,
 }
 
 struct RasterLayers {

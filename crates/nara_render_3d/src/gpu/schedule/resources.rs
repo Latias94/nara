@@ -44,6 +44,7 @@ pub(in crate::gpu) mod texture {
     }
 }
 
+pub(in crate::gpu) const MATERIAL_REACTIVE: ViewStepId = ViewStepId::new("material_reactive");
 pub(in crate::gpu) const CLEAR: ViewStepId = ViewStepId::new("clear");
 pub(in crate::gpu) const CSM: ViewStepId = ViewStepId::new("csm");
 pub(in crate::gpu) const ATLAS: ViewStepId = ViewStepId::new("atlas");
@@ -54,6 +55,7 @@ pub(in crate::gpu) const TRANSPARENT_Z_WRITE: ViewStepId = ViewStepId::new("tran
 pub(in crate::gpu) const TRANSPARENT_PRE_OIT: ViewStepId = ViewStepId::new("transparent_pre_oit");
 pub(in crate::gpu) const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");
 pub(in crate::gpu) const OIT_ACCUM: ViewStepId = ViewStepId::new("oit_accum");
+pub(in crate::gpu) const OIT_REACTIVE: ViewStepId = ViewStepId::new("oit_reactive");
 pub(in crate::gpu) const OIT_COMPOSITE: ViewStepId = ViewStepId::new("oit_composite");
 pub(in crate::gpu) const MSAA_SEED: ViewStepId = ViewStepId::new("msaa_seed");
 pub(in crate::gpu) const DEPTH_RESOLVE: ViewStepId = ViewStepId::new("depth_resolve");
@@ -71,6 +73,7 @@ pub(in crate::gpu) const NORMAL: ViewStepId = ViewStepId::new("normal");
 pub(in crate::gpu) const NORMAL_LOAD: ViewStepId = ViewStepId::new("normal_load");
 pub(in crate::gpu) const AFTER_TRANSPARENT: ViewStepId = ViewStepId::new("after_transparent");
 pub(in crate::gpu) const DECAL_EXCLUSIONS: ViewStepId = ViewStepId::new("decal_exclusions");
+pub(in crate::gpu) const EXPORT_REACTIVE: ViewStepId = ViewStepId::new("export_reactive");
 pub(in crate::gpu) const SCENE_COLOR_COPY: ViewStepId = ViewStepId::new("scene_color_copy");
 pub(in crate::gpu) const SCENE_COLOR_OPAQUE: ViewStepId = ViewStepId::new("scene_color_opaque");
 pub(in crate::gpu) const CULL_MAIN: ViewStepId = ViewStepId::new("cull_main");
@@ -91,6 +94,7 @@ pub(in crate::gpu) const MOTION_INPUTS: ViewStepId = ViewStepId::new("motion_inp
 pub(in crate::gpu) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
 pub(in crate::gpu) const MOTION_OPAQUE: ViewStepId = ViewStepId::new("motion_opaque");
 pub(in crate::gpu) const MOTION: ViewStepId = ViewStepId::new("motion");
+pub(in crate::gpu) const FEATURE_NORMAL_MSAA: ViewStepId = ViewStepId::new("feature_normal_msaa");
 pub(in crate::gpu) const FEATURE_VELOCITY_MSAA: ViewStepId =
     ViewStepId::new("feature_velocity_msaa");
 pub(in crate::gpu) const MOTION_RESOLVE: ViewStepId = ViewStepId::new("motion_resolve");

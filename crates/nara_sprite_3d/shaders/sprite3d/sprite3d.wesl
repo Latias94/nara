@@ -7,6 +7,7 @@ struct SpriteView {
     current: mat4x4f,
     previous: mat4x4f,
     normal_view: mat4x4f,
+    previous_depth: vec4f,
     eye: vec4f,
     forward: vec4f,
     sun: vec4f,
@@ -53,10 +54,14 @@ struct Instance {
 
 struct Vertex {
     @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) relative: vec3f,
-    @location(2) current: vec4f,
-    @location(3) previous: vec4f,
+    @if(PER_SAMPLE) @location(0) @interpolate(perspective, sample) uv: vec2f,
+    @else @location(0) uv: vec2f,
+    @if(PER_SAMPLE) @location(1) @interpolate(perspective, sample) relative: vec3f,
+    @else @location(1) relative: vec3f,
+    @if(PER_SAMPLE) @location(2) @interpolate(perspective, sample) current: vec4f,
+    @else @location(2) current: vec4f,
+    @if(PER_SAMPLE) @location(3) @interpolate(perspective, sample) previous: vec4f,
+    @else @location(3) previous: vec4f,
     @location(4) @interpolate(flat) index: u32,
 }
 fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
@@ -121,7 +126,7 @@ fn hdr(value: vec4f) -> vec4f {
     let nan = (bitcast<vec4u>(value) & vec4u(0x7fffffffu)) > vec4u(0x7f800000u);
     return select(clamp(value,vec4f(0.0),vec4f(65504.0)),vec4f(0.0),nan);
 }
-@fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+fn silhouette_color(v: Vertex, front: bool) -> vec4f {
     let s = sprites[v.index];
     // Test logical bounds before clamping, including on the padded outer rim.
     let uv = filtered_uv(v,s);
@@ -131,6 +136,12 @@ fn hdr(value: vec4f) -> vec4f {
     let glow = ring_alpha(v.uv,s,d*1.5);
     if glow == 0.0 || s.surface.x > 1.0 { discard; }
     return hdr(vec4f(s.silhouette.rgb,s.silhouette.a*0.22*glow));
+}
+@fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return silhouette_color(v, front);
+}
+@fragment fn fs_silhouette_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    return saturate(silhouette_color(v, front).a);
 }
 // All solid passes share the same coverage decision.
 fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
@@ -236,7 +247,11 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     }
     let delta = (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
     if any((bitcast<vec2u>(delta) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) { return vec4f(0.0); }
-    return vec4f(clamp(delta,vec2f(-65504.0),vec2f(65504.0)), 0.0, 0.0);
+    let z = dot(camera.previous_depth, v.previous);
+    // A negative near plane can admit points behind the eye. Keep their
+    // displacement for motion-only consumers, but reject depth-based history.
+    if !(z > 0.0) { return vec4f(delta, 0.0, 0.0); }
+    return vec4f(clamp(delta,vec2f(-65504.0),vec2f(65504.0)), log2(z), 1.0);
 }
 @fragment fn fs_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
     let s = sprites[v.index];

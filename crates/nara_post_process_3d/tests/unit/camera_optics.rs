@@ -200,7 +200,7 @@ fn temporal_passes_require_hdr_and_only_ssr_requires_a_storage_texture() {
                 timestamp_queries: false,
                 material_submission: Default::default(),
             };
-            for kernel in [Kernel::Taa, Kernel::MotionBlur, Kernel::Ssr] {
+            for kernel in [Kernel::Rcas, Kernel::MotionBlur, Kernel::Ssr] {
                 assert!(!supports_effect(
                     kernel,
                     wgpu::TextureFormat::Rgba8Unorm,

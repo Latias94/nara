@@ -184,6 +184,7 @@ impl SurfaceGpu {
             self.wakes.reset_stalls();
         }
         self.states.truncate(retained);
+        self.residency.truncate(retained);
         self.wakes.retain_slots(retained);
     }
 
@@ -209,6 +210,7 @@ impl SurfaceGpu {
             wakes: Default::default(),
             prewarm: None,
             states: Vec::new(),
+            residency: Vec::new(),
             prepared_targets: 0,
             target_slots: Vec::new(),
             resources: RenderResources::default(),
@@ -296,6 +298,7 @@ impl FretOverlay {
                     density.for_panel(surface, &self.prepared_views, context.frame);
                 redraw |= wake;
                 let key = WorldProjectionKey {
+                    raster: OverlayKind::raster(context, &view),
                     raster_scale: raster_scale.to_bits(),
                     mode: surface.mode,
                     view,
@@ -488,7 +491,11 @@ impl FretOverlay {
             let pressure = state.glyph_atlas_pressure();
             let has_deferred = state.has_deferred_glyphs() || state.has_budget_dropped_glyphs();
             if stats.draw_calls > 0 {
-                let texture = context.target.view.texture();
+                let texture = context
+                    .overlay_backdrop()
+                    .unwrap_or(context.target)
+                    .view
+                    .texture();
                 let backdrop = if state.backdrop_count() > 0
                     && texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
                     && texture.dimension() == wgpu::TextureDimension::D2
@@ -554,6 +561,21 @@ impl FretOverlay {
             } else {
                 stats
             };
+            let bytes = final_stats
+                .peak_offscreen_attachment_bytes
+                .saturating_add(final_stats.private_atlas_bytes)
+                .saturating_add(if slot == 0 {
+                    final_stats.atlas_bytes
+                } else {
+                    0
+                });
+            let ledger = context.gpu_context().callbacks();
+            if slot == gpu.residency.len() {
+                gpu.residency.push(ledger.track_residency(bytes));
+            } else if gpu.residency[slot].bytes() != bytes {
+                gpu.residency[slot] = ledger.track_residency(bytes);
+            }
+            context.retain_for_submission(gpu.residency[slot].clone());
             // Recreating the same peer slots each frame is not forward progress.
             let retry = gpu.wakes.retry(
                 slot,

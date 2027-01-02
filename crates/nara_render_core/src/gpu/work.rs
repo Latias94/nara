@@ -182,6 +182,7 @@ pub struct GpuSubmission {
 
 #[derive(Debug)]
 struct SubmissionClock {
+    retired: AtomicBool,
     submitted: nara_app::Instant,
     last_poll_ns: AtomicU64,
     unqualified: AtomicBool,
@@ -200,6 +201,10 @@ impl SubmissionClock {
     }
 }
 impl GpuSubmission {
+    /// A failed proof can precede the queue drain that releases the submission's leases.
+    pub(super) fn retired(&self) -> bool {
+        self.clock.retired.load(Ordering::Acquire)
+    }
     pub(super) fn mark_completed(&self) {
         let elapsed = self.clock.submitted.elapsed();
         self.clock.observe(elapsed);
@@ -244,7 +249,6 @@ impl GpuMap {
 }
 
 struct PendingSubmission {
-    #[cfg(not(target_family = "wasm"))]
     clock: Arc<SubmissionClock>,
     result: Settlement,
     verified: bool,
@@ -287,9 +291,55 @@ impl PendingWork {
     }
 }
 
+#[derive(Default, Debug)]
+struct Residency {
+    live: AtomicU64,
+    peak: AtomicU64,
+}
+/// Shared charge for one allocation, retained by its owner and outstanding submissions.
+#[derive(Clone, Debug)]
+pub struct ResidentBytes(Arc<AllocationBytes>);
+#[derive(Debug)]
+struct AllocationBytes {
+    ledger: Arc<Residency>,
+    bytes: u64,
+}
+impl Drop for AllocationBytes {
+    fn drop(&mut self) {
+        self.ledger.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+impl ResidentBytes {
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+}
+impl GpuCallbackHub {
+    pub fn track_residency(&self, bytes: u64) -> ResidentBytes {
+        let ledger = self.residency.clone();
+        let prior = ledger.live.fetch_add(bytes, Ordering::Relaxed);
+        ledger
+            .peak
+            .fetch_max(prior.saturating_add(bytes), Ordering::Relaxed);
+        ResidentBytes(Arc::new(AllocationBytes { ledger, bytes }))
+    }
+    pub(super) fn begin_residency_sample(&self) {
+        self.residency.peak.store(
+            self.residency.live.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+    pub(super) fn peak_residency(&self) -> u64 {
+        self.residency.peak.load(Ordering::Relaxed)
+    }
+}
+
 /// One callback ingress and logical work ledger for an owned or borrowed WGPU device epoch.
 pub struct GpuCallbackHub {
+    residency: Arc<Residency>,
     epoch: GpuEpoch,
+    #[cfg(test)]
+    pub(super) manual_completion: AtomicBool,
     owner_active: AtomicBool,
     pub(super) ingress: Arc<CallbackIngress>,
     work: Mutex<PendingWork>,
@@ -301,6 +351,9 @@ impl GpuCallbackHub {
     pub fn new(epoch: GpuEpoch) -> Self {
         Self {
             epoch,
+            #[cfg(test)]
+            manual_completion: AtomicBool::new(false),
+            residency: Default::default(),
             owner_active: AtomicBool::new(false),
             ingress: Arc::default(),
             work: Mutex::default(),
@@ -389,6 +442,7 @@ impl GpuBoundary<'_> {
         let serial = work.serial;
         let result = Settlement::default();
         let clock = Arc::new(SubmissionClock {
+            retired: AtomicBool::new(false),
             submitted: nara_app::Instant::now(),
             last_poll_ns: AtomicU64::new(0),
             // Include preceding upload and compute work, even when it was
@@ -399,7 +453,6 @@ impl GpuBoundary<'_> {
         work.submissions.insert(
             serial,
             PendingSubmission {
-                #[cfg(not(target_family = "wasm"))]
                 clock: clock.clone(),
                 result: result.clone(),
                 verified: false,
@@ -424,6 +477,7 @@ impl GpuBoundary<'_> {
     pub(super) fn reject_submission(&self, ticket: SubmissionTicket) {
         let rejected = lock(&self.0.work).submissions.remove(&ticket.serial);
         if let Some(rejected) = rejected {
+            rejected.clock.retired.store(true, Ordering::Release);
             rejected.result.settle(GpuWorkStatus::Failed);
         }
     }
@@ -554,6 +608,10 @@ impl GpuBoundary<'_> {
             match event {
                 #[cfg(any(test, not(target_arch = "wasm32")))]
                 GpuEvent::Verified(ticket) if ticket.epoch == self.0.epoch => {
+                    #[cfg(test)]
+                    if self.0.manual_completion.load(Ordering::Acquire) {
+                        continue;
+                    }
                     self.verify(ticket, true)
                 }
                 #[cfg(any(test, target_arch = "wasm32"))]
@@ -653,6 +711,7 @@ impl GpuBoundary<'_> {
             let Some((_, done)) = work.submissions.pop_first() else {
                 break;
             };
+            done.clock.retired.store(true, Ordering::Release);
             done.result.settle(if done.failed {
                 GpuWorkStatus::Failed
             } else {

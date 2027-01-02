@@ -8,23 +8,48 @@ use crate::{
 
 use super::ViewTemporalContext;
 
-struct ViewSample<T> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    epoch: Option<std::num::NonZeroU64>,
+    source: crate::RenderFrameSourceGeneration,
     target: RenderTarget,
+    registration: u64,
+    view: RenderViewId,
+}
+impl Key {
+    fn new(frame: &RenderFramePacket, view: RenderViewId) -> Self {
+        Self {
+            epoch: frame.gpu_epoch(),
+            source: frame.source_generation(),
+            target: frame.temporal_target(),
+            registration: frame.image_registration().map_or_else(
+                || frame.window_generation().map_or(0, |g| g.0),
+                |r| r.generation(),
+            ),
+            view,
+        }
+    }
+}
+struct ViewSample<T> {
     camera: Entity,
     stamp: RenderPresentationStamp,
     sequence: u64,
     data: T,
+    settlement: Option<nara_render_frame::ViewSettlement>,
 }
-
-/// CPU history advances at submission, alongside the core camera history. The queue preserves
-/// that order even while more than one submission owns upload buffers or transient textures.
+impl<T> ViewSample<T> {
+    fn outcome(&self) -> Option<bool> {
+        self.settlement.as_ref().map_or(Some(true), |s| s.outcome())
+    }
+}
+/// Each instance owns one producer slot. Speculative samples can feed the next
+/// recording, while public committed reads skip unconfirmed and aborted writes.
 pub struct ViewHistory<T> {
-    submitted: HashMap<RenderViewId, ViewSample<T>>,
-    pending: HashMap<RenderViewId, ViewSample<T>>,
-    retired: Vec<RenderViewId>,
+    submitted: HashMap<Key, Vec<ViewSample<T>>>,
+    pending: HashMap<Key, ViewSample<T>>,
+    retired: Vec<Key>,
     recycled: HashMap<RenderViewId, T>,
 }
-
 impl<T> Default for ViewHistory<T> {
     fn default() -> Self {
         Self {
@@ -35,31 +60,41 @@ impl<T> Default for ViewHistory<T> {
         }
     }
 }
-
 impl<T> ViewHistory<T> {
     pub fn staged(&self, view: RenderViewId) -> Option<&T> {
-        self.pending.get(&view).map(|sample| &sample.data)
+        self.pending
+            .iter()
+            .find(|(k, _)| k.view == view)
+            .map(|(_, s)| &s.data)
     }
-
     pub fn submitted(&self, view: RenderViewId) -> Option<&T> {
-        self.submitted.get(&view).map(|sample| &sample.data)
+        self.submitted
+            .iter()
+            .filter(|(k, _)| k.view == view)
+            .flat_map(|(_, samples)| samples)
+            .filter(|s| s.outcome() == Some(true))
+            .max_by_key(|s| s.stamp.submission_id)
+            .map(|s| &s.data)
     }
-
     pub fn previous(
         &self,
         frame: &RenderFramePacket,
         view: &ExtractedView,
         temporal: ViewTemporalContext,
     ) -> Option<&T> {
-        let previous = self.submitted.get(&view.id)?;
+        let key = Key::new(frame, view.id);
+        let previous = self
+            .submitted
+            .get(&key)?
+            .iter()
+            .rev()
+            .find(|s| s.outcome() != Some(false))?;
         (!temporal.reset_geometry
             && previous.camera == view.camera_entity
-            && previous.target == temporal.target
-            && previous.stamp.source_generation == frame.source_generation()
+            && key.target == temporal.target
             && previous.sequence.checked_add(1) == Some(temporal.target_sequence))
         .then_some(&previous.data)
     }
-
     pub fn stage(
         &mut self,
         frame: &RenderFramePacket,
@@ -68,51 +103,47 @@ impl<T> ViewHistory<T> {
         data: T,
     ) {
         self.pending.insert(
-            view.id,
+            Key::new(frame, view.id),
             ViewSample {
-                target: temporal.target,
                 camera: view.camera_entity,
                 stamp: frame.presentation_stamp(),
                 sequence: temporal.target_sequence,
                 data,
+                settlement: frame.view_settlement(view.id).cloned(),
             },
         );
     }
-
     pub fn finish(&mut self, frame: &RenderFramePacket, submitted: bool) {
         let stamp = frame.presentation_stamp();
         let target = frame.temporal_target();
-        if submitted {
-            self.submitted.retain(|id, sample| {
-                sample.target != target || frame.views().iter().any(|view| view.id == *id)
+        if submitted && frame.history_outcome() == Some(true) {
+            self.submitted.retain(|key, _| {
+                key.target != target || frame.views().iter().any(|v| Key::new(frame, v.id) == *key)
             });
         }
         for view in frame.views() {
-            let pending = self
-                .pending
-                .remove(&view.id)
-                .filter(|sample| sample.stamp == stamp && sample.target == target);
-            if let Some(sample) = pending {
+            let key = Key::new(frame, view.id);
+            if let Some(sample) = self.pending.remove(&key).filter(|s| s.stamp == stamp) {
                 if submitted {
-                    if let Some(retired) = self.submitted.insert(view.id, sample) {
-                        self.recycled.insert(view.id, retired.data);
+                    let samples = self.submitted.entry(key).or_default();
+                    samples.push(sample);
+                    samples.retain(|s| s.outcome() != Some(false));
+                    if let Some(last) = samples.iter().rposition(|s| s.outcome() == Some(true))
+                        && last > 0
+                        && let Some(old) = samples.drain(..last).next_back()
+                    {
+                        self.recycled.insert(view.id, old.data);
                     }
-                } else if self.submitted.contains_key(&view.id) {
+                } else if self.submitted.contains_key(&key) {
                     self.recycled.insert(view.id, sample.data);
                 }
-            } else if submitted
-                && self
-                    .submitted
-                    .get(&view.id)
-                    .is_some_and(|sample| sample.target == target)
-            {
-                self.submitted.remove(&view.id);
+            } else if submitted && frame.history_outcome() == Some(true) {
+                self.submitted.remove(&key);
             }
         }
         self.recycled
-            .retain(|id, _| self.submitted.contains_key(id));
+            .retain(|id, _| self.submitted.keys().any(|k| k.view == *id));
     }
-
     pub fn take_recycled(&mut self, view: RenderViewId) -> Option<T> {
         self.recycled.remove(&view)
     }
@@ -144,12 +175,14 @@ impl<T> ViewHistory<T> {
         }
         self.retired.clear();
         self.retired
-            .extend(self.submitted.iter().filter_map(|(&id, sample)| {
-                let missing = !camera_exists(sample.camera)
+            .extend(self.submitted.iter().filter_map(|(&key, samples)| {
+                let missing = samples
+                    .last()
+                    .is_none_or(|sample| !camera_exists(sample.camera))
                     || (complete
-                        && !retained_target(sample.target)
-                        && !active.contains(&(sample.target, id)));
-                missing.then_some(id)
+                        && !retained_target(key.target)
+                        && !active.contains(&(key.target, key.view)));
+                missing.then_some(key)
             }));
     }
 
@@ -157,44 +190,38 @@ impl<T> ViewHistory<T> {
         if submitted {
             for view in &self.retired {
                 self.submitted.remove(view);
-                self.recycled.remove(view);
+                self.recycled.remove(&view.view);
             }
         }
         self.retired.clear();
     }
 
     pub fn retire_windows(&mut self) {
-        self.submitted
-            .retain(|_, sample| sample.target.window_id(None).is_none());
-        self.pending
-            .retain(|_, sample| sample.target.window_id(None).is_none());
-        self.recycled
-            .retain(|id, _| self.submitted.contains_key(id));
+        self.retire_matching(|t| t.window_id(None).is_some());
     }
-
     pub fn retire_target(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
-        let keep = |_: &RenderViewId, sample: &mut ViewSample<T>| {
-            sample.target != target || stamp.is_some_and(|stamp| sample.stamp != stamp)
-        };
-        self.submitted.retain(keep);
-        self.pending.retain(keep);
+        self.submitted.retain(|key, samples| {
+            if key.target == target {
+                samples.retain(|s| stamp.is_some_and(|stamp| s.stamp != stamp));
+            }
+            !samples.is_empty()
+        });
+        self.pending
+            .retain(|key, s| key.target != target || stamp.is_some_and(|stamp| s.stamp != stamp));
         self.recycled
-            .retain(|id, _| self.submitted.contains_key(id));
+            .retain(|id, _| self.submitted.keys().any(|k| k.view == *id));
     }
-
     pub fn retire_matching(&mut self, mut is_retired: impl FnMut(RenderTarget) -> bool) {
-        self.submitted
-            .retain(|_, sample| !is_retired(sample.target));
-        self.pending.retain(|_, sample| !is_retired(sample.target));
+        self.submitted.retain(|k, _| !is_retired(k.target));
+        self.pending.retain(|k, _| !is_retired(k.target));
         self.recycled
-            .retain(|id, _| self.submitted.contains_key(id));
+            .retain(|id, _| self.submitted.keys().any(|k| k.view == *id));
     }
-
     pub fn abort(&mut self) {
         self.finish_retirements(false);
-        for (id, sample) in self.pending.drain() {
-            if self.submitted.contains_key(&id) {
-                self.recycled.insert(id, sample.data);
+        for (key, sample) in self.pending.drain() {
+            if self.submitted.contains_key(&key) {
+                self.recycled.insert(key.view, sample.data);
             }
         }
     }

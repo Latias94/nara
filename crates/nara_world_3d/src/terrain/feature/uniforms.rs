@@ -51,7 +51,7 @@ impl TerrainUniform {
                 as f32,
             ((eye[2] / f64::from(field.size().y) + 0.5) * f64::from((field.rows() - 1) as u32))
                 as f32,
-            0.0,
+            view.temporal_mip_bias(),
             0.0,
         ];
         let config = &terrain.settings;

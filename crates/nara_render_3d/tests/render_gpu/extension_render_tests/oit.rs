@@ -297,3 +297,115 @@ fn weighted_oit_revealage_survives_thin_layers_in_both_orders() {
     assert!(render(false).abs_diff(render(true)) <= 2);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn e14_revealage_load_max_transmission_and_zero_fallback() {
+    struct ReadMask(wgpu::Buffer);
+    impl PostProcessPass for ReadMask {
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[Render3dShared::REACTIVE_MASK_LABEL]
+        }
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            pass: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let mask = pass.read(1)?.texture.unwrap();
+            assert_eq!(mask.format(), wgpu::TextureFormat::R8Unorm);
+            context.encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x: 0, y: 16, z: 0 },
+                    ..mask.as_image_copy()
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.0,
+                    layout: Default::default(),
+                },
+                wgpu::Extent3d {
+                    width: 32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            Ok(())
+        }
+    }
+    let gpu = request_gpu();
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let read = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.e14"),
+            PostProcessStage::BeforeToneMapping,
+            ReadMask(read.clone()),
+        )
+        .unwrap();
+    for (count, transmission, expected) in [
+        (0, 0., 0u8),
+        (1, 0., 128),
+        (2, 0., 191),
+        // Measure the weak writer alone, then both possible strength orders.
+        (0, 0.25, 64),
+        (2, 0.25, 191),
+        (2, 1., 255),
+        (0, 0., 0),
+    ] {
+        let transmit = transmission > 0.;
+        let mut world = scene_world();
+        world.insert_resource(TransparencyMode::WeightedBlendedOit);
+        for _ in 0..count {
+            layer(&mut world, true);
+        }
+        if transmit {
+            let glass = Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::rgba(1., 1., 1., transmission),
+                transmission_factor: transmission,
+                ..Default::default()
+            })
+            .unwrap();
+            spawn_quad(
+                &mut world,
+                Vec2::splat(0.2),
+                Vec3::NEG_Z,
+                StandardMaterial::from_asset(Arc::new(glass)),
+            );
+        }
+        let packet = frame(&mut world, MsaaSamples::X4);
+        let input = RenderInput::capture(&world, packet);
+        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+        let graph = report.graph_inspection(input.packet().target()).unwrap();
+        let occurrences = |name: &str| graph.passes.iter().filter(|p| p.name == name).count();
+        assert_eq!(
+            occurrences("nara.reactive.zero"),
+            usize::from(count == 0 && !transmit)
+        );
+        assert_eq!(occurrences("3d.oit_reactive"), usize::from(count > 0));
+        assert_eq!(occurrences("3d.material_reactive"), usize::from(transmit));
+        wait_for_submission(&gpu, report.submission);
+        let slice = read.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| sender.send(r).unwrap());
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let row = slice.get_mapped_range().unwrap();
+        assert!(row[16].abs_diff(expected) <= 1, "{:?}", &row[..32]);
+        if transmit && count > 0 {
+            assert!(
+                row[..16].iter().any(|v| v.abs_diff(191) <= 1),
+                "prior OIT contribution lost"
+            );
+        }
+        drop(row);
+        read.unmap();
+    }
+    renderer.check_errors().unwrap();
+}

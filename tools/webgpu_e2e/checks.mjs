@@ -271,9 +271,9 @@ export function measureExposure(frames) {
   return { samples: points.map((index) => ({ frame: index, ...frames[index].light })), views };
 }
 
-const WAVE11_PASSES = ["3d.velocity", "nara.3d.ssr", "nara.3d.taa", "3d.csm",
+const WAVE11_PASSES = ["3d.velocity", "nara.3d.ssr", "nara.reconstruct", "3d.csm",
   "3d.opaque_composite", "3d.scene_color_mips", "nara.2d.sprites"];
-const WAVE11_DRAWS = ["motionVectors", "fs_ssr", "fs_taa", "fs_sharpen", "csm",
+const WAVE11_DRAWS = ["motionVectors", "fs_ssr", "reconstruct", "fs_sharpen", "csm",
   "froxelLighting", "froxelComposite", "transmission", "skin2d"];
 const WAVE11_DISPATCHES = { "nara_gpu_particles_2d:cs_advance": 8,
   "nara_gpu_particles_2d:cs_plan": 1, "nara_gpu_particles_2d:cs_compact": 8 };
@@ -338,7 +338,7 @@ export function verifyWave11(gpu) {
     assert.ok(wave11FrameComplete(record), `Missing 2D particle output on frame ${index}`);
     assert.equal(scene.views, 2, "Expected the 3D gallery and a dedicated 2D camera viewport");
     assert.ok(WAVE11_PASSES.every((id) => scene.passes.includes(id)), `Missing graph pass on frame ${index}: ${scene.passes}`);
-    assert.ok(scene.passes.indexOf("nara.3d.ssr") < scene.passes.indexOf("nara.3d.taa"), "SSR did not precede TAA");
+    assert.ok(scene.passes.indexOf("nara.3d.ssr") < scene.passes.indexOf("nara.reconstruct"), "SSR did not precede TAA");
     assert.deepEqual(scene.engineAllocations, { buffers: 0, textures: 0 }, `Nara allocated GPU resources on frame ${index}`);
     assert.equal(allocations.buffers, last.wave11.allocations.buffers, `WebGPU allocated buffers on frame ${index}`);
     assert.equal(allocations.textures, last.wave11.allocations.textures, `WebGPU allocated textures on frame ${index}`);

@@ -624,7 +624,7 @@ impl Pipelines {
             transmission_layout: None,
             scene_color_mips: Default::default(),
             view_layouts: std::array::from_fn(|_| OnceLock::new()),
-            view_groups: super::view_pass::PlanState::from(PassBindings::new(128, 4)),
+            view_groups: super::view_pass::PlanState::from(PassBindings::rotating(128)),
             sky_layouts: Default::default(),
             geometry_layout: Default::default(),
             materials: Default::default(),

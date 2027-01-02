@@ -6,6 +6,148 @@ use crate::gpu::{
 
 use super::Settings;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod gpu_native {
+    use super::*;
+    use crate::gpu::{FrameReadback, RasterPipeline};
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn bloom_rejects_invalid_zero_motion_but_keeps_stationary_history() {
+        let gpu = crate::prepare_tests::gpu::shared_gpu(None);
+        let d = gpu.device();
+        let shader = |src: &'static str| {
+            d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bloom differential"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            })
+        };
+        let vertex = shader(crate::shader::builtin::POST_PROCESS);
+        let layouts = Layouts::new(d);
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let pipe = RasterPipeline {
+            vertex: (&vertex, "vs_main"),
+            layout: Some(&layouts.composite_exposure),
+            ..RasterPipeline::fullscreen(
+                "bloom validity",
+                &vertex,
+                "fs_extract_temporal",
+                &[Some(fmt.into()), Some(fmt.into())],
+            )
+        }
+        .create(d);
+        let texture = |width, height, format, usage| {
+            d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bloom fixture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                sample_count: 1,
+                mip_level_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let input = |pixels: &[u8; 32]| {
+            let t = texture(
+                4,
+                2,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            gpu.queue().write_texture(
+                t.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(16),
+                    ..Default::default()
+                },
+                t.size(),
+            );
+            t.create_view(&Default::default())
+        };
+        let src = input(&std::array::from_fn(
+            |i| if i / 4 % 2 == 0 { 255 } else { 0 },
+        ));
+        let prior = input(&[255; 32]);
+        // Identical 2x2 color quads. The right quad has valid stationary vectors.
+        let motion = input(&std::array::from_fn(|i| {
+            if i % 4 == 3 && i / 4 % 4 >= 2 { 255 } else { 0 }
+        }));
+        let extent = crate::Extent2d::new(4, 2).unwrap();
+        let mut values = Settings::new(
+            Default::default(),
+            extent,
+            [0., 0., 4., 2.],
+            crate::ViewportRect::from_extent(extent).unwrap(),
+            fmt,
+        );
+        values.bloom_history = 1;
+        values.bloom_velocity = 1;
+        values.motion_region = crate::ImageRegion::full(extent)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let uniform = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<Settings>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue()
+            .write_buffer(&uniform, 0, bytemuck::bytes_of(&values));
+        let groups = [
+            layouts.bind_texture(d, &src),
+            layouts.bind_uniform(d, &uniform),
+            layouts.bind_texture(d, &prior),
+            bind_unfiltered_texture(&layouts.unfiltered_textures, d, &motion),
+        ];
+        let views = [0, 1].map(|_| {
+            texture(
+                2,
+                1,
+                fmt,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            )
+            .create_view(&Default::default())
+        });
+        let mut encoder = d.create_command_encoder(&Default::default());
+        {
+            let attachments = views.each_ref().map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &attachments,
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipe);
+            for (i, g) in groups.iter().enumerate() {
+                pass.set_bind_group(i as u32, g, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
+        gpu.submit([encoder.finish()], &[]).unwrap();
+        for v in views {
+            let pixels = FrameReadback::default()
+                .read_texture(&gpu, v.texture(), std::time::Duration::from_secs(10))
+                .unwrap();
+            let red = |i: usize| u16::from_le_bytes([pixels[i], pixels[i + 1]]);
+            assert!(red(0) > 0 && red(0) < red(8), "{pixels:?}");
+        }
+    }
+}
+
 const SETTINGS_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<Settings>() as u64);
 
 /// Builds a fragment-visible buffer bind group layout entry without dynamic offsets.
@@ -59,10 +201,10 @@ pub(super) fn bind_unfiltered_texture(
 }
 
 pub(super) struct Layouts {
-    textures: wgpu::BindGroupLayout,
-    unfiltered_textures: wgpu::BindGroupLayout,
+    pub(super) textures: wgpu::BindGroupLayout,
+    pub(super) unfiltered_textures: wgpu::BindGroupLayout,
     uniforms: wgpu::BindGroupLayout,
-    linear_sampler: wgpu::Sampler,
+    pub(super) linear_sampler: wgpu::Sampler,
     pub(super) sample: wgpu::PipelineLayout,
     pub(super) with_settings: wgpu::PipelineLayout,
     pub(super) composite_bloom: wgpu::PipelineLayout,

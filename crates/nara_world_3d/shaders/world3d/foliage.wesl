@@ -134,9 +134,11 @@ struct BladeVertex {
     @location(0) point_from_eye: vec3f,
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) terrain_normal: vec3f,
-    @location(3) height_fraction: f32,
+    @if(PER_SAMPLE) @location(3) @interpolate(perspective, sample) height_fraction: f32,
+    @else @location(3) height_fraction: f32,
     @location(4) @interpolate(flat) packed_variation: u32,
-    @location(5) blade_side: f32,
+    @if(PER_SAMPLE) @location(5) @interpolate(perspective, sample) blade_side: f32,
+    @else @location(5) blade_side: f32,
     @location(6) @interpolate(flat) across: vec3f,
     @location(7) @interpolate(flat) packed_ground_species: u32,
 }
@@ -475,9 +477,12 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
 
 struct VelocityVertex {
     @invariant @builtin(position) position: vec4f,
-    @location(0) current: vec4f,
-    @location(1) previous: vec4f,
-    @location(2) shape: vec2f,
+    @if(PER_SAMPLE) @location(0) @interpolate(perspective, sample) current: vec4f,
+    @else @location(0) current: vec4f,
+    @if(PER_SAMPLE) @location(1) @interpolate(perspective, sample) previous: vec4f,
+    @else @location(1) previous: vec4f,
+    @if(PER_SAMPLE) @location(2) @interpolate(perspective, sample) shape: vec2f,
+    @else @location(2) shape: vec2f,
     @location(3) @interpolate(flat) species_variation: vec2u,
 }
 
@@ -504,7 +509,8 @@ struct VelocityVertex {
         return vec4f(0.0);
     }
     let delta = (input.current.xy / input.current.w - input.previous.xy / input.previous.w) * vec2f(0.5, -0.5);
-    return vec4f(clamp(delta, vec2f(-65504.0), vec2f(65504.0)), 0.0, 0.0);
+    let depth = select(input.previous.w, dot(input.previous, grass.previous_clip_to_view_depth), grass.cell_origin.z != 0u);
+    return vec4f(clamp(delta, vec2f(-65504.0), vec2f(65504.0)), log2(depth), 1.0);
 }
 
 fn clip_species(side: f32, height: f32, species: u32, variation: u32) {

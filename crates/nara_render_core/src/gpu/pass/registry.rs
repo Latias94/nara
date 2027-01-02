@@ -22,6 +22,8 @@ use crate::{
 use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPass};
 
 mod execution;
+#[cfg(not(target_family = "wasm"))]
+mod native;
 mod presentation;
 
 const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
@@ -50,6 +52,8 @@ struct WindowPresentation {
     snapshots: super::TargetPresentations,
 }
 
+type ReconstructionFactory = fn() -> Box<dyn crate::gpu::ReconstructionPass>;
+
 /// Device-local world renderers, post-process effects, and overlays.
 ///
 /// A desktop plugin can initialize this registry as a `NonSend` during app configuration.
@@ -57,9 +61,17 @@ struct WindowPresentation {
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
+    overlay_mask: Option<(
+        wgpu::RenderPipeline,
+        crate::gpu::BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    )>,
+    pub(in crate::gpu) receipts: Vec<(WindowId, RenderPresentationStamp, bool)>,
+    #[cfg(not(target_family = "wasm"))]
+    adapters: native::Adapters,
     #[cfg(not(target_family = "wasm"))]
     native_reconstruction: Option<Box<dyn crate::gpu::NativeReconstructionDispatcher>>,
     reconstruction: Option<Box<dyn crate::gpu::ReconstructionPass>>,
+    reconstruction_factory: Option<ReconstructionFactory>,
     atlas_mounts: Vec<AtlasMount>,
     pub(in crate::gpu) producers:
         HashMap<Handle<RenderImage2d>, crate::gpu::producer::ProducerEntry>,
@@ -83,6 +95,16 @@ struct AtlasMount {
 }
 
 impl RenderPassRegistry {
+    pub fn set_reconstruction_factory(&mut self, factory: ReconstructionFactory) {
+        self.reconstruction_factory = Some(factory);
+    }
+    pub(in crate::gpu) fn initialize_reconstruction(&mut self) {
+        if self.reconstruction.is_none()
+            && let Some(create) = self.reconstruction_factory
+        {
+            self.reconstruction = Some(create());
+        }
+    }
     pub fn register_reconstruction(
         &mut self,
         pass: impl crate::gpu::ReconstructionPass,
@@ -393,7 +415,9 @@ impl RenderPassRegistry {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn supports_pipelined_execution(&self) -> bool {
-        self.reconstruction.is_none()
+        self.reconstruction
+            .as_ref()
+            .is_none_or(|p| p.supports_pipelined_execution())
             && self.native_reconstruction.is_none()
             && self.producers.values().all(|entry| {
                 entry.producer.supports_pipelined_execution()
@@ -472,9 +496,14 @@ impl RenderPassRegistry {
                 )
             })
             .collect::<Vec<_>>();
+        let reconstruction = self
+            .reconstruction
+            .map(|p| p.into_thread_pass().expect("opted-in reconstruction"));
         Box::new(move || Self {
+            adapters: Default::default(),
             native_reconstruction: None,
-            reconstruction: None,
+            reconstruction: reconstruction.map(|restore| restore()),
+            reconstruction_factory: self.reconstruction_factory,
             producers: producers
                 .into_iter()
                 .map(|(id, producer, state)| {
@@ -483,6 +512,8 @@ impl RenderPassRegistry {
                 .collect(),
             atlas_mounts: self.atlas_mounts,
             view_transfers: self.view_transfers,
+            overlay_mask: self.overlay_mask,
+            receipts: self.receipts,
             windows: self.windows,
             image_outputs: self.image_outputs,
             overlays: overlays
@@ -640,6 +671,7 @@ impl RenderPassRegistry {
                     "duplicate native reconstruction registry",
                 ));
             }
+            self.adapters = std::mem::take(&mut pending.adapters);
             self.native_reconstruction = pending.native_reconstruction.take();
         }
         if let Some(pass) = pending.reconstruction.take() {
@@ -648,6 +680,9 @@ impl RenderPassRegistry {
         self.producers.extend(pending.producers.drain());
         #[cfg(not(target_family = "wasm"))]
         self.view_transfers.extend(pending.view_transfers.drain());
+        if let Some(factory) = pending.reconstruction_factory.take() {
+            self.reconstruction_factory = Some(factory);
+        }
         self.views.append(&mut pending.views);
         self.overlays.append(&mut pending.overlays);
         self.view_overlays.append(&mut pending.view_overlays);

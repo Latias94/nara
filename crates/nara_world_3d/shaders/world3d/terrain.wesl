@@ -39,7 +39,7 @@ struct Terrain {
     coverage: vec4u, // Rect offset/count, hole bitset and shadow directory offsets.
     edge_steps: vec4f, // -X, -Z, +X, +Z max outer step. Zero means no neighbor.
     edge_half: vec4f, // -X, -Z, +X, +Z min(self, neighbor) clipmap half-resolution.
-    edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), reserved (zw).
+    edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), material mip bias (z), reserved (w).
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     layers: array<Layer, 16>,
     texture_masks: array<vec4u, 4>,
@@ -448,8 +448,9 @@ fn sample_layer(
         let basis = axes[axis];
         let project = transpose(basis);
         let uv = (project * (position * scale + material.phase_cliff.xyz)).xy;
-        let du = (project * dx).xy;
-        let dv = (project * dy).xy;
+        let bias_scale = exp2(surface.edge_camera.z);
+        let du = (project * dx).xy * bias_scale;
+        let dv = (project * dy).xy * bias_scale;
         if (flags & 1u) != 0u {
             var color = textureSampleGrad(layer_albedo, layer_sampler, uv, layer, du * scale, dv * scale).rgb;
             let footprint = max(length(du), length(dv)) * scale;

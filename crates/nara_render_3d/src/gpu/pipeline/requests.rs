@@ -92,13 +92,23 @@ impl MaterialRequests {
             cloud,
             view.view_reflected,
         );
+        let reactive = matches!(
+            pass,
+            DrawPass::SurfaceReplay(_, crate::gpu::reflectance::SurfaceReplay::Reactive)
+        );
         if self.concrete.is_some() {
-            for batch in view.all_opaque() {
+            for batch in if reactive {
+                view.reactive_materials()
+            } else {
+                view.surface_batches(true)
+            } {
                 self.add_stock(scene, batch, pass, flags);
             }
         }
         for sample in &view.materials {
-            if sample.layer < DrawLayer::TransparentWithZWrite {
+            if (reactive && sample.layer >= DrawLayer::SceneColorOpaque)
+                || (!reactive && sample.layer <= DrawLayer::TransparentWithZWrite)
+            {
                 self.add(scene, sample.index, pass, flags, sample.mesh.indirect);
             }
         }

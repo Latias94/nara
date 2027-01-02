@@ -6,7 +6,7 @@ use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderTarget,
     ViewMapping3d,
-    gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},
+    gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext},
 };
 use nara_render_data_3d::{cascade_fit::fit_cascade, local_shadows::projection_margin};
 use nara_scene::spatial::Frustum;
@@ -78,7 +78,9 @@ impl Depth {
         Self::allocate(context, side, "nara_3d_persistent_cascades", usage)
     }
     fn new_static(context: &mut RenderPassContext<'_>, side: u32) -> Self {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
         Self::allocate(context, side, "nara_3d_persistent_static_cascades", usage)
     }
     fn allocate(
@@ -218,8 +220,33 @@ pub enum CascadeRedraw {
     Settings,
     Light,
     Casters,
+    Origin,
     Animated,
     Projection,
+}
+
+impl CascadeRedraw {
+    const COUNT: usize = Self::Projection as usize + 1;
+}
+
+fn reason_counts(reasons: [Option<CascadeRedraw>; CASCADE_COUNT]) -> [u8; CascadeRedraw::COUNT] {
+    let mut counts = [0; CascadeRedraw::COUNT];
+    for cause in reasons.into_iter().flatten() {
+        counts[cause as usize] += 1;
+    }
+    counts
+}
+
+// Static page identity is independent of render resolution and temporal sampling.
+type StaticCasters = (u64, ViewVisibility, [u64; 3]);
+fn static_change(previous: &StaticCasters, current: &StaticCasters) -> Option<CascadeRedraw> {
+    if previous.2 != current.2 {
+        Some(CascadeRedraw::Origin)
+    } else if previous != current {
+        Some(CascadeRedraw::Casters)
+    } else {
+        None
+    }
 }
 
 /// Per-layer counts and primary redraw causes for the last submitted view.
@@ -239,6 +266,9 @@ pub struct CascadeStats {
     /// Cascades that ran a dynamic overlay pass (`LoadOp::Load`) over cached static depth.
     pub dynamic_overlay_cascades: [u8; CASCADE_COUNT],
     /// Static-page invalidation reasons per cascade (`None` when reused or cache disabled).
+    pub final_invalidations: [u8; CascadeRedraw::COUNT],
+    /// Static base pages only, indexed by CascadeRedraw, excluding dynamic overlays.
+    pub static_invalidations: [u8; CascadeRedraw::COUNT],
     pub static_reasons: [Option<CascadeRedraw>; CASCADE_COUNT],
 }
 
@@ -268,8 +298,45 @@ fn stable_feature_key(stability: &crate::ShadowStability) -> StableFeatureKey {
     }
 }
 
+// A committed cache and every in-flight candidate own their page until physical
+// retirement. The pool is scoped to one transaction chain and one resolution.
+#[derive(Default)]
+struct DepthPages {
+    banks: [std::sync::Mutex<Vec<Arc<Depth>>>; 2],
+}
+impl DepthPages {
+    fn acquire(
+        &self,
+        base: bool,
+        limit: usize,
+        allocate: impl FnOnce() -> Arc<Depth>,
+    ) -> super::GpuResult<Arc<Depth>> {
+        let mut pages = self.banks[usize::from(base)]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Shrink only idle pages after a budget downgrade. A page with a lease
+        // in HistoryCandidates (including an aborted candidate) cannot be reused.
+        while pages.len() > limit {
+            let Some(i) = pages.iter().position(|p| Arc::strong_count(p) == 1) else {
+                return Err(nara_render_core::gpu::WgpuRenderError::TargetsBusy);
+            };
+            pages.swap_remove(i);
+        }
+        if let Some(idle) = pages.iter().find(|p| Arc::strong_count(p) == 1) {
+            return Ok(idle.clone());
+        }
+        if pages.len() == limit {
+            return Err(nara_render_core::gpu::WgpuRenderError::TargetsBusy);
+        }
+        let page = allocate();
+        pages.push(page.clone());
+        Ok(page)
+    }
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Cache {
+    pages: Option<Arc<DepthPages>>,
     pub(super) depth: Arc<Depth>,
     pub(super) static_depth: Option<Arc<Depth>>,
     pub(super) stats: CascadeStats,
@@ -287,7 +354,7 @@ pub(super) struct Cache {
     ),
     light: (Option<nara_ecs::Entity>, Vec3, Vec3, [f32; 2]),
     casters: (u64, ViewVisibility, Vec3),
-    static_casters: (u64, ViewVisibility, [u64; 3]),
+    static_casters: StaticCasters,
     had_shadow_fades: bool,
     projections: [(Mat4, Vec3); CASCADE_COUNT],
     pub(super) features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
@@ -343,12 +410,13 @@ impl Cache {
 
     pub(super) fn prepare(
         context: &mut RenderPassContext<'_>,
-        history: &mut ViewHistory<Self>,
+        history: &mut super::history::Producer<Self>,
         record: super::ViewRecord<'_>,
         temporal: crate::ViewTemporalContext,
         driven: super::GpuDrivenConfig,
         features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
-    ) -> Self {
+        budget: nara_render_core::gpu::RenderMemoryBudget,
+    ) -> super::GpuResult<Self> {
         use CascadeRedraw::*;
         let scene = record.scene;
         let plan = &record.batches.shadows;
@@ -380,10 +448,15 @@ impl Cache {
         let stable_features: [Vec<StableFeatureKey>; CASCADE_COUNT] =
             std::array::from_fn(|i| features[i].iter().map(stable_feature_key).collect());
         let id = record.view.id;
-        let old = history.previous(context.frame, record.view, temporal);
-        let storage = history
-            .submitted(id)
-            .filter(|s| s.depth.view.texture().width() == side);
+        let old = history.prior(context, record.view, temporal);
+        let handle = context.view_plan(id).and_then(|p| p.transaction);
+        let transactional = handle.is_some();
+        let storage = (if transactional {
+            old
+        } else {
+            history.submitted(id)
+        })
+        .filter(|s| s.depth.view.texture().width() == side);
         let plan_meta = (
             temporal.target,
             record.view.camera_entity,
@@ -455,8 +528,13 @@ impl Cache {
                 Some(s) if light != s.light => Light,
                 Some(s)
                     if use_static_cache
-                        && (static_casters != s.static_casters
-                            || has_shadow_fades
+                        && let Some(change) = static_change(&s.static_casters, &static_casters) =>
+                {
+                    change
+                }
+                Some(s)
+                    if use_static_cache
+                        && (has_shadow_fades
                             || s.had_shadow_fades
                             || stable_features[i] != s.stable_features[i]) =>
                 {
@@ -497,13 +575,65 @@ impl Cache {
             static_redrawn_cascades: invalid.map(|r| u8::from(use_static_cache && r.is_some())),
             static_reused_cascades: invalid.map(|r| u8::from(use_static_cache && r.is_none())),
             dynamic_overlay_cascades: actions.map(|a| u8::from(a.needs_dynamic_overlay())),
+            final_invalidations: reason_counts(reasons),
+            static_invalidations: reason_counts(invalid.map(|r| r.filter(|_| use_static_cache))),
             static_reasons: invalid.map(|r| r.filter(|_| use_static_cache)),
         };
-        let depth =
-            storage.map_or_else(|| Arc::new(Depth::new(context, side)), |s| s.depth.clone());
-        let static_depth = use_static_cache.then(|| {
-            static_storage.map_or_else(|| Arc::new(Depth::new_static(context, side)), Arc::clone)
+        // A camera cut invalidates content, but does not change storage ownership.
+        let pages = handle.map(|tx| {
+            history
+                .parent(tx)
+                .filter(|s| s.resolution == side)
+                .and_then(|s| s.pages.clone())
+                .unwrap_or_default()
         });
+        let limit = usize::from(
+            nara_render_core::gpu::HistoryVersionPoolConfig::for_preset(budget.preset)
+                .version_count(),
+        );
+        let mut page = |old: Option<&Arc<Depth>>,
+                        dirty: [bool; CASCADE_COUNT],
+                        base: bool|
+         -> super::GpuResult<Arc<Depth>> {
+            if let Some(depth) = old
+                && (!transactional || !dirty.contains(&true))
+            {
+                return Ok(depth.clone());
+            }
+            let mut allocate = || {
+                Arc::new(if base {
+                    Depth::new_static(context, side)
+                } else {
+                    Depth::new(context, side)
+                })
+            };
+            let depth = match &pages {
+                Some(pool) => pool.acquire(base, limit, allocate)?,
+                None => allocate(),
+            };
+            if let Some(old) = old {
+                for (i, redraw) in dirty.into_iter().enumerate() {
+                    if !redraw {
+                        copy_cascade_layer(
+                            context.encoder,
+                            old.view.texture(),
+                            depth.view.texture(),
+                            i as u32,
+                            side,
+                        );
+                    }
+                }
+            }
+            Ok(depth)
+        };
+        let depth = page(
+            storage.map(|s| &s.depth),
+            reasons.map(|r| r.is_some()),
+            false,
+        )?;
+        let static_depth = use_static_cache
+            .then(|| page(static_storage, invalid.map(|r| r.is_some()), true))
+            .transpose()?;
         // WebGPU retains this token until VerifyWeb settles a reusable write.
         let mut pending = std::sync::Weak::new();
         if cfg!(target_family = "wasm")
@@ -517,8 +647,9 @@ impl Cache {
             pending = Arc::downgrade(&token);
             context.retain_for_submission(token);
         }
-        Self {
+        Ok(Self {
             pending,
+            pages,
             depth,
             static_depth,
             stats,
@@ -542,7 +673,7 @@ impl Cache {
             stable_features,
             animated,
             plan_meta,
-        }
+        })
     }
 }
 

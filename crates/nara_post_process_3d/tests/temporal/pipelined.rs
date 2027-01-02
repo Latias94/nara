@@ -154,6 +154,7 @@ fn first_frame_ssr_replay_follows_depth_writers_in_both_target_orders() {
             for image in [primary, rtt, written] {
                 let target = RenderFrameTarget::Image(image);
                 let passes = output.report.pass_ids(target);
+                assert!(!passes.contains(&PassId("nara.color_grading")));
                 assert_eq!(output.report.view_count(target), 1);
                 assert!(passes.contains(&PassId("nara.3d.ssr")));
                 assert!(passes.contains(&PassId("3d.reflectance")));
@@ -205,7 +206,7 @@ impl RenderFeature3d for Probe {
     }
 }
 
-fn render(gpu: GpuContext, mode: RenderThreadingMode) -> Vec<Vec<u8>> {
+fn render(gpu: GpuContext, mode: RenderThreadingMode, exposure: f32) -> Vec<Vec<u8>> {
     let mut app = App::new();
     app.add_plugins(Render3dPlugins).unwrap();
     app.add_plugins((
@@ -258,7 +259,7 @@ fn render(gpu: GpuContext, mode: RenderThreadingMode) -> Vec<Vec<u8>> {
         InkCreaseSettings3d::default(),
         FxaaSettings::default(),
         ColorGradingSettings {
-            exposure: 0.35,
+            exposure,
             ..Default::default()
         },
     ));
@@ -329,15 +330,16 @@ fn render(gpu: GpuContext, mode: RenderThreadingMode) -> Vec<Vec<u8>> {
             assert!(runner.flush_and_sync().unwrap().is_none());
             assert_eq!(output.report.threading_status, status);
             let passes = output.report.pass_ids(target);
+            assert!(!passes.contains(&PassId("nara.color_grading")));
             for name in [
                 "3d.csm",
                 "nara.3d.ssr",
-                "nara.3d.taa",
+                "nara.reconstruct",
                 "nara.3d.motion_blur",
                 "nara.3d.depth_of_field",
                 "nara.3d.painterly",
                 "nara.3d.ink_crease",
-                "nara.color_grading",
+                "nara.composite",
                 "nara.fxaa",
             ] {
                 assert!(
@@ -397,8 +399,18 @@ fn render(gpu: GpuContext, mode: RenderThreadingMode) -> Vec<Vec<u8>> {
 fn pipelined_3d_shadows_and_camera_effects_match_serial_across_barriers() {
     let gpu = OffscreenRunner::request_gpu(None, None).unwrap();
     eprintln!("{:?}", gpu.adapter().get_info());
-    let reference = render(gpu.clone(), SingleThreaded);
-    let actual = render(gpu, Pipelined);
+    let neutral = render(gpu.clone(), SingleThreaded, 0.);
+    let reference = render(gpu.clone(), SingleThreaded, 0.35);
+    for (graded, original) in reference.iter().zip(neutral) {
+        assert!(
+            graded
+                .iter()
+                .zip(original)
+                .any(|(a, b)| *a > b.saturating_add(2)),
+            "fused grading must brighten the serial reference"
+        );
+    }
+    let actual = render(gpu, Pipelined, 0.35);
     assert_ne!(actual[2], actual[3]);
     for (a, b) in actual.iter().zip(reference) {
         assert_eq!(a.len(), b.len());

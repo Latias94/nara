@@ -517,11 +517,11 @@ async function wave11Canvas() {
   return { ...browser, canvas, device };
 }
 
-function drawTaa(device, encoder, input, previous, current) {
+function drawTaa(device, encoder, input, previous, current, entryPoint = "fs_tier1") {
   const taa = encoder.beginRenderPass({ colorAttachments: [{ view: current }] });
-  taa.setPipeline(device.createRenderPipeline({ fragment: { entryPoint: "fs_taa" } }));
-  taa.setBindGroup(0, device.createBindGroup({ label: "nara_camera_post", entries: [
-    { binding: 1, resource: input }, { binding: 5, resource: previous },
+  taa.setPipeline(device.createRenderPipeline({ fragment: { entryPoint } }));
+  taa.setBindGroup(0, device.createBindGroup({ label: entryPoint, entries: [
+    { binding: 2, resource: input }, { binding: 7, resource: previous },
   ] }));
   taa.draw(3);
 }
@@ -651,7 +651,7 @@ test("Wave 11 collects presented scene, GPU draws, disjoint light uploads and ac
     data.setUint32(4, 100 + frame, true);
     skin.drawIndirect(indirect, 0);
     api.wave11View(frame, frame === 0, [10_000, 3, 11], [10_000, 3, 11], [], [], [0, -1 / 6], [0, -1 / 6], true);
-    api.wave11Scene("3d.velocity,nara.3d.taa", 2, 24, 0n, 0n, 0n, [0, 0, 0], [0, 0, 0], 1.55, [0, 0, 0, 1]);
+    api.wave11Scene("3d.velocity,nara.reconstruct", 2, 24, 0n, 0n, 0n, [0, 0, 0], [0, 0, 0], 1.55, [0, 0, 0, 1]);
     const proof = device.createBuffer({ label: "nara_submission_proof", size: 4 });
     device.queue.submit([targetEncoder.finish(), encoder.finish()]);
     api.presented(frame, 1n, 1n, 11n, 42n, false);
@@ -691,7 +691,7 @@ test("Wave 11 rejects TAA aliasing through distinct views of the same subresourc
   assert.notEqual(previous, input);
   api.beginFrame(0, 0);
   const encoder = device.createCommandEncoder();
-  drawTaa(device, encoder, input, previous, view(0, 1));
+  drawTaa(device, encoder, input, previous, view(0, 1), "fs_tier0");
   device.queue.submit([encoder.finish()]);
   const { taa } = api.state.gpu.frames[0].wave11;
   assert.equal(taa.input, taa.previous);
@@ -759,14 +759,14 @@ function wave11Run() {
       indirect: { nara_sprite_tile: 1 },
       wave11: {
         scene: { views: 2, instances: 42, passes: ["3d.velocity", "3d.csm", "3d.opaque_composite",
-          "3d.scene_color_mips", "nara.3d.ssr", "nara.3d.taa", "nara.2d.sprites"],
+          "3d.scene_color_mips", "nara.3d.ssr", "nara.reconstruct", "nara.2d.sprites"],
         spinner: [Math.min(frame, 32), 0, 0, 1], origin: { generation, offset: shift, delta: shift },
         engineAllocations: { buffers: 0, textures: 0 }, ior: frame === WAVE11_NEUTRAL_FRAME ? 1 : 1.55 },
         view: { index: frame, reset: !frame, eye, prevEye: eye, clip: Array(16).fill(frame % 8),
           prevClip: Array(16).fill(Math.max(0, frame - 1) % 8), csm: true,
           jitter: jitters[frame % 8], prevJitter: jitters[Math.max(0, frame - 1) % 8] },
         taa: { input: 800, previous: frame % 2 + 1, current: (frame + 1) % 2 + 1 },
-        draws: { motionVectors: 1, fs_ssr: 1, fs_taa: 1, fs_sharpen: 1, csm: 9,
+        draws: { motionVectors: 1, fs_ssr: 1, reconstruct: 1, fs_sharpen: 1, csm: 9,
           froxelLighting: 1, froxelComposite: 1, transmission: 1, skin2d: 1 },
         froxelStages: [...froxelStages],
         csmLayers: 3,

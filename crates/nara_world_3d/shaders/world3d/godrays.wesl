@@ -58,7 +58,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let texel = volume_texel(rays.view, textureDimensions(opaque_depth), uv);
+    let texel = volume_texel(rays.view, uv);
     let ray = volume_ray(rays.view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
     let end = volume_end(ray, depth, rays.view.reprojection.x);
@@ -82,7 +82,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let phase = henyey_greenstein(dot(ray.direction, rays.sun_direction.xyz), rays.scattering.y);
     let result = min(rays.radiance.rgb * (scattering * phase), vec3f(65504.0));
     let hit = select(-1.0, weighted_distance / max(scattering, 1e-5), scattering > 1e-5);
-    if all(id.xy < textureDimensions(geometry_output)) {
+    if rays.view.temporal.w != 0u {
         textureStore(geometry_output, id.xy, volume_geometry(rays.view, ray, hit, end, depth));
     }
     textureStore(shaft_output, id.xy, vec4f(result, 0.0));
@@ -95,7 +95,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let texel = volume_texel(rays.view, textureDimensions(opaque_depth), uv);
+    let texel = volume_texel(rays.view, uv);
     let ray = volume_ray(rays.view, texel);
     let result = reproject_volume(rays.view, vec2i(id.xy), ray, shaft_color, geometry, history_color, history_geometry);
     textureStore(shaft_output, id.xy, result);

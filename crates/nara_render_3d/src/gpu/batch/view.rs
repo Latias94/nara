@@ -59,13 +59,15 @@ fn visibility_clip(
     viewport: nara_render_core::ViewportRect,
     jitter: Option<crate::TemporalJitter3d>,
 ) -> nara_core::Mat4 {
-    let Some(jitter) = jitter.filter(|jitter| jitter.enabled) else {
-        return clip;
+    // Capture precedes admission. Cover half a render pixel at the minimum 25% scale
+    // (including integer rounding) and any wider authored native jitter. Keep clip stable.
+    let native = jitter
+        .filter(|j| j.enabled)
+        .map_or(0., |j| j.finite_scale().abs());
+    let scale = |extent: u32| {
+        let margin = (native / extent as f32).max(1.0 / (extent / 4).max(1) as f32);
+        (1.0 + margin).recip()
     };
-    // Halton samples are within half a pixel before scaling. Include both signs on each axis
-    // so planning and capture are conservative before the submitted sample index is known.
-    let margin = jitter.finite_scale().abs();
-    let scale = |extent: u32| (1.0 + margin / extent as f32).recip();
     nara_core::Mat4::from_scale(nara_core::Vec3::new(
         scale(viewport.physical_width),
         scale(viewport.physical_height),
@@ -413,6 +415,49 @@ impl ViewBatches {
 
     pub(in crate::gpu) fn transmission_writes_depth(&self) -> bool {
         self.transmission_opaque < self.transparent_z_write
+    }
+
+    // Keep the upload stream contiguous. Only the replay iterator follows color order.
+    pub(in crate::gpu) fn surface_replay(
+        &self,
+        final_surface: bool,
+        reactive: bool,
+    ) -> impl Iterator<Item = &DrawBatch> + Clone {
+        let early = if reactive {
+            &[][..]
+        } else {
+            self.surface_batches(false)
+        };
+        let late = final_surface || reactive;
+        early
+            .iter()
+            .chain(
+                late.then(|| self.transparent_z_write())
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                late.then(|| self.transmission_opaque())
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                reactive
+                    .then(|| &self.batches[self.transparent..self.oit])
+                    .into_iter()
+                    .flatten(),
+            )
+    }
+    pub(in crate::gpu) fn surface_batches(&self, final_surface: bool) -> &[DrawBatch] {
+        &self.batches[..if final_surface {
+            self.transparent
+        } else {
+            self.transmission_opaque
+        }]
+    }
+
+    pub(in crate::gpu) fn reactive_materials(&self) -> &[DrawBatch] {
+        &self.batches[self.transmission_opaque..self.oit]
     }
 
     pub(in crate::gpu) fn all_opaque(&self) -> &[DrawBatch] {

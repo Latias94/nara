@@ -215,6 +215,34 @@ impl SurfacePipeline {
         }
     }
 
+    pub(super) fn reactive(
+        &mut self,
+        device: &wgpu::Device,
+        key: PipelineKey,
+    ) -> wgpu::RenderPipeline {
+        let max = wgpu::BlendComponent {
+            operation: wgpu::BlendOperation::Max,
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+        };
+        self.pipelines
+            .entry(key)
+            .or_insert_with(|| {
+                key.create(
+                    device,
+                    "cloud reactive",
+                    &self.shader,
+                    "fs_reactive",
+                    &self.layout,
+                    Some(wgpu::BlendState {
+                        color: max,
+                        alpha: max,
+                    }),
+                    self.pipeline_cache.as_ref(),
+                )
+            })
+            .clone()
+    }
     pub(crate) fn resident(&self, key: PipelineKey) -> bool {
         self.pipelines.contains_key(&key)
     }

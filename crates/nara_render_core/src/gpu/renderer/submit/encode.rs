@@ -287,7 +287,8 @@ impl Renderer {
                     && let Some((_, packet)) = &entry.state.committed
                     && !entry.state.pending
                 {
-                    frame.packet = packet.clone();
+                    frame.packet.reuse_image_production(packet);
+                    self.resources.journal.reuse_production(&frame.packet);
                 }
                 if target.is_none()
                     && let Some((image, output)) = recorded_outputs.images.last()
@@ -400,6 +401,7 @@ impl Renderer {
             let submitted_at = timing
                 .as_ref()
                 .map(|_| nara_app::profiling::TraceInstant::now());
+            self.resources.journal.recorded();
             let (ticket, submission, staging_maps) = {
                 nara_app::profile_scope!("nara.render.queue_submit");
                 context.submit_owned_with_staging(
@@ -409,6 +411,23 @@ impl Renderer {
                     self.resources.uploads.recording_staging(),
                 )?
             };
+            for (frame, _) in &active_jobs {
+                for view in &frame.explicit_plans {
+                    if let Some(handle) = frame.plans[view].transaction {
+                        crate::gpu::HistoryHook::submitted(
+                            &mut self.passes,
+                            handle.id(),
+                            ticket.ticket(),
+                        );
+                    }
+                }
+            }
+            self.resources.journal.submitted(
+                &ticket,
+                targets.iter().map(|t| t.packet.temporal_target()),
+                &mut self.passes,
+            );
+            retired_submission = Some(ticket.clone());
             self.resources.uploads.finish_mapped(staging_maps);
             if should_commit_migrations {
                 self.resources
@@ -503,6 +522,10 @@ impl Renderer {
         if !committed_migrations {
             self.resources.images.rollback_pending_migrations();
         }
+        let peak = context.callbacks().peak_residency();
+        for report in &mut self.resources.journal.reports {
+            report.resident_peak_bytes = report.resident_peak_bytes.max(peak);
+        }
         let report = rendered.as_ref().ok();
         self.resources.end_frame(
             context,
@@ -515,6 +538,9 @@ impl Renderer {
                 .or(retired_submission.as_ref()),
         );
         if rendered.is_err() {
+            if let Some(ticket) = retired_submission.as_ref() {
+                self.resources.journal.reject_submission(ticket);
+            }
             self.passes.abort_frame();
             for (image, output) in &images {
                 if !self.passes.producers.contains_key(&image.image())

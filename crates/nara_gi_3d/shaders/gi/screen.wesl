@@ -1,16 +1,19 @@
 import package::gi::numeric::{finite, finite_channels};
 
+// GPU ABI of nara_render_core::gpu::RegionUniform.
+struct ImageRegionUniform { active_rect: vec4u, allocation: vec4u }
+
 struct ScreenCamera {
     relative_to_clip: mat4x4f,
     clip_to_relative: mat4x4f,
-    viewport: vec4u,
+    region: ImageRegionUniform,
     forward: vec4f,
     eye: vec4f,
 }
 
 fn on_screen(camera: ScreenCamera, pixel: vec2i) -> bool {
-    let local = pixel - vec2i(camera.viewport.xy);
-    return all(local >= vec2i(0)) && all(local < vec2i(camera.viewport.zw));
+    let local = pixel - vec2i(camera.region.active_rect.xy);
+    return all(local >= vec2i(0)) && all(local < vec2i(camera.region.active_rect.zw));
 }
 
 fn raster_position(camera: ScreenCamera, clip: vec4f) -> vec3f {
@@ -20,7 +23,7 @@ fn raster_position(camera: ScreenCamera, clip: vec4f) -> vec3f {
     }
     let ndc = clip.xyz / clip.w;
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    return vec3f(vec2f(camera.viewport.xy) + uv * vec2f(camera.viewport.zw), ndc.z);
+    return vec3f(vec2f(camera.region.active_rect.xy) + uv * vec2f(camera.region.active_rect.zw), ndc.z);
 }
 
 fn project(camera: ScreenCamera, position: vec3f) -> vec3f {
@@ -28,8 +31,8 @@ fn project(camera: ScreenCamera, position: vec3f) -> vec3f {
 }
 
 fn unproject(camera: ScreenCamera, pixel: vec2i, depth: f32) -> vec3f {
-    let local = vec2f(pixel - vec2i(camera.viewport.xy)) + 0.5;
-    let ndc = local / vec2f(camera.viewport.zw) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    let local = vec2f(pixel - vec2i(camera.region.active_rect.xy)) + 0.5;
+    let ndc = local / vec2f(camera.region.active_rect.zw) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
     let h = camera.clip_to_relative * vec4f(ndc, depth, 1.0);
     if !(finite(h.w) && abs(h.w) > 1e-12) { return vec3f(0.0); }
     return h.xyz / h.w;

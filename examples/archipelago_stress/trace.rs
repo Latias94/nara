@@ -35,7 +35,7 @@ const CPU_FRAME: &str = "archipelago.frame";
 const REBASE_FRAME: &str = "archipelago.rebase_frame";
 const REQUIRED_PASSES: [&str; 4] = [
     Render3dShared::VELOCITY_LABEL,
-    "nara.3d.taa",
+    "nara.reconstruct",
     "3d.before_transparent",
     "3d.after_transparent",
 ];

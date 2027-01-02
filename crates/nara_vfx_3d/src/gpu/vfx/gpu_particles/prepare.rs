@@ -342,7 +342,7 @@ impl GpuParticles {
                 },
             )?;
             view_state.used = self.capture;
-            // A cut invalidates depth temporarily. Camera loss retires even a paused view's buffer.
+            // A cut or reset invalidates depth temporarily. Camera loss retires even a paused view's buffer.
             if !self.collision.has_active_camera(emitter)
                 && view_state.collision_uniform.take().is_some()
             {

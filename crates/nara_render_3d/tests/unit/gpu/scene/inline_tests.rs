@@ -6,6 +6,38 @@ use super::*;
 use nara_render_data_3d::skinning::{SkinWinding, skin_joint_range};
 
 #[test]
+fn visibility_envelope_covers_minimum_render_scale_without_changing_projection() {
+    use nara_render_core::ViewportRect;
+    let viewport = ViewportRect::new(0, 0, 641, 361).unwrap();
+    let view = ViewGeometry::new(ViewMapping3d::new(Mat4::IDENTITY).unwrap()).unwrap();
+    let cull =
+        crate::gpu::batch::RelativeViewCull::new(view, viewport, Some(Vec3::ZERO), None).unwrap();
+    assert_eq!(cull.clip, Mat4::IDENTITY);
+    for sign in [-1., 1.] {
+        let point = Vec3::new(sign * (1. + 1. / 161.), sign * (1. + 1. / 91.), 0.5);
+        let p = cull.visibility_clip.project_point3(point);
+        assert!(p.x.abs() <= 1. && p.y.abs() <= 1.);
+        assert!(cull.visibility_clip.project_point3(point * 1.02).x.abs() > 1.);
+    }
+}
+
+#[test]
+fn admitted_spatial_fallback_overrides_native_x4() {
+    use nara_render_core::{
+        ViewResolution, ViewportRect,
+        gpu::{ReconstructionMode, ResolvedViewPlan},
+    };
+    let display = ViewportRect::new(0, 0, 320, 180).unwrap();
+    let mut plan =
+        ResolvedViewPlan::native(ViewResolution::native(display, display.extent()).unwrap());
+    assert_eq!(admitted_samples(&plan, MsaaSamples::X4), 4);
+    plan.reconstruction = ReconstructionMode::Spatial;
+    assert_eq!(admitted_samples(&plan, MsaaSamples::X4), 1);
+    plan.sample_count = 4;
+    assert_eq!(admitted_samples(&plan, MsaaSamples::Off), 4);
+}
+
+#[test]
 fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     let viewport = nara_render_core::ViewportRect::new(0, 0, 120, 80).unwrap();
     let projection = crate::CameraProjection::Orthographic {
@@ -139,6 +171,7 @@ fn view_settings() -> ViewSettings {
         motion_vectors: false,
         taa: false,
         ssr: false,
+        ssr_with_msaa: false,
         outline: Default::default(),
         auto_exposure: None,
         fog: None,
@@ -335,8 +368,10 @@ fn ssr_policy_aligns_with_post_hardware_msaa_and_budget() {
         skipped.push((name, reason));
     });
     assert_eq!(settings.samples, MsaaSamples::X4);
-    assert!(!settings.ssr);
-    assert_eq!(skipped, vec![("reflectance", PipelineSkip3d::Budget)]);
+    assert!(!settings.produces_ssr(4));
+    // Admission can lower coverage without mutating the camera.
+    assert!(settings.produces_ssr(1));
+    assert!(skipped.is_empty());
 
     // CompactTbdr + 4x MSAA downgraded by device to Off: SSR stays enabled on High.
     let support_no_msaa = ViewSupport {

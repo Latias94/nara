@@ -155,20 +155,21 @@ fn hidden(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
         nearest = max(nearest, ndc.z);
     }
 
-    let size = textureDimensions(hiz, 0);
+    let size = vec2u(params.viewport_size);
     let last = vec2i(size) - vec2i(1);
     // Include adjacent pixels for subpixel projection and coverage roundoff.
     let first_pixel = vec2u(clamp(vec2i(floor(lower * vec2f(size))) - vec2i(1), vec2i(0), last));
     let last_pixel = vec2u(clamp(vec2i(floor(upper * vec2f(size))) + vec2i(1), vec2i(0), last));
     var span = max(last_pixel.x - first_pixel.x, last_pixel.y - first_pixel.y);
     var level = 0u;
-    let last_level = textureNumLevels(hiz) - 1u;
+    // Only the active prefix was generated. Capacity can have stale extra levels.
+    let last_level = firstLeadingBit(max(size.x, size.y));
     while span > 1u && level < last_level {
         span = (span + 1u) / 2u;
         level++;
     }
     // Odd edges were folded into the last mip texel. Shift then clamp to that texel.
-    let limit = textureDimensions(hiz, level) - vec2u(1u);
+    let limit = max(size >> vec2u(u32(level)), vec2u(1u)) - vec2u(1u);
     let begin = min(first_pixel >> vec2u(level), limit);
     let end = min(last_pixel >> vec2u(level), limit);
     var farthest = 1.0;

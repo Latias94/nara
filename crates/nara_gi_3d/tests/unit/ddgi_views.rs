@@ -38,10 +38,10 @@ fn resolve_preserves_proxy_and_fallback_under_faint_screen_bounce() {
 #[test]
 fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
     assert_eq!(GiDebugViewMode::default(), GiDebugViewMode::Off);
-    assert_eq!(size_of::<Update>(), 416);
-    assert_eq!(std::mem::offset_of!(Resolve, settings), 368);
-    assert_eq!(std::mem::offset_of!(Resolve, environment), 384);
-    assert_eq!(size_of::<Resolve>(), 384 + 16 + 16 * 64);
+    assert_eq!(size_of::<Update>(), 464);
+    assert_eq!(std::mem::offset_of!(Resolve, settings), 384);
+    assert_eq!(std::mem::offset_of!(Resolve, environment), 400);
+    assert_eq!(size_of::<Resolve>(), 400 + 16 + 16 * 64);
     for (index, mode) in [
         GiDebugViewMode::Off,
         GiDebugViewMode::SourceAttribution,
@@ -137,7 +137,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     let target = RenderTarget::Image(image.image());
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     let mapping = CameraProjection::default()
-        .view_mapping(Mat4::IDENTITY, viewport)
+        .view_mapping(nara_core::Mat4::IDENTITY, viewport)
         .unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let first = RenderViewId::try_acquire().unwrap();
@@ -264,7 +264,7 @@ fn offset_dispatch_preserves_global_lighting_coordinates() {
             RenderTarget::PrimaryWindow,
             viewport,
             CameraProjection::default()
-                .view_mapping(Mat4::IDENTITY, viewport)
+                .view_mapping(nara_core::Mat4::IDENTITY, viewport)
                 .unwrap(),
             0,
             None,
@@ -393,7 +393,7 @@ fn scene_bounce_rejects_ten_centimeters_in_both_projections() {
         },
     ] {
         let projection = camera
-            .view_mapping(Mat4::IDENTITY, viewport)
+            .view_mapping(nara_core::Mat4::IDENTITY, viewport)
             .unwrap()
             .view_to_clip_matrix()
             .unwrap();
@@ -456,7 +456,7 @@ fn ambient_diagnostics_yield_to_probes_only_on_the_same_submission() {
     let target = RenderTarget::Image(image.image());
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     let mapping = CameraProjection::default()
-        .view_mapping(Mat4::IDENTITY, viewport)
+        .view_mapping(nara_core::Mat4::IDENTITY, viewport)
         .unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let hardware = DdgiTracingBackend::HardwareRayQuery {

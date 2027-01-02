@@ -211,12 +211,14 @@ fn set_rock_count(runner: &mut OffscreenRunner, entity: Entity, count: Option<u3
 }
 
 fn check_temporal_graph(report: &RenderReport, target: RenderFrameTarget) -> DemoResult {
-    if !report.pass_ids(target).contains(&PassId("nara.3d.taa"))
+    if !report
+        .pass_ids(target)
+        .contains(&PassId("nara.reconstruct"))
         || !report
             .shared_outputs(target)
             .contains(&Render3dShared::VELOCITY_LABEL)
     {
-        return Err("archipelago submitted without TaaPass or motion vectors".into());
+        return Err("archipelago submitted without reconstruction or motion vectors".into());
     }
     Ok(())
 }

@@ -295,7 +295,11 @@ impl Auxiliary {
                 samples = s;
                 (
                     "oit_composite",
-                    "fs_composite",
+                    if format == wgpu::TextureFormat::R8Unorm {
+                        "fs_reactive"
+                    } else {
+                        "fs_composite"
+                    },
                     vec![format],
                     vec![
                         texture_layout_entry(0),
@@ -438,7 +442,17 @@ impl Auxiliary {
             debug_assert_eq!(targets[0].as_ref().unwrap().format, target.format);
             targets[0] = Some(target);
         }
-        if matches!(self, Self::OitComposite(..)) {
+        if matches!(self, Self::OitComposite(wgpu::TextureFormat::R8Unorm, _)) {
+            let max = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            };
+            targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState {
+                color: max,
+                alpha: max,
+            });
+        } else if matches!(self, Self::OitComposite(..)) {
             targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
         }
         if let Self::MrtClear(format, mrt) = self {

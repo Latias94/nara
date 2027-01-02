@@ -134,12 +134,14 @@ pub fn pipeline_cache_filename(app_key: &str, shader_fingerprint: blake3::Hash) 
     format!("{key}-{}.nplc", &hex[..16])
 }
 
-const BUILTIN_PIPELINE_CACHE_SHADERS: [&str; 7] = [
+const BUILTIN_PIPELINE_CACHE_SHADERS: [&str; 9] = [
+    crate::shader::builtin::OVERLAY_COVERAGE,
     crate::shader::builtin::CANVAS,
     crate::shader::builtin::DEBUG_LINES,
     crate::shader::builtin::DEPTH_PYRAMID,
     crate::shader::builtin::MSAA_DEPTH,
     crate::shader::builtin::POST_PROCESS,
+    crate::shader::builtin::FUSED_COMPOSITE,
     crate::shader::builtin::PRESENT_SRGB,
     crate::shader::builtin::SCENE_COLOR_MIPS,
 ];

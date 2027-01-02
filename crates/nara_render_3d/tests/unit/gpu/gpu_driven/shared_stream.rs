@@ -18,13 +18,13 @@ impl PostProcessPass for Velocity {
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let texture = graph.read(1)?.texture.unwrap();
-        assert_eq!(texture.format(), wgpu::TextureFormat::Rg16Float);
+        assert_eq!(texture.format(), wgpu::TextureFormat::Rgba16Float);
         context.encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &self.0,
                 layout: wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(256 * 4),
+                    bytes_per_row: Some(256 * 8),
                     ..Default::default()
                 },
             },
@@ -37,7 +37,7 @@ impl PostProcessPass for Velocity {
 pub(super) fn velocity_buffer(probe: &mut Probe) -> wgpu::Buffer {
     let buffer = probe.gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("nara_3d_shared_stream_velocity"),
-        size: 256 * 256 * 4,
+        size: 256 * 256 * 8,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -183,13 +183,7 @@ pub(super) fn enable_noop_culling(probe: &mut Probe) {
     let gpu = probe.gpu.clone();
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Noop);
     let driven = &mut pass(probe).driven;
-    driven.prepare_device(&gpu);
-    driven.limits = super::super::CullLimits::new(
-        &gpu.device().limits(),
-        gpu.adapter().get_downlevel_capabilities().flags,
-        nara_render_core::gpu::DepthPyramid::USAGE,
-        driven.command_layout(),
-    );
+    driven.enable_noop_culling(&gpu);
 }
 
 pub(in crate::gpu::gpu_driven) fn validate(gpu: GpuContext) {
@@ -320,12 +314,13 @@ pub(in crate::gpu::gpu_driven) fn validate(gpu: GpuContext) {
                 .map(|buffer| read_buffer(&gpu, buffer));
             assert!(auto == reference, "velocity differs from per-batch slices");
             if frame == 1 {
-                assert!(
-                    auto.as_chunks::<2>()
+                assert!(auto.as_chunks::<8>().0.iter().any(|pixel| {
+                    pixel[..4]
+                        .as_chunks::<2>()
                         .0
                         .iter()
                         .any(|&v| u16::from_le_bytes(v) & 0x7fff != 0)
-                );
+                }));
             }
         }
     }

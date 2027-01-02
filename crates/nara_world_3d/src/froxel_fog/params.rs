@@ -6,7 +6,7 @@ use nara_render_data_3d::atmosphere3d::AtmosphereParams;
 pub(super) struct FogParameters {
     pub(super) clip_to_relative: [[f32; 4]; 4],
     pub(super) relative_to_prev_clip: [[f32; 4]; 4],
-    pub(super) viewport: [f32; 4],
+    pub(super) region: nara_render_core::gpu::RegionUniform,
     pub(super) grid: [u32; 4],
     pub(super) view_depth_axis: [f32; 4],
     pub(super) prev_depth_axis: [f32; 4],
@@ -54,7 +54,6 @@ impl FogParameters {
             VolumeView::usable_projection(relative_to_prev_clip)
                 && prev_axis != nara_core::Vec3::ZERO
         });
-        let viewport = view.viewport;
         let cloud_bounds = projection.map_or([0.0; 4], |cloud| cloud.relative_to(origin).uniform());
         // Halton base 2 gives a sub-slice position. Wrap the index while retaining the
         // prior sample's exact offset for reprojection across the wrap.
@@ -93,12 +92,7 @@ impl FogParameters {
         Ok(Self {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
             relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
-            viewport: [
-                viewport.physical_x as f32,
-                viewport.physical_y as f32,
-                viewport.physical_width as f32,
-                viewport.physical_height as f32,
-            ],
+            region: view.render_region(),
             grid: [width, height, slices, fog.volumes.len() as u32],
             view_depth_axis: depth_axis.extend(0.0).to_array(),
             prev_depth_axis: prev_axis
@@ -159,10 +153,10 @@ fn fog_parameters_match_all_shader_stages() {
     use std::mem::{align_of, offset_of};
     assert_eq!(size_of::<AtmosphereParams>(), 160);
     assert_eq!(align_of::<FogParameters>(), 16);
-    assert_eq!(size_of::<FogParameters>(), 592);
-    assert_eq!(offset_of!(FogParameters, atmosphere), 352);
-    assert_eq!(offset_of!(FogParameters, medium), 512);
-    assert_eq!(offset_of!(FogParameters, sky_flags), 576);
+    assert_eq!(size_of::<FogParameters>(), 608);
+    assert_eq!(offset_of!(FogParameters, atmosphere), 368);
+    assert_eq!(offset_of!(FogParameters, medium), 528);
+    assert_eq!(offset_of!(FogParameters, sky_flags), 592);
     for shader in [
         FROXEL_INJECT(),
         FROXEL_LIGHT(),
@@ -177,7 +171,7 @@ fn fog_parameters_match_all_shader_stages() {
         let naga::TypeInner::Struct { members, span } = &module.types[fog.ty].inner else {
             unreachable!()
         };
-        assert_eq!(*span, 592);
+        assert_eq!(*span, 608);
         assert_eq!(
             members
                 .iter()
@@ -185,7 +179,7 @@ fn fog_parameters_match_all_shader_stages() {
                 .take(3)
                 .map(|m| m.offset)
                 .collect::<Vec<_>>(),
-            [576, 512, 352]
+            [592, 528, 368]
         );
         let naga::TypeInner::Struct { members, span } =
             &module.types[members[members.len() - 2].ty].inner

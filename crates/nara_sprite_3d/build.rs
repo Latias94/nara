@@ -6,7 +6,16 @@ use nara_shader_build::build::{
 };
 
 #[cfg(feature = "wgpu")]
-const SHADERS: &[BuiltinShader] = &[BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")];
+const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader {
+        features: &[("PER_SAMPLE", false)],
+        ..BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")
+    },
+    BuiltinShader {
+        features: &[("PER_SAMPLE", true)],
+        ..BuiltinShader::stock("SPRITE_3D_MSAA", "sprite3d::sprite3d")
+    },
+];
 
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "wgpu"))]

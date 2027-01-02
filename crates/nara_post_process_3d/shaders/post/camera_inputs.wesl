@@ -1,6 +1,7 @@
 import package::post::finite::{finite_vector, unit_interval};
 import package::post::sanitize::sanitize_post_color;
 import package::core::math::unit;
+import package::core::region::{ImageRegionUniform, region_clamp_uv, region_clamp_texel, region_uv_from_display_uv};
 
 struct CameraPost {
     projection: mat4x4f,
@@ -11,6 +12,8 @@ struct CameraPost {
     parameters: vec4f,
     extra: vec4f,
     tilt: vec4f,
+    geometry: ImageRegionUniform,
+    previous: ImageRegionUniform,
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraPost;
@@ -19,9 +22,9 @@ struct CameraPost {
 @group(0) @binding(3) var depth: texture_depth_2d;
 // Velocity for temporal effects, shading normal and roughness for SSR.
 @group(0) @binding(4) var auxiliary: texture_2d<f32>;
-// View-local color history for TAA tile velocities for motion blur, or RGB F0 and reflectance weight for SSR.
+// Tile velocities for motion blur, or RGB F0 and reflectance weight for SSR.
 @group(0) @binding(5) var scratch: texture_2d<f32>;
-// Reactive mask for TAA, or environment specular buffer for SSR.
+// Environment specular buffer for SSR.
 @group(0) @binding(6) var specular_environment_buffer: texture_2d<f32>;
 
 fn clamp_pixel(pixel: vec2i) -> vec2i {
@@ -30,7 +33,10 @@ fn clamp_pixel(pixel: vec2i) -> vec2i {
 }
 
 fn jittered_raster_pixel(pixel: vec2i, jitter: vec2f) -> vec2i {
-    return vec2i(floor(vec2f(pixel) + vec2f(0.5) + jitter));
+    let r = camera.geometry;
+    let uv = (vec2f(pixel) + 0.5 - camera.viewport.xy) / camera.viewport.zw;
+    let mapped = region_clamp_uv(r, region_uv_from_display_uv(r, uv, jitter));
+    return region_clamp_texel(r, vec2i(mapped * vec2f(r.allocation.xy)));
 }
 
 fn scene_at(pixel: vec2i) -> vec4f {
@@ -43,12 +49,17 @@ fn scene_sample(pixel: vec2f) -> vec4f {
     return sanitize_post_color(color, 0.0);
 }
 
+fn geometry_texel(pixel: vec2i) -> vec2i {
+    if camera.geometry.active_rect.z == 0u { return clamp_pixel(pixel); }
+    return region_clamp_texel(camera.geometry, pixel);
+}
+
 fn depth_at(pixel: vec2i) -> f32 {
-    return unit_interval(textureLoad(depth, clamp_pixel(pixel), 0));
+    return unit_interval(textureLoad(depth, geometry_texel(pixel), 0));
 }
 
 fn aux_at(pixel: vec2i) -> vec4f {
-    return textureLoad(auxiliary, clamp_pixel(pixel), 0);
+    return textureLoad(auxiliary, geometry_texel(pixel), 0);
 }
 
 fn view_position(uv: vec2f, z: f32) -> vec3f {
@@ -61,20 +72,6 @@ fn view_incident(origin: vec3f) -> vec3f {
     let forward = vec3f(0.0, 0.0, -1.0);
     if camera.projection[2].w == 0.0 { return forward; }
     return unit(origin, forward);
-}
-
-fn reactive_at(pixel: vec2i) -> f32 {
-    if camera.extra.w == 0.0 { return 0.0; }
-    return unit_interval(textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r);
-}
-
-fn reactive_footprint(raster: vec2f) -> f32 {
-    // Scene sampling uses half-integer texel centers.
-    let index = raster - 0.5;
-    let lo = vec2i(floor(index));
-    let hi = vec2i(ceil(index));
-    return max(max(reactive_at(lo), reactive_at(vec2i(hi.x, lo.y))),
-        max(reactive_at(vec2i(lo.x, hi.y)), reactive_at(hi)));
 }
 
 // Solve the actual reverse-Z projection for positive view-axis distance. This also

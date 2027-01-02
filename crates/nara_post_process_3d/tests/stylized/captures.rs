@@ -396,7 +396,7 @@ fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     capture(&inked, "ink_creases.png");
     let passes = output.report.pass_ids(target);
     let order = [
-        "nara.3d.taa",
+        "nara.reconstruct",
         "nara.3d.painterly",
         "nara.3d.ink_crease",
         "nara.composite",

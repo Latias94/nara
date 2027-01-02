@@ -256,12 +256,8 @@ impl DesktopPresentationDriver {
                 self.publication
                     .submitted
                     .retain(|target| !output.report.needs_fresh_extraction.contains(target));
-                self.publication.observe(
-                    world,
-                    output.report.ticket.ticket().epoch,
-                    frame.packets(),
-                    successes,
-                );
+                self.publication
+                    .observe(world, &output.report, frame.packets(), successes);
                 if published {
                     retry_first_frame = self.first_frame.observe(
                         Some(&output.report.ticket),

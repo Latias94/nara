@@ -1,3 +1,4 @@
+import package::core::region::ImageRegionUniform;
 import package::vfx3d::lighting::{lit_vfx, volumetric_fog_enabled, vfx_sample_froxel_fog};
 import package::pbr::froxel_lut::nara_surface_Atmosphere;
 import package::pbr::fog_profile::{FogCamera, apply_fog_with, fog_path};
@@ -6,7 +7,7 @@ import package::vfx3d::vfx_depth::vfx_depth_coverage;
 struct VfxView {
     relative_to_clip: mat4x4<f32>,
     clip_to_relative: mat4x4<f32>,
-    viewport: vec4<f32>,
+    region: ImageRegionUniform,
     depth_axis: vec4<f32>,
     fog_camera: FogCamera,
     atmosphere: nara_surface_Atmosphere,
@@ -131,7 +132,7 @@ fn shade_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec4f {
     let color = textureSample(vfx_image, vfx_sampler, fragment.uv) * fragment.color;
     let coverage = vfx_depth_coverage(
         scene_depth, fragment.position.xyz, fragment.relative, fragment.softness,
-        vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz,
+        vec4f(vfx_view.region.active_rect), vfx_view.clip_to_relative, vfx_view.depth_axis.xyz,
     );
     let alpha = color.a * coverage;
     if alpha <= 0.0 {
@@ -140,7 +141,7 @@ fn shade_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec4f {
     let fog_camera = vfx_view.fog_camera;
     let settings = fog_camera.settings;
     if vfx_view.atmosphere.range.w > 0.0 {
-        let uv = (fragment.position.xy - vfx_view.viewport.xy) / vfx_view.viewport.zw;
+        let uv = (fragment.position.xy - vec4f(vfx_view.region.active_rect).xy) / vec4f(vfx_view.region.active_rect).zw;
         let depth = dot(fragment.relative, vfx_view.depth_axis.xyz);
         let fog = vfx_sample_froxel_fog(uv, depth, vfx_view.atmosphere);
         let scatter = select(fog.scatter, vec3f(0.0), additive);
@@ -195,7 +196,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
     let color = textureSample(vfx_image,vfx_sampler,fragment.uv) * fragment.color;
     let normal = cross(dpdy(fragment.relative),dpdx(fragment.relative));
     let coverage = vfx_depth_coverage(scene_depth,fragment.position.xyz,fragment.relative,fragment.softness,
-        lit_view.viewport,lit_view.clip_to_relative,lit_view.depth_axis.xyz);
+        vec4f(lit_view.region.active_rect),lit_view.clip_to_relative,lit_view.depth_axis.xyz);
     let alpha = color.a * coverage;
     if alpha <= 0.0 { discard; }
     let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,additive);
@@ -214,7 +215,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
 
 @fragment fn fs_vfx_mask(v: VfxFragment) -> @location(0) f32 {
     let coverage = vfx_depth_coverage(textureLoad(vfx_scene_depth, vec2i(v.position.xy), 0),
-        v.position.xyz, v.relative, v.softness, vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz);
+        v.position.xyz, v.relative, v.softness, vec4f(vfx_view.region.active_rect), vfx_view.clip_to_relative, vfx_view.depth_axis.xyz);
     return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
 }
 
@@ -223,7 +224,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
     var coverage = 0.;
     for (var i = 0; i < 4; i++) {
         coverage = max(coverage, vfx_depth_coverage(textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), i),
-            v.position.xyz, v.relative, v.softness, vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz));
+            v.position.xyz, v.relative, v.softness, vec4f(vfx_view.region.active_rect), vfx_view.clip_to_relative, vfx_view.depth_axis.xyz));
     }
     return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
 }

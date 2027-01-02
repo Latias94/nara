@@ -98,7 +98,7 @@ fn view_retirement_during_extraction_requires_a_commit() {
     let target = RenderTarget::Window(WindowId::PRIMARY);
     let view = view(world.spawn(Camera::pbr_3d()).id(), target);
     let packet = window_packet(view, RenderFrameSourceGeneration::try_acquire().unwrap());
-    let mut history = ViewHistory::default();
+    let mut history = nara_render_core::gpu::ViewHistory::default();
     history.stage(&packet, &view, temporal(target, 0), 42);
     history.finish(&packet, true);
 
