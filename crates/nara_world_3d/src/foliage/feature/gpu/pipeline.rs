@@ -20,7 +20,7 @@ impl BladePass<'_> {
 }
 
 struct FoliageLayoutEntries {
-    compute: [wgpu::BindGroupLayoutEntry; 6],
+    compute: [wgpu::BindGroupLayoutEntry; 7],
     scratch: [wgpu::BindGroupLayoutEntry; 1],
     render: [wgpu::BindGroupLayoutEntry; 2],
     motion: [wgpu::BindGroupLayoutEntry; 5],
@@ -31,17 +31,24 @@ fn layout_entries() -> FoliageLayoutEntries {
     let read = Storage { read_only: true };
     let write = Storage { read_only: false };
     let vertex = wgpu::ShaderStages::VERTEX;
-    let compute_buffers = [Uniform, read, read, write, write, read];
+    let compute = wgpu::ShaderStages::COMPUTE;
     let [trail_tex, trail_samp] = trail_motion_layout_entries();
     FoliageLayoutEntries {
-        compute: std::array::from_fn(|binding| {
-            buffer_layout(
-                binding as u32,
-                wgpu::ShaderStages::COMPUTE,
-                compute_buffers[binding],
-            )
-        }),
-        scratch: [buffer_layout(0, wgpu::ShaderStages::COMPUTE, write)],
+        compute: [
+            buffer_layout(0, compute, Uniform),
+            buffer_layout(1, compute, read),
+            buffer_layout(2, compute, read),
+            buffer_layout(3, compute, write),
+            buffer_layout(4, compute, write),
+            buffer_layout(5, compute, read),
+            texture_layout(
+                6,
+                compute,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2Array,
+            ),
+        ],
+        scratch: [buffer_layout(0, compute, write)],
         render: [
             buffer_layout(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Uniform),
             buffer_layout(1, wgpu::ShaderStages::VERTEX, read),
@@ -357,10 +364,20 @@ impl FoliageGpu {
             bind_group_layouts: &[Some(&render_layout), None, Some(&motion_layout)],
             immediate_size: 0,
         });
+        let [_, (fallback_desc, fallback_view_desc)] =
+            crate::gpu::fallback_descriptors(gpu.adapter().get_info().backend);
+        let accumulation_fallback = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_foliage3d_accumulation_fallback"),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                ..fallback_desc
+            })
+            .create_view(&fallback_view_desc);
         Ok(Self {
             compute,
             compute_layout,
             scratch_layout,
+            accumulation_fallback,
             scratch: None,
             sample_shader: Default::default(),
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D()),

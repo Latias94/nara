@@ -42,6 +42,58 @@ pub(in crate::foliage::feature) struct FoliageUniform {
     previous_globals: nara_render_data::GlobalShaderParams,
     previous_wind: [f32; 4],
     jitter: [f32; 4],
+    style_params: [f32; 4],
+    previous_forward: [f32; 4],
+    accumulation: FoliageAccumulationUniform,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(in crate::foliage::feature) struct FoliageAccumulationUniform {
+    cascades: [[f32; 4]; 3],
+    snow: [f32; 4],
+    litter: [f32; 4],
+    frost: [f32; 4],
+    wet: [f32; 4],
+    scales: [f32; 4],
+}
+
+impl FoliageAccumulationUniform {
+    fn new(
+        metadata: Option<&nara_render_3d::WorldAccumulationFieldMetadata>,
+        settings: nara_render_data_3d::SurfaceAccumulation3d,
+        overrides: nara_render_data_3d::SurfaceAccumulationOverrides3d,
+        origin: [f64; 3],
+    ) -> Self {
+        let Some(metadata) = metadata else {
+            return Self::zeroed();
+        };
+        let color =
+            |color: nara_core::LinearRgb| color.to_vec3().map(|v| finite(v, 0.0).clamp(0.0, 1.0));
+        Self {
+            cascades: metadata
+                .cascades
+                .map(|bounds| bounds.camera_relative_uv_params(origin)),
+            snow: color(settings.snow_albedo)
+                .extend(finite(settings.snow_roughness, 0.78).clamp(0.045, 1.0))
+                .to_array(),
+            litter: color(settings.litter_color).extend(0.0).to_array(),
+            frost: color(settings.frost_tint).extend(0.0).to_array(),
+            wet: [
+                finite(settings.wet_darkening, 0.3).clamp(0.0, 1.0),
+                finite(settings.wet_roughness_scale, 0.36).clamp(0.045, 1.0),
+                metadata.cascade_count as f32,
+                0.0,
+            ],
+            scales: [
+                overrides.snow_scale,
+                overrides.wetness_scale,
+                overrides.litter_scale,
+                overrides.frost_scale,
+            ]
+            .map(|v| finite(v, 1.0).clamp(0.0, 16.0)),
+        }
+    }
 }
 
 // Fill the three previously unused lanes next to the interactor count.
@@ -72,7 +124,9 @@ impl From<&crate::FoliageSettings3d> for BladeControls {
 const _: () = {
     assert!(std::mem::offset_of!(FoliageUniform, view) == 0);
     assert!(size_of::<BladeControls>() == 16);
+    assert!(size_of::<FoliageAccumulationUniform>() == 128);
     assert!(std::mem::offset_of!(FoliageUniform, controls).is_multiple_of(16));
+    assert!(size_of::<FoliageUniform>() == 2320);
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
 };
 
@@ -128,13 +182,23 @@ impl FoliageUniform {
         surface: &Surface<FoliageField3d>,
         clipmap: Option<&TerrainClipmap>,
         view: &RenderFeature3dView<'_>,
-        distance: f32,
-        elapsed: f64,
-        (limits, wind_field, light_mask, trail_binding): (
+        (distance, elapsed, is_shadow): (f32, f64, bool),
+        (
+            limits,
+            wind_field,
+            light_mask,
+            trail_binding,
+            accum_metadata,
+            accum_settings,
+            accum_overrides,
+        ): (
             FoliageLimits,
             &nara_render_3d::WindField3d,
             Option<nara_render_3d::ProjectedLightMask>,
             &TrailSampleBinding,
+            Option<&nara_render_3d::WorldAccumulationFieldMetadata>,
+            nara_render_data_3d::SurfaceAccumulation3d,
+            nara_render_data_3d::SurfaceAccumulationOverrides3d,
         ),
     ) -> Option<Self> {
         let field = &surface.component;
@@ -372,7 +436,13 @@ impl FoliageUniform {
             grid_offsets: [x.from_eye, z.from_eye, x.from_field, z.from_field],
             // The low bits identify the absolute world cell for the shader's wrapping hash.
             // Lane 2 records whether the view projection is orthographic for velocity behind-camera checks.
-            cell_origin: [x.first as u32, z.first as u32, u32::from(orthographic), 0],
+            // Lane 3 bit 0 disables edge-on view-space tilt in CSM shadow passes.
+            cell_origin: [
+                x.first as u32,
+                z.first as u32,
+                u32::from(orthographic),
+                u32::from(is_shadow),
+            ],
             cells: [x.count, z.count, x_bits, z_bits],
             field: [
                 terrain.columns() as u32,
@@ -420,7 +490,7 @@ impl FoliageUniform {
                 density_fade,
             ],
             blade: [
-                finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),
+                finite(field.settings.blade_width, 0.085).clamp(0.002, 16.0),
                 minimum_height,
                 finite(field.settings.blade_height_max, 0.85).clamp(minimum_height, 64.0),
                 clipped_capacity(
@@ -479,6 +549,25 @@ impl FoliageUniform {
                 view.previous_jitter_pixels.x * (2.0 / prior.physical_width as f32),
                 -view.previous_jitter_pixels.y * (2.0 / prior.physical_height as f32),
             ],
+            style_params: [
+                finite(field.settings.blade_arch, 0.45).clamp(0.0, 1.0),
+                finite(field.settings.view_tilt, 0.45).clamp(0.0, 1.0),
+                finite(field.settings.width_compensation, 0.85).clamp(0.0, 1.0),
+                finite(field.settings.wind_wave_sheen, 0.40).clamp(0.0, 1.0),
+            ],
+            previous_forward: view.temporal.prev_forward.extend(0.0).to_array(),
+            // Preserve the exact f64 terrain tile anchor residual (SpatialAffineOverride &
+            // floating-origin rebases) so foliage accumulation UVs match `terrain.wesl` exactly.
+            accumulation: FoliageAccumulationUniform::new(
+                accum_metadata,
+                accum_settings,
+                accum_overrides,
+                accumulation_camera_origin(
+                    world_camera.to_array(),
+                    clipmap.map(|t| t.anchor),
+                    eye_from_field.to_array(),
+                ),
+            ),
             colors: [
                 field.settings.root_color,
                 field.settings.tip_color,
@@ -502,6 +591,21 @@ impl FoliageUniform {
             1u32 << (self.cells[2] + self.cells[3]),
             FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE,
         )[0]
+    }
+}
+
+fn accumulation_camera_origin(
+    world_camera: [f64; 3],
+    terrain_anchor: Option<[f64; 3]>,
+    eye_from_field: [f64; 3],
+) -> [f64; 3] {
+    match terrain_anchor {
+        Some(anchor) => [
+            anchor[0] + eye_from_field[0],
+            anchor[1] + eye_from_field[1],
+            anchor[2] + eye_from_field[2],
+        ],
+        None => world_camera,
     }
 }
 
@@ -648,19 +752,87 @@ fn interactor_margin_matches_unified_clump_height_bound_and_zero_scale_gate() {
         clump_lean_coherence: 0.8,
         clump_scale: 0.,
         clump_strength: 0.5,
+        width_compensation: 0.0,
         ..Default::default()
     };
     let base_margin = foliage_envelope(&settings).reach(&settings, 0.97);
     assert!((base_margin - (1.0 * (1.0 + 0.97) + 0.07 * 1.27)).abs() < 1.0e-5);
 
-    // Intermediate clump_strength = 0.5 uses exact shader supremum 1 + 0.5872 * 0.5 = 1.2936.
+    // Intermediate clump_strength = 0.5 uses exact shader supremum 1 + 0.5872 * 0.5 = 1.2936,
+    // and width_compensation = 0.85 expands max_width_mul to 1 + 1.25 * 0.85 = 2.0625.
     settings.clump_scale = 2.;
+    settings.width_compensation = 0.85;
     let mid_margin = foliage_envelope(&settings).reach(&settings, 0.97);
     let expected_height = 1.0_f32 * 1.2936;
     let expected_lean = 0.55_f32 * 0.5 * 0.8;
     let expected_bend = (0.30_f32 + 0.31 + expected_lean).max(0.97);
-    let expected_margin = expected_height * (1.0 + expected_bend) + 0.07 * 1.27;
+    let expected_margin = expected_height * (1.0 + expected_bend) + 0.07 * 2.0625 * 1.27;
     assert!((mid_margin - expected_margin).abs() < 1.0e-5);
+}
+
+#[cfg(test)]
+#[test]
+fn linked_terrain_accumulation_uv_matches_terrain_anchor_across_rebases_and_origin_exempt() {
+    use nara_render_3d::WorldFieldBounds3d;
+
+    let bounds = WorldFieldBounds3d {
+        min_xz: [16320.0, -4160.0],
+        extent_xz: [128.0, 128.0],
+        height_origin_y: 0.0,
+    };
+    // High-precision tile anchor (e.g. from SpatialAffineOverride) where f32 loses sub-mm bits.
+    let anchor = [16384.123456789_f64, 17.125, -4096.123456789];
+    let local_xz = Vec2::new(12.5, -7.25);
+
+    // Reference terrain UV computed directly from `geometry.anchor`.
+    let terrain_params = bounds.camera_relative_uv_params(anchor);
+    let terrain_uv = Vec2::new(
+        (local_xz.x - terrain_params[0]) * terrain_params[2],
+        (local_xz.y - terrain_params[1]) * terrain_params[3],
+    );
+
+    // Check both normal floating-origin rebase and OriginExempt (offset = [0; 3] for tile).
+    for (world_origin_offset, origin_exempt) in [
+        ([0.0_f64; 3], false),
+        ([16384.0, 0.0, -4096.0], false),
+        ([100_000.0, 0.0, -50_000.0], true),
+    ] {
+        let effective_offset = if origin_exempt {
+            [0.0; 3]
+        } else {
+            world_origin_offset
+        };
+        let raster_origin_tile = Vec3::new(
+            (anchor[0] - effective_offset[0]) as f32,
+            (anchor[1] - effective_offset[1]) as f32,
+            (anchor[2] - effective_offset[2]) as f32,
+        );
+        let camera = raster_origin_tile + Vec3::new(3.25, 4.0, -2.75);
+        let world_camera = [
+            f64::from(camera.x) + effective_offset[0],
+            f64::from(camera.y) + effective_offset[1],
+            f64::from(camera.z) + effective_offset[2],
+        ];
+        let eye_from_field = [
+            f64::from(camera.x) - f64::from(raster_origin_tile.x),
+            f64::from(camera.y) - f64::from(raster_origin_tile.y),
+            f64::from(camera.z) - f64::from(raster_origin_tile.z),
+        ];
+        let accum_origin = accumulation_camera_origin(world_camera, Some(anchor), eye_from_field);
+        let foliage_params = bounds.camera_relative_uv_params(accum_origin);
+        let root_xz = Vec2::new(
+            local_xz.x + raster_origin_tile.x - camera.x,
+            local_xz.y + raster_origin_tile.z - camera.z,
+        );
+        let foliage_uv = Vec2::new(
+            (root_xz.x - foliage_params[0]) * foliage_params[2],
+            (root_xz.y - foliage_params[1]) * foliage_params[3],
+        );
+        assert!(
+            (foliage_uv - terrain_uv).length() < 1.0e-5,
+            "offset={world_origin_offset:?} exempt={origin_exempt}: foliage_uv={foliage_uv:?} vs terrain_uv={terrain_uv:?}"
+        );
+    }
 }
 
 #[cfg(test)]

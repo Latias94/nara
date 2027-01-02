@@ -122,6 +122,7 @@ pub(super) struct FoliageGpu {
     compute: [wgpu::ComputePipeline; 3],
     compute_layout: wgpu::BindGroupLayout,
     scratch_layout: wgpu::BindGroupLayout,
+    accumulation_fallback: wgpu::TextureView,
     scratch: Option<CullScratch>,
     render_shader: wgpu::ShaderModule,
     sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
@@ -261,17 +262,25 @@ impl FoliageGpu {
             .retain(|_, field| field.source.strong_count() > 0 && field.samples.strong_count() > 0);
         for slot in &mut self.slots {
             slot.motion = None;
-            if slot.cull.as_ref().is_some_and(|((keys, splat_key), _)| {
-                keys.iter().any(|key| !self.fields.contains_key(key))
-                    || match *splat_key {
-                        TerrainSplatKey::Heightfield(key) => !self.fields.contains_key(&key),
-                        TerrainSplatKey::Indexed(entity, rev) => self
-                            .indexed_splats
-                            .get(&entity)
-                            .is_none_or(|cached| cached.record.residency.id() != rev),
-                    }
-            }) {
-                slot.cull = None;
+            for page in &mut slot.cull {
+                if page
+                    .as_ref()
+                    .is_some_and(|((keys, splat_key), accum_id, _)| {
+                        keys.iter().any(|key| !self.fields.contains_key(key))
+                            || accum_id.is_some_and(|id| !id.is_live())
+                            || match *splat_key {
+                                TerrainSplatKey::Heightfield(key) => {
+                                    !self.fields.contains_key(&key)
+                                }
+                                TerrainSplatKey::Indexed(entity, rev) => self
+                                    .indexed_splats
+                                    .get(&entity)
+                                    .is_none_or(|cached| cached.record.residency.id() != rev),
+                            }
+                    })
+                {
+                    *page = None;
+                }
             }
         }
     }
@@ -380,6 +389,7 @@ impl FoliageGpu {
         clipmap: Option<&TerrainClipmap>,
         needs_coverage: bool,
         motion: (MotionGroupKey, usize, wgpu::BindGroup),
+        accumulation: Option<&(Option<GpuAllocationId>, wgpu::TextureView)>,
         uniform: &FoliageUniform,
         (upload, offset): (&wgpu::Buffer, u64),
     ) -> Result<(), WgpuRenderError> {
@@ -454,21 +464,27 @@ impl FoliageGpu {
             0,
             size_of::<FoliageUniform>() as u64,
         );
-        if slot
-            .cull
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached != cache_key)
-        {
-            slot.cull = None;
-        }
-        let terrain_splat_buffer = match terrain_splat_key {
-            TerrainSplatKey::Heightfield(key) => &self.fields[&key].splats,
-            TerrainSplatKey::Indexed(entity, _) => &self.indexed_splats[&entity].record.buffer,
+        let (accum_id, accum_view) = match accumulation {
+            Some((id, view)) => (*id, view),
+            None => (None, &self.accumulation_fallback),
         };
-        let (_, bindings) = slot.cull.get_or_insert_with(|| {
-            (
-                cache_key,
-                bind_buffers(
+        let hit = slot.cull.iter().position(|page| {
+            page.as_ref().is_some_and(|(cached_key, cached_accum, _)| {
+                *cached_key == cache_key
+                    && *cached_accum == accum_id
+                    && cached_accum.is_none_or(GpuAllocationId::is_live)
+            })
+        });
+        let page_index = match hit {
+            Some(idx) => idx,
+            None => {
+                let terrain_splat_buffer = match terrain_splat_key {
+                    TerrainSplatKey::Heightfield(key) => &self.fields[&key].splats,
+                    TerrainSplatKey::Indexed(entity, _) => {
+                        &self.indexed_splats[&entity].record.buffer
+                    }
+                };
+                let group = bind_cull_resources(
                     gpu.device(),
                     "nara_foliage3d_cull",
                     &self.compute_layout,
@@ -480,9 +496,24 @@ impl FoliageGpu {
                         &slot.indirect,
                         terrain_splat_buffer,
                     ],
-                ),
-            )
-        });
+                    accum_view,
+                );
+                let target = slot
+                    .cull
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        let idx = slot.cull_next & 1;
+                        slot.cull_next ^= 1;
+                        idx
+                    });
+                slot.cull[target] = Some((cache_key, accum_id, group));
+                target
+            }
+        };
+        let (_, _, bindings) = slot.cull[page_index]
+            .as_ref()
+            .expect("populated foliage cull page");
         let scratch = self.scratch.as_ref().expect("cull scan buffer is resident");
         gpu.uploads().retain_charge(&scratch.buffer);
         gpu.record_scope("world.foliage.cull", |gpu| {
@@ -562,6 +593,49 @@ impl FoliageGpu {
             pass.draw_indirect(&slot.indirect, INDIRECT_STRIDE);
         }
     }
+}
+
+fn bind_cull_resources(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    buffers: [&wgpu::Buffer; 6],
+    accumulation_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    nara_render_core::gpu::GpuContext::create_bind_group(
+        device,
+        &wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffers[0].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffers[1].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffers[2].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buffers[3].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buffers[4].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buffers[5].as_entire_binding(),
+                },
+                texture_entry(6, accumulation_view),
+            ],
+        },
+    )
 }
 
 fn bind_buffers<const N: usize>(

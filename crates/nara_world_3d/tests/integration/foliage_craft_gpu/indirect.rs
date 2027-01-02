@@ -44,7 +44,7 @@ mod gpu_native {
         let args = buffer(32, Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC);
         let groups = uniform.workgroups();
         let scratch = buffer(u64::from(groups) * GROUP_SCAN_SIZE, Usage::STORAGE);
-        let cull = bind_buffers(
+        let cull = bind_cull_resources(
             gpu.device(),
             "cull",
             &state.compute_layout,
@@ -56,6 +56,7 @@ mod gpu_native {
                 args.buffer(),
                 splats.buffer(),
             ],
+            &state.accumulation_fallback,
         );
         let scan = bind_buffers(
             gpu.device(),

@@ -10,6 +10,10 @@ use std::{
 };
 
 use nara_app::VirtualTime;
+use nara_asset::{
+    AssetResolver, AssetSlot, AssetSlotRevision, Assets, Handle,
+    image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageFormat},
+};
 use nara_core::{Aabb3d, Vec3};
 use nara_ecs::{
     DetectChanges, Entity, World,
@@ -17,14 +21,18 @@ use nara_ecs::{
 };
 use nara_render_3d::{
     Gpu3dPass, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    RenderFeature3dView,
+    RenderFeature3dView, ViewBlackboard, WorldAccumulationFieldMetadata, WorldFieldShared,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
-    ViewDimension, gpu::WgpuRenderError,
+    ViewDimension,
+    gpu::{SubmissionFieldTexture, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
-use nara_render_data_3d::{FoliageSettings3d, TerrainMaterialSet3d, TerrainMaterialSplat3d};
+use nara_render_data_3d::{
+    FoliageSettings3d, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, TerrainMaterialSet3d,
+    TerrainMaterialSplat3d,
+};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{
@@ -46,22 +54,137 @@ type FieldQuery = (
     &'static GlobalTransform,
     &'static InheritedVisibility,
 );
+fn srgb_u8_to_linear(value: u8) -> f32 {
+    let s = f32::from(value) * (1.0 / 255.0);
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn mean_linear_albedo(image: &ImageAsset) -> Option<Vec3> {
+    if image.format() != ImageFormat::Rgba8 || image.color_space() != ImageColorSpace::Srgb {
+        return None;
+    }
+    let (_, mip) = image.resident_mips().last()?;
+    let width = mip.extent.width as usize;
+    let height = mip.extent.height as usize;
+    let pixels = mip.bytes.as_chunks::<4>().0;
+    if width == 0 || height == 0 || pixels.len() < width * height {
+        return None;
+    }
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0u64;
+    if width * height <= 4096 {
+        for px in &pixels[..width * height] {
+            sum[0] += f64::from(srgb_u8_to_linear(px[0]));
+            sum[1] += f64::from(srgb_u8_to_linear(px[1]));
+            sum[2] += f64::from(srgb_u8_to_linear(px[2]));
+            count += 1;
+        }
+    } else {
+        // 2D stratified sampling with deterministic per-stratum hash offsets avoids periodic
+        // stripe/checkerboard aliasing on large single-mip textures while staying O(4096).
+        let cols = width.min(64);
+        let rows = height.min(64);
+        for sy in 0..rows {
+            let y0 = sy * height / rows;
+            let y1 = ((sy + 1) * height / rows).max(y0 + 1);
+            let cell_h = y1 - y0;
+            for sx in 0..cols {
+                let x0 = sx * width / cols;
+                let x1 = ((sx + 1) * width / cols).max(x0 + 1);
+                let cell_w = x1 - x0;
+                let mut h = ((sx as u32) ^ ((sy as u32).wrapping_mul(0x9e37_79b9)))
+                    .wrapping_mul(0x7feb_352d);
+                h ^= h >> 15;
+                h = h.wrapping_mul(0x846c_a68b);
+                h ^= h >> 16;
+                let x = x0 + ((h as usize) % cell_w);
+                let y = y0 + (((h >> 16) as usize) % cell_h);
+                let px = pixels[y * width + x];
+                sum[0] += f64::from(srgb_u8_to_linear(px[0]));
+                sum[1] += f64::from(srgb_u8_to_linear(px[1]));
+                sum[2] += f64::from(srgb_u8_to_linear(px[2]));
+                count += 1;
+            }
+        }
+    }
+    let inv = 1.0 / (count as f64);
+    Some(Vec3::new(
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AlbedoLayerToken {
+    handle: Option<Handle<ImageAsset>>,
+    slot_revision: Option<AssetSlotRevision>,
+    content_hash: Option<ImageContentHash>,
+}
+
+fn resolve_albedo_token<'a>(
+    world: &'a World,
+    slot: Option<&'a AssetSlot<ImageAsset>>,
+) -> (Option<AlbedoLayerToken>, Option<&'a ImageAsset>) {
+    let Some(slot) = slot else {
+        return (None, None);
+    };
+    if let AssetSlot::Inline(image) = slot {
+        return (
+            Some(AlbedoLayerToken {
+                handle: None,
+                slot_revision: None,
+                content_hash: Some(image.content_hash()),
+            }),
+            Some(image.as_ref()),
+        );
+    }
+    let resolved = AssetResolver::resolve(world, Some(slot));
+    let slot_revision = resolved.handle.and_then(|handle| {
+        world
+            .get_resource::<Assets<ImageAsset>>()
+            .map(|assets| assets.slot_revision(handle))
+    });
+    let token = AlbedoLayerToken {
+        handle: resolved.handle,
+        slot_revision,
+        content_hash: resolved.value.map(ImageAsset::content_hash),
+    };
+    (Some(token), resolved.value)
+}
+
 pub(super) struct TerrainMaterialInfo {
     pub(super) entity: Entity,
     pub(super) layer_colors: [[f32; 4]; TerrainMaterialSet3d::MAX_LAYERS],
     pub(super) layer_count: u32,
     pub(super) slope: [f32; 4],
     pub(super) material_splat: Option<Arc<TerrainMaterialSplat3d>>,
+    pub(super) albedo_tokens: [Option<AlbedoLayerToken>; TerrainMaterialSet3d::MAX_LAYERS],
 }
 
 impl TerrainMaterialInfo {
-    fn from_terrain(entity: Entity, terrain: &Terrain3d) -> Self {
+    fn from_terrain(world: &World, entity: Entity, terrain: &Terrain3d) -> Self {
         let layers = terrain.material_layers();
         let layer_count = layers.len().clamp(1, TerrainMaterialSet3d::MAX_LAYERS);
         let fallback = crate::TerrainLayer3d::default();
+        let mut albedo_tokens = [None; TerrainMaterialSet3d::MAX_LAYERS];
         let layer_colors = std::array::from_fn(|i| {
             let layer = layers.get(i).unwrap_or(&fallback);
-            rgb(layer.base_color).extend(0.0).to_array()
+            let mut base = rgb(layer.base_color);
+            if i < layer_count {
+                let (token, image) = resolve_albedo_token(world, layer.albedo_texture.as_ref());
+                albedo_tokens[i] = token;
+                if let Some(image) = image
+                    && let Some(mean) = mean_linear_albedo(image)
+                {
+                    base *= mean;
+                }
+            }
+            base.extend(0.0).to_array()
         });
         let slope_layer = terrain
             .settings
@@ -84,12 +207,29 @@ impl TerrainMaterialInfo {
             layer_count: layer_count as u32,
             slope: [slope_layer, slope_start, slope_end, has_rgba_splat],
             material_splat,
+            albedo_tokens,
         }
+    }
+
+    pub(super) fn matches_albedo_assets(&self, world: &World, terrain: &Terrain3d) -> bool {
+        let layers = terrain.material_layers();
+        let count = layers.len().clamp(1, TerrainMaterialSet3d::MAX_LAYERS);
+        if count as u32 != self.layer_count {
+            return false;
+        }
+        for (i, layer) in layers.iter().take(count).enumerate() {
+            let (token, _) = resolve_albedo_token(world, layer.albedo_texture.as_ref());
+            if token != self.albedo_tokens[i] {
+                return false;
+            }
+        }
+        true
     }
 }
 
 pub(super) struct TerrainClipmap {
     surface: Surface<FoliageField3d>,
+    pub(super) anchor: [f64; 3],
     pub(super) heightfield: Arc<Heightfield3dAsset>,
     samples: Arc<[f32]>,
     pad: u32,
@@ -112,6 +252,7 @@ impl TerrainClipmap {
         let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
         Self {
             surface,
+            anchor: geometry.anchor,
             heightfield: Arc::clone(&terrain.heightfield),
             samples: geometry.samples(terrain),
             pad: u32::from(geometry.has_apron),
@@ -133,6 +274,7 @@ impl TerrainClipmap {
 pub(super) struct ExtractedField {
     pub(super) surface: Surface<FoliageField3d>,
     pub(super) layers: RenderLayers,
+    pub(super) accumulation_overrides: SurfaceAccumulationOverrides3d,
     pub(super) terrain: Option<TerrainClipmap>,
 }
 
@@ -293,11 +435,28 @@ impl RenderFeature3d for FoliageFeature3d {
                 | nara_render_3d::FeatureFlags::DEPTH_PREPASS
                 | nara_render_3d::FeatureFlags::CAST_SHADOWS
                 | nara_render_3d::FeatureFlags::WRITE_SURFACE_VELOCITY,
-            shared_reads: &[nara_render_3d::FeatureTextureRead {
-                key: crate::CLOUD_LIGHT_MASK,
-                hook: nara_render_3d::FeatureHook::Prepare,
-                optional: true,
-            }],
+            shared_reads: &[
+                nara_render_3d::FeatureTextureRead {
+                    key: crate::CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: true,
+                },
+                nara_render_3d::FeatureTextureRead {
+                    key: WorldFieldShared::ACCUMULATION,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: true,
+                },
+                nara_render_3d::FeatureTextureRead {
+                    key: WorldFieldShared::ACCUMULATION,
+                    hook: nara_render_3d::FeatureHook::DepthPrepare,
+                    optional: true,
+                },
+                nara_render_3d::FeatureTextureRead {
+                    key: WorldFieldShared::ACCUMULATION,
+                    hook: nara_render_3d::FeatureHook::ShadowPrepare,
+                    optional: true,
+                },
+            ],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterOpaque,
             )
@@ -357,6 +516,15 @@ impl RenderFeature3d for FoliageFeature3d {
                         surface,
                         layers: world
                             .get::<RenderLayers>(entity)
+                            .copied()
+                            .unwrap_or_default(),
+                        accumulation_overrides: world
+                            .get::<SurfaceAccumulationOverrides3d>(entity)
+                            .or_else(|| {
+                                field
+                                    .terrain
+                                    .and_then(|id| world.get::<SurfaceAccumulationOverrides3d>(id))
+                            })
                             .copied()
                             .unwrap_or_default(),
                         terrain: None,
@@ -713,15 +881,34 @@ impl FoliageFeature3d {
         let device_capacity = FoliageGpu::blade_limit(gpu.device());
         let wind = crate::gpu::required_wind(board.get::<nara_render_3d::WindField3d>())?;
         let light_mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
+        let (accum_field, accum_metadata) = foliage_accumulation(board, mask.layers())?;
+        let accum_settings = board
+            .get::<SurfaceAccumulation3d>()
+            .copied()
+            .unwrap_or_default();
+        let accum_binding = accum_field.map(|field| {
+            (
+                field.texture.allocation_id,
+                field.texture.target.view.clone(),
+            )
+        });
         for (index, distance, use_live_only, trail_binding) in self.field_trails.drain(..) {
-            let field = self.fields[index].resolve(mask);
+            let extracted = &self.fields[index];
+            let field = extracted.resolve(mask);
             if let Some(uniform) = FoliageUniform::new(
                 field.surface,
                 field.terrain,
                 view,
-                distance,
-                self.elapsed,
-                (device_capacity, wind, light_mask, &trail_binding),
+                (distance, self.elapsed, shadow),
+                (
+                    device_capacity,
+                    wind,
+                    light_mask,
+                    &trail_binding,
+                    accum_metadata,
+                    accum_settings,
+                    extracted.accumulation_overrides,
+                ),
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
@@ -844,6 +1031,7 @@ impl FoliageFeature3d {
                 clipmap,
                 needs_coverage,
                 motion,
+                accum_binding.as_ref(),
                 uniform,
                 (&upload, (ordinal * size_of::<FoliageUniform>()) as u64),
             )?;
@@ -928,6 +1116,38 @@ impl FoliageFeature3d {
     }
 }
 
+fn foliage_accumulation<'a>(
+    board: &'a ViewBlackboard<'_, '_>,
+    mask: RenderLayers,
+) -> Result<
+    (
+        Option<SubmissionFieldTexture<'a>>,
+        Option<&'a WorldAccumulationFieldMetadata>,
+    ),
+    WgpuRenderError,
+> {
+    let Some(metadata) = board
+        .get::<WorldAccumulationFieldMetadata>()
+        .filter(|metadata| mask.intersects(metadata.render_layers))
+    else {
+        return Ok((None, None));
+    };
+    let Some(field) = board.submission_field(WorldFieldShared::ACCUMULATION)? else {
+        return Ok((None, None));
+    };
+    let layers = field.texture.target.view.texture().depth_or_array_layers();
+    if metadata.cascade_count > 3 || metadata.cascade_count > layers {
+        return Err(WgpuRenderError::Validation(format!(
+            "foliage accumulation has {} cascades for a {layers}-layer texture (maximum 3)",
+            metadata.cascade_count,
+        )));
+    }
+    let physical = board
+        .get::<crate::surface_accumulation::AccumulationDomain>()
+        .map_or(metadata, |value| &value.0);
+    Ok((Some(field), Some(physical)))
+}
+
 fn effective_distance(
     settings: &FoliageSettings3d,
     reflection: bool,
@@ -979,4 +1199,116 @@ fn paired_foliage_delegates_trail_lifecycle_to_pre_visibility() {
     assert!(renderer.trail.checkout().supports_gpu_trail());
     producer.prepare_device(restricted, wgpu::Backend::Metal);
     assert!(!renderer.trail.checkout().supports_gpu_trail());
+}
+
+#[test]
+fn textured_terrain_layer_multiplies_base_color_by_mean_linear_albedo() {
+    use nara_asset::{AssetSlot, image::ImageExtent};
+    use nara_core::{Color, Vec2};
+
+    let mut world = World::new();
+    let hf = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.0).unwrap());
+    // sRGB (128, 180, 64) -> linear (~0.2159, ~0.4564, ~0.0513).
+    let pixels = [128u8, 180, 64, 255].repeat(4);
+    let image = ImageAsset::new(
+        ImageExtent::new(2, 2),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels,
+    )
+    .unwrap();
+    let mut terrain = Terrain3d::new(hf);
+    terrain.settings.layers[0] = crate::TerrainLayer3d {
+        base_color: Color::WHITE,
+        albedo_texture: Some(AssetSlot::inline(image)),
+        ..Default::default()
+    };
+    let entity = world.spawn(terrain.clone()).id();
+    let info = TerrainMaterialInfo::from_terrain(&world, entity, &terrain);
+    assert!(info.matches_albedo_assets(&world, &terrain));
+    let expected = [
+        srgb_u8_to_linear(128),
+        srgb_u8_to_linear(180),
+        srgb_u8_to_linear(64),
+    ];
+    for c in 0..3 {
+        assert!(
+            (info.layer_colors[0][c] - expected[c]).abs() < 1.0e-5,
+            "channel {c}: got {}, expected {}",
+            info.layer_colors[0][c],
+            expected[c]
+        );
+    }
+    assert!(info.layer_colors[0][0] < 0.30 && info.layer_colors[0][1] > info.layer_colors[0][0]);
+}
+
+#[test]
+fn mean_linear_albedo_avoids_aliasing_on_periodic_stripes_and_checkerboard() {
+    use nara_asset::image::ImageExtent;
+
+    fn make_image(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> ImageAsset {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&f(x, y));
+            }
+        }
+        ImageAsset::new(
+            ImageExtent::new(w, h),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            pixels,
+        )
+        .unwrap()
+    }
+
+    // 128x128 single-mip periodic textures that completely aliased under fixed step=4.
+    let v_stripes = make_image(128, 128, |x, _| {
+        if x % 2 == 0 {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        }
+    });
+    let h_stripes = make_image(128, 128, |_, y| {
+        if y % 2 == 0 {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        }
+    });
+    let checker = make_image(128, 128, |x, y| {
+        if (x + y) % 2 == 0 {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        }
+    });
+    for (label, img) in [
+        ("vertical_stripes", v_stripes),
+        ("horizontal_stripes", h_stripes),
+        ("checkerboard", checker),
+    ] {
+        let mean = mean_linear_albedo(&img).unwrap();
+        for c in 0..3 {
+            assert!(
+                (mean[c] - 0.5).abs() < 0.03,
+                "{label} channel {c} aliased: got {}, expected ~0.5",
+                mean[c]
+            );
+        }
+    }
+
+    // Small single-mip texture (64x64) averages every pixel exactly.
+    let exact_small = make_image(64, 64, |x, _| {
+        if x % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 255, 0, 255]
+        }
+    });
+    let mean = mean_linear_albedo(&exact_small).unwrap();
+    assert!((mean.x - 0.5).abs() < 1.0e-5);
+    assert!((mean.y - 0.5).abs() < 1.0e-5);
+    assert!(mean.z.abs() < 1.0e-5);
 }

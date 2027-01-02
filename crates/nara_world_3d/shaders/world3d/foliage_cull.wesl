@@ -1,6 +1,7 @@
 import package::core::math::{PI, unit};
 import package::world3d::foliage::{
-    Blade, CLUMP_LEAN_MAX, FAR_VERTEX_BASE, Foliage, pack_ground_species, pack_octahedral_normal,
+    Blade, CLUMP_LEAN_MAX, FAR_VERTEX_BASE, Foliage, blade_dist_width_scale, blade_thin_density,
+    pack_ground_species, pack_octahedral_normal,
 };
 
 struct DrawIndirectArgs {
@@ -22,6 +23,7 @@ struct GroupCount {
 @group(0) @binding(3) var<storage, read_write> visible: array<Blade>;
 @group(0) @binding(4) var<storage, read_write> draw: array<DrawIndirectArgs, 2>;
 @group(0) @binding(5) var<storage, read> terrain_splats: array<u32>;
+@group(0) @binding(6) var accumulation_field: texture_2d_array<f32>;
 @group(1) @binding(0) var<storage, read_write> groups: array<GroupCount>;
 
 const CULL_LANES = 64u;
@@ -80,10 +82,47 @@ fn splat_allowed(local: vec2f) -> bool {
     return weights[channel] >= grass.limits.y;
 }
 
+// Bilinear accumulation cascade sampling matching `world3d::terrain`, evaluated once per emitted blade.
+fn accumulation_layer(uv: vec2f, layer: u32, dimensions: vec2i) -> vec4f {
+    let texel = uv * vec2f(dimensions) - 0.5;
+    let base = vec2i(floor(texel));
+    let a = clamp(base, vec2i(0), dimensions - 1);
+    let b = clamp(base + 1, vec2i(0), dimensions - 1);
+    let f = fract(texel);
+    let north = mix(
+        textureLoad(accumulation_field, a, layer, 0),
+        textureLoad(accumulation_field, vec2i(b.x, a.y), layer, 0),
+        f.x,
+    );
+    let south = mix(
+        textureLoad(accumulation_field, vec2i(a.x, b.y), layer, 0),
+        textureLoad(accumulation_field, b, layer, 0),
+        f.x,
+    );
+    return mix(north, south, f.y);
+}
+
+fn sample_accumulation(position_xz: vec2f) -> vec4f {
+    let count = min(u32(grass.accumulation.wet.z), min(3u, textureNumLayers(accumulation_field)));
+    if count == 0u {
+        return vec4f(0.0);
+    }
+    let dimensions = vec2i(textureDimensions(accumulation_field));
+    var result = vec4f(0.0);
+    for (var i = count; i > 0u; i -= 1u) {
+        let cascade = grass.accumulation.cascades[i - 1u];
+        let uv = (position_xz - cascade.xy) * cascade.zw;
+        let centered = abs(uv - 0.5);
+        let blend = 1.0 - smoothstep(0.42, 0.5, max(centered.x, centered.y));
+        if blend > 0.0 {
+            result = mix(result, accumulation_layer(uv, i - 1u, dimensions), blend);
+        }
+    }
+    return clamp(result * grass.accumulation.scales, vec4f(0.0), vec4f(1.0));
+}
+
 // Representative linear terrain albedo at the blade root using the resolved Terrain3d's
 // 4-channel RGBA or 16-layer indexed TerrainMaterialSplat3d palette plus cliff slope_layer.
-// Surface albedo textures and dynamic snow accumulation are intentionally omitted here to keep
-// foliage compute/fragment bindings strictly within WebGPU Core limits.
 fn terrain_ground_albedo(uv: vec2f, normal: vec3f) -> vec3f {
     let count = grass.terrain_material_grid.z;
     if count == 0u {
@@ -542,10 +581,12 @@ struct Candidate {
     clump: VoronoiClump,
 }
 
+fn blade_edge_fade(distance: f32) -> f32 {
+    return 1.0 - smoothstep(grass.limits.z * 0.85, grass.limits.z, distance);
+}
+
 fn blade_density(distance: f32) -> f32 {
-    let thin = smoothstep(grass.limits.w, grass.limits.z, distance);
-    let edge_fade = 1.0 - smoothstep(grass.limits.z * 0.85, grass.limits.z, distance);
-    return (1.0 - 0.84 * thin * (1.35 - 0.35 * thin)) * edge_fade;
+    return blade_thin_density(distance, grass.limits.w, grass.limits.z) * blade_edge_fade(distance);
 }
 
 fn candidate(priority: u32, skip_verified: bool) -> Candidate {
@@ -608,10 +649,18 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
         * lod
         * clump.height_mul
         * species.y;
+    let dist_width_scale = blade_dist_width_scale(
+        distance_to_eye,
+        grass.limits.w,
+        grass.limits.z,
+        grass.style_params.z,
+        grass.pixel_card_mode,
+    );
     let width = grass.blade.x
         * mix(0.70, 1.27, random(seed ^ 0xb8e168abu))
         * lod
-        * species.z;
+        * species.z
+        * dist_width_scale;
     if !skip_verified {
         let clump_lean = length(clump.bend_xz);
         let maximum_bend = max(0.97, (grass.wind.z + 0.31 + clump_lean) * species_bend_mul(kind));
@@ -728,8 +777,23 @@ fn preceding(mask: vec2u, lane: u32, bit: u32) -> u32 {
     if grass.clump_origin.z > 0.0 && grass.terrain_material_grid.z > 0u {
         ground_albedo = terrain_ground_albedo(blade.uv, blade.normal);
     }
+    var snow_frost = 0.0;
+    if grass.accumulation.wet.z > 0.0 {
+        let accum = sample_accumulation(blade.position_from_eye.xz);
+        let terrain_up = normalize(grass.grid_axes[1]);
+        let up = clamp(dot(blade.normal, terrain_up), 0.0, 1.0);
+        let snow = accum.x * smoothstep(0.28, 0.80, up);
+        let wet = accum.y;
+        let litter = accum.z * up * up * 0.65;
+        let frost = accum.w * (1.0 - snow);
+        ground_albedo *= 1.0 - wet * grass.accumulation.wet.x;
+        ground_albedo = mix(ground_albedo, grass.accumulation.litter.rgb, litter);
+        ground_albedo = mix(ground_albedo, grass.accumulation.frost.rgb, frost * 0.28);
+        ground_albedo = mix(ground_albedo, grass.accumulation.snow.rgb, snow);
+        snow_frost = clamp(max(snow, frost * 0.65), 0.0, 1.0);
+    }
     let packed_normal = pack_octahedral_normal(blade.normal);
-    let packed_ground_species = pack_ground_species(ground_albedo, blade.species_slot);
+    let packed_ground_species = pack_ground_species(ground_albedo, blade.species_slot, snow_frost);
     let packed_variation = pack4x8unorm(vec4f(tint, blade.clump.clump_factor, blade.clump.clump_phase, variant));
     let clump_bend_xy = pack2x16snorm(clamp(blade.clump.bend_xz / CLUMP_LEAN_MAX, vec2f(-1.0), vec2f(1.0)));
     visible[slot] = Blade(

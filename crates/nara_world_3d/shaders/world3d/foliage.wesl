@@ -13,6 +13,15 @@ const FAR_VERTEX_BASE = 20u;
 const CLUMP_LEAN_MAX: f32 = 0.65;
 const TRAIL_RES_F32: f32 = 256.0;
 
+struct FoliageAccumulation {
+    cascades: array<vec4f, 3>,
+    snow: vec4f,
+    litter: vec4f,
+    frost: vec4f,
+    wet: vec4f, // Darkening, roughness scale, active cascades, reserved.
+    scales: vec4f,
+}
+
 struct Foliage {
     view: WorldView,
     grid_axes: mat3x3f, // X, up, and Z axes of the world sampling grid.
@@ -57,6 +66,9 @@ struct Foliage {
     previous_globals: GlobalShaderParams,
     previous_wind: vec4f, // Local phases and zeroed wind tile shift.
     jitter: vec4f, // Current and previous NDC jitter.
+    style_params: vec4f, // [blade_arch, view_tilt, width_compensation, wind_wave_sheen]
+    previous_forward: vec4f, // Previous view forward direction for velocity view-tilt continuity.
+    accumulation: FoliageAccumulation,
 }
 
 struct Blade {
@@ -95,9 +107,10 @@ fn unpack_octahedral_normal(packed: u32) -> vec3f {
     return normalize(n);
 }
 
-fn pack_ground_species(linear_rgb: vec3f, species_slot: u32) -> u32 {
+fn pack_ground_species(linear_rgb: vec3f, species_slot: u32, snow_frost: f32) -> u32 {
     let enc = pack4x8unorm(vec4f(sqrt(clamp(linear_rgb, vec3f(0.0), vec3f(1.0))), 0.0)) & 0x00ffffffu;
-    return enc | ((species_slot & 0x7u) << 24u);
+    let snow_q = min(u32(clamp(snow_frost, 0.0, 1.0) * 31.0 + 0.5), 31u);
+    return enc | ((species_slot & 0x7u) << 24u) | (snow_q << 27u);
 }
 
 fn unpack_ground_albedo(packed: u32) -> vec3f {
@@ -107,6 +120,10 @@ fn unpack_ground_albedo(packed: u32) -> vec3f {
 
 fn unpack_species_slot(packed: u32) -> u32 {
     return min((packed >> 24u) & 0x7u, 4u);
+}
+
+fn unpack_snow_frost(packed: u32) -> f32 {
+    return f32((packed >> 27u) & 0x1fu) * (1.0 / 31.0);
 }
 
 fn species_kind_for_slot(slot: u32) -> u32 {
@@ -134,8 +151,8 @@ struct BladeVertex {
     @location(0) point_from_eye: vec3f,
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) terrain_normal: vec3f,
-    @if(PER_SAMPLE) @location(3) @interpolate(perspective, sample) height_fraction: f32,
-    @else @location(3) height_fraction: f32,
+    @if(PER_SAMPLE) @location(3) @interpolate(perspective, sample) height_wave: vec2f,
+    @else @location(3) height_wave: vec2f,
     @location(4) @interpolate(flat) packed_variation: u32,
     @if(PER_SAMPLE) @location(5) @interpolate(perspective, sample) blade_side: f32,
     @else @location(5) blade_side: f32,
@@ -307,7 +324,71 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
     return vec4f(outward, final_crush);
 }
 
-fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: GlobalShaderParams, motion: vec4f, origin_delta: vec3f) -> BladeVertex {
+fn blade_thin_density(distance: f32, lod_distance: f32, view_distance: f32) -> f32 {
+    let thin = smoothstep(lod_distance, view_distance, distance);
+    return 1.0 - 0.84 * thin * (1.35 - 0.35 * thin);
+}
+
+fn blade_dist_width_scale(
+    distance: f32,
+    lod_distance: f32,
+    view_distance: f32,
+    width_compensation: f32,
+    pixel_card_mode: u32,
+) -> f32 {
+    if pixel_card_mode != 0u {
+        return 1.0;
+    }
+    let thin_density = blade_thin_density(distance, lod_distance, view_distance);
+    let raw_width_comp = min(inverseSqrt(max(thin_density, 0.12)), 2.25);
+    return mix(1.0, raw_width_comp, width_compensation);
+}
+
+fn bezier_pos(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f {
+    let u = 1.0 - t;
+    return p0 * (u * u * u)
+        + p1 * (3.0 * u * u * t)
+        + p2 * (3.0 * u * t * t)
+        + p3 * (t * t * t);
+}
+
+fn bezier_tan(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f {
+    let u = 1.0 - t;
+    return (p1 - p0) * (3.0 * u * u)
+        + (p2 - p1) * (6.0 * u * t)
+        + (p3 - p2) * (3.0 * t * t);
+}
+
+struct BladeSpine {
+    center: vec3f,
+    tangent: vec3f,
+    across: vec3f,
+    tilted_across: vec3f,
+    tilt_weight: f32,
+    terrain_normal: vec3f,
+    p3: vec3f,
+    half_width: f32,
+    t: f32,
+    gust_wave: f32,
+    taper: f32,
+    side: f32,
+    distance_to_eye: f32,
+    blade_width: f32,
+    packed_variation: u32,
+    packed_ground_species: u32,
+    kind: u32,
+    card: bool,
+    allow_edge_widening: bool,
+}
+
+fn blade_evaluate_spine(
+    vertex_index: u32,
+    instance: u32,
+    globals: GlobalShaderParams,
+    motion: vec4f,
+    origin_delta: vec3f,
+    view_forward: vec3f,
+) -> BladeSpine {
     let distant = vertex_index >= FAR_VERTEX_BASE;
     let vertex = select(vertex_index, vertex_index - FAR_VERTEX_BASE, distant);
     let blade = blades[select(instance, u32(grass.blade.w) - 1u - instance, distant)];
@@ -318,6 +399,7 @@ fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: 
     let species_slot = unpack_species_slot(blade.packed_ground_species);
     let kind = species_kind_for_slot(species_slot);
     let card = grass.pixel_card_mode != 0u;
+    let is_shadow = (grass.cell_origin.w & 1u) != 0u;
     let distance_to_eye = length(blade.position_from_eye + origin_delta);
     let cutoff = max(grass.edge_camera.z, 0.0001);
     let morph = select(smoothstep(0.8 * cutoff, cutoff, distance_to_eye), 1.0, distant);
@@ -343,6 +425,24 @@ fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: 
         // Keep rounded offsets inside the existing compute and CPU culling envelope.
         wind *= min(1.0, grass.wind.z / max(length(wind), 1e-6));
     }
+    var gust_wave = 0.0;
+    if grass.wind.z > 0.0 {
+        if globals.wind_tile.z > 0.0 {
+            if globals.wind.z > 0.0 {
+                let wdir = select(
+                    grass.wind.xy,
+                    normalize(globals.wind.xy),
+                    dot(globals.wind.xy, globals.wind.xy) > 1.0e-6,
+                );
+                let base_speed = grass.wind.z * globals.wind.z / (2.0 + globals.wind.z);
+                let ratio = dot(wind, wdir) / max(base_speed, 1.0e-4);
+                gust_wave = smoothstep(0.80, 1.22, ratio) * clamp(grass.wind.z * 2.5, 0.0, 1.0);
+            }
+        } else {
+            let ratio = dot(wind, grass.wind.xy) / max(grass.wind.z, 1.0e-4);
+            gust_wave = smoothstep(0.18, 0.85, ratio);
+        }
+    }
     var bend = wind + lean + clump_bend;
     if !card && kind == 3u {
         // Fern fronds arch more prominently along their lean axis.
@@ -364,49 +464,65 @@ fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: 
         let fallback = select(trail_contact.xyz, live_contact.xyz, live_contact.w >= trail_contact.w);
         contact_dir = unit(blended, fallback);
     }
-    let upright = (1.0 - 0.91 * contact_w) / sqrt(1.0 + dot(bend, bend));
-    let span = blade_up * (blade.height * upright);
-    let breeze = terrain_tangent(vec3f(bend.x, 0.0, bend.y), terrain_normal);
-    let curve = mix(breeze, contact_dir * 0.97, contact_w) * blade.height;
-    var bend_profile = select(t * t, t, card);
-    var bend_deriv = 2.0 * t;
+    // Orthogonalize bend and trample axes against `blade_up` so sloped terrain preserves
+    // exact arc-length and symmetric bidirectional wind response.
+    let raw_breeze = terrain_tangent(vec3f(bend.x, 0.0, bend.y), terrain_normal);
+    let raw_breeze_len = length(raw_breeze);
+    let ortho_breeze = raw_breeze - blade_up * dot(raw_breeze, blade_up);
+    let bend_ortho = unit(ortho_breeze, raw_breeze) * raw_breeze_len;
+    let inv_norm = inverseSqrt(1.0 + raw_breeze_len * raw_breeze_len);
+    let ortho_contact = unit(contact_dir - blade_up * dot(contact_dir, blade_up), contact_dir);
+    let upright = mix(inv_norm, 0.09, contact_w);
+    let horiz_vec = mix(bend_ortho * inv_norm, ortho_contact * 0.97, contact_w);
+    let arch = grass.style_params.x;
+    let h = blade.height;
+    var p1_up = (0.33 + 0.15 * arch) * (0.35 + 0.65 * upright) * (1.0 - 0.85 * contact_w);
+    var p1_h = 0.06 * arch;
+    var p2_up = (0.67 + 0.21 * arch) * (0.25 + 0.75 * upright) * (1.0 - 0.85 * contact_w);
+    var p2_h = 0.33 + 0.23 * arch;
     if !card && kind == 4u {
-        bend_profile = t * t * t;
-        bend_deriv = 3.0 * t * t;
+        // Reeds stay stiffer near the root and arch gracefully toward the seed-head.
+        p1_up = min(p1_up * 1.15, 0.52);
+        p1_h *= 0.5;
+        p2_h *= 0.82;
     }
+    let p0 = vec3f(0.0);
+    let p1 = blade_up * (h * p1_up) + horiz_vec * (h * p1_h);
+    let p2 = blade_up * (h * p2_up) + horiz_vec * (h * p2_h);
+    let p3 = blade_up * (h * upright) + horiz_vec * h;
+    let curve_pos = select(bezier_pos(p0, p1, p2, p3, t), p3 * t, card);
+    let curve_tan = select(bezier_tan(p0, p1, p2, p3, t), p3, card);
     // Converge the strip and its tangent to the root-to-tip chord before switching.
-    bend_profile = mix(bend_profile, t, morph);
-    bend_deriv = mix(bend_deriv, 1.0, morph);
-    let center = blade.position_from_eye + span * t + curve * bend_profile;
-    let tangent = span + curve * bend_deriv;
-    let normal = unit(cross(across, tangent), terrain_normal);
-    if card {
-        let point = center + across * (side * blade.width * 0.9);
-        let flat_normal = unit(cross(across, span + curve), terrain_normal);
-        return BladeVertex(
-            projection * vec4f(point, 1.0),
-            point,
-            flat_normal,
-            terrain_normal,
-            t,
-            blade.packed_variation,
-            0.0,
-            across,
-            blade.packed_ground_species,
-        );
-    }
+    let center = blade.position_from_eye + mix(curve_pos, p3 * t, morph);
+    let tangent = mix(curve_tan, p3, morph);
+
+    // Edge-on View-Space Tilt: softly face camera-right when viewed edge-on to prevent thin
+    // ribbon aliasing; strictly disabled in CSM shadow passes and pixel-card mode.
+    let cam_right_raw = cross(view_forward, blade_up);
+    let cam_right_len = length(cam_right_raw);
+    let cam_right_valid = smoothstep(0.05, 0.25, cam_right_len);
+    let cam_right = select(across, cam_right_raw / cam_right_len, cam_right_len > 1.0e-4);
+    let across_dot = dot(across, cam_right);
+    let screen_sign = select(-1.0, 1.0, across_dot >= 0.0);
+    let edge_on = pow(1.0 - min(abs(across_dot), 1.0), 1.75) * cam_right_valid;
+    let tilt_weight = select(
+        grass.style_params.y * edge_on * (1.0 - 0.35 * morph),
+        0.0,
+        is_shadow || card,
+    );
+    let tilted_across = unit(mix(across, cam_right * screen_sign, tilt_weight), across);
 
     // Carrying width profile per species: Grass preserves its exact default tapered profile,
     // while non-grass species keep continuous wide carrying strips to t = 1.0 so petals,
     // clover leaflets, fern pinnae, and reed heads never collapse at the tip.
     var half_width = 0.0;
     var allow_edge_widening = false;
-    var out_side = side;
     let taper = (1.0 - t) * (1.0 + t * 0.62 * (1.0 - morph));
-    if kind == 0u {
+    if card {
+        half_width = blade.width * 0.9;
+    } else if kind == 0u {
         half_width = 0.5 * blade.width * taper;
         allow_edge_widening = t < 1.0;
-        out_side = select(side, 0.0, t == 1.0);
     } else if kind == 1u {
         // Wildflower carrying strip: narrow stem expanding into wide blossom crown.
         half_width = blade.width * mix(0.45, 1.15, smoothstep(0.32, 0.62, t));
@@ -420,59 +536,150 @@ fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: 
         // Reed carrying strip: slender stalk swelling into upper cattail head.
         half_width = blade.width * mix(0.50, 0.85, smoothstep(0.55, 0.78, t));
     }
-
-    if kind != 0u {
+    if !card && kind != 0u {
         // Constant-width cards keep the fragment silhouette coordinates affine.
         let carrier = array(0.0, 1.15, 1.15, 1.25, 0.85);
         half_width = mix(half_width, blade.width * carrier[kind], morph);
     }
-    let edge = across * half_width;
-    let point = center + side * edge;
-    let center_clip = projection * vec4f(center, 1.0);
+
+    return BladeSpine(
+        center,
+        tangent,
+        across,
+        tilted_across,
+        tilt_weight,
+        terrain_normal,
+        p3,
+        half_width,
+        t,
+        gust_wave,
+        taper,
+        side,
+        distance_to_eye,
+        blade.width,
+        blade.packed_variation,
+        blade.packed_ground_species,
+        kind,
+        card,
+        allow_edge_widening,
+    );
+}
+
+fn blade_finish_vertex(
+    spine: BladeSpine,
+    projection: mat4x4f,
+    side_flip: f32,
+    width_ratio: f32,
+) -> BladeVertex {
+    if spine.card {
+        let point = spine.center + spine.across * (spine.side * spine.half_width);
+        let flat_normal = unit(cross(spine.across, spine.p3), spine.terrain_normal);
+        return BladeVertex(
+            projection * vec4f(point, 1.0),
+            point,
+            flat_normal,
+            spine.terrain_normal,
+            vec2f(spine.t, spine.gust_wave),
+            spine.packed_variation,
+            0.0,
+            spine.across,
+            spine.packed_ground_species,
+        );
+    }
+    let side = spine.side * side_flip;
+    let out_side = select(side, 0.0, spine.kind == 0u && spine.t == 1.0);
+    let scaled_half_width = spine.half_width * width_ratio;
+    let edge = spine.tilted_across * scaled_half_width;
+    let point = spine.center + side * edge;
+    let center_clip = projection * vec4f(spine.center, 1.0);
     var clip = projection * vec4f(point, 1.0);
-    if allow_edge_widening && center_clip.w > 0.0 {
-        let vertical = screen_direction(projection, center_clip, tangent);
+    if spine.allow_edge_widening && center_clip.w > 0.0 {
+        let vertical = screen_direction(projection, center_clip, spine.tangent);
         let lateral = unit(vec3f(vertical.y, -vertical.x, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
-        let half_px = dot(screen_direction(projection, center_clip, edge), lateral) / max(center_clip.w * center_clip.w, 1.0e-8);
-        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, distance_to_eye);
-        let minimum = mix(0.50, 0.18, distance_fade) * taper * min(blade.width / grass.blade.x, 1.0);
+        let half_px = dot(screen_direction(projection, center_clip, edge), lateral)
+            / max(center_clip.w * center_clip.w, 1.0e-8);
+        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, spine.distance_to_eye);
+        let minimum = mix(0.50, 0.18, distance_fade)
+            * spine.taper
+            * min(spine.blade_width * width_ratio / grass.blade.x, 1.0);
         let widening = clamp(minimum - abs(half_px), 0.0, mix(0.50, 0.10, distance_fade));
-        let delta = lateral * grass.phases.zw * (select(-side, side, half_px >= 0.0) * widening * clip.w);
+        let delta = lateral
+            * grass.phases.zw
+            * (select(-side, side, half_px >= 0.0) * widening * clip.w);
         clip = vec4f(clip.xy + delta, clip.zw);
     }
+    let normal = unit(cross(spine.tilted_across, spine.tangent), spine.terrain_normal);
     return BladeVertex(
         clip,
         point,
         normal,
-        terrain_normal,
-        t,
-        blade.packed_variation,
+        spine.terrain_normal,
+        vec2f(spine.t, spine.gust_wave),
+        spine.packed_variation,
         out_side,
-        across,
-        blade.packed_ground_species,
+        spine.tilted_across,
+        spine.packed_ground_species,
     );
 }
 
-fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: vec3f, t: f32, light: vec3f) -> vec3f {
-    let diffuse = max(dot(n, light), 0.0) * 0.46 + 0.13 * max(dot(terrain_normal, light), 0.0);
+fn blade_light(
+    base: vec3f,
+    n: vec3f,
+    facing: vec3f,
+    terrain_normal: vec3f,
+    v: vec3f,
+    t: f32,
+    light: vec3f,
+    dist_smooth: f32,
+    wave_sheen: f32,
+    snow_frost: f32,
+) -> vec3f {
+    let wrapped_ndotl = clamp((dot(n, light) + 0.22) / 1.22, 0.0, 1.0);
+    let terrain_ndotl = max(dot(terrain_normal, light), 0.0);
+    let diffuse = wrapped_ndotl * 0.52 + 0.17 * terrain_ndotl;
     let h = unit(light + v, n);
-    let specular = pow(max(dot(n, h), 0.0), 24.0) * diffuse * 0.15;
-    let backlight = max(-dot(facing, light), 0.0);
-    let scattering = henyey_greenstein(dot(-light, v), 0.45) * backlight * (0.17 + 0.83 * t);
-    return base * diffuse + specular + grass.colors[3].rgb * scattering;
+    let spec_pow = mix(30.0, 12.0, dist_smooth);
+    let spec_gain = (0.09 + 0.08 * wave_sheen) * (1.0 - 0.55 * snow_frost) * mix(1.0, 0.45, dist_smooth);
+    let spec_tint = mix(vec3f(1.0, 0.98, 0.88), base * 1.8, 0.35);
+    let specular = spec_tint * (pow(max(dot(n, h), 0.0), spec_pow) * wrapped_ndotl * spec_gain);
+    let backlight = max(-dot(facing, light), 0.0) * 0.65 + 0.35 * terrain_ndotl;
+    let scattering = henyey_greenstein(dot(-light, v), 0.52) * backlight * (0.15 + 0.85 * t);
+    let fresnel = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.4);
+    let grazing_rim = fresnel * smoothstep(0.40, 0.98, t) * terrain_ndotl * (0.11 + 0.14 * wave_sheen);
+    let sss_tint = mix(grass.colors[3].rgb, base * 0.45, snow_frost * 0.75);
+    return base * diffuse + specular + sss_tint * scattering + (base * 0.55 + sss_tint * 0.50) * grazing_rim;
 }
 
-fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: vec3f, t: f32, light: vec3f) -> vec3f {
+fn directional_light(
+    base: vec3f,
+    n: vec3f,
+    facing: vec3f,
+    terrain_normal: vec3f,
+    v: vec3f,
+    t: f32,
+    light: vec3f,
+    dist_smooth: f32,
+    wave_sheen: f32,
+    snow_frost: f32,
+) -> vec3f {
     if grass.lighting_bands >= 2u {
         let intervals = f32(grass.lighting_bands - 1u);
         let wrapped = clamp((dot(n, light) + 0.35) / 1.35, 0.0, 1.0);
         return base * (0.59 * floor(wrapped * intervals + 0.5) / intervals);
     }
-    return blade_light(base, n, facing, terrain_normal, v, t, light);
+    return blade_light(base, n, facing, terrain_normal, v, t, light, dist_smooth, wave_sheen, snow_frost);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BladeVertex {
-    return blade_vertex(vertex, instance, grass.view.view_proj, grass.globals, vec4f(grass.phases.xy, 0.0, 0.0), vec3f(0.0));
+    let spine = blade_evaluate_spine(
+        vertex,
+        instance,
+        grass.globals,
+        vec4f(grass.phases.xy, 0.0, 0.0),
+        vec3f(0.0),
+        grass.view.forward.xyz,
+    );
+    return blade_finish_vertex(spine, grass.view.view_proj, 1.0, 1.0);
 }
 
 struct VelocityVertex {
@@ -487,16 +694,76 @@ struct VelocityVertex {
 }
 
 @vertex fn vs_velocity(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VelocityVertex {
-    let now = blade_vertex(vertex, instance, grass.view.view_proj, grass.globals, vec4f(grass.phases.xy, 0.0, 0.0), vec3f(0.0));
-    let prior = blade_vertex(vertex, instance, grass.previous_clip, grass.previous_globals, grass.previous_wind, grass.camera_spacing.xyz);
-    return VelocityVertex(now.position,
+    let now_spine = blade_evaluate_spine(
+        vertex,
+        instance,
+        grass.globals,
+        vec4f(grass.phases.xy, 0.0, 0.0),
+        vec3f(0.0),
+        grass.view.forward.xyz,
+    );
+    let prev_spine = blade_evaluate_spine(
+        vertex,
+        instance,
+        grass.previous_globals,
+        grass.previous_wind,
+        grass.camera_spacing.xyz,
+        grass.previous_forward.xyz,
+    );
+    // Only swap lateral edges when post-tilt view-space tilt is actually active and the
+    // projected screen-space edge direction inverted between the previous and current views.
+    var side_flip = 1.0;
+    if !now_spine.card && (now_spine.tilt_weight > 1.0e-4 || prev_spine.tilt_weight > 1.0e-4) {
+        let now_center_clip = grass.view.view_proj * vec4f(now_spine.center, 1.0);
+        let prev_center_clip = grass.previous_clip * vec4f(prev_spine.center, 1.0);
+        if now_center_clip.w > 0.0 && prev_center_clip.w > 0.0 {
+            let edge_now = screen_direction(
+                grass.view.view_proj,
+                now_center_clip,
+                now_spine.tilted_across,
+            );
+            let edge_prev = screen_direction(
+                grass.previous_clip,
+                prev_center_clip,
+                prev_spine.tilted_across,
+            );
+            if dot(edge_now, edge_now) > 1.0e-12
+                && dot(edge_prev, edge_prev) > 1.0e-12
+                && dot(edge_now, edge_prev) < 0.0
+            {
+                side_flip = -1.0;
+            }
+        }
+    }
+    let curr_width_scale = blade_dist_width_scale(
+        now_spine.distance_to_eye,
+        grass.limits.w,
+        grass.limits.z,
+        grass.style_params.z,
+        grass.pixel_card_mode,
+    );
+    let prev_width_scale = blade_dist_width_scale(
+        prev_spine.distance_to_eye,
+        grass.limits.w,
+        grass.limits.z,
+        grass.style_params.z,
+        grass.pixel_card_mode,
+    );
+    let prior_width_ratio = prev_width_scale / max(curr_width_scale, 1.0e-4);
+
+    let now = blade_finish_vertex(now_spine, grass.view.view_proj, 1.0, 1.0);
+    let prior = blade_finish_vertex(prev_spine, grass.previous_clip, side_flip, prior_width_ratio);
+    return VelocityVertex(
+        now.position,
         vec4f(now.position.xy - grass.jitter.xy * now.position.w, now.position.zw),
         vec4f(prior.position.xy - grass.jitter.zw * prior.position.w, prior.position.zw),
-        vec2f(now.blade_side, now.height_fraction), vec2u(now.packed_ground_species, now.packed_variation));
+        vec2f(now.blade_side, now.height_wave.x),
+        vec2u(now.packed_ground_species, now.packed_variation),
+    );
 }
 
 @fragment fn fs_depth_coverage(input: BladeVertex) {
-    clip_species(input.blade_side, input.height_fraction, input.packed_ground_species, input.packed_variation);
+    clip_species(input.blade_side, input.height_wave.x, input.packed_ground_species, input.packed_variation);
 }
 
 @fragment fn fs_velocity(input: VelocityVertex) -> @location(0) vec4f {
@@ -529,7 +796,8 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
 }
 
 @fragment fn fs_main(input: BladeVertex) -> @location(0) vec4f {
-    var t = input.height_fraction;
+    var t = input.height_wave.x;
+    let gust_wave = input.height_wave.y;
     if grass.pixel_card_mode != 0u {
         t = min(floor(t * 4.0), 3.0) / 3.0;
     }
@@ -540,6 +808,7 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
     let species_slot = unpack_species_slot(input.packed_ground_species);
     let kind = species_kind_for_slot(species_slot);
     let ground_albedo = unpack_ground_albedo(input.packed_ground_species);
+    let snow_frost = unpack_snow_frost(input.packed_ground_species);
 
     // Evaluate all implicit screen-space derivatives in uniform control flow BEFORE any divergent discard.
     let relative = input.point_from_eye;
@@ -547,6 +816,8 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
     let dpdy_eye = dpdy(input.point_from_eye);
     let radiance = world_directional_radiance(grass.view, relative, dpdx_eye, dpdy_eye);
     let v = to_eye(grass.view, relative);
+    let dist = length(relative);
+    let dist_smooth = smoothstep(grass.limits.w * 0.45, grass.limits.z * 0.85, dist);
     let plane_normal = unit(input.normal, input.terrain_normal);
     let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
     var side_tilt = input.blade_side * 0.38;
@@ -555,9 +826,11 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
     } else if grass.pixel_card_mode == 0u && kind == 4u {
         side_tilt = input.blade_side * 0.52;
     }
+    side_tilt *= 1.0 - 0.72 * dist_smooth;
     let rounded = normalize(facing + input.across * side_tilt);
+    let base_normal_blend = mix(grass.clump_origin.w, 0.88, dist_smooth);
     let root_normal_weight = grass.clump_origin.z * (1.0 - smoothstep(0.0, 0.55, t));
-    let normal_blend = clamp(mix(grass.clump_origin.w, 1.0, root_normal_weight), 0.0, 1.0);
+    let normal_blend = clamp(mix(base_normal_blend, 1.0, root_normal_weight), 0.0, 1.0);
     var n = normalize(mix(rounded, input.terrain_normal, normal_blend));
     if grass.pixel_card_mode != 0u {
         n = unit(facing + input.terrain_normal * 0.65 + vec3f(0.0, 1.1, 0.0), input.terrain_normal);
@@ -577,6 +850,12 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
     var base = mix(root_color, tip, smoothstep(0.0, 0.92, t));
     let clump_ao = mix(1.0, mix(0.84, 1.08, clump_factor), grass.clump_params.y * 0.5);
     base *= clump_ao;
+
+    let wave_sheen = grass.style_params.w * gust_wave * smoothstep(0.28, 0.95, t);
+    if grass.pixel_card_mode == 0u && wave_sheen > 0.0 {
+        let wave_lift = mix(tip * vec3f(1.26, 1.24, 0.86), vec3f(0.92, 0.94, 0.97), snow_frost * 0.75);
+        base = mix(base, wave_lift, clamp(wave_sheen * 0.38, 0.0, 0.50));
+    }
 
     if grass.pixel_card_mode == 0u && kind != 0u {
         let accent = grass.species_colors[species_slot].rgb;
@@ -605,14 +884,61 @@ fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
         }
     }
 
-    let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
-    var direct = directional_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
-        * (radiance.sun * world_cloud_visibility(grass.view, relative, grass.view.sun_direction.xyz))
-        + directional_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * radiance.caster * visibility;
+    if snow_frost > 0.0 {
+        let rime_color = mix(
+            grass.accumulation.frost.rgb,
+            grass.accumulation.snow.rgb,
+            smoothstep(0.25, 0.75, snow_frost),
+        );
+        let snow_mask = clamp(snow_frost * mix(0.45, 1.0, smoothstep(0.15, 0.85, t)), 0.0, 0.95);
+        base = mix(base, rime_color, snow_mask);
+    }
+
+    let clump_root_ao = mix(
+        1.0,
+        mix(0.76, 1.04, 1.0 - clump_factor * (1.0 - smoothstep(0.0, 0.58, t))),
+        grass.clump_params.y * 0.75,
+    );
+    let ambient_occlusion = mix(0.38, 1.0, smoothstep(0.0, 0.72, t)) * clump_root_ao;
+    var direct = directional_light(
+            base,
+            n,
+            facing,
+            input.terrain_normal,
+            v,
+            t,
+            grass.view.sun_direction.xyz,
+            dist_smooth,
+            wave_sheen,
+            snow_frost,
+        ) * (radiance.sun * world_cloud_visibility(grass.view, relative, grass.view.sun_direction.xyz))
+        + directional_light(
+            base,
+            n,
+            facing,
+            input.terrain_normal,
+            v,
+            t,
+            grass.view.caster_direction.xyz,
+            dist_smooth,
+            wave_sheen,
+            snow_frost,
+        ) * radiance.caster * visibility;
     let local_range = scene_local_range(input.position.xy, relative);
     for (var word = local_range.x; word < local_range.y; word += 1u) {
         let incident = scene_local_light(word, receiver);
-        direct += blade_light(base, n, facing, input.terrain_normal, v, t, incident.direction) * incident.radiance;
+        direct += blade_light(
+            base,
+            n,
+            facing,
+            input.terrain_normal,
+            v,
+            t,
+            incident.direction,
+            dist_smooth,
+            wave_sheen,
+            snow_frost,
+        ) * incident.radiance;
     }
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let screen = world_screen_indirect(input.position.xy);

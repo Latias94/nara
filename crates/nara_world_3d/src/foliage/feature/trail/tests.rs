@@ -148,6 +148,7 @@ fn scaled_and_non_uniformly_scaled_field_accepts_world_edge_contacts() {
         )
         .unwrap(),
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     };
     let edge_contact = field_vertical_contact(
@@ -188,6 +189,7 @@ fn scaled_and_non_uniformly_scaled_field_accepts_world_edge_contacts() {
         )
         .unwrap(),
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     };
     // Along rotated local X axis (world extent = 5 * 0.2 = 1.0m): probe at 1.6m with reach 1.0m.
@@ -419,6 +421,7 @@ fn split_view_fixture() -> SplitViewFixture {
     let fields = vec![ExtractedField {
         surface,
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     }];
 
@@ -502,6 +505,7 @@ fn split_views_share_one_budget_and_skip_distant_patches() {
             )
             .unwrap(),
             layers: RenderLayers::DEFAULT,
+            accumulation_overrides: Default::default(),
             terrain: None,
         });
     }
@@ -849,6 +853,7 @@ fn subviews_sharing_camera_and_same_layer_reflection_stay_isolated() {
     let fields = vec![ExtractedField {
         surface,
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     }];
 
@@ -990,12 +995,14 @@ fn multiple_fields_in_one_view_keep_distinct_recovery_extent_and_layers() {
             surface: crate::gpu::Surface::new(entity_a, field_a, nara_core::Affine3A::IDENTITY)
                 .unwrap(),
             layers: RenderLayers::layer(0),
+            accumulation_overrides: Default::default(),
             terrain: None,
         },
         ExtractedField {
             surface: crate::gpu::Surface::new(entity_b, field_b, nara_core::Affine3A::IDENTITY)
                 .unwrap(),
             layers: RenderLayers::layer(1),
+            accumulation_overrides: Default::default(),
             terrain: None,
         },
     ];
@@ -1125,6 +1132,7 @@ fn restricted_storage_texture_capabilities_skip_compute_pipeline_and_use_fallbac
         surface: crate::gpu::Surface::new(field_entity, field, nara_core::Affine3A::IDENTITY)
             .unwrap(),
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     }];
 
@@ -1190,6 +1198,7 @@ fn mixed_origin_contacts_use_the_field_frame_and_absolute_ground_height() {
             )
             .unwrap(),
             layers: RenderLayers::DEFAULT,
+            accumulation_overrides: Default::default(),
             terrain: None,
         };
         let position = offset - translation + Vec3::Y * 0.25;
@@ -1240,6 +1249,7 @@ fn trail_interactor_overflow_keeps_nearest_in_order_and_tracks_dropped() {
         )
         .unwrap(),
         layers: RenderLayers::DEFAULT,
+        accumulation_overrides: Default::default(),
         terrain: None,
     };
     let total = MAX_TRAIL_INTERACTORS + 9;
