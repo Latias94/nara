@@ -7,7 +7,7 @@ use nara_content::{
     table::DataTableAsset,
 };
 
-use crate::{
+use nara_cook::{
     check::{CheckOptions, check_project, check_project_with_options},
     project::read_project_manifest,
 };

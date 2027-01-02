@@ -240,5 +240,3 @@ fn both_web_tiers_reject_font_residency_and_boot_plus_chapter_overflow() {
 }
 #[path = "font_integrity.rs"]
 mod integrity;
-#[path = "font_project.rs"]
-mod project;

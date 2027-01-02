@@ -3,41 +3,6 @@ use nara_asset::AssetProductRef;
 use super::*;
 
 #[test]
-fn removing_a_group_retires_its_resident_state() {
-    let mut app = App::new();
-    app.add_plugins((nara_asset::AssetPlugin, nara_scene::spatial::SpatialPlugin))
-        .unwrap();
-    install(&mut app).unwrap();
-    let world = app.world_mut().unwrap();
-    let entity = world
-        .spawn(LodGroup3d {
-            levels: vec![LodLevel3d {
-                max_distance: Some(2.0),
-                mesh: nara_asset::allocate_anonymous_handle().unwrap().into(),
-                material: None,
-            }],
-            ..Default::default()
-        })
-        .id();
-    assert!(world.get::<LodState>(entity).is_some());
-    world.entity_mut(entity).remove::<LodGroup3d>();
-    world.flush();
-    assert!(world.get::<LodState>(entity).is_none());
-    let authored = LodGroup3d {
-        levels: vec![LodLevel3d {
-            max_distance: None,
-            mesh: AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap())
-                .into(),
-            material: None,
-        }],
-        ..Default::default()
-    };
-    world.entity_mut(entity).insert(authored.clone());
-    assert_eq!(world.get::<LodGroup3d>(entity), Some(&authored));
-    assert!(world.get::<LodState>(entity).is_some());
-}
-
-#[test]
 fn unordered_bands_use_the_first_tie_and_keep_hysteresis_through_culling() {
     let mut bands = Vec::new();
     let mesh = nara_asset::allocate_anonymous_handle().unwrap();

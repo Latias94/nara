@@ -130,3 +130,41 @@ fn two_packets_keep_distinct_requests_from_one_camera() {
         );
     }
 }
+
+use nara_core::{Color, Mat4, Vec3, ViewportRect};
+use nara_ecs::{Entity, World};
+use nara_render_3d::Camera;
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFramePacket,
+    RenderFrameSourceGeneration, RenderTarget, RenderViewId, ViewMapping3d,
+    gpu::ViewTemporalContext,
+};
+use nara_window::{Window, WindowId, WindowResolution};
+
+include!("../common/jitter_frame.rs");
+
+#[test]
+fn view_retirement_during_extraction_requires_a_commit() {
+    let world = &mut World::new();
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    let view = view(world.spawn(Camera::pbr_3d()).id(), target);
+    let packet = window_packet(view, RenderFrameSourceGeneration::try_acquire().unwrap());
+    let mut history = nara_render_core::gpu::ViewHistory::default();
+    history.stage(&packet, &view, temporal(target, 0), 42);
+    history.finish(&packet, true);
+
+    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
+    assert_eq!(
+        history.previous(&packet, &view, temporal(target, 1)),
+        Some(&42)
+    );
+    history.finish_retirements(false);
+    assert_eq!(
+        history.previous(&packet, &view, temporal(target, 1)),
+        Some(&42)
+    );
+
+    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
+    history.finish_retirements(true);
+    assert_eq!(history.previous(&packet, &view, temporal(target, 1)), None);
+}

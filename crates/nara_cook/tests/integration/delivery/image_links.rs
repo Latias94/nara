@@ -17,7 +17,7 @@ use super::{
     DeliveryError, DeliveryReport, ENTRY, ProjectTrust, cook_project_with_importers,
     default_importers,
 };
-use crate::schema::scene_schemas;
+use nara_cook::schema::scene_schemas;
 
 const SOURCE: &str = "0193a100-1111-7000-8000-000000000071";
 const ENTITY: &str = "0193a100-1111-7000-8000-000000000072";

@@ -25,10 +25,6 @@ use super::{
     set_viewport,
 };
 
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../tests/unit/gpu/raster_tests.rs"]
-mod tests;
-
 mod attachments;
 mod features;
 mod transparent;

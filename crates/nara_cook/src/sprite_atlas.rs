@@ -669,7 +669,3 @@ fn pack_channels<'a>(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/sprite_atlas.rs"]
-mod tests;

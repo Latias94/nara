@@ -1154,6 +1154,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     world
         .resource_mut::<Assets<Shader3dAsset>>()
         .insert(handle, shader("zyx"));
+    let wait_for_redraw = crate::gpu::readback::redraw_waiter(&mut renderer);
     let (pending_pixel, pending_resources, pending_work) = draw(&mut renderer, &world);
     assert_eq!(pending_pixel, red);
     assert_eq!(pending_resources, original);
@@ -1188,7 +1189,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
             Instant::now() < deadline,
             "shader math replacement did not promote"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        wait_for_redraw(deadline);
     }
 }
 

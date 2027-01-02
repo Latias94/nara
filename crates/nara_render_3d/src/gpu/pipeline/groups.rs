@@ -381,4 +381,4 @@ pub(super) fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3
 
 #[cfg(all(test, not(target_family = "wasm"), feature = "shader-reflect"))]
 #[path = "../../../tests/unit/gpu/extension_render_tests/pso/native_groups.rs"]
-mod tests;
+mod gpu_native;

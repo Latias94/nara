@@ -164,6 +164,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
         renderer.check_errors().unwrap();
         [8, 24].map(|x| raster_pixel(&pixels, image.extent(), x, 16))
     };
+    let wait_for_redraw = crate::common::redraw_waiter(&mut renderer);
     let fallback = draw(&mut renderer);
     for pixel in fallback {
         assert_srgb(pixel, Vec3::ONE, 2);
@@ -181,6 +182,6 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
             Instant::now() < deadline,
             "reloaded pass variants did not promote"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        wait_for_redraw(deadline);
     }
 }

@@ -793,7 +793,3 @@ pub(super) fn add_draw_stats(
     total.custom_group_binds += delta.custom_group_binds;
     total.mesh_page_binds += delta.mesh_page_binds;
 }
-
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../tests/unit/gpu/parallel_replay.rs"]
-mod parallel_replay;

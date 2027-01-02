@@ -1,8 +1,6 @@
 use super::*;
+use crate::aseprite::*;
 use AsepriteLayerRole::*;
-#[path = "../fixtures/aseprite.rs"]
-mod fixture;
-use fixture::*;
 #[test]
 fn native_linked_roles_events_tags_and_shared_trim() {
     let sprite = import_aseprite_binary(&animation()).unwrap();
@@ -46,7 +44,7 @@ fn native_linked_roles_events_tags_and_shared_trim() {
         assert_eq!(clip.frames()[1].layout().unwrap().pivot, Some([1., 0.]));
     }
     let (atlas, packed) = sprite
-        .pack_atlas(crate::sprite_atlas::SpriteAtlasPackConfig {
+        .pack_atlas(nara_cook::sprite_atlas::SpriteAtlasPackConfig {
             trim_alpha: true,
             ..Default::default()
         })

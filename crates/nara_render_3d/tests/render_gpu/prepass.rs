@@ -12,7 +12,7 @@ use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
+    gpu::{RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
 };
 use nara_render_core::{
     ViewDimension, ViewportRect,
@@ -21,10 +21,10 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
-use crate::{Camera, CameraProjection, Gpu3dPass, MsaaSamples};
-use crate::{
+use nara_render_3d::{Camera, CameraProjection, Gpu3dPass, MsaaSamples};
+use nara_render_3d::{
     DirectionalLight, Material3dOptions, MaterialLayoutTier, Mesh3d, PointLight, ShaderMaterial3d,
-    SkinnedMesh, SpotLight, StandardMaterial, gpu::pipeline::DEPTH_FORMAT,
+    SkinnedMesh, SpotLight, StandardMaterial,
 };
 
 #[test]
@@ -91,15 +91,7 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
             .into(),
         load: ViewLoadOp::Load,
     };
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    println!(
-        "3D prepass readback on {:?}",
-        gpu.adapter().get_info().backend
-    );
+    let gpu = crate::request_gpu();
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
@@ -251,7 +243,7 @@ impl RenderPass for DepthOverlay {
             .view_depth()
             .expect("3D view supplies overlay depth");
         assert_eq!(depth.view.texture().sample_count(), 1);
-        assert_eq!(depth.format, DEPTH_FORMAT);
+        assert_eq!(depth.format, wgpu::TextureFormat::Depth32Float);
         assert_eq!(depth.extent, context.target.extent);
         if view.id != self.view {
             return Ok(());
@@ -282,7 +274,7 @@ impl RenderPass for DepthOverlay {
                 },
                 primitive: Default::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),

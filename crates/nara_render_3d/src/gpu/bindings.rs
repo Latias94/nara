@@ -198,4 +198,4 @@ pub(super) fn buffer_entry<T>(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/passes/bindings.rs"]
-mod tests;
+mod gpu_native;

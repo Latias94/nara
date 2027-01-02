@@ -681,7 +681,7 @@ fn bindless_lean_wgpu_validation_and_steady_state() {
         .supports_bindless_materials();
     let env = nara_render_core::gpu::GpuEnvConfig::from_env().unwrap();
     assert_eq!(active, !env.force_tier1 && !env.force_no_compute);
-    super::render_tests::bindless::validate_submission(gpu, active);
+    super::gpu_native::bindless::validate_submission(gpu, active);
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -689,38 +689,38 @@ fn bindless_lean_wgpu_validation_and_steady_state() {
 fn bindless_slot_growth_reuses_the_group_until_capacity_is_exceeded() {
     let gpu = validation_gpu();
     if crate::gpu::material::bindless_limits(&gpu).is_some() {
-        super::render_tests::bindless::validate_slot_growth(gpu);
+        super::gpu_native::bindless::validate_slot_growth(gpu);
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn noop_mega_indirect_separates_static_and_dynamic_csm() {
-    super::render_tests::mega_indirect::validate_mobility(validation_gpu());
+    super::gpu_native::mega_indirect::validate_mobility(validation_gpu());
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn noop_mega_indirect_workload_matrix() {
-    super::render_tests::mega_indirect::validate_matrix();
+    super::gpu_native::mega_indirect::validate_matrix();
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn noop_mega_indirect_submission_profiles() {
-    super::render_tests::mega_indirect::validate_profiles();
+    super::gpu_native::mega_indirect::validate_profiles();
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn shared_stream_submission_validation() {
-    super::render_tests::shared_stream::validate(validation_gpu());
+    super::gpu_native::shared_stream::validate(validation_gpu());
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn shared_stream_spans_local_shadow_tiles() {
-    super::render_tests::shared_stream::validate_atlas(validation_gpu());
+    super::gpu_native::shared_stream::validate_atlas(validation_gpu());
 }
 
 #[cfg(not(target_family = "wasm"))]

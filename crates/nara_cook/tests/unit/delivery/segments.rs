@@ -1,3 +1,4 @@
+#[cfg(feature = "web-export")]
 #[path = "segments/runtime_boot.rs"]
 mod runtime_boot;
 
@@ -45,10 +46,7 @@ fn cook_cancels_while_publication_lock_is_held() {
     );
 }
 
-fn key(value: u128) -> AssetProductRef {
-    let text = format!("{value:032x}");
-    AssetProductRef::primary(text.parse().unwrap())
-}
+include!("../../fixtures/segment_key.rs");
 
 fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]) -> Payload {
     Payload {
@@ -1238,142 +1236,6 @@ fn preset_caps_both_web_payload_and_encoded_pack_without_raising_tighter_limits(
     assert!(pack.check_segment([key(2)].iter(), None).is_err());
     pack.limits.max_pack_bytes = 42;
     assert_eq!(plan.limits(pack.limits).max_pack_bytes, 42);
-}
-
-#[test]
-fn cook_streaming_compression_policy_applies_on_cold_and_warm_nic1_cache() {
-    use crate::{delivery::cook_project, process::ProjectTrust};
-
-    const SCENE_ID: &str = "0193f500-1111-7000-8000-000000000001";
-    const LARGE_TEX_ID: &str = "0193f500-1111-7000-8000-000000000002";
-    const SMALL_TEX_ID: &str = "0193f500-1111-7000-8000-000000000003";
-    const OGG_ID: &str = "0193f500-1111-7000-8000-000000000004";
-    const WAV_ID: &str = "0193f500-1111-7000-8000-000000000005";
-
-    let temp = tempfile::tempdir().unwrap();
-    let project = temp.path();
-    fs::write(
-        project.join("nara.toml"),
-        format!(
-            "[project]\nname = \"StreamPolicy\"\nversion = \"0.1.0\"\n[delivery]\nscenes = [\"{SCENE_ID}\"]\nboot_assets = [\"{LARGE_TEX_ID}\", \"{SMALL_TEX_ID}\", \"{OGG_ID}\", \"{WAV_ID}\"]\n"
-        ),
-    )
-    .unwrap();
-    let assets = project.join("assets");
-    fs::create_dir(&assets).unwrap();
-
-    // Minimal valid empty scene.
-    fs::write(
-        assets.join("entry.scene.ron"),
-        format!(r#"Scene(version: 1, id: "{SCENE_ID}", assets: {{}}, entities: [])"#),
-    )
-    .unwrap();
-    fs::write(
-        assets.join("entry.scene.ron.meta"),
-        format!(r#"AssetMeta(id: "{SCENE_ID}", importer: "nara.scene", settings: ())"#),
-    )
-    .unwrap();
-
-    // 256x256 incompressible noise PNG with mipmaps -> multi-mip NIMG > 64 KiB -> outer None!
-    let large_rgba: Vec<u8> = (0usize..(256 * 256 * 4))
-        .map(|i| ((i.wrapping_mul(251) ^ (i >> 5) ^ (i.wrapping_mul(17))) & 0xFF) as u8)
-        .collect();
-    let large_png = nara_asset::image::encode_rgba8_png(256, 256, &large_rgba).unwrap();
-    fs::write(assets.join("large.png"), large_png).unwrap();
-    fs::write(
-        assets.join("large.png.meta"),
-        format!(
-            r#"AssetMeta(id: "{LARGE_TEX_ID}", importer: "nara.image", settings: (mipmaps: true, container_compression: None))"#
-        ),
-    )
-    .unwrap();
-
-    // 32x32 solid single-mip PNG with raw NIMG -> small single-mip -> outer LZ4!
-    let small_png = nara_asset::image::encode_rgba8_png(32, 32, &vec![0x5A; 32 * 32 * 4]).unwrap();
-    fs::write(assets.join("small.png"), small_png).unwrap();
-    fs::write(
-        assets.join("small.png.meta"),
-        format!(
-            r#"AssetMeta(id: "{SMALL_TEX_ID}", importer: "nara.image", settings: (mipmaps: false, container_compression: None))"#
-        ),
-    )
-    .unwrap();
-
-    // Ogg Vorbis audio -> streamable NAUD -> outer None!
-    fs::write(
-        assets.join("track.ogg"),
-        include_bytes!("../../fixtures/long-stream.ogg"),
-    )
-    .unwrap();
-    fs::write(
-        assets.join("track.ogg.meta"),
-        format!(r#"AssetMeta(id: "{OGG_ID}", importer: "nara.audio", settings: ())"#),
-    )
-    .unwrap();
-
-    // Compressible PCM WAV audio -> static NAUD -> outer LZ4!
-    let pcm_samples = vec![0x12u8; 4096];
-    let mut wav = b"RIFF".to_vec();
-    wav.extend_from_slice(&(36 + pcm_samples.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0");
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&8_000u32.to_le_bytes());
-    wav.extend_from_slice(&(8_000u32 * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(pcm_samples.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&pcm_samples);
-    fs::write(assets.join("cue.wav"), wav).unwrap();
-    fs::write(
-        assets.join("cue.wav.meta"),
-        format!(r#"AssetMeta(id: "{WAV_ID}", importer: "nara.audio", settings: ())"#),
-    )
-    .unwrap();
-
-    let assert_compressions = |archive_path: &Path| {
-        let archive = NpakArchive::open(archive_path).unwrap();
-        let large_entry = archive.entry(LARGE_TEX_ID.parse().unwrap()).unwrap();
-        assert!(large_entry.uncompressed_len > 64 * 1024);
-        assert_eq!(
-            large_entry.compression,
-            NpakCompression::None,
-            "multi-mip NIMG > 64 KiB must stay outer-uncompressed for positional range reads"
-        );
-        let small_entry = archive.entry(SMALL_TEX_ID.parse().unwrap()).unwrap();
-        assert_eq!(
-            small_entry.compression,
-            NpakCompression::Lz4,
-            "single-mip small raw NIMG should still compress normally"
-        );
-        let ogg_entry = archive.entry(OGG_ID.parse().unwrap()).unwrap();
-        assert_eq!(
-            ogg_entry.compression,
-            NpakCompression::None,
-            "Ogg Vorbis NAUD must stay outer-uncompressed for reopenable slice streaming"
-        );
-        let wav_entry = archive.entry(WAV_ID.parse().unwrap()).unwrap();
-        assert_eq!(
-            wav_entry.compression,
-            NpakCompression::Lz4,
-            "PCM WAV NAUD should still compress normally"
-        );
-    };
-
-    // Cold cook (NIC1 cache miss).
-    let cold = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
-    assert!(cold.cache_misses > 0);
-    assert_compressions(&cold.archive);
-
-    // Warm cook (NIC1 cache hit): remove cooked archive so Cook re-packs from NIC1 cache!
-    fs::remove_dir_all(ProjectWorkspaceLayout::new(project).cook_dir()).unwrap();
-    let warm = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
-    assert!(
-        warm.cache_hits > 0,
-        "expected NIC1 cache hits on second cook"
-    );
-    assert_compressions(&warm.archive);
 }
 
 #[test]

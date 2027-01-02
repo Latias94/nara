@@ -14,15 +14,19 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
+use crate::common::{read_image, wait_for_submission};
 #[cfg(feature = "shader-reflect")]
-use crate::ShaderMaterial3d;
-use crate::{
+use nara_render_3d::ShaderMaterial3d;
+use nara_render_3d::{
     CameraProjection, EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, StandardMaterial, geometry,
-    gpu::{
-        readback::{read_image, wait_for_submission},
-        schedule::{ATLAS, IBL_BAKE, OPAQUE, TRANSPARENT},
-    },
 };
+use nara_render_core::gpu::{GraphResourceKey, ViewStepId};
+
+const ATLAS: ViewStepId = ViewStepId::new("atlas");
+const IBL_BAKE: ViewStepId = ViewStepId::new("ibl_bake");
+const OPAQUE: ViewStepId = ViewStepId::new("opaque");
+const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");
+const SHADOW_ATLAS: GraphResourceKey = GraphResourceKey::new("nara.3d", "3d.local_shadow_atlas");
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -94,16 +98,10 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
         ) -> Result<(), WgpuRenderError> {
             if step == ATLAS {
                 self.recorded.borrow_mut().atlas_owners.push(view.id);
-                self.atlas = pass
-                    .write(crate::gpu::schedule::texture::ATLAS)?
-                    .texture
-                    .cloned();
+                self.atlas = pass.write(SHADOW_ATLAS)?.texture.cloned();
             } else if matches!(step, OPAQUE | TRANSPARENT) {
                 assert!(self.atlas.is_some());
-                assert_eq!(
-                    pass.read(crate::gpu::schedule::texture::ATLAS)?.texture,
-                    self.atlas.as_ref()
-                );
+                assert_eq!(pass.read(SHADOW_ATLAS)?.texture, self.atlas.as_ref());
                 self.recorded.borrow_mut().atlas_reads.push((view.id, step));
             }
             self.pass.record(context, view, step, pass)?;
@@ -206,11 +204,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     }
     let frame = builder.build().unwrap();
 
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::request_gpu();
     let recorded = Rc::new(RefCell::new(Recorded::default()));
     let mut renderer = Renderer::new(gpu.clone());
     renderer
@@ -321,13 +315,20 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations() {
-    use crate::{DirectionalLight, Fog3d, FogMode3d};
     use nara_core::Mat4;
+    use nara_render_3d::{DirectionalLight, Fog3d, FogMode3d};
     use nara_render_core::gpu::WgpuImageOutput;
     use nara_render_core::{build_image_render_frame_packet, gpu::RenderInput};
     use nara_scene::components::Fog3dSource;
 
-    let mut world = World::new();
+    let mut app = nara_app::App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        nara_scene::spatial::SpatialPlugin,
+        nara_render_3d::Render3dCorePlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
     let camera = world
         .spawn((
             HdrSettings::linear(),
@@ -358,11 +359,8 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
             .unwrap(),
         ))
         .id();
-    crate::authored::hydrate(&mut world);
-    register_spatial(&mut world);
-    let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial);
-    spatial.run(&mut world);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
 
     let extent = Extent2d::new(8, 8).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -375,11 +373,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     };
     let view = RenderViewId::try_acquire().unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::request_gpu();
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
@@ -427,14 +421,15 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let expect = |actual: f32, expected: f32| {
         assert!((actual - expected).abs() < 0.012, "{actual} != {expected}")
     };
-    let (near, _) = draw(&mut renderer, &world, Vec3::Z, 1);
+    let (near, _) = draw(&mut renderer, world, Vec3::Z, 1);
     expect(sample(&near)[0], 0.25);
     drop(near);
-    let (far, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, 2);
+    let (far, _) = draw(&mut renderer, world, Vec3::Z * 3.0, 2);
     expect(sample(&far)[0], 0.75);
     drop(far);
     world.entity_mut(camera).remove::<Fog3dSource>();
-    crate::authored::hydrate(&mut world);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
     assert!(world.get::<Fog3d>(camera).is_none());
 
     for (frame, mode, optical_depth) in [
@@ -446,7 +441,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
             color: Color::rgb(1.0, 0.0, 0.0),
             ..Default::default()
         });
-        let (output, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, frame);
+        let (output, _) = draw(&mut renderer, world, Vec3::Z * 3.0, frame);
         expect(sample(&output)[0], 1.0 - (-optical_depth).exp());
     }
 
@@ -460,17 +455,18 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
         sun_scattering: Color::rgb(0.0, 1.0, 0.0),
         ..Default::default()
     });
-    let (ground, _) = draw(&mut renderer, &world, Vec3::Z * 3.0, 5);
+    let (ground, _) = draw(&mut renderer, world, Vec3::Z * 3.0, 5);
     let ground_color = sample(&ground);
     expect(ground_color[0], 0.75);
     expect(ground_color[1], ground_color[0]);
     drop(ground);
     world.get_mut::<Transform>(quad).unwrap().translation.y = 4.0;
     world.entity_mut(sun).despawn();
-    spatial.run(&mut world);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world();
     let eye = Vec3::new(0.0, 4.0, 3.0);
     for frame in 6..15 {
-        let (output, report) = draw(&mut renderer, &world, eye, frame);
+        let (output, report) = draw(&mut renderer, world, eye, frame);
         if frame == 6 {
             let high = sample(&output);
             expect(high[0], 0.75 * (-1.9375_f32).exp());

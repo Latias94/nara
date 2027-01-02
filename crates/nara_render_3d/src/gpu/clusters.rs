@@ -153,7 +153,7 @@ impl ClusterLists {
 }
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/clusters/tests/render.rs"]
-mod render;
+mod gpu_native;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/clusters/lifecycle.rs"]

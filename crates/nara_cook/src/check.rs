@@ -18,7 +18,7 @@ use nara_asset_authoring::transaction::{
 use nara_core::vfs::DirAssetSource;
 use nara_manifest::ProjectManifest;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "delivery"))]
 #[path = "../tests/unit/check.rs"]
 mod tests;
 
