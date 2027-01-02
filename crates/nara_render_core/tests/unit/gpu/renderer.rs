@@ -81,14 +81,252 @@ fn render_input_defaults_hdr_by_view_dimension_and_preserves_camera_overrides() 
         ToneMapping::AgX
     );
     world.entity_mut(camera).insert(HdrSettings::aces());
-    for packet in [two_d, three_d] {
+    for packet in [&two_d, &three_d] {
         assert_eq!(
-            RenderInput::capture(&world, packet)
+            RenderInput::capture(&world, packet.clone())
                 .camera_post_process(0)
                 .tone_mapping,
             ToneMapping::Aces
         );
     }
+    world.entity_mut(camera).insert(HdrSettings::pbr_neutral());
+    for packet in [two_d, three_d] {
+        assert_eq!(
+            RenderInput::capture(&world, packet)
+                .camera_post_process(0)
+                .tone_mapping,
+            ToneMapping::PbrNeutral
+        );
+    }
+}
+
+#[test]
+fn camera_optics_and_color_grading_activity_rules_are_ssot() {
+    use crate::gpu::post_process::{
+        ChromaticAberrationSettings, ColorGradingSettings, FilmGrainSettings,
+        LensDistortionSettings,
+    };
+
+    assert!(!ColorGradingSettings::default().is_active());
+    assert!(
+        ColorGradingSettings {
+            hue_shift: 15.0,
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        ColorGradingSettings {
+            lift: nara_core::Vec3::new(0.1, 0.0, 0.0),
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        ColorGradingSettings {
+            gamma: nara_core::Vec3::new(1.0, 1.5, 1.0),
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        ColorGradingSettings {
+            gain: nara_core::Vec3::new(1.0, 1.0, 0.8),
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        !ColorGradingSettings {
+            enabled: false,
+            hue_shift: 90.0,
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        !ColorGradingSettings {
+            hue_shift: f32::NAN,
+            lift: nara_core::Vec3::splat(f32::NAN),
+            gamma: nara_core::Vec3::splat(f32::NAN),
+            gain: nara_core::Vec3::splat(f32::NAN),
+            ..Default::default()
+        }
+        .is_active()
+    );
+
+    assert!(!LensDistortionSettings::default().is_active());
+    assert!(
+        LensDistortionSettings {
+            intensity: -0.25,
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(
+        LensDistortionSettings {
+            scale: 1.2,
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(!ChromaticAberrationSettings::default().is_active());
+    assert!(
+        ChromaticAberrationSettings {
+            intensity: 0.2,
+            ..Default::default()
+        }
+        .is_active()
+    );
+    assert!(!FilmGrainSettings::default().is_active());
+    assert!(
+        FilmGrainSettings {
+            intensity: 0.1,
+            ..Default::default()
+        }
+        .is_active()
+    );
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    assert!(!RenderInput::capture(&world, packet.clone()).has_camera_post_process());
+
+    world.entity_mut(camera).insert((
+        LensDistortionSettings {
+            intensity: 0.3,
+            ..Default::default()
+        },
+        ChromaticAberrationSettings {
+            intensity: 0.4,
+            start_offset: 0.1,
+            ..Default::default()
+        },
+        FilmGrainSettings {
+            intensity: 0.2,
+            ..Default::default()
+        },
+    ));
+    let captured = RenderInput::capture(&world, packet);
+    assert!(captured.has_camera_post_process());
+    let effects = captured.camera_post_process(0);
+    assert!(effects.lens_distortion.is_some());
+    assert!(effects.chromatic_aberration.is_some());
+    assert!(effects.film_grain.is_some());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn frame_plan_cache_reuses_plan_when_fused_grading_parameters_change() {
+    use crate::gpu::{
+        CompositeParameters, GradingSnapshot,
+        post_process::{
+            ColorGradingSettings, PostProcessInvocation, PostProcessPass, PostProcessStage,
+        },
+    };
+
+    struct StubGrading;
+    impl PostProcessPass for StubGrading {
+        fn overwrites_viewport(&self) -> bool {
+            true
+        }
+        fn composite_parameters(
+            &self,
+            world: &World,
+            _: &RenderFramePacket,
+            invocation: PostProcessInvocation<'_>,
+        ) -> Option<CompositeParameters> {
+            let settings = invocation
+                .view
+                .and_then(|v| world.get::<ColorGradingSettings>(v.camera_entity))
+                .cloned()
+                .unwrap_or_default();
+            Some(CompositeParameters::ColorGrading(Arc::new(
+                GradingSnapshot {
+                    settings,
+                    images: [None, None],
+                },
+            )))
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: crate::gpu::GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            unreachable!("fused into composite")
+        }
+    }
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let mut renderer = Renderer::new(GpuContext::request(wgpu::Instance::new(desc), None).unwrap());
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("nara.color_grading"),
+            PostProcessStage::AfterToneMapping,
+            StubGrading,
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(16, 16).unwrap();
+    let mut world = World::new();
+    let camera = world
+        .spawn(ColorGradingSettings {
+            hue_shift: 10.0,
+            ..Default::default()
+        })
+        .id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let mut input_a = RenderInput::capture(&world, packet.clone());
+    let req_a = FrameRequirements::inspect(&world, &input_a, renderer.context(), renderer.passes());
+    req_a.capture_grading(&world, &mut input_a, renderer.context(), renderer.passes());
+    let plan_a = renderer
+        .compile_target_plan(
+            &world,
+            &input_a,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            req_a,
+        )
+        .unwrap();
+    assert_eq!(renderer.plans.len(), 1);
+    let CompositeParameters::ColorGrading(snap_a) = &input_a.grading[&0].parameters else {
+        panic!("expected captured grading snapshot");
+    };
+    assert_eq!(snap_a.settings.hue_shift, 10.0);
+
+    world
+        .get_mut::<ColorGradingSettings>(camera)
+        .unwrap()
+        .hue_shift = 90.0;
+    let mut input_b = RenderInput::capture(&world, packet);
+    let req_b = FrameRequirements::inspect(&world, &input_b, renderer.context(), renderer.passes());
+    req_b.capture_grading(&world, &mut input_b, renderer.context(), renderer.passes());
+    let plan_b = renderer
+        .compile_target_plan(
+            &world,
+            &input_b,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            req_b,
+        )
+        .unwrap();
+    assert_eq!(
+        renderer.plans.len(),
+        1,
+        "float grading changes must hit FramePlanCache without recompiling"
+    );
+    assert!(std::ptr::eq(
+        plan_a.graph().unwrap(),
+        plan_b.graph().unwrap()
+    ));
+    let CompositeParameters::ColorGrading(snap_b) = &input_b.grading[&0].parameters else {
+        panic!("expected captured grading snapshot");
+    };
+    assert_eq!(snap_b.settings.hue_shift, 90.0);
 }
 
 #[test]

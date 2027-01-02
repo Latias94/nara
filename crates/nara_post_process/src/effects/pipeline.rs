@@ -36,12 +36,14 @@ impl OutlineViewports {
     }
 }
 
+const EFFECT_UNIFORM_BYTES: u64 = 80;
+
 pub(super) enum Effect<'a> {
     Fxaa([f32; 8]),
     ColorGrading {
         luts: [&'a wgpu::TextureView; 2],
         source_id: Option<GpuAllocationId>,
-        parameters: [f32; 8],
+        parameters: [f32; 20],
     },
     SelectionOutline {
         mask: &'a wgpu::TextureView,
@@ -70,11 +72,14 @@ impl Effect<'_> {
         !matches!(self, Self::ColorGrading { .. })
     }
 
-    fn parameters(&self) -> &[f32; 8] {
+    fn uniform_parameters(&self) -> [f32; 20] {
         match self {
-            Self::Fxaa(parameters)
-            | Self::ColorGrading { parameters, .. }
-            | Self::SelectionOutline { parameters, .. } => parameters,
+            Self::ColorGrading { parameters, .. } => *parameters,
+            Self::Fxaa(parameters) | Self::SelectionOutline { parameters, .. } => {
+                let mut padded = [0.0; 20];
+                padded[..8].copy_from_slice(parameters);
+                padded
+            }
         }
     }
 
@@ -164,10 +169,11 @@ impl EffectState {
         let native = self
             .native
             .get_or_insert_with(|| EffectGpu::new(device, context.pipeline_cache(), &effect));
+        let uniform_data = effect.uniform_parameters();
         let (uniform, uniform_id) = context.upload_buffer_with_allocation(
             "nara_post_effect_parameters",
             wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(effect.parameters()),
+            bytemuck::bytes_of(&uniform_data),
         )?;
         let viewport_uniform = if effect.uses_viewport() {
             let extent = context.target.extent;
@@ -218,7 +224,7 @@ impl EffectState {
                 Buffer(wgpu::BufferBinding {
                     buffer: &uniform,
                     offset: 0,
-                    size: std::num::NonZeroU64::new(32),
+                    size: std::num::NonZeroU64::new(EFFECT_UNIFORM_BYTES),
                 }),
             ));
             for (layout, texture) in effect.extra() {
@@ -297,7 +303,11 @@ impl EffectGpu {
         });
         use wgpu::BufferBindingType::{Storage, Uniform};
         let size = wgpu::BufferSize::new(16);
-        entries.push(buffer_layout(2, Uniform, wgpu::BufferSize::new(32)));
+        entries.push(buffer_layout(
+            2,
+            Uniform,
+            wgpu::BufferSize::new(EFFECT_UNIFORM_BYTES),
+        ));
         entries.extend(effect.extra().map(|(entry, _)| entry));
         if effect.viewports().is_some() {
             entries.push(buffer_layout(5, Storage { read_only: true }, size));

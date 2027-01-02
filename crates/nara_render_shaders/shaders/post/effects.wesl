@@ -10,6 +10,9 @@ import package::post::sanitize::sanitize_post_color;
 struct EffectSettings {
     primary: vec4f,
     secondary: vec4f,
+    lift_hue: vec4f,
+    gamma: vec4f,
+    gain: vec4f,
 };
 @group(0) @binding(2) var<uniform> parameters: EffectSettings;
 @group(0) @binding(3) var color_lut: texture_3d<f32>;
@@ -36,7 +39,17 @@ fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
 @fragment
 fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let color = sanitize_post_color(textureLoad(source, vec2i(position.xy), 0), 0.0);
-    return raster_precision(grade(color, parameters.primary, parameters.secondary, color_lut, secondary_color_lut, linear_sampler));
+    return raster_precision(grade(
+        color,
+        parameters.primary,
+        parameters.secondary,
+        parameters.lift_hue,
+        parameters.gamma,
+        parameters.gain,
+        color_lut,
+        secondary_color_lut,
+        linear_sampler,
+    ));
 }
 
 @fragment

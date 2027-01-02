@@ -118,10 +118,11 @@ pub mod prelude {
     pub use crate::{ClearColor, RenderPlugin, RenderTarget, WorldPointer};
     #[cfg(feature = "wgpu")]
     pub use nara_render_settings::{
-        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, DynamicResolutionConfig,
-        DynamicResolutionController, FramePacingConfig, FxaaSettings, HdrSettings,
-        HostDynamicResolutionPolicy, LutDomain, RenderQualityTier, ResolutionTimingSource,
-        ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
+        BloomMode, BloomSettings, ChromaticAberrationSettings, ColorGradingLut,
+        ColorGradingSettings, DynamicResolutionConfig, DynamicResolutionController,
+        FilmGrainSettings, FramePacingConfig, FxaaSettings, HdrSettings,
+        HostDynamicResolutionPolicy, LensDistortionSettings, LutDomain, RenderQualityTier,
+        ResolutionTimingSource, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
     };
 }
 

@@ -1,5 +1,7 @@
 import package::core::region::{ImageRegionUniform, region_clamp_texel};
-import package::post::color_ops::{tone_map, raster_precision, quantize};
+import package::post::color_ops::{
+    apply_film_grain, clamped_view_uv, distort_uv, quantize, raster_precision, tone_map,
+};
 import package::post::fullscreen::{fullscreen_position, canvas_pixel, canvas_linear};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
@@ -27,6 +29,14 @@ struct Settings {
     bloom_soft_knee: f32,
     linear_canvas: u32,
     motion_region: ImageRegionUniform,
+    // (intensity, center.x, center.y, scale)
+    lens_params: vec4f,
+    // (ca_intensity, ca_start_offset, grain_intensity, grain_response)
+    ca_grain_params: vec4f,
+    grain_size: f32,
+    grain_seed: u32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -206,15 +216,28 @@ fn scene_color(pixel: vec2i) -> vec4f {
 }
 
 fn finish_camera(pixel: vec2i, color: vec4f) -> vec4f {
-    var rgb = color.rgb;
+    var c = color;
     if settings.vignette_intensity > 0.0 {
         let size = settings.view_rect.zw;
         let uv = (vec2f(pixel) + vec2f(0.5) - settings.view_rect.xy) / size;
         let scale = mix(vec2f(1.0), size / min(size.x, size.y), settings.vignette_roundness);
-        rgb = raster_precision(vec4f(rgb * vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness), color.a)).rgb;
+        c = raster_precision(vec4f(c.rgb * vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness), c.a));
     }
-    let faded = settings.fade + vec4f(rgb, color.a) * (1.0 - settings.fade.a);
-    return raster_precision(faded);
+    if settings.ca_grain_params.z > 0.0 {
+        let pixel_local = vec2f(pixel) - settings.view_rect.xy;
+        c = raster_precision(apply_film_grain(
+            c,
+            pixel_local,
+            settings.ca_grain_params.z,
+            settings.ca_grain_params.w,
+            settings.grain_size,
+            settings.grain_seed,
+        ));
+    }
+    if settings.fade.a > 0.0 {
+        c = raster_precision(settings.fade + c * (1.0 - settings.fade.a));
+    }
+    return c;
 }
 
 fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
@@ -271,10 +294,80 @@ fn composite_pixel(position: vec2f) -> vec2i {
     return vec2i(position);
 }
 
+struct OpticsSample {
+    color: vec4f,
+    warped_uv: vec2f,
+    in_bounds: bool,
+};
+
+fn is_lens_active() -> bool {
+    return (settings.lens_params.x != 0.0)
+        || (settings.lens_params.w != 0.0 && settings.lens_params.w != 1.0);
+}
+
+fn view_uv_of(pixel: vec2i) -> vec2f {
+    return (vec2f(pixel) + vec2f(0.5) - settings.view_rect.xy) / settings.view_rect.zw;
+}
+
+fn sample_source_linear(view_uv: vec2f) -> vec4f {
+    let uv = clamped_view_uv(view_uv, settings.view_rect, vec2f(textureDimensions(source)));
+    return sanitize_post_color(
+        textureSampleLevel(source, linear_sampler, uv, 0.0),
+        -POST_HALF_FLOAT_MAX,
+    );
+}
+
+fn sample_scene_optics(pixel: vec2i) -> OpticsSample {
+    let lens_active = is_lens_active();
+    let ca_intensity = settings.ca_grain_params.x;
+    let ca_active = ca_intensity > 0.0;
+    let uv = view_uv_of(pixel);
+    if !lens_active && !ca_active {
+        return OpticsSample(sharpen_scene(pixel), uv, true);
+    }
+    var warped_uv = uv;
+    if lens_active {
+        warped_uv = distort_uv(uv, settings.view_rect.zw, settings.lens_params);
+        if any(warped_uv < vec2f(0.0)) || any(warped_uv > vec2f(1.0)) {
+            return OpticsSample(vec4f(0.0), warped_uv, false);
+        }
+    }
+    var center: vec4f;
+    if lens_active {
+        center = sample_source_linear(warped_uv);
+    } else {
+        center = sharpen_scene(pixel);
+    }
+    if !ca_active || center.a <= 0.0 {
+        return OpticsSample(center, warped_uv, true);
+    }
+    let delta = warped_uv - settings.lens_params.yz;
+    let radius = length(delta * 2.0);
+    let radial = max(radius - settings.ca_grain_params.y, 0.0);
+    if radial <= 0.0 {
+        return OpticsSample(center, warped_uv, true);
+    }
+    let unit_dir = (delta * 2.0) / max(radius, 1e-5);
+    let shift = unit_dir * (radial * ca_intensity * 0.04);
+    let tap_r = sample_source_linear(warped_uv + shift);
+    let tap_b = sample_source_linear(warped_uv - shift);
+    let red = select(
+        center.r,
+        clamp(tap_r.r / max(tap_r.a, 1e-5), -POST_HALF_FLOAT_MAX, POST_HALF_FLOAT_MAX) * center.a,
+        tap_r.a > 0.0,
+    );
+    let blue = select(
+        center.b,
+        clamp(tap_b.b / max(tap_b.a, 1e-5), -POST_HALF_FLOAT_MAX, POST_HALF_FLOAT_MAX) * center.a,
+        tap_b.a > 0.0,
+    );
+    return OpticsSample(vec4f(red, center.g, blue, center.a), warped_uv, true);
+}
+
 @fragment
 fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = composite_pixel(position.xy);
-    return composite(pixel, sharpen_scene(pixel), 1.0);
+    return composite(pixel, sample_scene_optics(pixel).color, 1.0);
 }
 
 fn bloom_at(pixel: vec2i) -> vec3f {
@@ -284,11 +377,33 @@ fn bloom_at(pixel: vec2i) -> vec3f {
     return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
 }
 
+fn bloom_at_uv(warped_uv: vec2f) -> vec3f {
+    let size = settings.view_rect.zw;
+    let local = clamp(warped_uv * size, vec2f(0.5), max(size - vec2f(0.5), vec2f(0.5)));
+    let uv = local / (2.0 * vec2f(textureDimensions(bloom)));
+    return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
+}
+
 fn bloom_scene(pixel: vec2i, scene: vec4f) -> vec4f {
     let glow = sanitize_post_color(vec4f(bloom_at(pixel), 0.0), 0.0).rgb;
     // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
     let rgb = scene.rgb + glow * (settings.bloom_intensity * scene.a);
     return vec4f(rgb, scene.a);
+}
+
+fn bloom_scene_optics(pixel: vec2i, sample: OpticsSample) -> vec4f {
+    if !sample.in_bounds || sample.color.a <= 0.0 {
+        return sample.color;
+    }
+    var sampled_bloom: vec3f;
+    if is_lens_active() {
+        sampled_bloom = bloom_at_uv(sample.warped_uv);
+    } else {
+        sampled_bloom = bloom_at(pixel);
+    }
+    let glow = sanitize_post_color(vec4f(sampled_bloom, 0.0), 0.0).rgb;
+    let rgb = sample.color.rgb + glow * (settings.bloom_intensity * sample.color.a);
+    return vec4f(rgb, sample.color.a);
 }
 
 @fragment
@@ -307,7 +422,7 @@ fn fs_passthrough(@builtin(position) position: vec4f) -> @location(0) vec4f {
 @fragment
 fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = composite_pixel(position.xy);
-    return composite(pixel, bloom_scene(pixel, sharpen_scene(pixel)), 1.0);
+    return composite(pixel, bloom_scene_optics(pixel, sample_scene_optics(pixel)), 1.0);
 }
 
 @fragment
@@ -331,14 +446,14 @@ fn exposure_multiplier() -> f32 {
 @fragment
 fn fs_exposure_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = composite_pixel(position.xy);
-    return composite(pixel, sharpen_scene(pixel), exposure_multiplier());
+    return composite(pixel, sample_scene_optics(pixel).color, exposure_multiplier());
 }
 
 
 @fragment
 fn fs_exposure_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = composite_pixel(position.xy);
-    return composite(pixel, bloom_scene(pixel, sharpen_scene(pixel)), exposure_multiplier());
+    return composite(pixel, bloom_scene_optics(pixel, sample_scene_optics(pixel)), exposure_multiplier());
 }
 
 @fragment

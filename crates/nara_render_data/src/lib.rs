@@ -93,9 +93,10 @@ pub use multi_mesh_batch::{MultiMesh2dBatch, MultiMeshBatch};
 pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_core::RenderLayerMask;
 pub use nara_render_settings::{
-    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, RenderQualityTier, ScreenFadeSettings, SharpenSettings,
-    ToneMapping, VignetteSettings,
+    BloomMode, BloomSettings, ChromaticAberrationSettings, ColorGradingLut, ColorGradingLutError,
+    ColorGradingSettings, FilmGrainSettings, FxaaSettings, HdrSettings, LensDistortionSettings,
+    LutDomain, RenderQualityTier, ScreenFadeSettings, SharpenSettings, ToneMapping,
+    VignetteSettings,
 };
 pub use nara_sprite_anim::TextureRegion;
 pub use particles::{
@@ -164,6 +165,9 @@ macro_rules! render_components {
             ScreenFadeSettings,
             FxaaSettings,
             ColorGradingSettings,
+            LensDistortionSettings,
+            ChromaticAberrationSettings,
+            FilmGrainSettings,
             AtmosphereSettings,
         )
     };
@@ -327,7 +331,7 @@ mod catalog_tests {
     #[test]
     fn builtin_render_data_schemas_contain_exact_shared_and_2d_set_with_zero_3d_components() {
         let schemas = super::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas.len(), 44);
+        assert_eq!(schemas.len(), 47);
         for schema in &schemas {
             let id = schema.id().as_str();
             assert!(
@@ -393,6 +397,9 @@ mod tests {
             super::ScreenFadeSettings::type_schema().unwrap(),
             super::FxaaSettings::type_schema().unwrap(),
             super::ColorGradingSettings::type_schema().unwrap(),
+            super::LensDistortionSettings::type_schema().unwrap(),
+            super::ChromaticAberrationSettings::type_schema().unwrap(),
+            super::FilmGrainSettings::type_schema().unwrap(),
         ] {
             assert_eq!(schema.version, ComponentSchemaVersion(1));
             assert!(schemas.contains(&schema));

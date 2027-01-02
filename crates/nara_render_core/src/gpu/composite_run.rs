@@ -14,7 +14,20 @@ pub fn grading_parameters(
     settings: &ColorGradingSettings,
     primary_domain: f32,
     secondary_domain: f32,
-) -> [f32; 8] {
+) -> [f32; 20] {
+    let clamp3 = |[x, y, z]: [f32; 3], neutral: f32, min: f32, max: f32| {
+        [
+            finite_or(x, neutral).clamp(min, max),
+            finite_or(y, neutral).clamp(min, max),
+            finite_or(z, neutral).clamp(min, max),
+        ]
+    };
+    let lift = clamp3(settings.lift.to_array(), 0.0, -1.0, 1.0);
+    let gamma = clamp3(settings.gamma.to_array(), 1.0, 0.05, 4.0);
+    let gain = clamp3(settings.gain.to_array(), 1.0, 0.0, 4.0);
+    let hue_radians = finite_or(settings.hue_shift, 0.0)
+        .clamp(-180.0, 180.0)
+        .to_radians();
     [
         finite_or(settings.exposure, 0.0).clamp(-16.0, 16.0).exp2(),
         finite_or(settings.contrast, 1.0).clamp(0.0, 4.0),
@@ -29,6 +42,18 @@ pub fn grading_parameters(
         } else {
             secondary_domain
         },
+        lift[0],
+        lift[1],
+        lift[2],
+        hue_radians,
+        gamma[0],
+        gamma[1],
+        gamma[2],
+        0.0,
+        gain[0],
+        gain[1],
+        gain[2],
+        0.0,
     ]
 }
 
@@ -41,20 +66,30 @@ pub struct CompositeUniform {
     pub light: [f32; 4],
     pub primary: [f32; 4],
     pub secondary: [f32; 4],
+    pub lift_hue: [f32; 4],
+    pub gamma: [f32; 4],
+    pub gain: [f32; 4],
+    pub lens: [f32; 4],
+    pub ca_grain: [f32; 4],
     pub vignette: [f32; 4],
     pub fade: [f32; 4],
+    pub grain_meta: [u32; 4],
 }
 impl CompositeUniform {
     pub fn set_grading(&mut self, settings: &ColorGradingSettings, primary: f32, secondary: f32) {
         let params = grading_parameters(settings, primary, secondary);
-        self.primary.copy_from_slice(&params[..4]);
-        self.secondary.copy_from_slice(&params[4..]);
+        self.primary.copy_from_slice(&params[0..4]);
+        self.secondary.copy_from_slice(&params[4..8]);
+        self.lift_hue.copy_from_slice(&params[8..12]);
+        self.gamma.copy_from_slice(&params[12..16]);
+        self.gain.copy_from_slice(&params[16..20]);
     }
 }
 /// Retain resolved images through encoding, including a secondary LUT at zero blend.
 pub struct FusedRun {
     pub uniform: CompositeUniform,
     pub grading: Option<Arc<GradingSnapshot>>,
+    pub grain_animated: bool,
 }
 impl FusedRun {
     /// Validate the frozen graph boundary. This shader consumes the same display pixels
@@ -71,12 +106,34 @@ impl FusedRun {
         use bytemuck::Zeroable;
         let mut u = CompositeUniform {
             view: RegionUniform::try_from(view).ok()?.active_rect,
+            light: [0.0, 0.0, 1.0, 0.0],
+            lens: [0.0, 0.5, 0.5, 1.0],
+            ca_grain: [0.0, 0.0, 0.0, 0.8],
             ..CompositeUniform::zeroed()
         };
         let mut grading = None;
-        let mut last = 0;
+        let mut grain_animated = false;
+        let mut last = 0u32;
         for op in operations {
-            let stage = match &op.parameters {
+            let (order, flag) = match &op.parameters {
+                Op::LensDistortion(lens) => {
+                    if lens.enabled {
+                        u.lens = [
+                            finite_or(lens.intensity, 0.0).clamp(-1.0, 1.0),
+                            finite_or(lens.center.x, 0.5).clamp(0.0, 1.0),
+                            finite_or(lens.center.y, 0.5).clamp(0.0, 1.0),
+                            finite_or(lens.scale, 1.0).clamp(0.25, 4.0),
+                        ];
+                    }
+                    (1, if lens.is_active() { 128 } else { 0 })
+                }
+                Op::ChromaticAberration(ca) => {
+                    if ca.enabled {
+                        u.ca_grain[0] = unit(ca.intensity);
+                        u.ca_grain[1] = unit(ca.start_offset);
+                    }
+                    (2, if ca.is_active() { 256 } else { 0 })
+                }
                 Op::Tonemap {
                     mapping,
                     bloom,
@@ -97,7 +154,7 @@ impl FusedRun {
                     if exposure.is_some() {
                         u.stages[0] |= 2;
                     }
-                    1
+                    (3, 1)
                 }
                 Op::ColorGrading(snapshot) => {
                     let s = &snapshot.settings;
@@ -108,13 +165,22 @@ impl FusedRun {
                     });
                     u.set_grading(s, a, b);
                     grading = Some(snapshot.clone());
-                    4
+                    (4, 4)
                 }
                 Op::Vignette(v) => {
                     if v.enabled {
                         u.vignette = [unit(v.intensity), unit(v.smoothness), unit(v.roundness), 0.];
                     }
-                    8
+                    (5, 8)
+                }
+                Op::FilmGrain(g) => {
+                    if g.enabled {
+                        u.ca_grain[2] = unit(g.intensity);
+                        u.ca_grain[3] = unit(g.response);
+                        u.light[2] = finite_or(g.grain_size, 1.0).clamp(0.5, 4.0);
+                        grain_animated = g.animated;
+                    }
+                    (6, if g.is_active() { 512 } else { 0 })
                 }
                 Op::Fade(f) => {
                     let a = if f.enabled { opacity(*f) } else { 0. };
@@ -124,14 +190,14 @@ impl FusedRun {
                         unit(f.color.b) * a,
                         a,
                     ];
-                    16
+                    (7, 16)
                 }
                 Op::Dither { quantization_bits } => {
                     if !(1..=16).contains(quantization_bits) {
                         return None;
                     }
                     u.stages[3] = u32::from(*quantization_bits);
-                    24
+                    (8, 0)
                 }
                 Op::OutputTransfer {
                     format,
@@ -155,22 +221,31 @@ impl FusedRun {
                     if *encode_srgb && !format.is_srgb() {
                         u.stages[0] |= 64;
                     }
-                    32
+                    (9, 32)
                 }
             };
-            if stage <= last {
+            if order <= last {
                 return None;
             }
-            if stage != 24 {
-                u.stages[0] |= stage;
-            }
-            last = stage;
+            u.stages[0] |= flag;
+            last = order;
         }
-        (last != 0 && last != 24).then_some(Self {
+        (last != 0 && last != 8).then_some(Self {
             uniform: u,
             grading,
+            grain_animated,
         })
     }
+}
+
+/// Checks whether the active device limits can bind the single-group fused composite layout.
+pub fn supports_fused_composite(limits: &wgpu::Limits) -> bool {
+    limits.max_bind_groups >= 1
+        && limits.max_bindings_per_bind_group >= 7
+        && limits.max_sampled_textures_per_shader_stage >= 5
+        && limits.max_samplers_per_shader_stage >= 1
+        && limits.max_uniform_buffers_per_shader_stage >= 1
+        && limits.max_uniform_buffer_binding_size >= size_of::<CompositeUniform>() as u64
 }
 
 /// Explicit layout for the graph recorder. Adaptation may be Rgba32Float on Core.

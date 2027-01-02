@@ -31,12 +31,12 @@ use super::{
 use bloom::BloomPipelines;
 use pipeline::PostProcessBindings;
 pub use pipeline::{FullscreenPipeline, buffer_layout, create_fullscreen_pipeline};
-use scene_effects::{nonnegative, unit};
+use scene_effects::{finite_or, nonnegative, unit};
 
 pub use nara_render_settings::{
-    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping,
-    VignetteSettings,
+    BloomMode, BloomSettings, ChromaticAberrationSettings, ColorGradingLut, ColorGradingLutError,
+    ColorGradingSettings, FilmGrainSettings, FxaaSettings, HdrSettings, LensDistortionSettings,
+    LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
 };
 pub(super) use scene_effects::CameraPostProcess;
 
@@ -409,9 +409,9 @@ pub trait PostProcessPass: Any {
 pub(super) enum PostProcessStep {
     Graded {
         bloom: Option<BloomMode>,
-        finish: bool,
+        finish: CameraFinish,
     },
-    Finish,
+    FinishCamera(CameraFinish),
     Bloom(BloomStep),
     MergeBloom(BloomMode),
     Copy,
@@ -420,10 +420,8 @@ pub(super) enum PostProcessStep {
     },
     Composite {
         bloom: Option<BloomMode>,
-        finish: bool,
+        finish: CameraFinish,
     },
-    Vignette,
-    Fade,
     Output,
 }
 
@@ -447,6 +445,10 @@ pub(super) struct SceneComposite {
 
 impl SceneComposite {
     pub(super) const FORMAT: wgpu::TextureFormat = HDR_SCENE_FORMAT;
+
+    pub(super) fn supports_fused_composite(limits: &wgpu::Limits) -> bool {
+        super::composite_run::supports_fused_composite(limits)
+    }
 
     pub(super) fn bloom_mip_steps(extent: Extent2d, radius: f32) -> u32 {
         bloom::mip_depth(extent, clamped_bloom_radius(extent, radius)).ceil() as u32
@@ -550,12 +552,10 @@ impl SceneComposite {
         }
         let view = context.active_view_id();
         let finish = match step {
-            PostProcessStep::Composite { finish: true, .. }
-            | PostProcessStep::Graded { finish: true, .. }
-            | PostProcessStep::Finish => CameraFinish::Both,
-            PostProcessStep::Vignette => CameraFinish::Vignette,
-            PostProcessStep::Fade => CameraFinish::Fade,
-            _ => CameraFinish::None,
+            PostProcessStep::Composite { finish, .. }
+            | PostProcessStep::Graded { finish, .. }
+            | PostProcessStep::FinishCamera(finish) => finish,
+            _ => CameraFinish::NONE,
         };
         let final_output = output.target.view == context.target.view;
         let options = CompositeOptions {
@@ -564,10 +564,11 @@ impl SceneComposite {
             finish,
         };
         let key = (view, options);
-        if native
-            .settings
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != key)
+        if !matches!(step, PostProcessStep::Graded { .. })
+            && native
+                .settings
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != key)
         {
             native.settings = Some((
                 key,
@@ -580,12 +581,12 @@ impl SceneComposite {
                 )?,
             ));
         }
-        let settings = &native
-            .settings
-            .as_ref()
-            .expect("initialized post-process settings")
-            .1;
         if let PostProcessStep::Bloom(step) = step {
+            let settings = &native
+                .settings
+                .as_ref()
+                .expect("initialized post-process settings")
+                .1;
             let velocity = match step {
                 BloomStep::Extract { velocity: true, .. } => Some(pass.read(1)?),
                 _ => None,
@@ -606,9 +607,10 @@ impl SceneComposite {
             let bloom = bloom
                 .map(|mode| bloom::result_view(context, &mut native.bindings, pass.read(1)?, mode))
                 .transpose()?;
-            let graded = native
-                .graded
-                .get_or_insert_with(|| graded::Graded::new(context.device));
+            let graded = match &mut native.graded {
+                Some(graded) => graded,
+                slot => slot.insert(graded::Graded::try_new(context.device)?),
+            };
             return graded.draw(context, &mut native.bindings, run, pass, bloom);
         }
         let (kind, bloom) = match step {
@@ -619,9 +621,7 @@ impl SceneComposite {
                 },
                 bloom,
             ),
-            PostProcessStep::Finish | PostProcessStep::Vignette | PostProcessStep::Fade => {
-                (CompositeKind::FinishCamera, None)
-            }
+            PostProcessStep::FinishCamera(_) => (CompositeKind::FinishCamera, None),
             PostProcessStep::Output => (CompositeKind::Output, None),
             _ => unreachable!(),
         };
@@ -648,13 +648,30 @@ struct CompositeOptions {
     finish: CameraFinish,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum CameraFinish {
-    #[default]
-    None,
-    Vignette,
-    Fade,
-    Both,
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) struct CameraFinish {
+    pub(super) vignette: bool,
+    pub(super) film_grain: bool,
+    pub(super) fade: bool,
+}
+
+impl CameraFinish {
+    pub(super) const NONE: Self = Self {
+        vignette: false,
+        film_grain: false,
+        fade: false,
+    };
+
+    #[cfg(test)]
+    pub(super) const ALL: Self = Self {
+        vignette: true,
+        film_grain: true,
+        fade: true,
+    };
+
+    pub(super) const fn any(self) -> bool {
+        self.vignette || self.film_grain || self.fade
+    }
 }
 
 fn set_scissor(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
@@ -873,6 +890,12 @@ struct Settings {
     bloom_soft_knee: f32,
     linear_canvas: u32,
     motion_region: super::RegionUniform,
+    lens_params: [f32; 4],
+    ca_grain_params: [f32; 4],
+    grain_size: f32,
+    grain_seed: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 impl Settings {
@@ -882,6 +905,7 @@ impl Settings {
         physical_rect: [f32; 4],
         viewport: ViewportRect,
         format: wgpu::TextureFormat,
+        frame_index: u64,
     ) -> Self {
         let fade = effects.fade.map_or([0.0; 4], |fade| {
             let a = scene_effects::opacity(fade);
@@ -901,6 +925,36 @@ impl Settings {
             | wgpu::TextureFormat::Rgba16Unorm => 1.0,
             _ => HALF_FLOAT_MAX,
         };
+        let lens_params = effects
+            .lens_distortion
+            .map_or([0.0, 0.5, 0.5, 1.0], |lens| {
+                [
+                    finite_or(lens.intensity, 0.0).clamp(-1.0, 1.0),
+                    finite_or(lens.center.x, 0.5).clamp(0.0, 1.0),
+                    finite_or(lens.center.y, 0.5).clamp(0.0, 1.0),
+                    finite_or(lens.scale, 1.0).clamp(0.25, 4.0),
+                ]
+            });
+        let ca_intensity = effects
+            .chromatic_aberration
+            .map_or(0.0, |ca| unit(ca.intensity));
+        let ca_start_offset = effects
+            .chromatic_aberration
+            .map_or(0.0, |ca| unit(ca.start_offset));
+        let grain_intensity = effects
+            .film_grain
+            .map_or(0.0, |grain| unit(grain.intensity));
+        let grain_response = effects.film_grain.map_or(0.8, |grain| unit(grain.response));
+        let grain_size = effects.film_grain.map_or(1.0, |grain| {
+            finite_or(grain.grain_size, 1.0).clamp(0.5, 4.0)
+        });
+        let grain_seed = effects.film_grain.map_or(0, |grain| {
+            if grain.animated {
+                frame_index as u32
+            } else {
+                0
+            }
+        });
         Self {
             physical_rect,
             view_rect: [
@@ -937,6 +991,17 @@ impl Settings {
             }),
             linear_canvas: 0,
             motion_region: bytemuck::Zeroable::zeroed(),
+            lens_params,
+            ca_grain_params: [
+                ca_intensity,
+                ca_start_offset,
+                grain_intensity,
+                grain_response,
+            ],
+            grain_size,
+            grain_seed,
+            _pad0: 0,
+            _pad1: 0,
         }
     }
 }
@@ -968,19 +1033,28 @@ impl TargetSettings {
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
             premultiplied_clear_color(canvas.bar_color())
         });
-        if options.finish == CameraFinish::Vignette {
-            effects.fade = None;
-        }
-        if options.finish == CameraFinish::Fade {
+        if !options.finish.vignette {
             effects.vignette = None;
         }
-        let mut settings =
-            Settings::new(effects, viewport.extent(), rect, viewport, options.format);
+        if !options.finish.film_grain {
+            effects.film_grain = None;
+        }
+        if !options.finish.fade {
+            effects.fade = None;
+        }
+        let mut settings = Settings::new(
+            effects,
+            viewport.extent(),
+            rect,
+            viewport,
+            options.format,
+            context.frame.frame_index(),
+        );
         settings.linear_canvas = u32::from(
             canvas.is_some_and(|c| c.canvas().sampling() == crate::DisplaySampling::Linear),
         );
         settings.final_output = u32::from(options.final_output);
-        settings.finish_camera = u32::from(options.finish != CameraFinish::None);
+        settings.finish_camera = u32::from(options.finish.any());
         let buffer = context.upload_buffer(
             "nara_post_process_settings",
             wgpu::BufferUsages::UNIFORM,

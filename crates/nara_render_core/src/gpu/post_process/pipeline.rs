@@ -84,6 +84,7 @@ mod gpu_native {
             [0., 0., 4., 2.],
             crate::ViewportRect::from_extent(extent).unwrap(),
             fmt,
+            0,
         );
         values.bloom_history = 1;
         values.bloom_velocity = 1;

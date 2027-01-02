@@ -1,7 +1,8 @@
 use nara_ecs::{Entity, World};
 
 use super::{
-    BloomSettings, HdrSettings, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
+    BloomSettings, ChromaticAberrationSettings, FilmGrainSettings, HdrSettings,
+    LensDistortionSettings, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
 };
 
 /// Resolved camera settings captured for one immutable render input.
@@ -12,6 +13,9 @@ pub struct CameraPostProcess {
     pub vignette: Option<VignetteSettings>,
     pub fade: Option<ScreenFadeSettings>,
     pub sharpen_strength: f32,
+    pub lens_distortion: Option<LensDistortionSettings>,
+    pub chromatic_aberration: Option<ChromaticAberrationSettings>,
+    pub film_grain: Option<FilmGrainSettings>,
 }
 
 impl Default for CameraPostProcess {
@@ -22,6 +26,9 @@ impl Default for CameraPostProcess {
             vignette: None,
             fade: None,
             sharpen_strength: 0.0,
+            lens_distortion: None,
+            chromatic_aberration: None,
+            film_grain: None,
         }
     }
 }
@@ -54,6 +61,18 @@ impl CameraPostProcess {
                 .get::<SharpenSettings>(camera)
                 .filter(|settings| settings.enabled)
                 .map_or(0.0, |settings| unit(settings.sharpen_strength)),
+            lens_distortion: world
+                .get::<LensDistortionSettings>(camera)
+                .copied()
+                .filter(LensDistortionSettings::is_active),
+            chromatic_aberration: world
+                .get::<ChromaticAberrationSettings>(camera)
+                .copied()
+                .filter(ChromaticAberrationSettings::is_active),
+            film_grain: world
+                .get::<FilmGrainSettings>(camera)
+                .copied()
+                .filter(FilmGrainSettings::is_active),
         }
     }
 
@@ -63,6 +82,9 @@ impl CameraPostProcess {
             || self.vignette.is_some()
             || self.fade.is_some()
             || self.sharpen_strength > 0.0
+            || self.lens_distortion.is_some()
+            || self.chromatic_aberration.is_some()
+            || self.film_grain.is_some()
     }
 }
 
