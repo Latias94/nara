@@ -38,11 +38,19 @@ pub(super) struct CharacterSweepCtx2d<'a> {
 }
 
 #[derive(Default)]
+pub(super) struct CastScratch2d {
+    pub(super) contacts: Vec<WorldShapeCastHit2d>,
+    pub(super) accepted: Vec<WorldShapeCastHit2d<BxVec2>>,
+    pub(super) excluded_shapes: Vec<ShapeId>,
+}
+
+#[derive(Default)]
 struct SweepAccum2d {
     result: PlatformerMovement,
     pushes: Vec<PendingCharacterPush<Vec2>>,
     pushed_bodies: EntityHashSet,
     path: SweepPath,
+    cast: CastScratch2d,
 }
 
 #[derive(Default)]
@@ -133,15 +141,20 @@ impl BaryxWorld2d {
             one_way: self.has_one_way_surfaces(),
             is_platformer: false,
         };
+        let mut scratch = CastScratch2d::default();
         if dist == 0.0 {
             let mut blocked = false;
-            ctx.solid_contacts(self, tf, 0., |_, _, _, separation| {
-                blocked |= separation <= 0.
-            })?;
+            ctx.solid_contacts(
+                self,
+                tf,
+                0.,
+                &mut scratch.contacts,
+                |_, _, _, separation| blocked |= separation <= 0.,
+            )?;
             return Ok(blocked);
         }
         if self
-            .cast_solid_2d(ctx, tf, travel_m / dist, dist, 0.0, false)?
+            .cast_solid_2d(ctx, tf, travel_m / dist, dist, 0.0, false, &mut scratch)?
             .is_some()
         {
             return Ok(true);
@@ -308,7 +321,13 @@ impl BaryxWorld2d {
             self.resolve_character_penetration(ctx, tf, &mut acc)?
         };
         let starting_ground = if is_platformer {
-            self.ground_hit_2d(ctx, sweep_tf, GROUND_PREDICTION, margin + NORMAL_NUDGE)?
+            self.ground_hit_2d(
+                ctx,
+                sweep_tf,
+                GROUND_PREDICTION,
+                margin + NORMAL_NUDGE,
+                &mut acc.cast,
+            )?
         } else {
             None
         };
@@ -397,18 +416,25 @@ impl BaryxWorld2d {
             };
             let mut best_push = Vec2::ZERO;
             let mut rank = None;
-            ctx.solid_contacts(self, cur_tf, margin, |entity, sid, normal, separation| {
-                let depth = margin - separation;
-                let Some(normal) = normal.try_normalize() else {
-                    return;
-                };
-                let candidate = self.shape_hit_rank(entity, sid, -depth, 0.);
-                if depth > SWEEP_MIN_STEP && rank.is_none_or(|old| candidate.compare(&old).is_lt())
-                {
-                    rank = Some(candidate);
-                    best_push = normal * depth;
-                }
-            })?;
+            ctx.solid_contacts(
+                self,
+                cur_tf,
+                margin,
+                &mut acc.cast.contacts,
+                |entity, sid, normal, separation| {
+                    let depth = margin - separation;
+                    let Some(normal) = normal.try_normalize() else {
+                        return;
+                    };
+                    let candidate = self.shape_hit_rank(entity, sid, -depth, 0.);
+                    if depth > SWEEP_MIN_STEP
+                        && rank.is_none_or(|old| candidate.compare(&old).is_lt())
+                    {
+                        rank = Some(candidate);
+                        best_push = normal * depth;
+                    }
+                },
+            )?;
             if rank.is_none() {
                 break;
             }
@@ -457,6 +483,7 @@ impl BaryxWorld2d {
                 },
                 snap,
                 margin,
+                &mut acc.cast,
             )?
         {
             translation -= up * hit.toi;
@@ -472,7 +499,7 @@ impl BaryxWorld2d {
             ground = if translation == Vec2::ZERO {
                 starting_ground
             } else {
-                self.ground_hit_2d(ctx, end, probe_dist, probe_margin)?
+                self.ground_hit_2d(ctx, end, probe_dist, probe_margin, &mut acc.cast)?
             };
         }
 
@@ -520,6 +547,7 @@ impl BaryxWorld2d {
                         carried_end,
                         probe_dist,
                         probe_margin,
+                        &mut acc.cast,
                     )?;
                     ground = if taking_off {
                         obstacle_ground
@@ -537,6 +565,7 @@ impl BaryxWorld2d {
                             relative_end,
                             probe_dist,
                             probe_margin,
+                            &mut acc.cast,
                         )?;
                         self.nearer_ground(up, obstacle_ground, support_ground)
                     };

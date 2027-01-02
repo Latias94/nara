@@ -22,7 +22,7 @@ pub(super) fn baryx_app() -> App {
     app
 }
 
-fn baryx_ref(physics: &PhysicsWorld3d) -> &BaryxWorld3d {
+pub(super) fn baryx_ref(physics: &PhysicsWorld3d) -> &BaryxWorld3d {
     match &physics.inner {
         crate::backend::WorldInner3d::Baryx(baryx) => baryx,
         #[cfg(feature = "rapier")]
@@ -1466,4 +1466,429 @@ impl BaryxWorld3d {
     pub(crate) fn enqueue_test_push(&mut self, push: PendingCharacterPush<Vec3>) {
         self.state.pending_pushes.push(push);
     }
+}
+
+#[test]
+fn character_sweep_distant_overrides_take_zero_clone_fast_path() {
+    use crate::{CharacterController3d, Sensor3d};
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    // 200 static bodies around the playfield plus distant zero-mask and sensor bodies.
+    w.spawn_batch((0..200).map(|i| {
+        (
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::splat(0.5)),
+            Transform::from_xyz((i % 20) as f32 * 3.0, -1.0, (i / 20) as f32 * 3.0),
+        )
+    }));
+    let distant_zero_mask = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::splat(1.0)),
+            CollisionGroups3d::new(0, 0),
+            Transform::from_xyz(500.0, 0.0, 0.0),
+        ))
+        .id();
+    let distant_sensor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::splat(1.0)),
+            Sensor3d,
+            Transform::from_xyz(-500.0, 0.0, 0.0),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let bx = baryx_ref(physics);
+    assert!(bx.state.zero_mask_entities.contains(&distant_zero_mask));
+    assert!(bx.state.sensor_entities.contains(&distant_sensor));
+    assert_eq!(bx.state.sensor_entities.len(), 1);
+
+    let controller = CharacterController3d::new(
+        &Collider3d::capsule_y(0.5, 0.3),
+        CharacterConfig3d::default(),
+    )
+    .unwrap();
+    let pose = PhysicsPose3d::new(Vec3::new(0.0, 0.4, 0.0), Quat::IDENTITY);
+
+    bx.reset_character_micro_worlds_built();
+    for include_sensors in [false, true] {
+        let filter = PhysicsQueryFilter3d {
+            include_sensors,
+            ..Default::default()
+        };
+        let mv = physics
+            .move_character(&controller, pose, Vec3::new(0.5, -0.2, 0.0), STEP, filter)
+            .unwrap();
+        assert!(mv.grounded);
+    }
+    assert_eq!(
+        bx.character_micro_worlds_built(),
+        0,
+        "distant zero-mask and sensor bodies must not construct a micro-world"
+    );
+}
+
+#[test]
+fn character_sweep_micro_world_trimesh_overrides_carry_and_reverse_order_parity() {
+    use crate::{CharacterController3d, Sensor3d};
+    use nara_scene::EntityIdentity;
+
+    let run = |reverse: bool| {
+        let mut app = baryx_app();
+        let w = app.world_mut().unwrap();
+        w.resource_mut::<PhysicsWorld3d>()
+            .set_gravity(Vec3::ZERO)
+            .unwrap();
+        fn id(n: u8) -> EntityIdentity {
+            EntityIdentity(nara_core::EntityUuid::try_from_bytes([n; 16]).unwrap())
+        }
+
+        type SpawnSpec = (u8, Box<dyn FnOnce(&mut nara_ecs::World) -> Entity>);
+        let mut specs: Vec<SpawnSpec> = vec![
+            (
+                1,
+                Box::new(|w| {
+                    // Moving kinematic floor carrying the character along +Z.
+                    w.spawn((
+                        id(1),
+                        RigidBody3d::KinematicPosition,
+                        Collider3d::cuboid_half(Vec3::new(4.0, 0.5, 4.0)),
+                        Transform::from_xyz(0.0, -0.5, 0.0),
+                    ))
+                    .id()
+                }),
+            ),
+            (
+                2,
+                Box::new(|w| {
+                    // Native Arc<TriMesh3d> thin wall blocking +X at x = 1.2.
+                    w.spawn((
+                        id(2),
+                        RigidBody3d::Static,
+                        Collider3d::TriMesh {
+                            vertices: std::sync::Arc::from([
+                                Vec3::new(0.0, -2.0, -2.0),
+                                Vec3::new(0.0, 2.0, -2.0),
+                                Vec3::new(0.0, 2.0, 2.0),
+                                Vec3::new(0.0, -2.0, 2.0),
+                            ]),
+                            indices: std::sync::Arc::from([[0, 2, 1], [0, 3, 2]]),
+                        },
+                        Transform::from_xyz(1.2, 1.0, 0.0),
+                    ))
+                    .id()
+                }),
+            ),
+            (
+                3,
+                Box::new(|w| {
+                    // Nearby zero-mask obstacle blocking +Z carry path (front face at z = 0.9).
+                    w.spawn((
+                        id(3),
+                        RigidBody3d::Static,
+                        Collider3d::cuboid_half(Vec3::new(2.0, 2.0, 0.2)),
+                        CollisionGroups3d::new(0, 0),
+                        Transform::from_xyz(0.0, 1.0, 1.1),
+                    ))
+                    .id()
+                }),
+            ),
+            (
+                4,
+                Box::new(|w| {
+                    // Nearby sensor obstacle blocking -X (face at x = -0.7).
+                    w.spawn((
+                        id(4),
+                        RigidBody3d::Static,
+                        Collider3d::cuboid_half(Vec3::new(0.2, 2.0, 2.0)),
+                        Sensor3d,
+                        Transform::from_xyz(-0.9, 1.0, 0.0),
+                    ))
+                    .id()
+                }),
+            ),
+            (
+                5,
+                Box::new(|w| {
+                    // Excluded blocker right in front of the character along +X.
+                    w.spawn((
+                        id(5),
+                        RigidBody3d::Static,
+                        Collider3d::cuboid_half(Vec3::new(0.1, 2.0, 2.0)),
+                        Transform::from_xyz(0.6, 1.0, 0.0),
+                    ))
+                    .id()
+                }),
+            ),
+        ];
+        if reverse {
+            specs.reverse();
+        }
+        let mut spawned = HashMap::new();
+        for (tag, spawn_fn) in specs {
+            spawned.insert(tag, spawn_fn(w));
+        }
+        let platform = spawned[&1];
+        let thin_wall = spawned[&2];
+        let zero_mask = spawned[&3];
+        let sensor = spawned[&4];
+        let excluded = spawned[&5];
+
+        app.step_fixed(STEP).unwrap();
+        // Move platform along +Z so its kinematic velocity carries the character toward zero_mask.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(platform)
+            .insert(Transform::from_xyz(0.0, -0.5, 0.4));
+        app.step_fixed(STEP).unwrap();
+
+        let controller = CharacterController3d::new(
+            &Collider3d::capsule_y(0.5, 0.3),
+            CharacterConfig3d::default(),
+        )
+        .unwrap();
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let bx = baryx_ref(physics);
+        bx.reset_character_micro_worlds_built();
+
+        let filter = PhysicsQueryFilter3d {
+            include_sensors: true,
+            exclude_entities: [Some(excluded), None, None, None],
+            ..Default::default()
+        };
+        let pose = PhysicsPose3d::new(Vec3::new(0.0, 0.82, 0.4), Quat::IDENTITY);
+
+        // 1. Move +X past the excluded blocker into the TriMesh thin wall while carried +Z
+        //    into the zero-mask blocker.
+        let mv_pos_x = physics
+            .move_character(&controller, pose, Vec3::new(2.0, 0.0, 0.0), STEP, filter)
+            .unwrap();
+        assert!(bx.character_micro_worlds_built() >= 1);
+        assert!(mv_pos_x.grounded);
+        assert_eq!(mv_pos_x.ground_entity, Some(platform));
+        assert!(
+            mv_pos_x.translation.x > 0.7 && mv_pos_x.translation.x < 1.0,
+            "must pass excluded wall at x=0.6 and stop at TriMesh thin wall at x=1.2: {mv_pos_x:?}"
+        );
+        assert_eq!(mv_pos_x.wall_entity, Some(thin_wall));
+        assert!(
+            mv_pos_x.ground_carry.z > 0.0 && mv_pos_x.ground_carry.z < 0.4,
+            "moving platform carry must advance and stop against zero-mask blocker: {mv_pos_x:?}"
+        );
+
+        // 2. Move -X into the sensor body with include_sensors: true.
+        let mv_neg_x = physics
+            .move_character(&controller, pose, Vec3::new(-2.0, 0.0, 0.0), STEP, filter)
+            .unwrap();
+        assert_eq!(mv_neg_x.wall_entity, Some(sensor));
+        assert!(mv_neg_x.translation.x < 0.0 && mv_neg_x.translation.x > -0.7);
+
+        // Verify zero-mask entity directly stops +Z sweep too.
+        let mv_z = physics
+            .move_character(
+                &controller,
+                pose,
+                Vec3::new(0.0, 0.0, 1.0),
+                Duration::ZERO,
+                PhysicsQueryFilter3d {
+                    include_sensors: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(mv_z.wall_entity, Some(zero_mask));
+
+        (
+            mv_pos_x.translation.to_array().map(f32::to_bits),
+            mv_pos_x.ground_carry.to_array().map(f32::to_bits),
+            mv_pos_x.collision_count,
+            mv_neg_x.translation.to_array().map(f32::to_bits),
+            mv_z.translation.to_array().map(f32::to_bits),
+        )
+    };
+
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn clock_change_defers_damping_on_sleepers_and_applies_explicit_edits_and_area_exits() {
+    use crate::{Damping3d, PhysicsArea3d, Sensor3d};
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+
+    // 1. Pure clock switch defers damping on sleeping body without waking it, and preserves
+    //    exact checkpoint digest across restore.
+    let sleeper = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+        ))
+        .id();
+    // 2. Body whose Damping3d will be explicitly edited on the same tick as a clock switch.
+    let edited = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(5.0, 0.0, 0.0),
+            Damping3d {
+                linear: 3.0,
+                angular: 2.0,
+            },
+        ))
+        .id();
+    // 3. Body inside a damping area that exits on the same tick as a clock switch.
+    let area = world
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid(Vec3::splat(2.0)),
+            Sensor3d,
+            Transform::from_xyz(12.0, 0.0, 0.0),
+            PhysicsArea3d {
+                linear_damping: Some(12.0),
+                angular_damping: Some(8.0),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let area_body = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(12.0, 0.0, 0.0),
+            Damping3d {
+                linear: 1.5,
+                angular: 0.75,
+            },
+        ))
+        .id();
+
+    let dt_20 = Duration::from_millis(20);
+    let dt_50 = Duration::from_millis(50);
+    app.step_fixed(dt_20).unwrap();
+
+    let (sleeper_id, old_sleeper_damping, substeps) = {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let bx = baryx_mut(&mut physics);
+        let substeps = bx.storage.world().config().substeps.max(1);
+        for e in [sleeper, edited, area_body] {
+            let id = bx.state.bodies[&e].body_id;
+            bx.storage.world_mut().set_body_sleeping(id, true).unwrap();
+        }
+        let entry = &bx.state.bodies[&sleeper];
+        (entry.body_id, entry.applied_damping, substeps)
+    };
+    // Step twice more at dt=20ms so all three bodies are deep sleepers (absent from
+    // `awake_dynamic` and `writeback`) before the clock switch + edits.
+    app.step_fixed(dt_20).unwrap();
+    app.step_fixed(dt_20).unwrap();
+    {
+        let bx = baryx_ref(app.world().resource());
+        assert!(bx.state.awake_dynamic.is_empty());
+        assert!(bx.state.writeback.is_empty());
+    }
+
+    // Same tick: switch dt 20ms -> 50ms, explicitly edit `edited` Damping3d, and disable `area`.
+    {
+        let w = app.world_mut().unwrap();
+        w.entity_mut(edited).insert(Damping3d {
+            linear: 7.0,
+            angular: 4.0,
+        });
+        w.get_mut::<PhysicsArea3d>(area).unwrap().enabled = false;
+    }
+    app.step_fixed(dt_50).unwrap();
+
+    {
+        let bx = baryx_ref(app.world().resource());
+        // Sleeper was NOT woken and kept its dt=20ms damping.
+        assert_eq!(bx.storage.world().is_body_awake(sleeper_id), Some(false));
+        assert_eq!(
+            bx.state.bodies[&sleeper].applied_damping,
+            old_sleeper_damping
+        );
+        assert_eq!(bx.state.bodies[&sleeper].damping_dt, dt_20.as_secs_f32());
+
+        // Explicitly edited body immediately applied its new damping under dt=50ms.
+        let expected_edited = (
+            baryx_equivalent_damping(7.0, dt_50.as_secs_f32(), substeps),
+            baryx_equivalent_damping(4.0, dt_50.as_secs_f32(), substeps),
+        );
+        assert_eq!(bx.state.bodies[&edited].applied_damping, expected_edited);
+        assert_eq!(bx.state.bodies[&edited].damping_dt, dt_50.as_secs_f32());
+
+        // Body leaving the damping area immediately restored authored damping under dt=50ms.
+        let expected_area = (
+            baryx_equivalent_damping(1.5, dt_50.as_secs_f32(), substeps),
+            baryx_equivalent_damping(0.75, dt_50.as_secs_f32(), substeps),
+        );
+        assert_eq!(bx.state.bodies[&area_body].applied_damping, expected_area);
+        assert_eq!(bx.state.bodies[&area_body].damping_dt, dt_50.as_secs_f32());
+    }
+
+    // Second tick at dt=50ms: sleeper STILL stays asleep and deferred.
+    app.step_fixed(dt_50).unwrap();
+    {
+        let bx = baryx_ref(app.world().resource());
+        assert_eq!(bx.storage.world().is_body_awake(sleeper_id), Some(false));
+        assert_eq!(
+            bx.state.bodies[&sleeper].applied_damping,
+            old_sleeper_damping
+        );
+        assert_eq!(bx.state.bodies[&sleeper].damping_dt, dt_20.as_secs_f32());
+    }
+
+    // Checkpoint capture & restore must preserve per-body damping_dt and exact solver digest.
+    let tracked = [sleeper, edited, area, area_body];
+    let (cp, digest_before) = {
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let bx = baryx_ref(physics);
+        (
+            physics.try_capture_checkpoint().unwrap(),
+            solver_bytes(bx, &tracked),
+        )
+    };
+    app.world_mut()
+        .unwrap()
+        .entity_mut(sleeper)
+        .insert(Velocity3d {
+            linear: Vec3::X,
+            angular: Vec3::ZERO,
+        });
+    app.step_fixed(dt_50).unwrap();
+    let expected_woken = (
+        baryx_equivalent_damping(3.0, dt_50.as_secs_f32(), substeps),
+        baryx_equivalent_damping(2.0, dt_50.as_secs_f32(), substeps),
+    );
+    assert_eq!(
+        baryx_ref(app.world().resource()).state.bodies[&sleeper].applied_damping,
+        expected_woken
+    );
+    assert_eq!(
+        baryx_ref(app.world().resource()).state.bodies[&sleeper].damping_dt,
+        dt_50.as_secs_f32()
+    );
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .try_restore_checkpoint(&cp)
+        .unwrap();
+    let bx = baryx_ref(app.world().resource());
+    assert_eq!(solver_bytes(bx, &tracked), digest_before);
+    assert_eq!(bx.state.bodies[&sleeper].damping_dt, dt_20.as_secs_f32());
+    assert_eq!(
+        bx.state.bodies[&sleeper].applied_damping,
+        old_sleeper_damping
+    );
 }

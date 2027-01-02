@@ -189,7 +189,6 @@ impl BaryxWorld3d {
         transitions.sort_by_key(|(pair, _)| (key(pair.a), key(pair.b)));
         transitions.write(&mut w)?;
         self.state.per_contact_friction.write(&mut w)?;
-        self.state.last_step_dt.write(&mut w)?;
         self.state.initialized.write(&mut w)?;
         self.state.writeback.write(&mut w)?;
         let keys = self.ordered_keys();
@@ -222,6 +221,7 @@ impl BaryxWorld3d {
                 b.parented_position.write(&mut w)?;
                 b.sleeping.write(&mut w)?;
                 b.was_awake.write(&mut w)?;
+                b.damping_dt.write(&mut w)?;
                 b.applied_damping.write(&mut w)?;
                 b.applied_gravity_scale.write(&mut w)?;
                 b.step_force.force.write(&mut w)?;
@@ -312,10 +312,6 @@ impl BaryxWorld3d {
         self.state.moving_bodies = r.get()?;
         self.state.pending_rebase_contacts = r.get()?;
         self.state.per_contact_friction = r.get()?;
-        self.state.last_step_dt = r.get()?;
-        if !nonnegative_finite(self.state.last_step_dt) {
-            return Err(Invalid);
-        }
         self.state.initialized = r.get()?;
         self.state.writeback = r.get()?;
         self.state.visual_bodies.clear();
@@ -335,6 +331,7 @@ impl BaryxWorld3d {
         }
         self.state.body_entities.clear();
         self.state.shape_entities.clear();
+        self.state.sensor_entities.clear();
         self.state.zero_mask_entities.clear();
         self.state.compound_bounds.clear();
         self.state.posture_residuals.clear();
@@ -379,6 +376,7 @@ impl BaryxWorld3d {
                 b.parented_position = r.get()?;
                 b.sleeping = r.get()?;
                 b.was_awake = r.get()?;
+                b.damping_dt = r.get()?;
                 b.applied_damping = r.get()?;
                 b.applied_gravity_scale = r.get()?;
                 b.step_force.force = r.get()?;
@@ -394,6 +392,7 @@ impl BaryxWorld3d {
                 if ![
                     b.damping.0,
                     b.damping.1,
+                    b.damping_dt,
                     b.applied_damping.0,
                     b.applied_damping.1,
                     b.cached_mass,
@@ -431,6 +430,9 @@ impl BaryxWorld3d {
                         if !parked && self.state.shape_entities.insert(id, e).is_some() {
                             return Err(Invalid);
                         }
+                    }
+                    if !parked && c.sensor {
+                        self.state.sensor_entities.insert(e);
                     }
                     if !parked && (c.groups.memberships.0 == 0 || c.groups.filters.0 == 0) {
                         self.state.zero_mask_entities.insert(e);

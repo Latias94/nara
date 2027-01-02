@@ -1092,7 +1092,7 @@ fn portable_rejects_malformed_fields_even_with_matching_source_digest() {
         let state = &mut p.network_backend_mut().unwrap().state;
         let body = state.bodies.get_mut(&e).unwrap();
         match case {
-            0 => state.last_step_dt = -1.,
+            0 => body.damping_dt = -1.,
             1 => body.damping.0 = -1.,
             2 => body.applied_damping.1 = -1.,
             3 => body.cached_mass = -1.,
@@ -1129,7 +1129,13 @@ fn portable_rejects_malformed_fields_even_with_matching_source_digest() {
     let gravity = u32::from_le_bytes(*bad.last_chunk().unwrap()) as usize + 32 + 12;
     bad[gravity..gravity + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(p.import_portable_networked(&bad).is_err());
-    p.network_backend_mut().unwrap().state.last_step_dt = f32::NAN;
+    p.network_backend_mut()
+        .unwrap()
+        .state
+        .bodies
+        .get_mut(&e)
+        .unwrap()
+        .damping_dt = f32::NAN;
     assert!(p.export_portable_networked().is_err());
     p.import_portable_networked(&valid).unwrap();
     assert_eq!(p.network_backend().unwrap().state.awake_dynamic, [e]);
@@ -1251,7 +1257,7 @@ fn portable_v1_golden_bytes() {
     let fingerprint = bytes.iter().fold(0xcbf29ce484222325_u64, |acc, &byte| {
         (acc ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
-    assert_eq!((bytes.len(), fingerprint), (2541, 14716489301229232378));
+    assert_eq!((bytes.len(), fingerprint), (2545, 13581169947934147483));
 }
 
 #[test]

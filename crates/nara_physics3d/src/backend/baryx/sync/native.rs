@@ -15,7 +15,6 @@ impl BaryxWorld3d {
             type_changed,
             has_collider,
             edit,
-            init_damping,
             user_data,
             ..
         } = *plan;
@@ -54,8 +53,8 @@ impl BaryxWorld3d {
                     desc.position = pose_tf.p;
                     desc.rotation = pose_tf.q;
                     desc.locked_axes = to_bx_locked_axes(locks);
-                    desc.linear_damping = init_damping.0;
-                    desc.angular_damping = init_damping.1;
+                    desc.linear_damping = damping.linear;
+                    desc.angular_damping = damping.angular;
                     desc.gravity_scale = gravity_scale;
                     desc.is_bullet = ccd_enabled;
                     desc.user_data = user_data;
@@ -87,7 +86,8 @@ impl BaryxWorld3d {
                         locked_axes: locks,
                         ccd: ccd_enabled,
                         damping: (damping.linear, damping.angular),
-                        applied_damping: init_damping,
+                        damping_dt: 0.0,
+                        applied_damping: (damping.linear, damping.angular),
                         gravity_scale,
                         applied_gravity_scale: gravity_scale,
                         user_force: Vec3::ZERO,

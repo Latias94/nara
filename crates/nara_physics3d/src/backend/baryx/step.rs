@@ -308,9 +308,8 @@ impl BaryxWorld3d {
         // area overrides, or step size actually differ, so natural sleep timers are never
         // reset and parked sleeping bodies stay asleep.
         let substeps = self.storage.world().config().substeps.max(1);
+        let standalone = self.storage.standalone().is_some();
         if dt > 0.0 && dt.is_finite() {
-            let dt_changed = self.state.last_step_dt != dt;
-            self.state.last_step_dt = dt;
             let ordered = &mut self.scratch.ordered_dynamic;
             let bodies = &self.state.bodies;
             // An external wake and sleep can cancel in the native count. Verify
@@ -330,13 +329,9 @@ impl BaryxWorld3d {
                     .awake_dynamic
                     .extend(bodies.keys().copied().filter(awake));
             }
-            if dt_changed {
-                ordered.extend(bodies.keys().copied());
-            } else {
-                ordered.extend_from_slice(&self.state.awake_dynamic);
-                ordered.extend_from_slice(&self.state.writeback);
-                ordered.extend(area_overrides.keys().copied());
-            }
+            ordered.extend_from_slice(&self.state.awake_dynamic);
+            ordered.extend_from_slice(&self.state.writeback);
+            ordered.extend(area_overrides.keys().copied());
             ordered.retain(|e| {
                 bodies
                     .get(e)
@@ -368,8 +363,20 @@ impl BaryxWorld3d {
                     entry.applied_gravity_scale = desired_grav;
                     entry.vehicle_quiet_time = 0.0;
                 }
+                // Defer only when the mismatch is purely clock-induced (a sleeping body whose
+                // active damping already matches the target under its recorded `damping_dt`).
+                // Area exits and explicit `Damping3d` edits mismatch under `entry.damping_dt`
+                // as well and must apply immediately.
+                let clock_only_change = standalone
+                    && entry.damping_dt > 0.0
+                    && entry.damping_dt != dt
+                    && entry.applied_damping
+                        == (
+                            baryx_equivalent_damping(desired_lin, entry.damping_dt, substeps),
+                            baryx_equivalent_damping(desired_ang, entry.damping_dt, substeps),
+                        );
                 if (entry.applied_damping.0 != eff_lin || entry.applied_damping.1 != eff_ang)
-                    && (in_area || awake || !dt_changed)
+                    && (in_area || awake || !clock_only_change)
                 {
                     checked_native!(
                         self,
@@ -381,6 +388,9 @@ impl BaryxWorld3d {
                     if in_area {
                         entry.vehicle_quiet_time = 0.0;
                     }
+                }
+                if entry.applied_damping == (eff_lin, eff_ang) {
+                    entry.damping_dt = dt;
                 }
             }
         }

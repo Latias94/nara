@@ -407,3 +407,203 @@ fn clock_change_defers_damping_until_the_body_wakes() {
     app.step_fixed(dt).unwrap();
     assert_ne!(backend(&app).state.bodies[&body].active_damping, old);
 }
+
+fn assert_rollback_snapshot_reclaimed(app: &App, body_id: BodyId) {
+    let physics = backend(app);
+    assert!(
+        physics
+            .scratch
+            .rollback_snapshot
+            .body_transform(body_id)
+            .is_none(),
+        "rollback_snapshot must not retain pinned CoW body state across ticks"
+    );
+    assert_eq!(physics.scratch.rollback_snapshot.tick(), 0);
+    let mut probe = physics.scratch.rollback_snapshot.clone();
+    assert!(
+        physics
+            .storage
+            .world()
+            .capture_snapshot_read_only(&mut probe)
+            .is_ok(),
+        "rollback_snapshot must be reclaimed (invalid) so Tick 2..N captures succeed"
+    );
+}
+
+#[test]
+fn tick_2_native_step_failure_rolls_back_to_end_of_tick_1_and_reclaims_snapshot() {
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    for hooks in [false, true] {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let dyn_body = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::from_xy(0., 4.),
+                Velocity2d::default(),
+            ))
+            .id();
+        let kin_body = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::KinematicPosition, Transform::IDENTITY))
+            .id();
+        if hooks {
+            app.world_mut().unwrap().spawn((
+                Collider2d::circle(0.5),
+                OneWayCollider2d::default(),
+                Transform::from_xy(0., -10.),
+            ));
+        }
+
+        // Tick 1: normal step succeeds and must reclaim rollback_snapshot immediately.
+        let dt_ok = Duration::from_millis(16);
+        app.step_fixed(dt_ok).unwrap();
+        let tick1_digest = backend(&app).state_digest().unwrap();
+        let tick1_body_id = backend(&app).state.bodies[&dyn_body].body_id;
+        let tick1_vel = *app.world().get::<Velocity2d>(dyn_body).unwrap();
+        let tick1_pose = *app.world().get::<Transform>(dyn_body).unwrap();
+        assert_eq!(backend(&app).state.committed_tick, 1);
+        assert!(tick1_vel.linear.y < 0.0);
+        assert_rollback_snapshot_reclaimed(&app, tick1_body_id);
+
+        // Tick 2: mutate dynamic body (impulse + teleport + pass-through) and move kinematic
+        // target so baryx-2d `drive_targets(1e-7)` overflows to NonFinite after sync_dirty_bodies.
+        let impulse = ExternalImpulse2d {
+            impulse: Vec2::X * 5.0,
+            ..Default::default()
+        };
+        let pass = OneWayPassThrough2d {
+            remaining_seconds: 1.0,
+            ..Default::default()
+        };
+        {
+            let world = app.world_mut().unwrap();
+            world
+                .entity_mut(dyn_body)
+                .insert((Teleport2d, impulse, pass.clone()));
+            world
+                .entity_mut(kin_body)
+                .insert(Transform::from_xy(1.0e32, 0.0));
+        }
+        let mut tiny_clock = App::new();
+        tiny_clock.step_fixed(Duration::from_nanos(100)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(*tiny_clock.world().resource::<FixedTime>());
+        let result: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                nara_ecs::bevy_ecs::system::RunSystemError::Failed(e)
+                    if matches!(
+                        e.downcast_ref::<PhysicsError2d>(),
+                        Some(PhysicsError2d::SimulationFailed(baryx_2d::PhysicsError::NonFinite))
+                    )
+            ),
+            "hooks={hooks}: unexpected error {err:?}"
+        );
+        world
+            .run_system_once(crate::simulation::write_back_dynamic_state)
+            .unwrap();
+
+        // Native world & wrapper state must be restored bit-for-bit to end-of-Tick-1,
+        // and rollback_snapshot must be reclaimed after restore.
+        assert_eq!(backend(&app).state_digest().unwrap(), tick1_digest);
+        assert_eq!(backend(&app).state.committed_tick, 1);
+        assert!(!backend(&app).scratch.writeback_ready);
+        assert_eq!(app.world().get::<Velocity2d>(dyn_body), Some(&tick1_vel));
+        assert_eq!(app.world().get::<Transform>(dyn_body), Some(&tick1_pose));
+        assert!(app.world().get::<Teleport2d>(dyn_body).is_some());
+        assert_eq!(
+            app.world().get::<ExternalImpulse2d>(dyn_body),
+            Some(&impulse)
+        );
+        assert_eq!(
+            app.world().get::<OneWayPassThrough2d>(dyn_body),
+            Some(&pass)
+        );
+        assert_rollback_snapshot_reclaimed(&app, tick1_body_id);
+
+        // Tick 3: clear the overflowing kinematic move and retry with a valid step.
+        // The unconsumed Tick-2 impulse must apply exactly once, matching a clean baseline.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(kin_body)
+            .insert(Transform::IDENTITY);
+        app.step_fixed(dt_ok).unwrap();
+        assert_eq!(backend(&app).state.committed_tick, 2);
+        assert_rollback_snapshot_reclaimed(&app, tick1_body_id);
+        let vx_retry = app.world().get::<Velocity2d>(dyn_body).unwrap().linear.x;
+
+        let mut baseline = App::new();
+        baseline.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let base_dyn = baseline
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::from_xy(0., 4.),
+                Velocity2d::default(),
+            ))
+            .id();
+        baseline
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::KinematicPosition, Transform::IDENTITY));
+        if hooks {
+            baseline.world_mut().unwrap().spawn((
+                Collider2d::circle(0.5),
+                OneWayCollider2d::default(),
+                Transform::from_xy(0., -10.),
+            ));
+        }
+        baseline.step_fixed(dt_ok).unwrap();
+        baseline
+            .world_mut()
+            .unwrap()
+            .entity_mut(base_dyn)
+            .insert((Teleport2d, impulse, pass));
+        baseline.step_fixed(dt_ok).unwrap();
+        let vx_base = baseline
+            .world()
+            .get::<Velocity2d>(base_dyn)
+            .unwrap()
+            .linear
+            .x;
+        assert!(
+            (vx_retry - vx_base).abs() < 1e-5,
+            "hooks={hooks}: {vx_retry} vs {vx_base}"
+        );
+    }
+}
+
+#[test]
+fn steady_state_ticks_skip_standalone_backup_clone_and_leave_no_pinned_snapshot() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let body = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::from_xy(0., 4.),
+            Velocity2d::default(),
+        ))
+        .id();
+    app.world_mut()
+        .unwrap()
+        .spawn((RigidBody2d::Static, Collider2d::rect(Vec2::new(10., 1.))));
+    let dt = Duration::from_millis(16);
+    for _ in 0..5 {
+        app.step_fixed(dt).unwrap();
+        let body_id = backend(&app).state.bodies[&body].body_id;
+        assert_eq!(backend(&app).standalone_backups_captured, 0);
+        assert_rollback_snapshot_reclaimed(&app, body_id);
+    }
+}

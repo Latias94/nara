@@ -1,9 +1,111 @@
 use super::*;
 
 type GroundHit = (Entity, Vec3, f32, Vec3);
+
+struct LocalSweepWorld {
+    world: World3d,
+    body_to_entity: HashMap<BodyId, Entity>,
+    entity_to_body: EntityHashMap<BodyId>,
+    shape_to_part: HashMap<ShapeId, u32>,
+}
+
+#[derive(Clone, Copy)]
+enum SweepEntityMap<'a> {
+    Live(&'a BaryxWorldState3d),
+    Local {
+        body_to_entity: &'a HashMap<BodyId, Entity>,
+        entity_to_body: &'a EntityHashMap<BodyId>,
+        shape_to_part: &'a HashMap<ShapeId, u32>,
+    },
+}
+
+impl<'a> SweepEntityMap<'a> {
+    fn entity_for_body(self, body: BodyId) -> Option<Entity> {
+        match self {
+            Self::Live(state) => state.body_entities.get(&body).copied(),
+            Self::Local { body_to_entity, .. } => body_to_entity.get(&body).copied(),
+        }
+    }
+
+    fn body_for_entity(self, entity: Entity) -> Option<BodyId> {
+        match self {
+            Self::Live(state) => state.bodies.get(&entity).map(|b| b.body_id),
+            Self::Local { entity_to_body, .. } => entity_to_body.get(&entity).copied(),
+        }
+    }
+
+    fn shape_part_index(self, entity: Entity, shape: ShapeId) -> u32 {
+        match self {
+            Self::Live(state) => state.shape_part_index(entity, shape),
+            Self::Local { shape_to_part, .. } => {
+                shape_to_part.get(&shape).copied().unwrap_or(u32::MAX)
+            }
+        }
+    }
+
+    fn query_filter<'b>(
+        self,
+        filter: PhysicsQueryFilter3d,
+        excluded: &'b mut [BodyId; 4],
+    ) -> QueryFilter3d<'b> {
+        let mut count = 0;
+        for entity in filter.exclude_entities.into_iter().flatten() {
+            if let Some(body_id) = self.body_for_entity(entity) {
+                excluded[count] = body_id;
+                count += 1;
+            }
+        }
+        QueryFilter3d {
+            collision: filter.groups.map_or(CollisionFilter::ALL, to_bx_filter),
+            sensor_mode: if filter.include_sensors {
+                SensorMode::Include
+            } else {
+                SensorMode::Exclude
+            },
+            exclude_body: filter.exclude.and_then(|e| self.body_for_entity(e)),
+            ..QueryFilter3d::ALL
+        }
+        .exclude_bodies(&excluded[..count])
+    }
+}
+
+fn union_aabb3(a: Aabb3, b: Aabb3) -> Aabb3 {
+    Aabb3::new(a.min.min(b.min), a.max.max(b.max))
+}
+
+fn expand_aabb3(a: Aabb3, pad: f32) -> Aabb3 {
+    if !pad.is_finite() {
+        return Aabb3::new(BxVec3::splat(-f32::MAX), BxVec3::splat(f32::MAX));
+    }
+    let delta = BxVec3::splat(pad.max(0.0));
+    Aabb3::new(
+        (a.min - delta).max(BxVec3::splat(-f32::MAX)),
+        (a.max + delta).min(BxVec3::splat(f32::MAX)),
+    )
+}
+
+fn aabb3_intersects(a: Aabb3, b: Aabb3) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
+}
+
+struct ValidatedSweep<'a> {
+    bx_char: &'a BaryxCharacter3d,
+    tf: Transform3,
+    destination: Vec3,
+    seconds: f32,
+    dt: f32,
+    push: Option<CharacterPush>,
+}
+
 struct CharacterSweep<'a> {
     bx_char: &'a BaryxCharacter3d,
     query_view: baryx_3d::QueryView3d<'a>,
+    entity_map: SweepEntityMap<'a>,
     qf: QueryFilter3d<'a>,
     seconds: f32,
     dt: f32,
@@ -11,6 +113,11 @@ struct CharacterSweep<'a> {
     movement: CharacterMovement3d,
     pushes: Vec<PendingCharacterPush<Vec3>>,
     pushed_entities: EntityHashSet,
+    probe_hits: Vec<WorldShapeCastHit3d>,
+    contacts: Vec<CharacterContact<BxVec3, BxVec3>>,
+    commands: CommandBuffer3d,
+    incident: HashMap<ShapeId, Vec3>,
+    alt_incident: HashMap<ShapeId, Vec3>,
 }
 struct PrimaryMotion {
     taking_off: bool,
@@ -70,6 +177,7 @@ impl BaryxWorld3d {
     fn probe_character_ground(
         &self,
         view: &baryx_3d::QueryView3d,
+        entity_map: SweepEntityMap<'_>,
         shape: &BaryxShape3d,
         pose: PhysicsPose3d,
         up: Vec3,
@@ -77,25 +185,26 @@ impl BaryxWorld3d {
         qf: QueryFilter3d,
         include: &impl Fn(Entity) -> bool,
         only_entity: Option<Entity>,
+        hits: &mut Vec<WorldShapeCastHit3d>,
     ) -> Result<Option<GroundHit>, PhysicsError3d> {
         let tf = to_bx_tf3(pose)?;
         let query_tf = compose_tf3(tf, shape.local_offset);
         let prediction = config.margin + GROUND_PREDICTION;
-        let mut hits: Vec<WorldShapeCastHit3d> = Vec::new();
+        hits.clear();
         view.collide_shape(
             &shape.shape,
             BodyPose3d::new(query_tf.p, query_tf.q),
             prediction,
             qf,
-            &mut hits,
+            hits,
         )
         .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         let mut best: Option<(GroundHit, HitRank<EntityOrderKey>)> = None;
-        for h in hits {
+        for h in hits.iter() {
             if h.separation > prediction || !h.separation.is_finite() {
                 continue;
             }
-            let Some(&entity) = self.state.body_entities.get(&h.body) else {
+            let Some(entity) = entity_map.entity_for_body(h.body) else {
                 continue;
             };
             if only_entity.is_some_and(|only| only != entity) || !include(entity) {
@@ -116,7 +225,7 @@ impl BaryxWorld3d {
                 distance: h.separation,
                 quality: normal.dot(up),
                 order: self.entity_order(entity),
-                part: self.shape_part_index(entity, h.shape),
+                part: entity_map.shape_part_index(entity, h.shape),
             };
             if best
                 .as_ref()
@@ -151,60 +260,302 @@ impl BaryxWorld3d {
         }
     }
 
+    fn max_platform_speed_within(&self, entity: Entity, point: Vec3, radius: f32) -> f32 {
+        let Some(entry) = self.state.bodies.get(&entity) else {
+            return 0.0;
+        };
+        if entry.motion == RigidBodyMode::Static {
+            return 0.0;
+        }
+        let Some(pose) = self.storage.world().body_transform(entry.body_id) else {
+            return 0.0;
+        };
+        let world_com = from_bx_vec3(pose.p + pose.q.rotate(to_bx_vec3(entry.cached_local_com)));
+        let (lin, ang) = if entry.motion == RigidBodyMode::KinematicPosition {
+            entry.kinematic_vel
+        } else {
+            let (l, a) = self
+                .storage
+                .world()
+                .body_velocity(entry.body_id)
+                .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
+            (from_bx_vec3(l), from_bx_vec3(a))
+        };
+        let lever = point.distance(world_com) + radius.max(0.0);
+        let speed = lin.length() + ang.length() * lever;
+        if speed.is_finite() { speed } else { 0.0 }
+    }
+
     // CharacterVirtual always excludes native sensors from its solid pass, and
-    // zero-mask shapes have no broad-phase proxy. Only exceptional filters need
-    // a private query world. A read-only snapshot preserves body and part IDs.
+    // zero-mask shapes have no broad-phase proxy. Prune overrides against a
+    // conservative sweep envelope so distant sensors/zero-mask bodies take the
+    // zero-clone live fast path, and build only a sweep-local micro-world when
+    // an override actually intersects the envelope.
+    #[allow(clippy::too_many_arguments)]
     fn character_query_world(
         &self,
+        validated: &ValidatedSweep<'_>,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Option<World3d>, PhysicsError3d> {
-        if !filter.include_sensors
-            && (filter.groups.is_some() || self.state.zero_mask_entities.is_empty())
-        {
+        live_qf: QueryFilter3d<'_>,
+        include: &impl Fn(Entity) -> bool,
+        probe_hits: &mut Vec<WorldShapeCastHit3d>,
+    ) -> Result<Option<LocalSweepWorld>, PhysicsError3d> {
+        let need_sensors = filter.include_sensors && !self.state.sensor_entities.is_empty();
+        let need_zero_mask = filter.groups.is_none() && !self.state.zero_mask_entities.is_empty();
+        if !need_sensors && !need_zero_mask {
             return Ok(None);
         }
-        let mut overrides = self
-            .state
-            .bodies
-            .iter()
-            .filter_map(|(&e, entry)| {
-                let c = entry.collider.as_ref()?;
-                let mask = filter.groups.is_none() && self.state.zero_mask_entities.contains(&e);
-                if filter.exclude == Some(e)
-                    || filter.exclude_entities.contains(&Some(e))
-                    || (c.sensor && !filter.include_sensors)
-                    || !(c.sensor || mask)
-                {
-                    return None;
-                }
-                Some((c, mask))
-            })
-            .peekable();
-        if overrides.peek().is_none() {
-            return Ok(None);
-        }
+
+        let bx_char = validated.bx_char;
+        let start_query_tf = compose_tf3(validated.tf, bx_char.shape.local_offset);
+        let end_query_tf = compose_tf3(
+            Transform3 {
+                p: to_bx_vec3(validated.destination),
+                q: validated.tf.q,
+            },
+            bx_char.shape.local_offset,
+        );
+        let start_aabb = bx_char.shape.shape.world_aabb(start_query_tf);
+        let end_aabb = bx_char.shape.shape.world_aabb(end_query_tf);
+        let mut env = union_aabb3(start_aabb, end_aabb);
+        let shape_radius = 0.5 * (start_aabb.max - start_aabb.min).length();
+        let mut carry_reach = 0.0f32;
         let unavailable = |_| PhysicsError3d::QueryUnavailable;
-        let mut snapshot = baryx_3d::World3dSnapshot::default();
-        self.storage
-            .world()
-            .capture_snapshot_read_only(&mut snapshot)
-            .map_err(unavailable)?;
-        let mut world = World3d::new();
-        world.restore_snapshot(&snapshot).map_err(unavailable)?;
-        for (c, mask) in overrides {
-            for &id in &c.shapes {
-                if mask {
-                    world
-                        .set_shape_filter(id, CollisionFilter::ALL)
-                        .map_err(unavailable)?;
+        let live_world = self.storage.world();
+        if validated.seconds > 0.0 {
+            let live_view = live_world.query_view().map_err(unavailable)?;
+            if let Some((support_entity, _, _, support_point)) = self.probe_character_ground(
+                &live_view,
+                SweepEntityMap::Live(&self.state),
+                &bx_char.shape,
+                pose,
+                bx_char.up,
+                bx_char.config,
+                live_qf,
+                include,
+                None,
+                probe_hits,
+            )? {
+                let carry_disp =
+                    self.platform_velocity_at(support_entity, support_point) * validated.seconds;
+                if nara_physics::has_finite_squared_length(carry_disp.to_array())
+                    && (validated.destination + carry_disp).is_finite()
+                {
+                    let shift = to_bx_vec3(carry_disp);
+                    env = union_aabb3(env, Aabb3::new(end_aabb.min + shift, end_aabb.max + shift));
+                    carry_reach = carry_reach.max(2.0 * carry_disp.length());
                 }
-                if c.sensor {
-                    world.set_shape_sensor(id, false).map_err(unavailable)?;
+            }
+            let ground_probe_aabb =
+                expand_aabb3(start_aabb, bx_char.config.margin + GROUND_PREDICTION);
+            let mut consider_override_support = |entity: Entity| {
+                if filter.exclude == Some(entity)
+                    || filter.exclude_entities.contains(&Some(entity))
+                    || !include(entity)
+                {
+                    return;
+                }
+                if self
+                    .state
+                    .bodies
+                    .get(&entity)
+                    .is_some_and(|e| e.motion != RigidBodyMode::Static)
+                    && self
+                        .entity_world_aabb(entity)
+                        .is_some_and(|aabb| aabb3_intersects(aabb, ground_probe_aabb))
+                {
+                    let max_speed =
+                        self.max_platform_speed_within(entity, pose.translation, shape_radius);
+                    carry_reach = carry_reach.max(2.0 * max_speed * validated.seconds);
+                }
+            };
+            if need_sensors {
+                for &e in &self.state.sensor_entities {
+                    consider_override_support(e);
+                }
+            }
+            if need_zero_mask {
+                for &e in &self.state.zero_mask_entities {
+                    consider_override_support(e);
                 }
             }
         }
+
+        let disp_reach = displacement.length();
+        let query_pad =
+            (bx_char.config.margin * 2.0).max(0.05) + bx_char.config.margin + GROUND_PREDICTION;
+        let autostep_pad = bx_char
+            .config
+            .autostep
+            .map_or(0.0, |s| s.max_height + s.min_width.max(0.02) + 0.15 + 0.05);
+        let snap_pad = bx_char.config.snap_to_ground.unwrap_or(0.0);
+        let pad = disp_reach + carry_reach + query_pad + autostep_pad + snap_pad + shape_radius;
+        let sweep_envelope = expand_aabb3(env, pad);
+
+        let mut local_entities = Vec::new();
+        let mut seen_overrides = EntityHashSet::default();
+        let mut check_override = |entity: Entity| {
+            if !seen_overrides.insert(entity)
+                || filter.exclude == Some(entity)
+                || filter.exclude_entities.contains(&Some(entity))
+                || !include(entity)
+            {
+                return;
+            }
+            let Some(entry) = self.state.bodies.get(&entity) else {
+                return;
+            };
+            let Some(col) = entry.collider.as_ref() else {
+                return;
+            };
+            if col.sensor && !filter.include_sensors {
+                return;
+            }
+            let mask_override =
+                filter.groups.is_none() && self.state.zero_mask_entities.contains(&entity);
+            if !col.sensor && !mask_override {
+                return;
+            }
+            if col.sensor
+                && !mask_override
+                && let Some(groups) = filter.groups
+                && !groups.interacts_with(col.groups)
+            {
+                return;
+            }
+            if self
+                .entity_world_aabb(entity)
+                .is_some_and(|aabb| aabb3_intersects(aabb, sweep_envelope))
+            {
+                local_entities.push(entity);
+            }
+        };
+        if need_sensors {
+            for &e in &self.state.sensor_entities {
+                check_override(e);
+            }
+        }
+        if need_zero_mask {
+            for &e in &self.state.zero_mask_entities {
+                check_override(e);
+            }
+        }
+        if local_entities.is_empty() {
+            return Ok(None);
+        }
+
+        #[cfg(test)]
+        self.scratch
+            .character_micro_worlds_built
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut nearby_shapes = Vec::new();
+        let live_solid_qf = QueryFilter3d {
+            sensor_mode: SensorMode::Exclude,
+            ..live_qf
+        };
+        live_world
+            .query_aabb(sweep_envelope, live_solid_qf, &mut nearby_shapes)
+            .map_err(unavailable)?;
+        for sid in nearby_shapes {
+            if let Some(&entity) = self.state.shape_entities.get(&sid)
+                && include(entity)
+            {
+                local_entities.push(entity);
+            }
+        }
+        local_entities.sort_unstable_by_key(|&e| (self.entity_order(e), e));
+        local_entities.dedup();
+
+        let mut world = World3d::new();
+        let mut body_to_entity = HashMap::with_capacity(local_entities.len());
+        let mut entity_to_body = EntityHashMap::with_capacity(local_entities.len());
+        let mut shape_to_part = HashMap::with_capacity(local_entities.len());
+
+        for entity in local_entities {
+            let Some(entry) = self.state.bodies.get(&entity) else {
+                continue;
+            };
+            let Some(col) = entry.collider.as_ref() else {
+                continue;
+            };
+            if live_world.is_body_enabled(entry.body_id) != Some(true) {
+                continue;
+            }
+            let Some(live_pose) = live_world.body_transform(entry.body_id) else {
+                continue;
+            };
+            let body_type = live_world
+                .body_type(entry.body_id)
+                .unwrap_or(match entry.motion {
+                    RigidBodyMode::Static => BodyType::Static,
+                    RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity => {
+                        BodyType::Kinematic
+                    }
+                    RigidBodyMode::Dynamic => BodyType::Dynamic,
+                });
+            let (lin_vel, ang_vel) = live_world
+                .body_velocity(entry.body_id)
+                .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
+            let mut bdesc = BodyDesc3d::default();
+            bdesc.body_type = body_type;
+            bdesc.position = live_pose.p;
+            bdesc.rotation = live_pose.q;
+            bdesc.linear_velocity = lin_vel;
+            bdesc.angular_velocity = ang_vel;
+            let local_body_id = world.create_body(bdesc).map_err(unavailable)?;
+            let mask_override =
+                filter.groups.is_none() && self.state.zero_mask_entities.contains(&entity);
+            for (part_index, &live_sid) in col.shapes.iter().enumerate() {
+                let Some(live_sdesc) = live_world.shape(live_sid) else {
+                    continue;
+                };
+                let mut sdesc = live_sdesc.clone();
+                if mask_override {
+                    sdesc.filter = CollisionFilter::ALL;
+                }
+                if col.sensor {
+                    sdesc.is_sensor = false;
+                }
+                let local_sid = world
+                    .attach_shape(local_body_id, sdesc)
+                    .map_err(unavailable)?;
+                shape_to_part.insert(local_sid, part_index as u32);
+            }
+            if entry.motion == RigidBodyMode::KinematicPosition
+                && let Some(target) = entry.pending_kinematic_target
+            {
+                let _ = world.set_kinematic_target(
+                    local_body_id,
+                    to_bx_vec3(target.translation),
+                    to_bx_quat(target.rotation),
+                );
+            }
+            if body_type == BodyType::Dynamic {
+                if entry.cached_mass > 0.0 && valid_inertia(entry.cached_local_inertia) {
+                    let _ = world.set_body_mass_properties(
+                        local_body_id,
+                        entry.cached_mass,
+                        to_bx_vec3(entry.cached_local_com),
+                        entry.cached_local_inertia,
+                    );
+                }
+                if live_world.is_body_awake(entry.body_id) == Some(false) {
+                    let _ = world.set_body_sleeping(local_body_id, true);
+                }
+            }
+            body_to_entity.insert(local_body_id, entity);
+            entity_to_body.insert(entity, local_body_id);
+        }
         world.sync_queries().map_err(unavailable)?;
-        Ok(Some(world))
+        Ok(Some(LocalSweepWorld {
+            world,
+            body_to_entity,
+            entity_to_body,
+            shape_to_part,
+        }))
     }
 
     fn sweep_character_3d(
@@ -216,36 +567,65 @@ impl BaryxWorld3d {
         (filter, settings): (PhysicsQueryFilter3d, Option<CharacterPush>),
         include: impl Fn(Entity) -> bool,
     ) -> Result<(CharacterMovement3d, Vec<PendingCharacterPush<Vec3>>), PhysicsError3d> {
-        let mut excluded = [BodyId::default(); 4];
-        let qf = self.query_filter(filter, &mut excluded);
-        let filtered = self.character_query_world(filter)?;
-        let view = filtered
-            .as_ref()
-            .unwrap_or(self.storage.world())
-            .query_view()
-            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
-        let mut sweep = self.validate_character_sweep(
-            character,
+        let validated =
+            self.validate_character_sweep(character, pose, displacement, delta, settings)?;
+        let mut live_excluded = [BodyId::default(); 4];
+        let live_qf = self.query_filter(filter, &mut live_excluded);
+        let mut probe_hits = Vec::new();
+        let filtered = self.character_query_world(
+            &validated,
             pose,
             displacement,
-            delta,
-            (qf, view),
-            settings,
+            filter,
+            live_qf,
+            &include,
+            &mut probe_hits,
         )?;
+        let entity_map = match filtered.as_ref() {
+            Some(local) => SweepEntityMap::Local {
+                body_to_entity: &local.body_to_entity,
+                entity_to_body: &local.entity_to_body,
+                shape_to_part: &local.shape_to_part,
+            },
+            None => SweepEntityMap::Live(&self.state),
+        };
+        let mut excluded = [BodyId::default(); 4];
+        let qf = entity_map.query_filter(filter, &mut excluded);
+        let query_view = filtered
+            .as_ref()
+            .map_or(self.storage.world(), |local| &local.world)
+            .query_view()
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
+        let mut sweep = CharacterSweep {
+            bx_char: validated.bx_char,
+            query_view,
+            entity_map,
+            qf,
+            seconds: validated.seconds,
+            dt: validated.dt,
+            push: validated.push,
+            movement: Default::default(),
+            pushes: Vec::new(),
+            pushed_entities: EntityHashSet::default(),
+            probe_hits,
+            contacts: Vec::new(),
+            commands: CommandBuffer3d::default(),
+            incident: HashMap::new(),
+            alt_incident: HashMap::new(),
+        };
         let primary = self.sweep_primary_motion(&mut sweep, pose, displacement, &include)?;
         self.apply_moving_platform_carry(&mut sweep, primary, &include)?;
         Ok((sweep.movement, sweep.pushes))
     }
 
     fn validate_character_sweep<'a>(
-        &'a self,
+        &self,
         character: &'a crate::CharacterController3d,
         pose: PhysicsPose3d,
         displacement: Vec3,
         delta: Duration,
-        (qf, query_view): (QueryFilter3d<'a>, baryx_3d::QueryView3d<'a>),
         settings: Option<CharacterPush>,
-    ) -> Result<CharacterSweep<'a>, PhysicsError3d> {
+    ) -> Result<ValidatedSweep<'a>, PhysicsError3d> {
         let bx_char = character.baryx_controller()?;
         let tf = to_bx_tf3(pose)?;
         let destination = pose.translation + displacement;
@@ -274,16 +654,13 @@ impl BaryxWorld3d {
 
         // A zero-duration geometric sweep has no platform carry or impulse.
         let dt = if delta.is_zero() { 1.0 } else { seconds };
-        Ok(CharacterSweep {
+        Ok(ValidatedSweep {
             bx_char,
-            query_view,
-            qf,
+            tf,
+            destination,
             seconds,
             dt,
             push,
-            movement: Default::default(),
-            pushes: Vec::new(),
-            pushed_entities: EntityHashSet::default(),
         })
     }
 
@@ -297,19 +674,17 @@ impl BaryxWorld3d {
         segment: Segment,
     ) -> Result<(Vec3, bool), PhysicsError3d> {
         let bx_char = sweep.bx_char;
+        let entity_map = sweep.entity_map;
         let up = bx_char.up;
         let config = bx_char.config;
         let dt = sweep.dt;
         let push = sweep.push;
-        let movement = &mut sweep.movement;
-        let pushes = &mut sweep.pushes;
-        let pushed_entities = &mut sweep.pushed_entities;
         let allow_autostep = matches!(segment, Segment::Full | Segment::Horizontal);
         let allow_stick = matches!(segment, Segment::Full | Segment::Vertical);
         struct EntityFilterListener<'a, F: Fn(Entity) -> bool> {
-            body_entities: &'a HashMap<BodyId, Entity>,
+            entity_map: SweepEntityMap<'a>,
             include: &'a F,
-            incident: HashMap<ShapeId, Vec3>,
+            incident: &'a mut HashMap<ShapeId, Vec3>,
             up: Vec3,
             slide_cos: f32,
             capture: bool,
@@ -343,9 +718,9 @@ impl BaryxWorld3d {
                 }
             }
             fn validate(&mut self, contact: &CharacterContact<BxVec3, BxVec3>) -> bool {
-                self.body_entities
-                    .get(&contact.body)
-                    .is_some_and(|&entity| (self.include)(entity))
+                self.entity_map
+                    .entity_for_body(contact.body)
+                    .is_some_and(|entity| (self.include)(entity))
             }
         }
 
@@ -361,10 +736,12 @@ impl BaryxWorld3d {
             .unwrap_or(70.0)
             .max(1.0e-3);
 
-        let exec_virtual = |walk_stairs: bool| -> Result<
-            (CharacterVirtual3d, HashMap<ShapeId, Vec3>),
-            PhysicsError3d,
-        > {
+        let exec_virtual = |walk_stairs: bool,
+                            incident: &mut HashMap<ShapeId, Vec3>,
+                            commands: &mut CommandBuffer3d|
+         -> Result<CharacterVirtual3d, PhysicsError3d> {
+            incident.clear();
+            commands.clear(0);
             let mut char_settings = CharacterSettings3d::new(bx_char.shape.shape.clone())
                 .with_up(to_bx_vec3(up))
                 .map_err(|_| PhysicsError3d::InvalidCharacterUp)?;
@@ -383,11 +760,14 @@ impl BaryxWorld3d {
             char_settings.stick_to_floor_step_down = config
                 .snap_to_ground
                 .map_or(BxVec3::ZERO, |d| to_bx_vec3(-up * d));
-            // Character settings outlive a query. Enforce the borrowed exclusions in the listener.
+            // Pass runtime exclusions into broadphase before narrowphase and edge welding.
             char_settings.filter = QueryFilter3d {
                 excluded_bodies: &[],
                 ..seg_qf
             };
+            char_settings
+                .excluded_bodies
+                .extend_from_slice(seg_qf.excluded_bodies);
 
             let mut virtual_char = CharacterVirtual3d::new(char_settings, seg_tf.p)
                 .map_err(|_| PhysicsError3d::InvalidPose)?;
@@ -399,21 +779,13 @@ impl BaryxWorld3d {
                 .map_err(|_| PhysicsError3d::InvalidDisplacement)?;
 
             let mut listener = EntityFilterListener {
-                body_entities: &self.state.body_entities,
-                incident: HashMap::new(),
+                entity_map,
+                incident,
                 up,
                 slide_cos: config.min_slope_slide_angle.cos(),
                 capture: push.is_some(),
-                include: &|entity| {
-                    seg_include(entity)
-                        && self
-                            .state
-                            .bodies
-                            .get(&entity)
-                            .is_none_or(|b| !seg_qf.excluded_bodies.contains(&b.body_id))
-                },
+                include: &seg_include,
             };
-            let mut commands = CommandBuffer3d::default();
             let update_settings = UpdateSettings {
                 walk_stairs,
                 stick_to_floor: allow_stick && config.snap_to_ground.is_some(),
@@ -426,19 +798,19 @@ impl BaryxWorld3d {
                     &sweep.query_view,
                     &[],
                     &mut listener,
-                    &mut commands,
+                    commands,
                 )
                 .map_err(|_| PhysicsError3d::InvalidDisplacement)?;
-            Ok((virtual_char, listener.incident))
+            Ok(virtual_char)
         };
 
         let want_autostep = allow_autostep && config.autostep.is_some();
         let exclude_dynamic_autostep =
             want_autostep && config.autostep.is_some_and(|s| !s.include_dynamic_bodies);
 
-        let (virtual_char, incident) = if exclude_dynamic_autostep {
-            let no_step = exec_virtual(false)?;
-            let has_non_dynamic_block = no_step.0.active_contacts().iter().any(|c| {
+        let virtual_char = if exclude_dynamic_autostep {
+            let no_step = exec_virtual(false, &mut sweep.incident, &mut sweep.commands)?;
+            let has_non_dynamic_block = no_step.active_contacts().iter().any(|c| {
                 if c.is_sensor || !c.had_collision {
                     return false;
                 }
@@ -449,22 +821,22 @@ impl BaryxWorld3d {
                 if !is_wall {
                     return false;
                 }
-                self.state
-                    .body_entities
-                    .get(&c.body)
-                    .and_then(|e| self.state.bodies.get(e))
+                entity_map
+                    .entity_for_body(c.body)
+                    .and_then(|e| self.state.bodies.get(&e))
                     .is_some_and(|entry| entry.motion != RigidBodyMode::Dynamic)
             });
             if has_non_dynamic_block {
-                let stepped = exec_virtual(true)?;
-                let no_step_end = from_bx_vec3(no_step.0.position());
-                let step_end = from_bx_vec3(stepped.0.position());
+                let stepped = exec_virtual(true, &mut sweep.alt_incident, &mut sweep.commands)?;
+                let no_step_end = from_bx_vec3(no_step.position());
+                let step_end = from_bx_vec3(stepped.position());
                 let climbed = (step_end - no_step_end).dot(up) > 1.0e-3;
-                if climbed {
+                let use_stepped = if climbed {
                     let landing_pose = PhysicsPose3d::new(step_end, seg_pose.rotation);
                     let landed_on_dynamic = self
                         .probe_character_ground(
                             &sweep.query_view,
+                            entity_map,
                             &bx_char.shape,
                             landing_pose,
                             up,
@@ -472,45 +844,54 @@ impl BaryxWorld3d {
                             seg_qf,
                             &seg_include,
                             None,
+                            &mut sweep.probe_hits,
                         )?
                         .and_then(|(e, ..)| self.state.bodies.get(&e))
                         .is_some_and(|entry| entry.motion == RigidBodyMode::Dynamic)
-                        || stepped.0.active_contacts().iter().any(|c| {
+                        || stepped.active_contacts().iter().any(|c| {
                             !c.is_sensor
                                 && c.had_collision
                                 && from_bx_vec3(c.surface_normal).normalize_or_zero().dot(up)
                                     >= GROUND_DOT
-                                && self
-                                    .state
-                                    .body_entities
-                                    .get(&c.body)
-                                    .and_then(|e| self.state.bodies.get(e))
+                                && entity_map
+                                    .entity_for_body(c.body)
+                                    .and_then(|e| self.state.bodies.get(&e))
                                     .is_some_and(|entry| entry.motion == RigidBodyMode::Dynamic)
                         });
-                    if landed_on_dynamic { no_step } else { stepped }
+                    !landed_on_dynamic
                 } else {
+                    true
+                };
+                if use_stepped {
+                    std::mem::swap(&mut sweep.incident, &mut sweep.alt_incident);
                     stepped
+                } else {
+                    no_step
                 }
             } else {
                 no_step
             }
         } else {
-            exec_virtual(want_autostep)?
+            exec_virtual(want_autostep, &mut sweep.incident, &mut sweep.commands)?
         };
 
         let end_pos = from_bx_vec3(virtual_char.position());
-        let mut contacts: Vec<_> = virtual_char
-            .active_contacts()
-            .iter()
-            .filter(|c| c.had_collision && !c.is_sensor)
-            .collect();
-        contacts.sort_unstable_by(HitRank::by(|c: &&CharacterContact<BxVec3, BxVec3>| {
-            let entity = self.state.body_entities.get(&c.body).copied();
+        let contacts = &mut sweep.contacts;
+        contacts.clear();
+        contacts.extend(
+            virtual_char
+                .active_contacts()
+                .iter()
+                .copied()
+                .filter(|c| c.had_collision && !c.is_sensor),
+        );
+        contacts.sort_unstable_by(HitRank::by(|c: &CharacterContact<BxVec3, BxVec3>| {
+            let entity = entity_map.entity_for_body(c.body);
             HitRank {
                 distance: c.separation,
                 quality: from_bx_vec3(c.surface_normal).dot(up),
                 order: entity.map(|e| (self.entity_order(e), e)),
-                part: entity.map_or(c.subshape, |e| self.shape_part_index(e, c.shape)),
+                part: entity.map_or(c.subshape, |e| entity_map.shape_part_index(e, c.shape)),
             }
         }));
         let is_sliding = matches!(
@@ -524,10 +905,14 @@ impl BaryxWorld3d {
                 && facing < config.min_slope_slide_angle.cos()
                 && (end_pos - seg_pose.translation).dot(downhill) > 1.0e-6
         });
-        for c in contacts {
+        let movement = &mut sweep.movement;
+        let pushes = &mut sweep.pushes;
+        let pushed_entities = &mut sweep.pushed_entities;
+        let incident = &sweep.incident;
+        for c in contacts.iter() {
             movement.collision_count += 1;
             let normal = from_bx_vec3(c.surface_normal).normalize_or_zero();
-            let entity = self.state.body_entities.get(&c.body).copied();
+            let entity = entity_map.entity_for_body(c.body);
             let facing = normal.dot(up);
             if facing < -GROUND_DOT && !movement.hit_ceiling {
                 movement.hit_ceiling = true;
@@ -577,11 +962,13 @@ impl BaryxWorld3d {
         include: &impl Fn(Entity) -> bool,
     ) -> Result<PrimaryMotion, PhysicsError3d> {
         let bx_char = sweep.bx_char;
+        let entity_map = sweep.entity_map;
         let up = bx_char.up;
         let config = bx_char.config;
         let qf = sweep.qf;
         let starting_ground = self.probe_character_ground(
             &sweep.query_view,
+            entity_map,
             &bx_char.shape,
             pose,
             up,
@@ -589,6 +976,7 @@ impl BaryxWorld3d {
             qf,
             include,
             None,
+            &mut sweep.probe_hits,
         )?;
         let vertical = up * displacement.dot(up);
         let horizontal = displacement - vertical;
@@ -646,6 +1034,7 @@ impl BaryxWorld3d {
         } else {
             self.probe_character_ground(
                 &sweep.query_view,
+                entity_map,
                 &bx_char.shape,
                 end,
                 up,
@@ -653,6 +1042,7 @@ impl BaryxWorld3d {
                 qf,
                 include,
                 None,
+                &mut sweep.probe_hits,
             )?
         };
 
@@ -681,6 +1071,7 @@ impl BaryxWorld3d {
             mut sliding,
         } = primary;
         let bx_char = sweep.bx_char;
+        let entity_map = sweep.entity_map;
         let up = bx_char.up;
         let config = bx_char.config;
         let qf = sweep.qf;
@@ -703,10 +1094,10 @@ impl BaryxWorld3d {
                 })?;
                 let mut obstacles_qf = qf;
                 let mut obstacles = [BodyId::default(); 5];
-                if let Some(support_entry) = self.state.bodies.get(&support_entity) {
+                if let Some(support_body_id) = entity_map.body_for_entity(support_entity) {
                     let n = qf.excluded_bodies.len();
                     obstacles[..n].copy_from_slice(qf.excluded_bodies);
-                    obstacles[n] = support_entry.body_id;
+                    obstacles[n] = support_body_id;
                     obstacles_qf = qf.exclude_bodies(&obstacles[..=n]);
                 }
                 let obstacles_include = |e: Entity| e != support_entity && include(e);
@@ -723,6 +1114,7 @@ impl BaryxWorld3d {
                 let carried_end = PhysicsPose3d::new(end.translation + carry, end.rotation);
                 ground = self.probe_character_ground(
                     &sweep.query_view,
+                    entity_map,
                     &bx_char.shape,
                     carried_end,
                     up,
@@ -730,12 +1122,14 @@ impl BaryxWorld3d {
                     obstacles_qf,
                     &obstacles_include,
                     None,
+                    &mut sweep.probe_hits,
                 )?;
                 if !taking_off {
                     let relative_end =
                         PhysicsPose3d::new(end.translation + carry - carry_disp, end.rotation);
                     if let Some(hit) = self.probe_character_ground(
                         &sweep.query_view,
+                        entity_map,
                         &bx_char.shape,
                         relative_end,
                         up,
@@ -743,6 +1137,7 @@ impl BaryxWorld3d {
                         qf,
                         include,
                         Some(support_entity),
+                        &mut sweep.probe_hits,
                     )? {
                         ground = Some(match ground {
                             Some(other) => {

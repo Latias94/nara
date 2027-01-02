@@ -125,19 +125,24 @@ impl BaryxWorld2d {
         if self.state.joints.is_empty() && joints.is_empty() {
             return;
         }
-        let mut to_remove: Vec<Entity> = self
-            .state
-            .joints
-            .keys()
-            .copied()
-            .filter(|&owner| !joints.contains(owner))
-            .collect();
+        let mut to_remove = std::mem::take(&mut self.scratch.retired_joints);
+        to_remove.clear();
+        to_remove.extend(
+            self.state
+                .joints
+                .keys()
+                .copied()
+                .filter(|&owner| !joints.contains(owner)),
+        );
         to_remove.sort_unstable_by_key(|owner| (self.state.joints[owner].order, *owner));
-        for owner in to_remove {
+        for owner in to_remove.drain(..) {
             self.remove_joint(owner);
         }
+        self.scratch.retired_joints = to_remove;
 
-        let mut ordered: Vec<Entity> = joints.iter().map(|(owner, ..)| owner).collect();
+        let mut ordered = std::mem::take(&mut self.scratch.ordered_joints);
+        ordered.clear();
+        ordered.extend(joints.iter().map(|(owner, ..)| owner));
         ordered.sort_unstable_by_key(|&owner| {
             let order = EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(.., id)| id));
             #[cfg(feature = "reelback")]
@@ -145,7 +150,7 @@ impl BaryxWorld2d {
             (order, owner)
         });
 
-        for owner in ordered {
+        for owner in ordered.drain(..) {
             let Ok((_, &joint, motor, identity)) = joints.get(owner) else {
                 continue;
             };
@@ -158,7 +163,7 @@ impl BaryxWorld2d {
                 }
                 if self.network.require_key(owner).is_err() {
                     self.failure = Some(PhysicsError2d::NetworkIdentity);
-                    return;
+                    break;
                 }
             }
             let motor = motor.copied();
@@ -185,6 +190,7 @@ impl BaryxWorld2d {
                 }
             }
         }
+        self.scratch.ordered_joints = ordered;
     }
 
     // Keep endpoint constraints and their warm-start state when only the drive,

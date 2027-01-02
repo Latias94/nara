@@ -226,6 +226,9 @@ impl BaryxWorld3d {
             for sh in &col.shapes {
                 self.state.shape_entities.insert(*sh, e);
             }
+            if col.sensor {
+                self.state.sensor_entities.insert(e);
+            }
             if col.groups.memberships.0 == 0 || col.groups.filters.0 == 0 {
                 self.state.zero_mask_entities.insert(e);
             }
@@ -278,6 +281,7 @@ impl BaryxWorld3d {
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
         self.scratch.contacts.retiring.insert(e);
         self.state.pending_pushes.retain(|p| p.target_entity != e);
+        self.state.sensor_entities.remove(&e);
         self.state.zero_mask_entities.remove(&e);
         self.network.area_exits.extend(
             self.state

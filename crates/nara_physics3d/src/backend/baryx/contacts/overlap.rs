@@ -148,9 +148,15 @@ impl BaryxWorld3d {
     }
 
     pub(in crate::backend::baryx) fn collect_sensor_overlaps(&mut self) -> OverlapMap {
-        let mut query = std::mem::take(&mut self.scratch.overlaps);
         let mut pairs = HashMap::new();
-        for (&entity, entry) in &self.state.bodies {
+        if self.state.sensor_entities.is_empty() {
+            return pairs;
+        }
+        let mut query = std::mem::take(&mut self.scratch.overlaps);
+        for &entity in &self.state.sensor_entities {
+            let Some(entry) = self.state.bodies.get(&entity) else {
+                continue;
+            };
             let Some(col) = entry.collider.as_ref() else {
                 continue;
             };

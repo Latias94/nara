@@ -66,7 +66,7 @@ impl BaryxWorld2d {
         }
         if changed && let Err(error) = self.sync_native_queries() {
             let backup = self.scratch.static_sync_backup.take();
-            self.restore_standalone_backup(backup, true);
+            self.finish_standalone_backup(backup, true);
             return Err(error);
         }
         Ok(())
@@ -101,23 +101,45 @@ impl BaryxWorld2d {
                 return Err(e);
             }
         };
-        if self.storage.standalone().is_some() {
-            if !dt.is_finite() {
-                return Err(PhysicsError2d::SimulationFailed(
-                    baryx_2d::PhysicsError::NonFinite,
-                ));
-            }
-            if !(1.0e-8..=1.0e3).contains(&dt) {
-                return Err(PhysicsError2d::SimulationFailed(
-                    baryx_2d::PhysicsError::InvalidParameter,
-                ));
+        if let Some(w) = self.storage.standalone() {
+            let invalid = if !dt.is_finite() || !w.gravity().is_finite() {
+                Some(baryx_2d::PhysicsError::NonFinite)
+            } else if !(1.0e-8..=1.0e3).contains(&dt)
+                || w.config().validate().is_err()
+                || w.step_index().checked_add(1).is_none()
+            {
+                Some(baryx_2d::PhysicsError::InvalidParameter)
+            } else {
+                None
+            };
+            if let Some(err) = invalid {
+                let backup = self.scratch.static_sync_backup.take();
+                self.finish_standalone_backup(backup, true);
+                return Err(PhysicsError2d::SimulationFailed(err));
             }
         }
-        let standalone_backup = self
-            .scratch
-            .static_sync_backup
-            .take()
-            .or_else(|| self.capture_standalone_backup());
+        let mut dirty_changes = std::mem::take(&mut self.scratch.dirty_changes);
+        dirty_changes.clear();
+        dirty_changes.extend(changes);
+        let standalone_backup = self.scratch.static_sync_backup.take().or_else(|| {
+            // Only capture a rollback snapshot + state clone when a post-mutation native error
+            // is reachable (one-way hooks or kinematic targets whose velocity can overflow `dt`).
+            let may_fail_post_mutation = self.storage.standalone().is_some()
+                && (self.has_one_way_surfaces()
+                    || !self.state.kinematic_bodies.is_empty()
+                    || dirty_changes.iter().any(|&(present, entity)| {
+                        present
+                            && bodies.get(entity).is_ok_and(|input| {
+                                input.one_way.is_some()
+                                    || input
+                                        .kind
+                                        .is_some_and(|k| k.mode == RigidBodyMode::KinematicPosition)
+                            })
+                    }));
+            may_fail_post_mutation
+                .then(|| self.capture_standalone_backup())
+                .flatten()
+        });
 
         self.state
             .one_way_passages
@@ -128,13 +150,14 @@ impl BaryxWorld2d {
         consumed_inputs.clear();
         area_events.clear();
         self.sync_dirty_bodies(
-            changes,
+            dirty_changes.drain(..),
             &bodies,
             &disabled,
             joints,
             default_mode,
             &mut consumed_inputs,
         );
+        self.scratch.dirty_changes = dirty_changes;
         self.flush_contact_retirements();
         let result = (|| {
             #[cfg(feature = "reelback")]
@@ -168,7 +191,7 @@ impl BaryxWorld2d {
                 return Err(error);
             }
         }
-        self.restore_standalone_backup(standalone_backup, result.is_err());
+        self.finish_standalone_backup(standalone_backup, result.is_err());
         result?;
         messages
             .areas
