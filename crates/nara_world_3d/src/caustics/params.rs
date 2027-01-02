@@ -15,7 +15,7 @@ pub(super) struct CausticsComputeUniform {
     pub(super) slice_depths: [f32; 4],
     /// Water-local `[sun_toward_x, sun_toward_y, sun_toward_z, penumbra_scatter_rad]`
     pub(super) sun_dir: [f32; 4],
-    /// `[patch0_inv, patch1_inv, patch2_inv, 0.5 / ocean_resolution]`
+    /// `[harmonic0, harmonic1, harmonic2, 0.5 / ocean_resolution]` (exact integer repeat counts per tile)
     pub(super) patches: [f32; 4],
     /// Water-anchored cascade UV phases for cascades 0..2
     pub(super) band_phase: [[f32; 4]; 3],
@@ -30,7 +30,7 @@ pub(super) struct CausticsComputeUniform {
 pub(super) struct CausticsProjectUniform {
     pub(super) clip_to_relative: [[f32; 4]; 4],
     pub(super) region: nara_render_core::gpu::RegionUniform,
-    /// `[0.0, 0.0, inv_tile_size_x, inv_tile_size_z]` in water-local XZ
+    /// `[tile_phase_u, tile_phase_v, inv_tile_size_x, inv_tile_size_z]` (f64-reduced periodic UV phase + scale)
     pub(super) caustics_bounds: [f32; 4],
     pub(super) slice_depths: [f32; 4],
     /// `[strength, dispersion_scale, exposure, max_depth_fade]`
@@ -39,9 +39,9 @@ pub(super) struct CausticsProjectUniform {
     pub(super) absorption: [f32; 4],
     /// World-space `[sun_toward_x, sun_toward_y, sun_toward_z, is_finite_water]`
     pub(super) sun_toward: [f32; 4],
-    /// Water-local `[refracted_x, refracted_y, refracted_z, 0.0]`
+    /// Orthonormal water-metric `[refracted_x, refracted_y, refracted_z, world_meters_per_local_y]`
     pub(super) refracted_light_local: [f32; 4],
-    /// World-space `[refracted_x, refracted_y, refracted_z, 0.0]` for entry-point exclusion checks
+    /// Orthonormal world-space `[refracted_x, refracted_y, refracted_z, inv_neg_cos_t]`
     pub(super) refracted_light_world: [f32; 4],
     /// Source directional light travel direction `[dx, dy, dz, 0.0]` matching `lights[i].direction_outer.xyz`
     pub(super) light_direction: [f32; 4],

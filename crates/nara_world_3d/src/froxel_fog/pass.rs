@@ -530,6 +530,14 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             TextureBinding::new(&resources.history[1 - resources.history_write], None);
         let current_texture =
             TextureBinding::new(&resources.history[resources.history_write], None);
+        let caustics_meta = board
+            .get::<nara_render_3d::WaterCausticsMetadata3d>()
+            .copied()
+            .filter(|_| water_caustics.is_some());
+        let caustics_frame = board
+            .get::<crate::caustics::WaterCausticsFrame3d>()
+            .copied()
+            .filter(|_| water_caustics.is_some());
         let parameters = FogParameters::new(
             view,
             fog,
@@ -538,12 +546,11 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .get::<nara_render_3d::ProjectedLightMask>()
                 .copied()
                 .filter(|_| cloud.is_some()),
-            board
-                .get::<nara_render_3d::WaterCausticsMetadata3d>()
-                .copied()
-                .filter(|_| water_caustics.is_some()),
+            caustics_meta,
         )?;
-        resources.upload(gpu, upload, &parameters, fog, view)?;
+        let caustics_basis =
+            params::FroxelCausticsBasis::new(view, fog, caustics_meta, caustics_frame);
+        resources.upload(gpu, upload, &parameters, &caustics_basis, fog, view)?;
         // An inactive noise slot needs a valid D3 binding but is never sampled.
         let source = noise.as_ref().unwrap_or(&resources.history[0]);
         let inject = cached_group(
@@ -601,6 +608,8 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                         texture_entry(2, &cloud.view),
                         sampler_entry(3, &pipelines.linear),
                         texture_entry(4, &caustics_tex.view),
+                        sampler_entry(5, &pipelines.periodic),
+                        bound_buffer(6, &resources.caustics_basis),
                     ],
                 )
             },
