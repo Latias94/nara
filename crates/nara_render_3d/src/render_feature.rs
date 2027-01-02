@@ -675,6 +675,8 @@ pub struct RenderFeature3dCascades<'a> {
     pub is_dominant: bool,
     /// Depth bias, normal bias, and filtering radius in texels.
     pub filter: Vec3,
+    /// Minimum directional shadow distance from the camera's near plane, in world units.
+    pub near_distance: f32,
     /// Optional PCSS parameters `[light_angular_radius_rad, penumbra_scale]`; zero disables PCSS.
     pub pcss: [f32; 2],
     /// View-space split distances `[s0, s1, s2]` and cascade blend overlap in `w`.

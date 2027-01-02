@@ -74,7 +74,7 @@ fn debug_color(input: Varyings, normal: vec3f, indirect_bits: u32) -> vec3f {
     let mode = view.reflection_view.z;
     if mode == SHADING_SHADOW_CASCADES {
         let depth = dot(vec4f(input.relative, 1.0), view.shadow_depth_axis);
-        return cascade_color(view.shadow_splits, depth) * debug_form(normal);
+        return cascade_color(view.shadow_splits, view.camera_world_origin.w, depth) * debug_form(normal);
     }
     if mode == SHADING_CLUSTER_DENSITY {
         var count = 0u;

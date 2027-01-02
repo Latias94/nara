@@ -1,7 +1,5 @@
 use super::*;
-use nara_render_core::gpu::{
-    RasterPipeline, bind_group, depth_state, sampler_binding, texture_binding,
-};
+use nara_render_core::gpu::{RasterPipeline, bind_group, depth_state, texture_binding};
 use wgpu::{
     BindGroupLayoutEntry as Entry, BindingType as Binding, ShaderStages as Stages,
     TextureFormat as Format,
@@ -65,8 +63,8 @@ impl Pass {
             _ => Some(attachment),
         }
     }
-    fn groups(self) -> usize {
-        if self == Self::Color { 3 } else { 2 }
+    fn uses_scene_lighting(self) -> bool {
+        self == Self::Color
     }
 }
 fn entry(binding: u32, ty: Binding) -> Entry {
@@ -118,35 +116,39 @@ fn layouts() -> [Vec<Entry>; 3] {
             entry(2, Binding::Sampler(wgpu::SamplerBindingType::Filtering)),
             texture(3, false),
         ],
-        vec![
-            entry(
-                0,
-                Binding::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-            ),
-            entry(1, Binding::Sampler(wgpu::SamplerBindingType::Comparison)),
-            texture(2, false),
-            nara_render_3d::contact_shadow_layout(3),
-            texture(4, true),
-        ],
+        vec![texture(0, true)],
     ]
+}
+
+pub(super) fn non_color_pipeline_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let entries = layouts();
+    PipelineRequirements::from_bind_group_layouts(&[&entries[0], &entries[1]])
+}
+
+pub(super) fn color_pipeline_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let entries = layouts();
+    let scene_lighting = nara_render_3d::scene_lighting_layout_entries();
+    PipelineRequirements::from_bind_group_layouts(&[
+        &entries[0],
+        &entries[1],
+        &entries[2],
+        &scene_lighting,
+    ])
 }
 
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
+    non_color_layout: wgpu::PipelineLayout,
+    color_layout: Option<wgpu::PipelineLayout>,
     shader: wgpu::ShaderModule,
     sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
     depth_map_shader: std::sync::OnceLock<wgpu::ShaderModule>,
     depth_map_sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
     variants: HashMap<(Pass, Option<Format>, u32, bool, bool), wgpu::RenderPipeline>,
     pub linear: wgpu::Sampler,
-    compare: wgpu::Sampler,
-    empty: wgpu::TextureView,
-    screen: ScreenLightingFallbacks,
-    pub lighting_groups: nara_render_core::gpu::ResidencyBindGroupCache<[wgpu::TextureView; 4]>,
+    pub cloud_groups: nara_render_core::gpu::ResidencyBindGroupCache<wgpu::TextureView>,
 }
 impl Pipelines {
     pub fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
@@ -157,48 +159,32 @@ impl Pipelines {
                 entries: &entries,
             })
         });
+        let non_color_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(LABEL),
+            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+            immediate_size: 0,
+        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SPRITE_3D().into()),
         });
-        let sampler = |compare| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(LABEL),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                compare,
-                ..Default::default()
-            })
-        };
-        let empty = gpu
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some(LABEL),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 3,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: Format::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(LABEL),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             layouts,
+            non_color_layout,
+            color_layout: None,
             shader,
             sample_shader: Default::default(),
             depth_map_shader: Default::default(),
             depth_map_sample_shader: Default::default(),
             variants: HashMap::new(),
-            linear: sampler(None),
-            compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
-            empty,
-            screen: ScreenLightingFallbacks::for_pass(gpu),
-            lighting_groups: Default::default(),
+            linear,
+            cloud_groups: Default::default(),
         }
     }
     pub fn pipeline(
@@ -206,6 +192,7 @@ impl Pipelines {
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
         spec: PipelineSpec,
+        scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::RenderPipeline {
         let PipelineSpec {
             kind,
@@ -242,15 +229,27 @@ impl Pipelines {
                 })
             }),
         };
+        let layout = if kind.uses_scene_lighting() {
+            let scene_lighting = scene_lighting_layout
+                .expect("Pass::Color requires the stock PBR scene lighting layout");
+            self.color_layout.get_or_insert_with(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nara_sprite_3d.color"),
+                    bind_group_layouts: &[
+                        Some(&self.layouts[0]),
+                        Some(&self.layouts[1]),
+                        Some(&self.layouts[2]),
+                        Some(scene_lighting),
+                    ],
+                    immediate_size: 0,
+                })
+            })
+        } else {
+            &self.non_color_layout
+        };
         self.variants
             .entry((kind, format, samples, mirrored, has_depth_map))
             .or_insert_with(|| {
-                let groups = self.layouts.each_ref().map(Some);
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some(LABEL),
-                    bind_group_layouts: &groups[..kind.groups()],
-                    immediate_size: 0,
-                });
                 let max = wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::One,
@@ -297,7 +296,7 @@ impl Pipelines {
                     },
                 );
                 RasterPipeline {
-                    layout: Some(&layout),
+                    layout: Some(layout),
                     vertex: (module, kind.vertex()),
                     primitive: wgpu::PrimitiveState {
                         front_face: if mirrored {
@@ -316,45 +315,24 @@ impl Pipelines {
             })
             .clone()
     }
-    pub fn lighting(
+    pub fn clouds(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        view: &RenderFeature3dView<'_>,
         board: &ViewBlackboard<'_, '_>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let (cloud, cloud_id) = match board.optional_read(CLOUD)? {
             Some((texture, id)) => (texture.clone(), Some(id)),
             None => (gpu.white_image()?, None),
         };
-        let residency = [
-            view.shadow_cascades_residency,
-            view.screen_indirect_ao_residency,
-            view.contact_shadows_residency,
-            cloud_id,
-        ]
-        .map(|id| id.and_then(draw::tracked));
-        let textures = [
-            view.shadow_cascades.map_or(&self.empty, |c| c.shadow_map),
-            view.screen_indirect_ao.unwrap_or(&self.screen.indirect),
-            view.contact_shadows.unwrap_or(&self.screen.contact_shadows),
-            &cloud,
-        ];
-        Ok(self
-            .lighting_groups
-            .optional(textures.map(Clone::clone), residency, || {
-                bind_group(
-                    gpu.device(),
-                    "sprite lighting",
-                    &self.layouts[2],
-                    &[
-                        texture_binding(0, textures[0]),
-                        sampler_binding(1, &self.compare),
-                        texture_binding(2, textures[1]),
-                        texture_binding(3, textures[2]),
-                        texture_binding(4, textures[3]),
-                    ],
-                )
-            }))
+        let residency = [cloud_id.and_then(draw::tracked)];
+        Ok(self.cloud_groups.optional(cloud.clone(), residency, || {
+            bind_group(
+                gpu.device(),
+                "sprite clouds",
+                &self.layouts[2],
+                &[texture_binding(0, &cloud)],
+            )
+        }))
     }
 }
 
@@ -385,8 +363,13 @@ mod tests {
 
     fn check_variant(kind: Pass, has_depth_map: bool) {
         let entries = layouts();
-        let groups = entries.each_ref().map(Vec::as_slice);
-        let groups = &groups[..kind.groups()];
+        let scene_lighting = nara_render_3d::scene_lighting_layout_entries();
+        let groups_vec: Vec<&[Entry]> = if kind.uses_scene_lighting() {
+            vec![&entries[0], &entries[1], &entries[2], &scene_lighting]
+        } else {
+            vec![&entries[0], &entries[1]]
+        };
+        let groups = groups_vec.as_slice();
         let label = if has_depth_map {
             format!("{}_depth_map", kind.entry())
         } else {
@@ -427,7 +410,10 @@ mod tests {
                 if !used[handle].is_empty()
                     && let Some(b) = var.binding.as_ref()
                 {
-                    let entry = &groups[b.group as usize][b.binding as usize];
+                    let entry = groups[b.group as usize]
+                        .iter()
+                        .find(|e| e.binding == b.binding)
+                        .unwrap_or_else(|| panic!("missing layout entry in {name} at {b:?}"));
                     assert_eq!(entry.binding, b.binding);
                     assert!(entry.visibility.contains(stage));
                     match (&module.types[var.ty].inner, entry.ty) {
@@ -472,16 +458,41 @@ mod tests {
                             naga::TypeInner::Struct { span, .. },
                             Binding::Buffer {
                                 ty: wgpu::BufferBindingType::Uniform,
+                                min_binding_size,
                                 ..
                             },
-                        ) => assert_eq!(*span as usize, size_of::<Uniform>()),
+                        ) => {
+                            if b.group == 0 && b.binding == 0 {
+                                assert_eq!(*span as usize, size_of::<Uniform>());
+                            } else if let Some(min_size) = min_binding_size {
+                                assert_eq!(u64::from(*span), min_size.get());
+                            }
+                        }
+                        (
+                            naga::TypeInner::Array {
+                                size: naga::ArraySize::Constant(count),
+                                stride,
+                                ..
+                            },
+                            Binding::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                min_binding_size: Some(min_size),
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(u64::from(count.get()) * u64::from(*stride), min_size.get());
+                        }
                         (
                             naga::TypeInner::Array { stride, .. },
                             Binding::Buffer {
                                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                                 ..
                             },
-                        ) => assert_eq!(*stride as usize, size_of::<SpriteInstanceGpu>()),
+                        ) => {
+                            if b.group == 0 && b.binding == 1 {
+                                assert_eq!(*stride as usize, size_of::<SpriteInstanceGpu>());
+                            }
+                        }
                         _ => panic!("binding type mismatch in {name} at {b:?}"),
                     }
                 }

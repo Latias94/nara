@@ -1,6 +1,18 @@
-import package::pbr::view_lighting::{DirectionalCascades, directional_visibility, hemisphere_radiance, shadow_rotation, cloud_shadow_visibility};
+import package::pbr::view_lighting::{
+    DirectionalCascades, cloud_shadow_visibility, directional_visibility_with_depth_position,
+    hemisphere_radiance, shadow_rotation,
+};
 import package::pbr::fog_profile::{ViewFog, apply_fog_with};
+import package::pbr::scene_lighting::{
+    cluster_words, ibl_sampler, lightmap_array, lights, pbr_view, scene_lighting_surface,
+    scene_local_range, scene_local_visibility, shadow_sampler,
+};
+import package::pbr::fragment::toward_light_relative;
+import package::pbr::cookie_projection::cookie_modulation;
+import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::core::math::unit;
+
+const LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
 struct SpriteView {
     raster: mat4x4f,
@@ -41,6 +53,7 @@ struct Instance {
     silhouette: vec4f, // linear color and strength
     gap_width: vec4f, // view depth gap, width in texels and relative quad padding
     depth_params: vec4f, // near_offset, far_offset, axis (0=plane_normal, 1=view_ray), bloom_contribution
+    lighting_guard: vec4f, // directional_shadow_strength, min_diffuse_luminance, max_diffuse_multiplier, reserved
 }
 @group(0) @binding(0) var<uniform> camera: SpriteView;
 @group(0) @binding(1) var<storage, read> sprites: array<Instance>;
@@ -48,11 +61,11 @@ struct Instance {
 @group(1) @binding(1) var normals: texture_2d<f32>;
 @group(1) @binding(2) var linear_clamp: sampler;
 @if(DEPTH_MAP) @group(1) @binding(3) var depth_map: texture_2d<f32>;
-@group(2) @binding(0) var cascades: texture_depth_2d_array;
-@group(2) @binding(1) var comparison: sampler_comparison;
-@group(2) @binding(2) var indirect: texture_2d<f32>;
-@group(2) @binding(3) var contact: texture_storage_2d<r32float, read>;
-@group(2) @binding(4) var clouds: texture_2d<f32>;
+@group(2) @binding(0) var clouds: texture_2d<f32>;
+@group(3) @binding(4) var cascades: texture_depth_2d_array;
+@group(3) @binding(9) var<uniform> irradiance: array<vec4f, IRRADIANCE_TERMS>;
+@group(3) @binding(14) var indirect: texture_2d<f32>;
+@group(3) @binding(25) var contact: texture_storage_2d<r32float, read>;
 
 struct Vertex {
     @builtin(position) position: vec4f,
@@ -227,10 +240,69 @@ fn shading_normal(s: Instance, uv: vec2f, front: bool) -> vec3f {
     }
     return unit(mix(result,vec3f(0,1,0),s.lighting.x),n);
 }
-fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
-    let wrap = s.lighting.y;
-    let cosine = dot(n,light);
-    return color * max((cosine+wrap)/(1.0+wrap),0.0) + s.rim.rgb*s.rim.w*max(-cosine,0.0);
+fn diffuse_response(n: vec3f, light_dir: vec3f, wrap: f32) -> f32 {
+    return max((dot(n, light_dir) + wrap) / (1.0 + wrap), 0.0);
+}
+fn rim_response(n: vec3f, light_dir: vec3f, s: Instance) -> vec3f {
+    return s.rim.rgb * s.rim.w * max(-dot(n, light_dir), 0.0);
+}
+fn environment_direction(world: vec3f) -> vec3f {
+    let s = pbr_view.environment.y;
+    let c = pbr_view.environment.z;
+    return vec3f(c * world.x - s * world.z, world.y, s * world.x + c * world.z);
+}
+fn sprite_diffuse_environment(n: vec3f) -> vec3f {
+    if pbr_view.counts.y == 1u || pbr_view.counts.y == 3u {
+        let basis = irradiance_basis(environment_direction(n));
+        var diffuse = vec3f(0.0);
+        for (var i = 0u; i < IRRADIANCE_TERMS; i += 1u) {
+            diffuse += irradiance[i].rgb * basis[i];
+        }
+        return max(diffuse, vec3f(0.0)) * pbr_view.environment.x;
+    }
+    if pbr_view.counts.y == 2u {
+        // Cosine-convolved procedural sky gradient, matching pbr/ibl.wesl::diffuse_environment.
+        let y = n.y;
+        let odd = (pbr_view.sky_zenith.rgb - pbr_view.sky_ground.rgb) * 0.5;
+        let even = (pbr_view.sky_zenith.rgb + pbr_view.sky_ground.rgb) * 0.5 - pbr_view.sky_color.rgb;
+        let p2 = 0.5 * (3.0 * y * y - 1.0);
+        return max(
+            pbr_view.sky_color.rgb + odd * ((2.0 / 3.0) * y) + even * (0.5 + 0.15625 * p2),
+            vec3f(0.0),
+        ) * pbr_view.environment.x;
+    }
+    return 0.25 * hemisphere_radiance(camera.horizon.rgb, camera.zenith.rgb, n);
+}
+fn apply_diffuse_guard(irradiance_in: vec3f, min_lum: f32, max_cap: f32) -> vec3f {
+    var result = max(irradiance_in, vec3f(0.0));
+    let eff_min = select(min_lum, min(min_lum, max_cap), max_cap > 0.0);
+    if eff_min > 0.0 {
+        let lum = dot(result, LUMA);
+        if lum < eff_min {
+            if lum > 1e-4 {
+                let hi = max(min(eff_min * 0.1, 0.01), 2e-4);
+                let chroma_keep = smoothstep(1e-4, hi, lum);
+                let scaled = result * (eff_min / lum);
+                result = mix(vec3f(eff_min), scaled, chroma_keep);
+            } else {
+                result = vec3f(eff_min);
+            }
+        }
+    }
+    if max_cap > 0.0 {
+        let lum = dot(result, LUMA);
+        let knee = max(eff_min, 0.5 * max_cap);
+        if lum > knee {
+            let headroom = max_cap - knee;
+            let lum_out = select(
+                max_cap,
+                knee + headroom * ((lum - knee) / ((lum - knee) + headroom)),
+                headroom > 1e-5,
+            );
+            result *= lum_out / max(lum, 1e-5);
+        }
+    }
+    return result;
 }
 @if(DEPTH_MAP)
 fn depth_map_axis(v: Vertex, s: Instance, right: vec3f, up: vec3f) -> vec3f {
@@ -259,42 +331,124 @@ fn shade_color(v: Vertex, s: Instance, front: bool, relative: vec3f) -> vec4f {
     // A light-facing caster crosses the visible billboard. Move receivers behind
     // that plane along their light ray so the card cannot shadow its own back half.
     let L = camera.caster.xyz;
-    let horizontal = dot(L.xz,L.xz);
-    let to_plane = dot(s.anchor.xz-relative.xz,L.xz)/max(horizontal,0.00001);
-    let shift = select(0.0, max(to_plane,0.0), s.flags.w>0.0 && horizontal>0.00001);
-    let receiver = relative + shift*L;
+    let horizontal = dot(L.xz, L.xz);
+    let to_plane = dot(s.anchor.xz - relative.xz, L.xz) / max(horizontal, 0.00001);
+    let shift = select(0.0, max(to_plane, 0.0), s.flags.w > 0.0 && horizontal > 0.00001);
+    let receiver = relative + shift * L;
+    let face = unit(cross(unit(s.right.xyz, vec3f(1, 0, 0)), unit(s.up.xyz, vec3f(0, 1, 0))), vec3f(0, 0, 1));
+    // Evaluate all implicit screen-space derivatives in uniform control flow before coverage discard.
     let dx = dpdx(receiver);
     let dy = dpdy(receiver);
-    let uv = pixel_uv(v,s);
-    let base = coverage(uv,s,front);
-    let n = shading_normal(s,uv,front);
+    let local_surface = scene_lighting_surface(v.position.xy, relative, face);
+    let uv = pixel_uv(v, s);
+    let base = coverage(uv, s, front);
+    let n = shading_normal(s, uv, front);
     let pixel = vec2i(v.position.xy);
-    let sample_fill = textureLoad(indirect,min(pixel,vec2i(textureDimensions(indirect))-1),0);
+    let sample_fill = textureLoad(indirect, min(pixel, vec2i(textureDimensions(indirect)) - 1), 0);
     let invalid = (bitcast<vec3u>(sample_fill.rgb) & vec3u(0x7f800000u)) == vec3u(0x7f800000u);
-    let indirect_rgb = select(clamp(sample_fill.rgb,vec3f(0),vec3f(65504)),vec3f(0),invalid);
+    let indirect_rgb = select(clamp(sample_fill.rgb, vec3f(0), vec3f(65504)), vec3f(0), invalid);
     let fill = vec4f(indirect_rgb, visibility_sample(sample_fill.a));
-    let sky = hemisphere_radiance(camera.horizon.rgb,camera.zenith.rgb,n);
-    var lit = base.rgb*((camera.ambient.rgb+0.25*sky)*fill.a+fill.rgb);
+    let env_diffuse = sprite_diffuse_environment(n);
+    var total_irradiance = (camera.ambient.rgb + env_diffuse) * fill.a + fill.rgb;
+    var rim_light = vec3f(0.0);
+    let footprint = mat3x3f(local_surface.dx, local_surface.dy, vec3f(0.0));
     var visibility = 1.0;
     var cloud = 1.0;
-    if s.lighting.z > 0.0 {
-        cloud = cloud_shadow_visibility(clouds,linear_clamp,camera.cloud_bounds,relative.xz);
+    let receive_shadows = s.lighting.z > 0.0;
+    let dir_shadow_strength = select(0.0, s.lighting_guard.x, receive_shadows);
+    if dir_shadow_strength > 0.0 {
+        cloud = cloud_shadow_visibility(clouds, linear_clamp, camera.cloud_bounds, relative.xz);
         if camera.caster.w > 0.0 {
-            let face = unit(cross(unit(s.right.xyz,vec3f(1,0,0)),unit(s.up.xyz,vec3f(0,1,0))),vec3f(0,0,1));
-            let geometric = face*select(-1.0,1.0,dot(face,L)>=0.0);
-            visibility = directional_visibility(cascades,comparison,camera.csm,receiver,geometric,camera.caster.xyz,
-                shadow_rotation(v.position.xy),dx,dy,16u);
-            visibility *= visibility_sample(textureLoad(contact,min(pixel,vec2i(textureDimensions(contact))-1)).r);
+            let geometric = face * select(-1.0, 1.0, dot(face, L) >= 0.0);
+            let caster_cloud = select(1.0, cloud, dot(camera.cloud_light.xyz, camera.caster.xyz) > 0.999);
+            let raw_visibility = directional_visibility_with_depth_position(
+                cascades, shadow_sampler, camera.csm, relative, receiver, geometric, camera.caster.xyz,
+                local_surface.rotation, dx, dy, 16u,
+            ) * visibility_sample(textureLoad(contact, min(pixel, vec2i(textureDimensions(contact)) - 1)).r)
+                * caster_cloud;
+            visibility = mix(1.0, raw_visibility, dir_shadow_strength);
         }
     }
-    let sun_cloud = select(1.0,cloud,dot(camera.cloud_light.xyz,camera.sun.xyz)>0.999);
-    lit += direct(n,camera.sun.xyz,base.rgb,s)*camera.intensity.rgb*sun_cloud*select(1.0,visibility,camera.caster.w==2.0);
-    if camera.caster.w == 1.0 {
-        let caster_cloud = select(1.0,cloud,dot(camera.cloud_light.xyz,camera.caster.xyz)>0.999);
-        lit += direct(n,camera.caster.xyz,base.rgb,s)*camera.caster_intensity.rgb*visibility*caster_cloud;
+    let wrap = s.lighting.y;
+    var sun_cookie = vec3f(1.0);
+    if camera.caster.w != 2.0 && pbr_view.counts.w > 0u {
+        sun_cookie = cookie_modulation(lights[0], relative, footprint, lightmap_array, ibl_sampler);
     }
-    let shaded = mix(select(lit,base.rgb,base.a>0.0),vec3f(1.0),s.surface.z);
-    return hdr(vec4f(apply_fog_with(shaded,relative,camera.fog,camera.eye,camera.forward.xyz),1.0));
+    var caster_cookie = vec3f(1.0);
+    if camera.caster.w != 0.0 && pbr_view.counts.z > 0u {
+        caster_cookie = cookie_modulation(
+            lights[pbr_view.counts.z - 1u],
+            relative,
+            footprint,
+            lightmap_array,
+            ibl_sampler,
+        );
+    }
+    let sun_vis = select(
+        mix(
+            1.0,
+            select(1.0, cloud, dot(camera.cloud_light.xyz, camera.sun.xyz) > 0.999),
+            dir_shadow_strength,
+        ),
+        visibility,
+        camera.caster.w == 2.0,
+    );
+    let sun_rad = camera.intensity.rgb * select(sun_cookie, caster_cookie, camera.caster.w == 2.0) * sun_vis;
+    total_irradiance += sun_rad * diffuse_response(n, camera.sun.xyz, wrap);
+    rim_light += rim_response(n, camera.sun.xyz, s) * sun_rad;
+    if camera.caster.w == 1.0 {
+        let caster_rad = camera.caster_intensity.rgb * caster_cookie * visibility;
+        total_irradiance += caster_rad * diffuse_response(n, camera.caster.xyz, wrap);
+        rim_light += rim_response(n, camera.caster.xyz, s) * caster_rad;
+    }
+    let local_range = scene_local_range(v.position.xy, relative);
+    for (var word = local_range.x; word < local_range.y; word += 1u) {
+        let light = lights[cluster_words[word]];
+        let incident = toward_light_relative(light, relative);
+        if incident.w <= 0.0 {
+            continue;
+        }
+        var local_vis = incident.w;
+        if receive_shadows && light.shadow_base != 0u {
+            var local_receiver = relative;
+            var local_dx = local_surface.dx;
+            var local_dy = local_surface.dy;
+            var local_geo = face * select(-1.0, 1.0, dot(face, incident.xyz) >= 0.0);
+            if s.flags.w > 0.0 && s.lighting_guard.w > 0.0 {
+                // Match CPU FaceLight/ShadowProxy card plane: passes through s.anchor with
+                // horizontal normal along (light.xz - anchor.xz).
+                let card_n = (light.position_range.xyz - s.anchor.xyz).xz;
+                let card_n_len2 = dot(card_n, card_n);
+                if card_n_len2 > 1e-5 {
+                    let denom = dot(incident.xyz.xz, card_n);
+                    if denom > 1e-4 * sqrt(card_n_len2) {
+                        let signed_plane = dot(s.anchor.xz - relative.xz, card_n);
+                        if signed_plane > 0.0 {
+                            let max_shift = max(length(light.position_range.xyz - relative) - 0.05, 0.0);
+                            let t = min(signed_plane / denom, max_shift);
+                            local_receiver = relative + t * incident.xyz;
+                            let inv_denom = 1.0 / denom;
+                            local_dx = local_surface.dx - (dot(local_surface.dx.xz, card_n) * inv_denom) * incident.xyz;
+                            local_dy = local_surface.dy - (dot(local_surface.dy.xz, card_n) * inv_denom) * incident.xyz;
+                            local_geo = unit(vec3f(card_n.x, 0.0, card_n.y), local_geo);
+                        }
+                    }
+                }
+            }
+            local_vis *= scene_local_visibility(
+                light, local_receiver, local_geo, incident.xyz,
+                local_surface.rotation, local_dx, local_dy,
+            );
+        }
+        let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
+        let local_rad = light.radiance * cookie * local_vis;
+        total_irradiance += local_rad * diffuse_response(n, incident.xyz, wrap);
+        rim_light += rim_response(n, incident.xyz, s) * local_rad;
+    }
+    total_irradiance = apply_diffuse_guard(total_irradiance, s.lighting_guard.y, s.lighting_guard.z);
+    let lit = base.rgb * total_irradiance + rim_light;
+    let shaded = mix(select(lit, base.rgb, base.a > 0.0), vec3f(1.0), s.surface.z);
+    return hdr(vec4f(apply_fog_with(shaded, relative, camera.fog, camera.eye, camera.forward.xyz), 1.0));
 }
 fn encode_velocity(s: Instance, curr: vec4f, prev: vec4f, depth_shift: f32) -> vec4f {
     // Reverse-Z near plane is z = w, even when an orthographic near distance is negative.

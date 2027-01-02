@@ -154,6 +154,12 @@ pub struct Sprite3d {
     pub shadow_policy: Sprite3dShadowPolicy,
     pub cast_local_shadows: bool,
     pub receive_shadows: bool,
+    /// Continuously scales directional shadow darkening in `0.0..=1.0`.
+    pub directional_shadow_strength: f32,
+    /// Hue-preserving minimum diffuse irradiance floor (`0.0` disables).
+    pub min_diffuse_luminance: f32,
+    /// C1 soft-knee diffuse irradiance ceiling (`0.0` disables / unlimited).
+    pub max_diffuse_multiplier: f32,
     /// An explicit RenderLayers component on the entity overrides this mask.
     pub render_layers: RenderLayers,
     pub double_sided: bool,
@@ -195,6 +201,9 @@ impl Sprite3d {
             shadow_policy: Default::default(),
             cast_local_shadows: true,
             receive_shadows: true,
+            directional_shadow_strength: 1.0,
+            min_diffuse_luminance: 0.0,
+            max_diffuse_multiplier: 0.0,
             render_layers: Default::default(),
             double_sided: true,
             sort_mode: Sprite3dSortMode::Default,
@@ -327,6 +336,21 @@ impl Sprite3d {
     #[must_use]
     pub fn with_receive_shadows(mut self, value: bool) -> Self {
         self.receive_shadows = value;
+        self
+    }
+    #[must_use]
+    pub fn with_directional_shadow_strength(mut self, value: f32) -> Self {
+        self.directional_shadow_strength = value;
+        self
+    }
+    #[must_use]
+    pub fn with_min_diffuse_luminance(mut self, value: f32) -> Self {
+        self.min_diffuse_luminance = value;
+        self
+    }
+    #[must_use]
+    pub fn with_max_diffuse_multiplier(mut self, value: f32) -> Self {
+        self.max_diffuse_multiplier = value;
         self
     }
     #[must_use]

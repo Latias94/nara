@@ -7,7 +7,7 @@ use nara_render_3d::{
     CameraGeometry3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureSurfaceOutputs,
     FeatureTextureRead, Gpu3dPass, ProjectedLightMask, RenderFeature3d, RenderFeature3dAppExt,
     RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
-    RenderFeature3dView, ScreenLightingFallbacks, ViewBlackboard, ViewVisibility,
+    RenderFeature3dView, ViewBlackboard, ViewVisibility,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImageTargets,
@@ -247,7 +247,8 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
-            flags: FeatureFlags::DEPTH_PREPASS
+            flags: FeatureFlags::SCENE_LIGHTING
+                | FeatureFlags::DEPTH_PREPASS
                 | FeatureFlags::CAST_SHADOWS
                 | FeatureFlags::CAST_LOCAL_SHADOWS
                 | FeatureFlags::SHADOW_CASCADES
@@ -607,7 +608,7 @@ impl RenderFeature3d for Sprite3dFeature {
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.resources
-            .draw(pass, board.attachments().view.id, Slot::Camera);
+            .draw(pass, board.attachments().view.id, Slot::Camera, None);
         Ok(())
     }
     fn prepare_shadow_cascade(
@@ -625,7 +626,7 @@ impl RenderFeature3d for Sprite3dFeature {
         _: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.resources
-            .draw(pass, c.camera.view.id, Slot::Cascade(c.cascade_index));
+            .draw(pass, c.camera.view.id, Slot::Cascade(c.cascade_index), None);
         Ok(())
     }
     fn prepare_local_shadow(
@@ -643,7 +644,7 @@ impl RenderFeature3d for Sprite3dFeature {
         _: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.resources
-            .draw(pass, c.camera.view.id, Slot::Local(c.tile_index()));
+            .draw(pass, c.camera.view.id, Slot::Local(c.tile_index()), None);
         Ok(())
     }
     fn prepare(
@@ -665,8 +666,9 @@ impl RenderFeature3d for Sprite3dFeature {
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.resources
-            .draw(pass, board.attachments().view.id, Slot::Camera);
+            .draw(pass, view.view.id, Slot::Camera, view.scene_lighting_group);
         Ok(())
     }
     fn prepare_surface_output(
@@ -689,7 +691,7 @@ impl RenderFeature3d for Sprite3dFeature {
         pass: &mut wgpu::RenderPass<'_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.resources.draw(pass, view.view.id, Slot::Camera);
+        self.resources.draw(pass, view.view.id, Slot::Camera, None);
         if let Some(outline) = self.reactive_outline.take() {
             outline.draw(pass);
         }

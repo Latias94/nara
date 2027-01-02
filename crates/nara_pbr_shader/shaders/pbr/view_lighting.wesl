@@ -56,6 +56,7 @@ struct DirectionalCascades {
     texel_sizes: vec4f,
     inverse_depth_spans: vec4f,
     depth_axis: vec4f,
+    // x = depth_bias, y = normal_bias, z = softness, w = shadow_near_distance.
     bias_radius: vec4f,
 }
 
@@ -124,35 +125,46 @@ fn sample_cascade(
     return visibility / f32(taps);
 }
 
-fn directional_visibility(
+fn directional_visibility_with_depth_position(
     map: texture_depth_2d_array, compare: sampler_comparison, csm: DirectionalCascades,
-    world: vec3f, geometric: vec3f, light: vec3f, rotation: f32,
+    depth_world: vec3f, sample_world: vec3f, geometric: vec3f, light: vec3f, rotation: f32,
     world_dx: vec3f, world_dy: vec3f, taps: u32,
 ) -> f32 {
-    let depth = dot(vec4(world, 1.0), csm.depth_axis);
+    let depth = dot(vec4(depth_world, 1.0), csm.depth_axis);
     let splits = csm.splits;
-    if depth >= splits.z {
+    let near_distance = csm.bias_radius.w;
+    if (near_distance > 0.0 && depth < near_distance) || depth >= splits.z {
         return 1.0;
     }
     var cascade = 0u;
     if depth > splits.x { cascade = 1u; }
     if depth > splits.y { cascade = 2u; }
-    let previous = select(0.0, splits[max(cascade, 1u) - 1u], cascade > 0u);
+    let previous = select(near_distance, splits[max(cascade, 1u) - 1u], cascade > 0u);
     let end = splits[cascade];
     let start = mix(end, previous, splits.w);
     // Keep the receiver offset on the visible side at a smooth-shaded terminator.
     let no_l = clamp(dot(geometric, light), -1.0, 1.0);
     let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
     let offset_normal = geometric * grazing;
-    let current = sample_cascade(map, compare, csm, cascade, world, offset_normal, rotation, world_dx, world_dy, taps);
+    let current = sample_cascade(map, compare, csm, cascade, sample_world, offset_normal, rotation, world_dx, world_dy, taps);
     if depth <= start {
         return current;
     }
     var next = 1.0;
     if cascade < 2u {
-        next = sample_cascade(map, compare, csm, cascade + 1u, world, offset_normal, rotation, world_dx, world_dy, taps);
+        next = sample_cascade(map, compare, csm, cascade + 1u, sample_world, offset_normal, rotation, world_dx, world_dy, taps);
     }
     return mix(current, next, smoothstep(start, end, depth));
+}
+
+fn directional_visibility(
+    map: texture_depth_2d_array, compare: sampler_comparison, csm: DirectionalCascades,
+    world: vec3f, geometric: vec3f, light: vec3f, rotation: f32,
+    world_dx: vec3f, world_dy: vec3f, taps: u32,
+) -> f32 {
+    return directional_visibility_with_depth_position(
+        map, compare, csm, world, world, geometric, light, rotation, world_dx, world_dy, taps,
+    );
 }
 
 // Procedural hemisphere fallback shared by stock and extension shaders.

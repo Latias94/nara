@@ -7,9 +7,9 @@ use nara_asset::{
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    AmbientLight, Camera, CameraCut3d, CameraProjection, DirectionalLight, Mesh3d, MotionVectors3d,
-    MsaaSamples, PointLight, Render3dCorePlugin, Render3dShared, ShadowConfig3d, ShadowFilterMode,
-    StandardMaterial, TaaSettings, geometry,
+    AmbientLight, Camera, CameraCut3d, CameraProjection, DirectionalLight, EnvironmentMap, Mesh3d,
+    MotionVectors3d, MsaaSamples, PointLight, Render3dCorePlugin, Render3dShared, ShadowConfig3d,
+    ShadowFilterMode, SpotLight, StandardMaterial, TaaSettings, geometry,
 };
 use nara_render_core::{Extent2d, RenderPlugin, RenderTarget, gpu::RenderFrameOutput};
 use nara_scene::spatial::{SpatialPlugin, Transform};
@@ -1210,5 +1210,438 @@ fn sprite3d_bloom_contribution_exempts_bright_sprite_without_affecting_neighbor(
     assert!(
         right_halo_after[0] > bg_after[0].saturating_add(20),
         "expected coplanar higher-sort_order bloom=1.0 sprite to overwrite bloom=0.0 mask (bg={bg_after:?}, right_halo={right_halo_after:?})"
+    );
+}
+
+fn set_ambient_intensity(world: &mut World, intensity: f32) {
+    let mut query = world.query::<&mut AmbientLight>();
+    for mut ambient in query.iter_mut(world) {
+        ambient.intensity = intensity;
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn clustered_point_and_spot_lights_illuminate_sprite3d_with_attenuation_and_shadows() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::splat(2.4))
+            .with_shadow_policy(Sprite3dShadowPolicy::None);
+    });
+
+    // Pure darkness baseline: zero ambient, zero lights.
+    let dark = scene.render("local-light-dark");
+    let dark_px = pixel(&dark, 128, 128);
+    assert!(
+        dark_px.iter().all(|&c| c <= 2),
+        "expected dark sprite without lights, got {dark_px:?}"
+    );
+
+    // Warm orange PointLight near left side of sprite: lights sprite with warm hue + attenuation.
+    let mut light_entity = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        light_entity = w
+            .spawn((
+                PointLight {
+                    color: Color::rgba(1.0, 0.45, 0.1, 1.0),
+                    intensity: 1.8,
+                    range: 8.0,
+                    shadows_enabled: true,
+                },
+                Transform::from_xyz(-0.7, 0.0, 1.5),
+            ))
+            .id();
+    });
+    let point_lit = scene.render("local-point-lit");
+    let near_px = pixel(&point_lit, 88, 128);
+    let far_px = pixel(&point_lit, 176, 128);
+    assert!(
+        near_px[0] > 100
+            && near_px[0] > near_px[1].saturating_add(30)
+            && near_px[1] > near_px[2].saturating_add(30),
+        "expected warm orange point light on sprite, got near={near_px:?}"
+    );
+    assert!(
+        near_px[0] > far_px[0].saturating_add(20),
+        "expected distance/angle attenuation across sprite: near={near_px:?}, far={far_px:?}"
+    );
+
+    // Place a shadow-casting blocker between the PointLight (-0.7, 0, 1.5) and the right half
+    // of the sprite (+0.4, 0, 0) without occluding the camera (z = 6) view of pixel (154, 128).
+    // Ray from (-0.7, 0, 1.5) to (+0.4, 0, 0) passes through (-0.15, 0, 0.75) at t = 0.5.
+    let mut blocker = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        blocker = w
+            .spawn((
+                white()
+                    .with_size(Vec2::new(0.55, 1.4))
+                    .with_shadow_policy(Sprite3dShadowPolicy::FollowTransform)
+                    .with_cast_local_shadows(true),
+                Transform::from_xyz(-0.15, 0.0, 0.75),
+            ))
+            .id();
+    });
+    let shadowed = scene.render("local-point-shadowed");
+    let recv_shadowed = pixel(&shadowed, 154, 128);
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().receive_shadows = false;
+    });
+    let unshadowed = scene.render("local-point-receive-off");
+    let recv_unshadowed = pixel(&unshadowed, 154, 128);
+    assert!(
+        recv_unshadowed[0] > recv_shadowed[0].saturating_add(30),
+        "expected local point shadow on sprite receiver (shadowed={recv_shadowed:?}, unshadowed={recv_unshadowed:?})"
+    );
+
+    // Replace with cool cyan SpotLight aimed directly at sprite, then aimed away.
+    scene.change(|w| {
+        w.despawn(light_entity);
+        w.despawn(blocker);
+        w.get_mut::<Sprite3d>(id).unwrap().receive_shadows = true;
+        light_entity = w
+            .spawn((
+                SpotLight {
+                    color: Color::rgba(0.15, 0.75, 1.0, 1.0),
+                    intensity: 6.0,
+                    range: 10.0,
+                    inner_angle: 0.25,
+                    outer_angle: 0.55,
+                    shadows_enabled: false,
+                },
+                Transform::from_xyz(0.0, 0.0, 2.0).with_looking_to(Vec3::NEG_Z, Vec3::Y),
+            ))
+            .id();
+    });
+    let spot_lit = scene.render("local-spot-lit");
+    let spot_px = pixel(&spot_lit, 128, 128);
+    assert!(
+        spot_px[2] > 120
+            && spot_px[2] > spot_px[0].saturating_add(50)
+            && spot_px[1] > spot_px[0].saturating_add(40),
+        "expected cool cyan spotlight on sprite, got {spot_px:?}"
+    );
+
+    scene.change(|w| {
+        *w.get_mut::<Transform>(light_entity).unwrap() =
+            Transform::from_xyz(0.0, 0.0, 2.0).with_looking_to(Vec3::Z, Vec3::Y);
+    });
+    let spot_away = scene.render("local-spot-away");
+    let away_px = pixel(&spot_away, 128, 128);
+    assert!(
+        away_px.iter().all(|&c| c <= 2),
+        "expected dark sprite when spotlight aims away, got {away_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn environment_map_ibl_illuminates_sprite3d_with_zero_ambient() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white().with_size(Vec2::splat(2.0));
+    });
+
+    let dark = scene.render("ibl-baseline-dark");
+    let dark_px = pixel(&dark, 128, 128);
+    assert!(
+        dark_px.iter().all(|&c| c <= 2),
+        "expected dark sprite before IBL, got {dark_px:?}"
+    );
+
+    let env_map =
+        EnvironmentMap::try_cubemap(2, std::array::from_fn(|_| vec![[0.25, 0.5, 0.85]; 4]))
+            .unwrap();
+    scene.change(|w| {
+        w.entity_mut(cam).insert(env_map);
+    });
+    // Step one extra frame if needed so IBL SH irradiance bake is resident.
+    let _ = scene.frame();
+    let ibl_lit = scene.render("ibl-lit");
+    let ibl_px = pixel(&ibl_lit, 128, 128);
+    assert!(
+        ibl_px[2] > 110
+            && ibl_px[2] > ibl_px[1].saturating_add(15)
+            && ibl_px[1] > ibl_px[0].saturating_add(15),
+        "expected cool-blue IBL diffuse irradiance on sprite with AmbientLight=0, got {ibl_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn min_diffuse_luminance_lifts_dark_sprite_and_preserves_colored_hue() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white().with_size(Vec2::splat(2.0));
+    });
+
+    // Zero light + min_diffuse_luminance lifts cleanly to neutral luminance floor.
+    let pitch_black = scene.render("min-lum-zero");
+    assert!(pixel(&pitch_black, 128, 128).iter().all(|&c| c <= 2));
+
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().min_diffuse_luminance = 0.25;
+    });
+    let lifted_neutral = scene.render("min-lum-neutral");
+    let neutral_px = pixel(&lifted_neutral, 128, 128);
+    assert!(
+        neutral_px[0] > 100
+            && neutral_px[0].abs_diff(neutral_px[1]) <= 3
+            && neutral_px[1].abs_diff(neutral_px[2]) <= 3,
+        "expected neutral luminance lift in zero light, got {neutral_px:?}"
+    );
+
+    // Dim warm colored light: hue must be preserved (NOT washed out to flat gray).
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().min_diffuse_luminance = 0.0;
+        w.spawn((
+            PointLight {
+                color: Color::rgba(1.0, 0.35, 0.05, 1.0),
+                intensity: 0.25,
+                range: 10.0,
+                shadows_enabled: false,
+            },
+            Transform::from_xyz(0.0, 0.0, 2.0),
+        ));
+    });
+    let dim_warm = scene.render("min-lum-dim-warm");
+    let dim_px = pixel(&dim_warm, 128, 128);
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().min_diffuse_luminance = 0.35;
+    });
+    let lifted_warm = scene.render("min-lum-lifted-warm");
+    let warm_px = pixel(&lifted_warm, 128, 128);
+    assert!(
+        warm_px[0] > dim_px[0].saturating_add(50),
+        "expected strong lift over dim light: dim={dim_px:?}, lifted={warm_px:?}"
+    );
+    assert!(
+        warm_px[0] > warm_px[1].saturating_add(40) && warm_px[1] > warm_px[2].saturating_add(30),
+        "expected hue-preserving warm lift (not gray), got {warm_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn max_diffuse_multiplier_caps_intense_brazier_without_hue_clip() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    let mut brazier = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white().with_size(Vec2::splat(2.0));
+        brazier = w
+            .spawn((
+                PointLight {
+                    color: Color::rgba(1.0, 0.4, 0.08, 1.0),
+                    intensity: 80.0,
+                    range: 12.0,
+                    shadows_enabled: false,
+                },
+                Transform::from_xyz(0.0, 0.0, 1.0),
+            ))
+            .id();
+    });
+
+    // Unlimited: intense brazier blows out all RGB channels toward clipped white.
+    let uncapped = scene.render("max-cap-uncapped");
+    let uncapped_px = pixel(&uncapped, 128, 128);
+    assert!(
+        uncapped_px[0] >= 250 && uncapped_px[1] >= 250 && uncapped_px[2] >= 230,
+        "expected intense brazier to blow out uncapped sprite, got {uncapped_px:?}"
+    );
+
+    // Soft-knee cap: stays strictly below ceiling while preserving warm orange hue.
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().max_diffuse_multiplier = 0.55;
+    });
+    let capped = scene.render("max-cap-clamped");
+    let capped_px = pixel(&capped, 128, 128);
+    assert!(
+        capped_px[2] < 140
+            && capped_px[0] > capped_px[1].saturating_add(40)
+            && capped_px[1] > capped_px[2].saturating_add(35),
+        "expected hue-preserving soft-knee cap without white burnout, got {capped_px:?}"
+    );
+
+    // Midtone identity check: below knee (0.5 * 0.55 = 0.275), cap must not darken midtones.
+    scene.change(|w| {
+        w.get_mut::<PointLight>(brazier).unwrap().intensity = 0.35;
+    });
+    let mid_capped = scene.render("max-cap-midtone-capped");
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().max_diffuse_multiplier = 0.0;
+    });
+    let mid_uncapped = scene.render("max-cap-midtone-uncapped");
+    let a = pixel(&mid_capped, 128, 128);
+    let b = pixel(&mid_uncapped, 128, 128);
+    assert!(
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1),
+        "expected exact linear identity below soft knee: capped={a:?}, uncapped={b:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn directional_shadow_strength_continuously_scales_shadow_depth() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.05);
+        sun(w, Vec3::new(1.0, 0.0, -1.0));
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::splat(2.0))
+            .with_shadow_policy(Sprite3dShadowPolicy::None);
+        // Blocker off to the upper-left along the sun ray casts shadow across the receiver center
+        // without blocking the orthographic camera view of the receiver.
+        w.spawn((
+            white()
+                .with_size(Vec2::splat(1.8))
+                .with_shadow_policy(Sprite3dShadowPolicy::FollowTransform),
+            Transform::from_xyz(-2.2, 0.0, 2.2),
+        ));
+    });
+
+    let mut sample_at = |strength: f32, name: &str| {
+        scene.change(|w| {
+            w.get_mut::<Sprite3d>(id)
+                .unwrap()
+                .directional_shadow_strength = strength;
+        });
+        let img = scene.render(name);
+        pixel(&img, 128, 128)[0]
+    };
+
+    let unshadowed = sample_at(0.0, "dir-shadow-0");
+    let half = sample_at(0.5, "dir-shadow-05");
+    let full = sample_at(1.0, "dir-shadow-1");
+    assert!(
+        unshadowed > half.saturating_add(25) && half > full.saturating_add(25),
+        "expected monotonic directional shadow strength: 0.0={unshadowed}, 0.5={half}, 1.0={full}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn min_and_max_diffuse_guard_honor_floor_without_soft_knee_pullback() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::splat(2.0))
+            .with_min_diffuse_luminance(0.8)
+            .with_max_diffuse_multiplier(1.0);
+    });
+
+    // Pure darkness with min=0.8, max=1.0 must stay at exact ~0.8 (not pulled down to 0.6875).
+    let both = scene.render("guard-min08-max10");
+    let px = pixel(&both, 128, 128);
+    // Linear 0.8 -> sRGB ~= 0.906 -> ~231 (0.6875 would be ~216).
+    assert!(
+        px[0] >= 226 && px[0] <= 236 && px[0].abs_diff(px[1]) <= 2 && px[1].abs_diff(px[2]) <= 2,
+        "expected min=0.8 floor preserved when max=1.0, got {px:?}"
+    );
+
+    // min > max clamps effective floor to max so ceiling invariant holds.
+    scene.change(|w| {
+        let mut sprite = w.get_mut::<Sprite3d>(id).unwrap();
+        sprite.min_diffuse_luminance = 1.4;
+        sprite.max_diffuse_multiplier = 0.5;
+    });
+    let clamped = scene.render("guard-min14-max05");
+    let clamped_px = pixel(&clamped, 128, 128);
+    // Linear 0.5 -> sRGB ~= 0.735 -> ~187.
+    assert!(
+        clamped_px[0] >= 182 && clamped_px[0] <= 194,
+        "expected min > max clamped cleanly to max=0.5, got {clamped_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn face_light_sprite_receives_local_shadow_without_false_plane_shift() {
+    use nara_render_core::gpu::post_process::HdrSettings;
+
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let cam = scene.camera;
+    let id = scene.sprite;
+    let mut occluder = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        w.entity_mut(cam).insert(HdrSettings::linear());
+        set_ambient_intensity(w, 0.0);
+        // Wide FaceLight sprite centered at origin; edge pixel at x=+1.0 lies ON the z=0 shadow card plane.
+        *w.get_mut::<Sprite3d>(id).unwrap() = white()
+            .with_size(Vec2::new(2.8, 2.0))
+            .with_shadow_policy(Sprite3dShadowPolicy::FaceLight)
+            .with_cast_local_shadows(true);
+        // Close point light at (0, 0, 2.0) in front of the sprite.
+        w.spawn((
+            PointLight {
+                color: Color::WHITE,
+                intensity: 14.0,
+                range: 12.0,
+                shadows_enabled: true,
+            },
+            Transform::from_xyz(0.0, 0.0, 2.0),
+        ));
+        // Close occluder between light (0, 0, 2.0) and right edge (1.2, 0, 0.0) at t=0.8 -> (0.96, 0.0, 0.4).
+        // Width 0.28 spans x in [0.82, 1.10], leaving the orthographic camera ray at x=+1.2 unobstructed.
+        // Distance from (1.2, 0, 0) to occluder along light ray is 0.466m (< old buggy 0.617m shift).
+        occluder = w
+            .spawn((
+                white()
+                    .with_size(Vec2::new(0.28, 2.0))
+                    .with_shadow_policy(Sprite3dShadowPolicy::FollowTransform)
+                    .with_cast_local_shadows(true),
+                Transform::from_xyz(0.96, 0.0, 0.4),
+            ))
+            .id();
+    });
+
+    // Edge pixel at x=+1.2 maps to sx = 128 + 1.2 * 64 = 205.
+    // With the fixed plane intersection, x=+1.2 has signed_plane == 0 so zero false shift occurs
+    // and the close occluder cleanly shadows it.
+    let shadowed = scene.render("face-light-local-shadowed");
+    let shadowed_edge = pixel(&shadowed, 205, 128)[0];
+
+    scene.change(|w| {
+        w.despawn(occluder);
+    });
+    let lit = scene.render("face-light-local-lit");
+    let lit_edge = pixel(&lit, 205, 128)[0];
+    assert!(
+        lit_edge > shadowed_edge.saturating_add(45),
+        "expected close occluder to shadow FaceLight edge without false shift leak: lit={lit_edge}, shadowed={shadowed_edge}"
     );
 }

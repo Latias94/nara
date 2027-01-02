@@ -181,7 +181,7 @@ fn eval_ballistic(u_in: f32, v_in: f32) -> BallisticEval {
         if pbr_view.counts.z == i + 1u {
             let csm = DirectionalCascades(pbr_view.shadow_matrices, pbr_view.shadow_splits,
                 pbr_view.shadow_texel_sizes, pbr_view.shadow_inverse_depth_spans,
-                pbr_view.shadow_depth_axis, vec4f(light.shadow_filter.xyz, 0.0));
+                pbr_view.shadow_depth_axis, vec4f(light.shadow_filter.xyz, pbr_view.camera_world_origin.w));
             vis *= directional_visibility(world_csm, world_csm_sampler, csm, input.relative, n, l,
                 receiver.rotation, receiver.dx, receiver.dy, 16u);
         }

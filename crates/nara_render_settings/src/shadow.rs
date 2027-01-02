@@ -6,6 +6,10 @@ use nara_ecs::{Component, Resource};
 pub struct ShadowConfig3d {
     /// Maximum directional shadow distance from the camera's near plane, in world units.
     pub shadow_distance: f32,
+    /// Minimum directional shadow distance from the camera's near plane, in world units.
+    /// Cascades are compressed into `[shadow_near_distance, shadow_distance]`; zero starts at the
+    /// camera near plane.
+    pub shadow_near_distance: f32,
     /// Prefer progressively coarser MultiMesh LODs on outer directional cascades.
     pub cascade_lod_bias: bool,
     /// Scales the camera distance used for MultiMesh shadow LOD thresholds.
@@ -41,6 +45,7 @@ impl Default for ShadowConfig3d {
     fn default() -> Self {
         Self {
             shadow_distance: 128.0,
+            shadow_near_distance: 0.0,
             cascade_lod_bias: true,
             lod_distance_scale: 1.0,
             cascade_resolution: 1024,
@@ -94,6 +99,10 @@ impl ShadowConfig3d {
         let distance = nonnegative(self.shadow_distance, Self::default().shadow_distance);
         self.shadow_distance = (f64::from(distance) * f64::from(tier.shadow_distance_scale()))
             .min(f64::from(f32::MAX)) as f32;
+        self.shadow_near_distance = nonnegative(
+            self.shadow_near_distance,
+            Self::default().shadow_near_distance,
+        );
         self
     }
 
@@ -106,6 +115,12 @@ impl ShadowConfig3d {
     #[must_use]
     pub const fn with_shadow_distance(mut self, shadow_distance: f32) -> Self {
         self.shadow_distance = shadow_distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_shadow_near_distance(mut self, shadow_near_distance: f32) -> Self {
+        self.shadow_near_distance = shadow_near_distance;
         self
     }
 
@@ -153,6 +168,8 @@ impl ShadowConfig3d {
     pub fn resolved(mut self) -> Self {
         let defaults = Self::default();
         self.shadow_distance = nonnegative(self.shadow_distance, defaults.shadow_distance);
+        self.shadow_near_distance =
+            nonnegative(self.shadow_near_distance, defaults.shadow_near_distance);
         self.lod_distance_scale = nonnegative(self.lod_distance_scale, defaults.lod_distance_scale);
         self.cascade_overlap = nonnegative(self.cascade_overlap, defaults.cascade_overlap).min(1.0);
         self.depth_bias = nonnegative(self.depth_bias, defaults.depth_bias);
@@ -200,10 +217,12 @@ impl ShadowBias3d {
 }
 
 fn nonnegative(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
+    if !value.is_finite() {
         fallback
+    } else if value > 0.0 {
+        value
+    } else {
+        0.0
     }
 }
 
@@ -278,4 +297,34 @@ fn anchored_policy_defaults_clamps_and_opt_out() {
             .resolved(),
         config
     );
+}
+
+#[test]
+fn shadow_near_distance_defaults_builder_and_sanitization() {
+    let defaults = ShadowConfig3d::default();
+    assert_eq!(defaults.shadow_near_distance, 0.0);
+
+    let configured = defaults.with_shadow_near_distance(20.0);
+    assert_eq!(configured.shadow_near_distance, 20.0);
+    assert_eq!(configured.resolved().shadow_near_distance, 20.0);
+
+    for invalid in [-10.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let sanitized = defaults.with_shadow_near_distance(invalid).resolved();
+        assert_eq!(sanitized.shadow_near_distance, 0.0);
+        assert!(sanitized.shadow_near_distance.is_sign_positive());
+    }
+
+    for tier in RenderQualityTier::ALL {
+        let preserved = defaults
+            .with_shadow_near_distance(20.0)
+            .with_quality_tier(tier);
+        assert_eq!(preserved.shadow_near_distance, 20.0);
+        assert_eq!(preserved, preserved.resolved());
+
+        let invalid = defaults
+            .with_shadow_near_distance(f32::NAN)
+            .with_quality_tier(tier);
+        assert_eq!(invalid.shadow_near_distance, 0.0);
+        assert_eq!(invalid, invalid.resolved());
+    }
 }

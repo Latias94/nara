@@ -57,7 +57,7 @@ impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
                 .extend(csm.pcss[1])
                 .to_array(),
             depth_axis: csm.depth_axis.to_array(),
-            filter: csm.filter.extend(0.0).to_array(),
+            filter: csm.filter.extend(csm.near_distance).to_array(),
         }
     }
 }
@@ -109,6 +109,7 @@ fn cascade_uniform_preserves_pcss() {
         light_radiance: LinearRgb::WHITE,
         is_dominant: true,
         filter: Vec3::ZERO,
+        near_distance: 0.0,
         pcss: [0.00465, 1.75],
         splits: Vec4::ZERO,
         texel_sizes: [0.01, 0.02, 0.04],

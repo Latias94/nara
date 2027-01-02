@@ -155,6 +155,9 @@ impl Sprite3d {
         s.rim_strength = finite(s.rim_strength, 0.).max(0.);
         s.reactive_strength = finite(s.reactive_strength, 0.85).clamp(0., 1.);
         s.bloom_contribution = finite(s.bloom_contribution, 1.).clamp(0., 1.);
+        s.directional_shadow_strength = finite(s.directional_shadow_strength, 1.).clamp(0., 1.);
+        s.min_diffuse_luminance = finite(s.min_diffuse_luminance, 0.).max(0.);
+        s.max_diffuse_multiplier = finite(s.max_diffuse_multiplier, 0.).max(0.);
         if let Some(dm) = &mut s.depth_map {
             dm.near_offset = finite(dm.near_offset, 0.);
             dm.far_offset = finite(dm.far_offset, 0.);
