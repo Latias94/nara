@@ -3,15 +3,18 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
 use nara_ecs::Entity;
-use nara_render_3d::RenderFeature3dPrepare;
+use nara_render_3d::{RenderFeature3dPrepare, ViewVisibility};
 use nara_render_core::{
-    RenderViewId,
+    RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{
         GpuAllocationId, GpuByteBudget, GpuByteReservation, RenderBudgetPreset, WgpuRenderError,
         bind_group,
     },
 };
+use nara_render_data::RenderLayers;
 use nara_render_data_3d::{HullProfile3d, WaterWakeAnchor3d, WaterWakeField3d};
+
+pub(crate) type TargetKey = (RenderTarget, RenderPresentationStamp);
 
 use crate::{
     gpu::{compute_pipeline, shader_module, texture_entry, texture_layout},
@@ -446,53 +449,97 @@ impl WakeDomainKey {
     }
 }
 
-/// Submission-staged mutations for a [`WakeDomainGpu`] so aborted submissions or transient upload
-/// errors roll back cleanly without corrupting toroidal origin or initialization state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct WakeStagedState {
+/// Per-target staged mutations for a [`WakeDomainGpu`] so `TargetsBusy` encoder discards,
+/// aborted submissions, or transient upload errors roll back strictly the failed target without
+/// corrupting sibling targets or committed toroidal origin / initialization state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WakeStagedEntry {
+    pub(crate) target: TargetKey,
     pub(crate) origin_texel: Option<[i64; 2]>,
     pub(crate) initialized: Option<bool>,
     pub(crate) touched: bool,
+    pub(crate) stepped: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl WakeStagedEntry {
+    const fn new(target: TargetKey) -> Self {
+        Self {
+            target,
+            origin_texel: None,
+            initialized: None,
+            touched: false,
+            stepped: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct WakeDomainLifecycle {
     pub(crate) origin_texel: [i64; 2],
     pub(crate) initialized: bool,
     pub(crate) last_use: u64,
-    pub(crate) stepped_this_frame: bool,
-    pub(crate) staged: WakeStagedState,
+    pub(crate) staged: Vec<WakeStagedEntry>,
 }
 
 impl WakeDomainLifecycle {
     #[must_use]
-    pub(crate) const fn new(frame: u64) -> Self {
+    pub(crate) fn new(frame: u64) -> Self {
         Self {
             origin_texel: [0, 0],
             initialized: false,
             last_use: frame,
-            stepped_this_frame: false,
-            staged: WakeStagedState {
-                origin_texel: None,
-                initialized: None,
-                touched: false,
-            },
+            staged: Vec::new(),
         }
+    }
+
+    fn entry_mut(&mut self, target: TargetKey) -> &mut WakeStagedEntry {
+        if let Some(pos) = self.staged.iter().position(|e| e.target == target) {
+            return &mut self.staged[pos];
+        }
+        self.staged.push(WakeStagedEntry::new(target));
+        self.staged.last_mut().expect("pushed wake staged entry")
     }
 
     #[must_use]
     pub(crate) fn effective_origin(&self) -> [i64; 2] {
-        self.staged.origin_texel.unwrap_or(self.origin_texel)
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.origin_texel)
+            .unwrap_or(self.origin_texel)
     }
 
     #[must_use]
     pub(crate) fn effective_initialized(&self) -> bool {
-        self.staged.initialized.unwrap_or(self.initialized)
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.initialized)
+            .unwrap_or(self.initialized)
+    }
+
+    #[must_use]
+    pub(crate) fn is_stepped(&self) -> bool {
+        self.staged.iter().any(|e| e.stepped)
+    }
+
+    #[must_use]
+    pub(crate) fn is_touched(&self) -> bool {
+        self.staged.iter().any(|e| e.touched)
+    }
+
+    #[must_use]
+    pub(crate) fn effective_last_use(&self, current_frame: u64) -> u64 {
+        if self.is_touched() {
+            current_frame
+        } else {
+            self.last_use
+        }
     }
 
     /// Plans toroidal scroll/reset deltas for this submission. When an entity-anchored wake was
-    /// already stepped by an earlier view in the same submission, returns `run_sim = false` so the
-    /// caller skips simulation and only packs the readout layer.
+    /// already stepped (`substeps > 0`) by an earlier view in the same submission, returns
+    /// `run_sim = false` so the caller skips simulation and only packs the readout layer.
     #[must_use]
     pub(crate) fn plan_step(
         &self,
@@ -500,7 +547,7 @@ impl WakeDomainLifecycle {
         n: u32,
         camera_reset: bool,
     ) -> (bool, i64, i64, bool, [i64; 2]) {
-        if self.stepped_this_frame {
+        if self.is_stepped() {
             return (false, 0, 0, false, self.effective_origin());
         }
         let (dx_t, dz_t, clear_all) = if !self.effective_initialized() || camera_reset {
@@ -515,32 +562,75 @@ impl WakeDomainLifecycle {
         (true, dx_t, dz_t, clear_all, target_origin)
     }
 
-    pub(crate) fn mark_stepped(&mut self, origin_texel: [i64; 2]) {
-        self.stepped_this_frame = true;
-        self.staged.origin_texel = Some(origin_texel);
-        self.staged.initialized = Some(true);
-        self.staged.touched = true;
+    pub(crate) fn mark_stepped(
+        &mut self,
+        target: TargetKey,
+        origin_texel: [i64; 2],
+        stepped: bool,
+    ) {
+        let entry = self.entry_mut(target);
+        entry.origin_texel = Some(origin_texel);
+        entry.initialized = Some(true);
+        entry.touched = true;
+        if stepped {
+            entry.stepped = true;
+        }
     }
 
-    pub(crate) fn touch(&mut self) {
-        self.staged.touched = true;
+    pub(crate) fn touch(&mut self, target: TargetKey) {
+        self.entry_mut(target).touched = true;
     }
 
-    pub(crate) fn settle(&mut self, submitted: bool, frame: u64) {
-        self.stepped_this_frame = false;
-        let staged = std::mem::take(&mut self.staged);
-        if !submitted {
-            return;
+    pub(crate) fn clear_stepped(&mut self) {
+        for entry in &mut self.staged {
+            entry.stepped = false;
         }
-        if let Some(origin) = staged.origin_texel {
-            self.origin_texel = origin;
-        }
-        if let Some(init) = staged.initialized {
-            self.initialized = init;
-        }
-        if staged.touched {
-            self.last_use = frame;
-        }
+    }
+
+    pub(crate) fn finish_target(&mut self, target: TargetKey, submitted: bool, frame: u64) {
+        self.staged.retain(|entry| {
+            if entry.target != target {
+                return true;
+            }
+            if submitted {
+                if let Some(origin) = entry.origin_texel {
+                    self.origin_texel = origin;
+                }
+                if let Some(init) = entry.initialized {
+                    self.initialized = init;
+                }
+                if entry.touched {
+                    self.last_use = frame;
+                }
+            }
+            false
+        });
+    }
+
+    pub(crate) fn discard_unsubmitted(&mut self) {
+        self.staged.clear();
+    }
+}
+
+/// Decides whether a wake source contributes to a surface's 2D SWE wake domain.
+/// Entity-anchored wakes simulate a world-physical fluid domain shared across all views, so
+/// vessels are filtered strictly by world-physical `RenderLayers` intersection (preventing a
+/// probe or reflection camera's `ViewVisibility` from starving/poisoning the shared wake).
+/// Camera-anchored wakes are already per-view and honor `view_vis.sees(...)`.
+#[must_use]
+pub(crate) fn wake_vessel_accepted(
+    anchor: WaterWakeAnchor3d,
+    view_vis: &ViewVisibility,
+    surface_layers: RenderLayers,
+    vessel_entity: Entity,
+    vessel_layers: RenderLayers,
+) -> bool {
+    if !vessel_layers.intersects(surface_layers) {
+        return false;
+    }
+    match anchor {
+        WaterWakeAnchor3d::Entity => true,
+        WaterWakeAnchor3d::Camera => view_vis.sees(vessel_entity, vessel_layers),
     }
 }
 
@@ -949,10 +1039,13 @@ impl WakeDomainGpu {
             pass.dispatch_workgroups(rx, ry, rz);
         });
 
+        let packet = gpu.frame_packet();
+        let target_key = (packet.target().logical_id(), packet.presentation_stamp());
         if run_sim {
-            self.lifecycle.mark_stepped(active_origin);
+            self.lifecycle
+                .mark_stepped(target_key, active_origin, substeps > 0);
         } else {
-            self.lifecycle.touch();
+            self.lifecycle.touch(target_key);
         }
 
         let min_x = active_origin[0] as f64 * dx;
@@ -979,19 +1072,41 @@ impl WakeDomainPool {
         self.domains.clear();
     }
 
-    pub(super) fn finish_frame(&mut self, submitted: bool, committed_frame: u64) {
+    pub(super) fn clear_stepped(&mut self) {
         for dom in self.domains.values_mut() {
-            dom.lifecycle.settle(submitted, committed_frame);
+            dom.lifecycle.clear_stepped();
         }
+    }
+
+    pub(super) fn finish_target(
+        &mut self,
+        target: TargetKey,
+        submitted: bool,
+        committed_frame: u64,
+    ) {
+        for dom in self.domains.values_mut() {
+            dom.lifecycle
+                .finish_target(target, submitted, committed_frame);
+        }
+    }
+
+    pub(super) fn finish_frame(&mut self, submitted: bool, committed_frame: u64) {
         if submitted {
+            for dom in self.domains.values_mut() {
+                dom.lifecycle.clear_stepped();
+            }
             let next_frame = committed_frame.saturating_add(1);
             self.prune_idle(next_frame, crate::GpuRetentionPolicy::TRANSIENT);
+        } else {
+            for dom in self.domains.values_mut() {
+                dom.lifecycle.discard_unsubmitted();
+            }
         }
     }
 
     pub(super) fn prune_idle(&mut self, frame: u64, policy: crate::GpuRetentionPolicy) {
         self.domains
-            .retain(|_, dom| !policy.expired(frame, dom.lifecycle.last_use));
+            .retain(|_, dom| !policy.expired(frame, dom.lifecycle.effective_last_use(frame)));
     }
 
     fn evict_idle_for_budget(&mut self, needed_bytes: u64) {
@@ -999,7 +1114,7 @@ impl WakeDomainPool {
             let victim = self
                 .domains
                 .iter()
-                .filter(|(_, dom)| !dom.lifecycle.staged.touched)
+                .filter(|(_, dom)| !dom.lifecycle.is_touched())
                 .min_by_key(|(_, dom)| dom.lifecycle.last_use)
                 .map(|(&key, _)| key);
             let Some(victim) = victim else {
@@ -1017,6 +1132,8 @@ impl WakeDomainPool {
         resolution: u32,
         frame: u64,
     ) -> Option<&mut WakeDomainGpu> {
+        let packet = gpu.frame_packet();
+        let target_key = (packet.target().logical_id(), packet.presentation_stamp());
         if self
             .domains
             .get(&key)
@@ -1034,7 +1151,7 @@ impl WakeDomainPool {
             );
         }
         let dom = self.domains.get_mut(&key)?;
-        dom.lifecycle.touch();
+        dom.lifecycle.touch(target_key);
         Some(dom)
     }
 }
@@ -1374,7 +1491,23 @@ mod tests {
     }
 
     #[test]
-    fn wake_domain_key_shares_entity_anchored_wakes_and_stages_commit_rollback() {
+    fn wake_domain_key_shares_entity_anchored_wakes_and_isolates_targets_busy() {
+        let mut world = nara_ecs::World::new();
+        let cam = world.spawn_empty().id();
+        let mk_target = || -> TargetKey {
+            let p = crate::gpu::test_frame(
+                &world,
+                [(
+                    cam,
+                    nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+                )],
+            );
+            (p.target().logical_id(), p.presentation_stamp())
+        };
+        let t1 = mk_target();
+        let t2 = mk_target();
+        assert_ne!(t1, t2);
+
         let e = Entity::from_bits(42);
         let v1 = RenderViewId::try_acquire().unwrap();
         let v2 = RenderViewId::try_acquire().unwrap();
@@ -1390,34 +1523,100 @@ mod tests {
         );
 
         let mut life = WakeDomainLifecycle::new(5);
-        // First view steps & clears; second view in same submission skips simulation.
+        // Target 1 steps & clears, then fails with TargetsBusy -> finish_target(t1, false).
         let (run1, _, _, clear1, origin1) = life.plan_step([10, 20], 128, false);
         assert!(run1 && clear1 && origin1 == [10, 20]);
-        life.mark_stepped(origin1);
-        let (run2, _, _, clear2, origin2) = life.plan_step([10, 20], 128, false);
-        assert!(!run2 && !clear2 && origin2 == [10, 20]);
+        life.mark_stepped(t1, origin1, true);
+        let (run_same, _, _, clear_same, origin_same) = life.plan_step([10, 20], 128, false);
+        assert!(!run_same && !clear_same && origin_same == [10, 20]);
 
-        // Abort rolls back origin_texel, initialized, last_use, and stepped_this_frame.
-        life.settle(false, 5);
+        life.finish_target(t1, false, 6);
         assert!(!life.initialized);
         assert_eq!(life.origin_texel, [0, 0]);
-        assert!(!life.stepped_this_frame);
+        assert!(!life.is_stepped());
 
-        // Retry & submit commits origin_texel & initialized atomically.
-        let (run_retry, _, _, clear_retry, _) = life.plan_step([10, 20], 128, false);
-        assert!(run_retry && clear_retry);
-        life.mark_stepped([10, 20]);
-        life.settle(true, 6);
+        // Surviving sibling Target 2 re-records wake_clear_strips & wake_swe and commits!
+        let (run2, _, _, clear2, origin2) = life.plan_step([10, 20], 128, false);
+        assert!(run2 && clear2 && origin2 == [10, 20]);
+        life.mark_stepped(t2, origin2, true);
+        // Real Renderer order: finish_frame_extraction(true) clears stepped, then finish_target(t2, true).
+        life.clear_stepped();
+        assert!(!life.is_stepped());
+        assert_eq!(life.effective_last_use(6), 6);
+        life.finish_target(t2, true, 6);
         assert!(life.initialized);
         assert_eq!(life.origin_texel, [10, 20]);
         assert_eq!(life.last_use, 6);
-        assert!(!life.stepped_this_frame);
+
+        // Whole-frame abort discards staged entries without committing.
+        let (run_abort, _, _, _, origin_abort) = life.plan_step([30, 40], 128, false);
+        assert!(run_abort);
+        life.mark_stepped(t1, origin_abort, true);
+        life.discard_unsubmitted();
+        assert_eq!(life.origin_texel, [10, 20]);
+        assert!(!life.is_stepped());
 
         // Paused/empty/readout-only vessel upload guard.
         assert!(!should_upload_wake_vessels(true, 0, 4));
         assert!(!should_upload_wake_vessels(false, 2, 4));
         assert!(!should_upload_wake_vessels(true, 2, 0));
         assert!(should_upload_wake_vessels(true, 2, 4));
+    }
+
+    #[test]
+    fn zero_dt_view_does_not_freeze_later_live_view_and_entity_anchor_isolates_view_visibility() {
+        let mut world = nara_ecs::World::new();
+        let cam = world.spawn_empty().id();
+        let packet = crate::gpu::test_frame(
+            &world,
+            [(
+                cam,
+                nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+            )],
+        );
+        let t1: TargetKey = (packet.target().logical_id(), packet.presentation_stamp());
+
+        let mut life = WakeDomainLifecycle::new(1);
+        // View 0 is a 0-dt reflection/probe view (substeps == 0): it clears the fresh domain
+        // without setting stepped=true so View 1 can still advance the simulation.
+        let (run0, _, _, clear0, origin0) = life.plan_step([4, 8], 128, false);
+        assert!(run0 && clear0);
+        life.mark_stepped(t1, origin0, false); // substeps == 0
+        assert!(!life.is_stepped());
+        assert!(life.effective_initialized());
+
+        // View 1 is the live gameplay view (substeps > 0): it MUST still run simulation,
+        // and MUST NOT redundantly re-clear what View 0 already cleared.
+        let (run1, dx1, dz1, clear1, origin1) = life.plan_step([4, 8], 128, false);
+        assert!(run1 && !clear1 && dx1 == 0 && dz1 == 0 && origin1 == [4, 8]);
+        life.mark_stepped(t1, origin1, true); // substeps > 0
+        assert!(life.is_stepped());
+
+        // View 2 in the same frame skips double-stepping.
+        let (run2, _, _, clear2, _) = life.plan_step([4, 8], 128, false);
+        assert!(!run2 && !clear2);
+
+        // Layer / ViewVisibility isolation:
+        // Probe view only sees layer 2, while boat and water live on layer 1 (DEFAULT).
+        let layer1 = RenderLayers::layer(0);
+        let layer2 = RenderLayers::layer(1);
+        let mut probe_view = packet.views()[0];
+        probe_view.view_layers = nara_render_core::RenderLayerMask::from_bits(layer2.bits());
+        let probe_vis = ViewVisibility::capture(&world, &probe_view);
+        let boat = world.spawn_empty().id();
+        assert!(!probe_vis.sees(boat, layer1));
+        assert!(
+            wake_vessel_accepted(WaterWakeAnchor3d::Entity, &probe_vis, layer1, boat, layer1),
+            "Entity-anchored wake must accept world-physical vessels intersecting surface_layers even when probe view hides them"
+        );
+        assert!(
+            !wake_vessel_accepted(WaterWakeAnchor3d::Entity, &probe_vis, layer1, boat, layer2),
+            "Entity-anchored wake must still reject vessels on disjoint render_layers"
+        );
+        assert!(
+            !wake_vessel_accepted(WaterWakeAnchor3d::Camera, &probe_vis, layer1, boat, layer1),
+            "Camera-anchored per-view wake continues to honor ViewVisibility"
+        );
     }
 
     #[test]

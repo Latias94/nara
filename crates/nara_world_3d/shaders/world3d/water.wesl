@@ -178,7 +178,9 @@ struct WaterLighting {
 
 @if(!WATER_REACTIVE)
 fn water_fresnel_rough(f0: vec3f, nov: f32, roughness: f32) -> vec3f {
-    let max_f = max(vec3f(1.0 - roughness), f0);
+    // Use microfacet alpha = roughness^2 so smooth dielectric water preserves physical grazing
+    // Fresnel reflectance while rough/distant water still damps cleanly toward f0.
+    let max_f = max(vec3f(1.0 - roughness * roughness), f0);
     return f0 + (max_f - f0) * pow(clamp(1.0 - nov, 0.0, 1.0), 5.0);
 }
 

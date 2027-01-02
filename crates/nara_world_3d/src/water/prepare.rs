@@ -423,6 +423,7 @@ impl WaterFeature3d {
         if self.device.pending.is_empty() {
             return Ok(());
         }
+        self.water_bearing_targets.insert(target_key);
         let (Some(color), Some(depth)) = (view.opaque_scene_color, view.opaque_depth) else {
             return Err(WgpuRenderError::InvalidTarget(
                 "Water3d requires opaque color and depth snapshots",
@@ -515,8 +516,13 @@ impl WaterFeature3d {
                     f64::from(sanitized.domain_size_m),
                     caps.max_vessels,
                     |src| {
-                        view_vis.sees(src.entity, src.render_layers)
-                            && src.render_layers.intersects(surface_layers)
+                        wake::wake_vessel_accepted(
+                            sanitized.anchor,
+                            view_vis,
+                            surface_layers,
+                            src.entity,
+                            src.render_layers,
+                        )
                     },
                     &mut self.wake_vessel_candidates,
                     &mut self.wake_vessel_scratch,

@@ -143,6 +143,9 @@ impl RenderFeature3d for SweProbe {
     ) -> Result<(), WgpuRenderError> {
         self.inner.draw(pass, board)
     }
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.inner.finish_target(frame, submitted);
+    }
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.inner.finish_frame_extraction(submitted);
     }
@@ -717,10 +720,12 @@ fn shallow_water_2b_multi_view_steps_domain_once_per_frame() {
             .unwrap()
             .unwrap();
             harness.frame += 1;
-            let _ = harness
+            let (_output, report) = harness
                 .renderer
                 .render_to_image(&world, &RenderInput::capture(&world, packet))
                 .unwrap();
+            poll_gpu(&harness.gpu, report.submission.clone(), TIMEOUT).unwrap();
+            harness.renderer.poll_gpu().unwrap();
             harness.renderer.check_errors().unwrap();
         }
         harness

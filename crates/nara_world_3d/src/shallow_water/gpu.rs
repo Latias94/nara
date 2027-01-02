@@ -2,10 +2,15 @@ use std::{collections::HashMap, hash::Hash, num::NonZeroU64};
 
 use bytemuck::{Pod, Zeroable};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::gpu::{
-    GpuAllocationId, GpuByteBudget, GpuByteReservation, GpuEpoch, RenderBudgetPreset,
-    WgpuRenderError, bind_group,
+use nara_render_core::{
+    RenderPresentationStamp, RenderTarget,
+    gpu::{
+        GpuAllocationId, GpuByteBudget, GpuByteReservation, GpuEpoch, RenderBudgetPreset,
+        WgpuRenderError, bind_group,
+    },
 };
+
+pub(crate) type TargetKey = (RenderTarget, RenderPresentationStamp);
 
 use crate::{
     gpu::{
@@ -60,8 +65,9 @@ pub(crate) fn is_cacheable_allocation(id: Option<GpuAllocationId>) -> bool {
 }
 
 pub(crate) struct ScopedBindGroupCache<K, V = wgpu::BindGroup> {
-    entries: HashMap<K, V>,
+    entries: HashMap<K, (V, u64)>,
     capacity: usize,
+    clock: u64,
 }
 
 impl<K, V> Default for ScopedBindGroupCache<K, V> {
@@ -76,16 +82,18 @@ impl<K, V> ScopedBindGroupCache<K, V> {
         Self {
             entries: HashMap::new(),
             capacity,
+            clock: 0,
         }
     }
 
-    pub(crate) fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
-        self.entries.retain(f);
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        self.entries.retain(|k, (v, _)| f(k, v));
     }
 
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.clock = 0;
     }
 
     #[cfg(test)]
@@ -94,7 +102,7 @@ impl<K, V> ScopedBindGroupCache<K, V> {
     }
 }
 
-impl<K: Eq + Hash, V: Clone> ScopedBindGroupCache<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone> ScopedBindGroupCache<K, V> {
     pub(crate) fn get_or_create(
         &mut self,
         key: K,
@@ -104,15 +112,26 @@ impl<K: Eq + Hash, V: Clone> ScopedBindGroupCache<K, V> {
         if !cacheable {
             return create();
         }
-        if let Some(hit) = self.entries.get(&key) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some((hit, last_used)) = self.entries.get_mut(&key) {
+            *last_used = stamp;
             return hit.clone();
         }
         let value = create();
         if self.capacity > 0 {
-            if self.entries.len() >= self.capacity {
-                self.entries.clear();
+            while self.entries.len() >= self.capacity {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
             }
-            self.entries.insert(key, value.clone());
+            self.entries.insert(key, (value.clone(), stamp));
         }
         value
     }
@@ -465,14 +484,30 @@ impl ShallowWaterGridIbo {
     }
 }
 
-/// Submission-staged mutations for [`ShallowWaterDomainGpu`] so aborted submissions or transient
-/// preparation errors roll back cleanly without corrupting committed residency/init state.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct ShallowWaterStagedState {
+/// Per-target staged mutations for [`ShallowWaterDomainGpu`] so `TargetsBusy` encoder discards,
+/// aborted submissions, or transient preparation errors roll back strictly the failed target's
+/// state without corrupting sibling targets or committed residency/init state.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ShallowWaterStagedEntry {
+    pub target: TargetKey,
     pub initialized: Option<bool>,
     pub reset_revision: Option<u32>,
     pub bed: Option<(BedBakeKey, Vec<f32>)>,
     pub touched: bool,
+    pub stepped: bool,
+}
+
+impl ShallowWaterStagedEntry {
+    fn new(target: TargetKey) -> Self {
+        Self {
+            target,
+            initialized: None,
+            reset_revision: None,
+            bed: None,
+            touched: false,
+            stepped: false,
+        }
+    }
 }
 
 /// Pure CPU-testable committed/staged lifecycle tracker mirrored inside [`ShallowWaterDomainGpu`].
@@ -483,7 +518,7 @@ pub(super) struct ShallowWaterDomainLifecycle {
     pub bed_key: Option<BedBakeKey>,
     pub bed: Vec<f32>,
     pub last_use: u64,
-    pub staged: ShallowWaterStagedState,
+    pub staged: Vec<ShallowWaterStagedEntry>,
 }
 
 impl ShallowWaterDomainLifecycle {
@@ -494,64 +529,122 @@ impl ShallowWaterDomainLifecycle {
             bed_key: None,
             bed: vec![0.0; (resolution * resolution) as usize],
             last_use: frame,
-            staged: ShallowWaterStagedState::default(),
+            staged: Vec::new(),
         }
     }
 
+    fn entry_mut(&mut self, target: TargetKey) -> &mut ShallowWaterStagedEntry {
+        if let Some(pos) = self.staged.iter().position(|e| e.target == target) {
+            return &mut self.staged[pos];
+        }
+        self.staged.push(ShallowWaterStagedEntry::new(target));
+        self.staged.last_mut().expect("pushed staged entry")
+    }
+
     pub(super) fn effective_initialized(&self) -> bool {
-        self.staged.initialized.unwrap_or(self.initialized)
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.initialized)
+            .unwrap_or(self.initialized)
     }
 
     pub(super) fn effective_reset_revision(&self) -> u32 {
-        self.staged.reset_revision.unwrap_or(self.reset_revision)
+        self.staged
+            .iter()
+            .rev()
+            .find_map(|e| e.reset_revision)
+            .unwrap_or(self.reset_revision)
     }
 
     pub(super) fn effective_bed_key(&self) -> Option<BedBakeKey> {
         self.staged
-            .bed
-            .as_ref()
-            .map(|(key, _)| *key)
+            .iter()
+            .rev()
+            .find_map(|e| e.bed.as_ref().map(|(key, _)| *key))
             .or(self.bed_key)
     }
 
     pub(super) fn effective_bed(&self) -> &[f32] {
         self.staged
-            .bed
-            .as_ref()
-            .map_or(&self.bed, |(_, bed)| bed.as_slice())
+            .iter()
+            .rev()
+            .find_map(|e| e.bed.as_ref().map(|(_, bed)| bed.as_slice()))
+            .unwrap_or(&self.bed)
     }
 
-    pub(super) fn stage_bed(&mut self, key: BedBakeKey, bed: Vec<f32>) {
-        self.staged.bed = Some((key, bed));
+    pub(super) fn is_stepped(&self) -> bool {
+        self.staged.iter().any(|e| e.stepped)
     }
 
-    pub(super) fn stage_step(&mut self, reset_revision: u32) {
-        self.staged.initialized = Some(true);
-        self.staged.reset_revision = Some(reset_revision);
+    pub(super) fn is_touched(&self) -> bool {
+        self.staged.iter().any(|e| e.touched)
     }
 
-    pub(super) fn touch(&mut self) {
-        self.staged.touched = true;
+    pub(super) fn effective_last_use(&self, current_frame: u64) -> u64 {
+        if self.is_touched() {
+            current_frame
+        } else {
+            self.last_use
+        }
     }
 
-    pub(super) fn settle(&mut self, submitted: bool, committed_frame: u64) {
-        let staged = std::mem::take(&mut self.staged);
-        if !submitted {
-            return;
+    pub(super) fn stage_bed(&mut self, target: TargetKey, key: BedBakeKey, bed: Vec<f32>) {
+        self.entry_mut(target).bed = Some((key, bed));
+    }
+
+    pub(super) fn stage_step(&mut self, target: TargetKey, reset_revision: u32, stepped: bool) {
+        let entry = self.entry_mut(target);
+        entry.initialized = Some(true);
+        entry.reset_revision = Some(reset_revision);
+        if stepped {
+            entry.stepped = true;
         }
-        if let Some(init) = staged.initialized {
-            self.initialized = init;
+    }
+
+    pub(super) fn touch(&mut self, target: TargetKey) {
+        self.entry_mut(target).touched = true;
+    }
+
+    pub(super) fn clear_stepped(&mut self) {
+        for entry in &mut self.staged {
+            entry.stepped = false;
         }
-        if let Some(rev) = staged.reset_revision {
-            self.reset_revision = rev;
+    }
+
+    pub(super) fn finish_target(
+        &mut self,
+        target: TargetKey,
+        submitted: bool,
+        committed_frame: u64,
+    ) {
+        let mut idx = 0;
+        while idx < self.staged.len() {
+            if self.staged[idx].target == target {
+                let entry = self.staged.remove(idx);
+                if submitted {
+                    if let Some(init) = entry.initialized {
+                        self.initialized = init;
+                    }
+                    if let Some(rev) = entry.reset_revision {
+                        self.reset_revision = rev;
+                    }
+                    if let Some((key, bed)) = entry.bed {
+                        self.bed_key = Some(key);
+                        self.bed = bed;
+                    }
+                    if entry.touched {
+                        self.last_use = committed_frame;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
         }
-        if let Some((key, bed)) = staged.bed {
-            self.bed_key = Some(key);
-            self.bed = bed;
-        }
-        if staged.touched {
-            self.last_use = committed_frame;
-        }
+    }
+
+    pub(super) fn discard_unsubmitted(&mut self) {
+        self.staged.clear();
     }
 }
 
@@ -965,6 +1058,15 @@ impl ShallowWaterDomainGpu {
         Ok(())
     }
 
+    pub(super) fn prune_dead_bind_groups(&mut self) {
+        self.surface_groups.retain(|((c, d), u), _| {
+            c.is_cacheable() && d.is_cacheable() && is_cacheable_allocation(Some(*u))
+        });
+        self.reactive_groups.retain(|&(u, rv), _| {
+            is_cacheable_allocation(Some(u)) && is_cacheable_allocation(Some(rv))
+        });
+    }
+
     pub(super) fn surface_bind_group(
         &mut self,
         device: &wgpu::Device,
@@ -976,8 +1078,9 @@ impl ShallowWaterDomainGpu {
     ) -> wgpu::BindGroup {
         let (color, color_id) = scene;
         let (depth, depth_id) = depth;
-        self.surface_groups
-            .retain(|((c, d), u), _| c.is_cacheable() && d.is_cacheable() && u.is_live());
+        self.surface_groups.retain(|((c, d), u), _| {
+            c.is_cacheable() && d.is_cacheable() && is_cacheable_allocation(Some(*u))
+        });
         let color_key = ScopedViewBindKey::new(color.clone(), color_id);
         let depth_key = ScopedViewBindKey::new(depth.clone(), depth_id);
         let cacheable = color_key.is_cacheable()
@@ -1044,7 +1147,11 @@ impl ShallowWaterDomainGpu {
                         texture_entry(2, bed_view),
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: reactive_view_buf.as_entire_binding(),
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: reactive_view_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(size_of::<ReactiveViewUniform>() as u64),
+                            }),
                         },
                     ],
                 )
@@ -1348,7 +1455,7 @@ impl ShallowWaterGpuState {
             let victim = self
                 .domains
                 .iter()
-                .filter(|&(e, dom)| !dom.lifecycle.staged.touched && !active_entities.contains(e))
+                .filter(|&(e, dom)| !dom.lifecycle.is_touched() && !active_entities.contains(e))
                 .min_by_key(|&(&e, dom)| (dom.lifecycle.last_use, e))
                 .map(|(&e, _)| e);
             let Some(victim) = victim else {
@@ -1509,39 +1616,106 @@ mod tests {
     }
 
     #[test]
-    fn staged_lifecycle_rolls_back_on_abort_and_commits_on_submit() {
+    fn scoped_bind_group_cache_evicts_lru_without_clear_all_cliff() {
+        let mut cache: ScopedBindGroupCache<u32, u32> = ScopedBindGroupCache::new(3);
+        let mut creates = 0u32;
+        let fetch = |cache: &mut ScopedBindGroupCache<u32, u32>, creates: &mut u32, k: u32| {
+            cache.get_or_create(k, true, || {
+                *creates += 1;
+                k * 10 + *creates
+            })
+        };
+        let v1 = fetch(&mut cache, &mut creates, 1);
+        let v2 = fetch(&mut cache, &mut creates, 2);
+        let v3 = fetch(&mut cache, &mut creates, 3);
+        assert_eq!(cache.len(), 3);
+        // Touch key 1 so key 2 becomes the least-recently-used entry.
+        assert_eq!(fetch(&mut cache, &mut creates, 1), v1);
+        // Inserting key 4 must evict ONLY key 2, keeping keys 1 and 3 warm!
+        let _v4 = fetch(&mut cache, &mut creates, 4);
+        assert_eq!(cache.len(), 3);
+        let before_hits = creates;
+        assert_eq!(fetch(&mut cache, &mut creates, 1), v1);
+        assert_eq!(fetch(&mut cache, &mut creates, 3), v3);
+        assert_eq!(creates, before_hits, "hot keys 1 and 3 must remain cached");
+        // Key 2 was evicted so fetching it recreates it (not v2).
+        let v2_new = fetch(&mut cache, &mut creates, 2);
+        assert_ne!(v2_new, v2);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn staged_lifecycle_isolates_targets_busy_discard_and_surviving_sibling() {
+        let mut world = nara_ecs::World::new();
+        let cam = world.spawn_empty().id();
+        let mk_target = || -> TargetKey {
+            let p = crate::gpu::test_frame(
+                &world,
+                [(
+                    cam,
+                    nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+                )],
+            );
+            (p.target().logical_id(), p.presentation_stamp())
+        };
+        let t1 = mk_target();
+        let t2 = mk_target();
+        assert_ne!(t1, t2);
+
         let mut life = ShallowWaterDomainLifecycle::new(4, 1, 10);
-        let key = BedBakeKey {
+        let key1 = BedBakeKey {
             resolution: 4,
             size_bits: [16.0_f32.to_bits(), 16.0_f32.to_bits()],
             terrain_hash: 42,
             barrier_hash: 7,
         };
-        life.stage_bed(key, vec![1.5; 16]);
-        life.stage_step(2);
-        life.touch();
-        assert!(life.effective_initialized());
-        assert_eq!(life.effective_reset_revision(), 2);
-        assert_eq!(life.effective_bed_key(), Some(key));
+        let key2 = BedBakeKey {
+            resolution: 4,
+            size_bits: [16.0_f32.to_bits(), 16.0_f32.to_bits()],
+            terrain_hash: 99,
+            barrier_hash: 11,
+        };
 
-        // Abort submission: committed state must stay untouched!
-        life.settle(false, 11);
-        assert!(!life.initialized);
-        assert_eq!(life.reset_revision, 1);
-        assert_eq!(life.bed_key, None);
-        assert_eq!(life.last_use, 10);
+        // Target 1 prepares bed + init + step, then fails with TargetsBusy -> finish_target(t1, false).
+        life.touch(t1);
+        life.stage_bed(t1, key1, vec![1.5; 16]);
+        life.stage_step(t1, 2, true);
+        assert!(life.effective_initialized());
+        assert!(life.is_stepped());
+        assert_eq!(life.effective_bed_key(), Some(key1));
+
+        life.finish_target(t1, false, 11);
+        // Target 1's dropped GPU commands must NOT hide bed upload, init_fill, or step from Target 2!
+        assert!(!life.effective_initialized());
+        assert!(!life.is_stepped());
+        assert_eq!(life.effective_bed_key(), None);
+        assert_eq!(life.effective_reset_revision(), 1);
         assert_eq!(life.bed[0], 0.0);
 
-        // Retry and commit submission: all staged fields commit atomically!
-        life.stage_bed(key, vec![1.5; 16]);
-        life.stage_step(2);
-        life.touch();
-        life.settle(true, 11);
+        // Surviving sibling Target 2 re-records bed + init + step, then commits!
+        life.touch(t2);
+        life.stage_bed(t2, key2, vec![2.25; 16]);
+        life.stage_step(t2, 2, true);
+        // Simulate real Renderer order: finish_frame_extraction(true) clears stepped, then finish_target(t2, true).
+        life.clear_stepped();
+        assert!(!life.is_stepped());
+        assert_eq!(life.effective_last_use(11), 11);
+        life.finish_target(t2, true, 11);
         assert!(life.initialized);
         assert_eq!(life.reset_revision, 2);
-        assert_eq!(life.bed_key, Some(key));
+        assert_eq!(life.bed_key, Some(key2));
         assert_eq!(life.last_use, 11);
-        assert_eq!(life.bed[0], 1.5);
+        assert_eq!(life.bed[0], 2.25);
+
+        // Whole-frame abort discards all staged targets without committing.
+        life.touch(t1);
+        life.stage_bed(t1, key1, vec![9.0; 16]);
+        life.stage_step(t1, 3, true);
+        life.discard_unsubmitted();
+        assert!(!life.is_stepped());
+        assert_eq!(life.reset_revision, 2);
+        assert_eq!(life.bed_key, Some(key2));
+        assert_eq!(life.bed[0], 2.25);
 
         // Idle grace period: GpuRetentionPolicy::TRANSIENT keeps idle domains across brief culls
         // and only expires after evict_idle_submissions committed frames without touches.

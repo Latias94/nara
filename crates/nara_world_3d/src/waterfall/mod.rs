@@ -859,7 +859,11 @@ impl RenderFeature3d for WaterfallFeature3d {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: reactive_view_buf.as_entire_binding(),
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &reactive_view_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(size_of::<ReactiveViewUniform>() as u64),
+                                }),
                             },
                         ],
                     )

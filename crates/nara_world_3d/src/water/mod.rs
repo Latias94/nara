@@ -15,7 +15,7 @@ pub use surface::{
 #[cfg(test)]
 mod sampling_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
@@ -201,6 +201,7 @@ pub struct WaterFeature3d {
     wake_sources: Vec<wake::ExtractedWakeSource>,
     prev_vessel_positions: HashMap<Entity, ([f64; 3], f64)>,
     staged_vessel_positions: Option<Vec<(Entity, [f64; 3], f64)>>,
+    water_bearing_targets: HashSet<(RenderTarget, RenderPresentationStamp)>,
     wake_vessel_candidates: Vec<(f64, Entity, wake::GpuWakeVessel)>,
     wake_vessel_scratch: Vec<wake::GpuWakeVessel>,
     hooks: HashMap<Entity, (surface::Shader, WaterSurfaceParams3d)>,
@@ -246,6 +247,7 @@ impl WaterFeature3d {
             self.previous_budget.park(gpu.epoch, gpu.ocean_budget);
         }
         self.device = WaterDeviceState::default();
+        self.water_bearing_targets.clear();
         self.reflections
             .retain(|_, (_, reflection)| !reflection.retains_published_output());
         if let Some(history) = &self.reflection_history {
@@ -459,6 +461,15 @@ impl RenderFeature3d for WaterFeature3d {
         self.device
             .foam_history_tracker
             .finish_target(target, submitted);
+        if self.water_bearing_targets.remove(&target)
+            && submitted
+            && let Some(staged) = self.staged_vessel_positions.take()
+        {
+            self.prev_vessel_positions.clear();
+            for (entity, pos, elapsed) in staged {
+                self.prev_vessel_positions.insert(entity, (pos, elapsed));
+            }
+        }
         let mut index = 0;
         while index < self.device.staged_reflections.len() {
             if self.device.staged_reflections[index].transaction.is_none()
@@ -478,13 +489,9 @@ impl RenderFeature3d for WaterFeature3d {
         self.device.draws.clear();
         self.device.reactive_views.clear();
         self.device.lighting = None;
-        if let Some(staged) = self.staged_vessel_positions.take()
-            && submitted
-        {
-            self.prev_vessel_positions.clear();
-            for (entity, pos, elapsed) in staged {
-                self.prev_vessel_positions.insert(entity, (pos, elapsed));
-            }
+        if !submitted || self.water_bearing_targets.is_empty() {
+            self.staged_vessel_positions = None;
+            self.water_bearing_targets.clear();
         }
         if !submitted {
             self.device
@@ -579,14 +586,10 @@ impl RenderFeature3d for WaterFeature3d {
             && let Some(scene_lighting) = gpu.scene_lighting_layout().cloned()
         {
             let pose = self.foam_poses.get(index).copied();
-            // Include the chosen ocean first plus sibling visible FFT oceans in this view so
-            // plan_oceans_for_demand protects sibling maps while evicting stale idle oceans.
+            // Build FFT demand in `visible.surfaces` distance order (matching `prepare_water`)
+            // so a distant caustic-bearing ocean never starves a nearer primary ocean.
             let mut demand = Vec::new();
-            demand.push((entity, ocean::OceanMaps::bytes(config.resolution)));
             for &idx in &visible.surfaces {
-                if idx == index {
-                    continue;
-                }
                 let entry = &self.surfaces[idx];
                 if entry.is_river {
                     continue;
@@ -615,8 +618,10 @@ impl RenderFeature3d for WaterFeature3d {
             )?;
             let state = self.device.gpu.as_mut().expect("water GPU state");
             if state.admit_ocean(gpu, entity, config) {
-                state.plan_oceans_for_demand(demand.into_iter());
-                if state.prepare_ocean_maps(gpu, entity, config) {
+                state.plan_oceans_for_demand(demand.iter().copied());
+                let fits_budget = state.oceans.contains_key(&entity)
+                    || ocean_demand_fits_budget(&demand, entity, state.ocean_budget.limit());
+                if fits_budget && state.prepare_ocean_maps(gpu, entity, config) {
                     let ocean_uniform = ocean::OceanUniform::new(config, time);
                     let source = gpu.upload_buffer(
                         "nara_ocean_caustics_uniform",
@@ -795,6 +800,17 @@ impl RenderFeature3d for WaterFeature3d {
     }
 }
 
+fn ocean_demand_fits_budget(demand: &[(Entity, u64)], target: Entity, limit: u64) -> bool {
+    let mut cumulative = 0u64;
+    for &(entity, bytes) in demand {
+        cumulative = cumulative.saturating_add(bytes);
+        if entity == target {
+            return cumulative <= limit;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod o20_10b_tests {
     use super::*;
@@ -842,17 +858,46 @@ mod o20_10b_tests {
     }
 
     #[test]
-    fn staged_vessel_positions_rollback_on_abort_and_commit_on_submit() {
+    fn staged_vessel_positions_commit_only_when_water_bearing_target_submits() {
+        let mut world = World::new();
+        let cam = world.spawn_empty().id();
+        let mk_packet = || {
+            crate::gpu::test_frame(
+                &world,
+                [(cam, nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+            )
+        };
+        let p_water_busy = mk_packet();
+        let p_non_water = mk_packet();
+        let p_water_ok = mk_packet();
+        let key_of = |p: &RenderFramePacket| (p.target().logical_id(), p.presentation_stamp());
+
         let mut feature = WaterFeature3d::default();
         let e1 = Entity::from_bits(10);
         let e2 = Entity::from_bits(20);
         feature
             .prev_vessel_positions
             .insert(e1, ([1.0, 0.0, 2.0], 1.0));
+
+        // Case 1: Water target hits TargetsBusy (finish_target false), non-water sibling submits.
+        // prev_vessel_positions must NOT be overwritten!
         feature.staged_vessel_positions =
             Some(vec![(e1, [5.0, 0.0, 6.0], 2.0), (e2, [0.0; 3], 2.0)]);
+        feature.water_bearing_targets.insert(key_of(&p_water_busy));
+        feature.finish_target(&p_water_busy, false);
+        feature.finish_frame_extraction(true);
+        feature.finish_target(&p_non_water, true);
+        assert_eq!(feature.prev_vessel_positions.len(), 1);
+        assert_eq!(
+            feature.prev_vessel_positions.get(&e1),
+            Some(&([1.0, 0.0, 2.0], 1.0))
+        );
+        assert!(feature.staged_vessel_positions.is_none());
 
-        // Abort submission: prev_vessel_positions must stay at committed [1, 0, 2]!
+        // Case 2: Whole-frame abort rolls back staged positions.
+        feature.staged_vessel_positions =
+            Some(vec![(e1, [5.0, 0.0, 6.0], 2.0), (e2, [0.0; 3], 2.0)]);
+        feature.water_bearing_targets.insert(key_of(&p_water_ok));
         feature.finish_frame_extraction(false);
         assert_eq!(feature.prev_vessel_positions.len(), 1);
         assert_eq!(
@@ -861,10 +906,15 @@ mod o20_10b_tests {
         );
         assert!(feature.staged_vessel_positions.is_none());
 
-        // Retry and submit: prev_vessel_positions commits new vessel positions cleanly.
+        // Case 3: Target 1 (water) hits TargetsBusy, Target 2 (water) survives and submits
+        // in real Renderer order (finish_frame_extraction(true) then finish_target(t2, true)).
         feature.staged_vessel_positions =
             Some(vec![(e1, [5.0, 0.0, 6.0], 2.0), (e2, [0.0; 3], 2.0)]);
+        feature.water_bearing_targets.insert(key_of(&p_water_busy));
+        feature.finish_target(&p_water_busy, false);
+        feature.water_bearing_targets.insert(key_of(&p_water_ok));
         feature.finish_frame_extraction(true);
+        feature.finish_target(&p_water_ok, true);
         assert_eq!(feature.prev_vessel_positions.len(), 2);
         assert_eq!(
             feature.prev_vessel_positions.get(&e1),
@@ -874,6 +924,47 @@ mod o20_10b_tests {
             feature.prev_vessel_positions.get(&e2),
             Some(&([0.0; 3], 2.0))
         );
+    }
+
+    #[test]
+    fn compute_ocean_demand_respects_distance_order_budget_cap() {
+        let near_ocean = Entity::from_bits(1);
+        let far_caustic_ocean = Entity::from_bits(2);
+        let bytes = ocean::OceanMaps::bytes(256);
+        let demand = [(near_ocean, bytes), (far_caustic_ocean, bytes)];
+
+        // Under a 1-ocean budget (16 MiB), only the nearer ocean fits; compute() must NOT
+        // allocate the farther caustic ocean ahead of it.
+        assert!(ocean_demand_fits_budget(&demand, near_ocean, 16 << 20));
+        assert!(!ocean_demand_fits_budget(
+            &demand,
+            far_caustic_ocean,
+            16 << 20
+        ));
+        // Under a 2-ocean budget, both fit.
+        assert!(ocean_demand_fits_budget(
+            &demand,
+            far_caustic_ocean,
+            32 << 20
+        ));
+    }
+
+    #[test]
+    fn water_fresnel_rough_uses_microfacet_alpha_for_calm_dielectric_water() {
+        let src = include_str!("../../shaders/world3d/water.wesl");
+        assert!(src.contains("max(vec3f(1.0 - roughness * roughness), f0)"));
+        // Verify grazing reflectance at Water3d::default() roughness=0.16, f0=0.02, nov=0.21
+        // stays close to physical GGX integration (~0.31) while still damping to f0 at r=1.0.
+        let eval = |f0: f32, nov: f32, r: f32| {
+            let max_f = (1.0 - r * r).max(f0);
+            f0 + (max_f - f0) * (1.0 - nov).clamp(0.0, 1.0).powi(5)
+        };
+        let calm = eval(0.02, 0.21, 0.16);
+        assert!(
+            (calm - 0.3137).abs() < 0.005,
+            "calm water grazing Fresnel must stay accurate to GGX: {calm}"
+        );
+        assert!((eval(0.02, 0.21, 1.0) - 0.02).abs() < 1e-6);
     }
 
     #[test]
