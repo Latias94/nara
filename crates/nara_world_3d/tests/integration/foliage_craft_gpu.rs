@@ -387,12 +387,16 @@ fn default_settings_preserve_grass_and_pixel_card_parity() {
         "default grass should fill the meadow, got {green_count} green pixels"
     );
 
-    // Explicitly re-assign default values for all new craft knobs; output must match exactly.
+    // Explicitly re-assign default values for all craft knobs; output must match exactly.
     let mut explicit_defaults = default_settings;
-    explicit_defaults.clump_scale = 0.0;
-    explicit_defaults.clump_strength = 0.0;
-    explicit_defaults.terrain_root_blend = 0.0;
+    explicit_defaults.clump_scale = 1.8;
+    explicit_defaults.clump_strength = 0.45;
+    explicit_defaults.terrain_root_blend = 0.55;
     explicit_defaults.terrain_normal_blend = 0.36;
+    explicit_defaults.blade_arch = 0.45;
+    explicit_defaults.view_tilt = 0.45;
+    explicit_defaults.width_compensation = 0.85;
+    explicit_defaults.wind_wave_sheen = 0.40;
     explicit_defaults.trail_enabled = false;
     explicit_defaults.species_mix = FoliageSpeciesMix3d::default();
     world.get_mut::<FoliageField3d>(field).unwrap().settings = explicit_defaults;
@@ -412,7 +416,21 @@ fn default_settings_preserve_grass_and_pixel_card_parity() {
 
     // P2-20: Setting clump_scale = 0.0 with non-zero clump_strength must disable clumping
     // identically across compute, vertex gust-phase, and fragment AO.
-    let mut disabled_clump = explicit_defaults;
+    let mut unclumped = explicit_defaults;
+    unclumped.clump_scale = 0.0;
+    unclumped.clump_strength = 0.0;
+    world.get_mut::<FoliageField3d>(field).unwrap().settings = unclumped;
+    let img2a = capture.image();
+    let v2a = make_view(
+        img2a,
+        camera,
+        Vec3::new(0.0, 2.2, 6.0),
+        Vec3::new(0.0, 0.3, 0.0),
+        Color::rgb(0.02, 0.03, 0.05),
+    );
+    let (frames_unclumped, _) = capture.draw(&world, &[img2a], &[v2a]);
+
+    let mut disabled_clump = unclumped;
     disabled_clump.clump_scale = 0.0;
     disabled_clump.clump_strength = 0.92;
     disabled_clump.clump_lean_coherence = 0.85;
@@ -427,9 +445,9 @@ fn default_settings_preserve_grass_and_pixel_card_parity() {
     );
     let (frames_disabled_clump, _) = capture.draw(&world, &[img2b], &[v2b]);
     assert!(
-        mean_abs_diff(default_pixels, &frames_disabled_clump[0]) < 0.05,
+        mean_abs_diff(&frames_unclumped[0], &frames_disabled_clump[0]) < 0.05,
         "clump_scale=0.0 with non-zero clump_strength must match unclumped grass identically (diff={})",
-        mean_abs_diff(default_pixels, &frames_disabled_clump[0])
+        mean_abs_diff(&frames_unclumped[0], &frames_disabled_clump[0])
     );
 
     // Pixel-card preset must render cleanly without errors or unwanted SDF discard.
@@ -527,6 +545,9 @@ fn voronoi_clumping_and_terrain_root_blend_rgba_and_indexed_splats() {
         splat_threshold: 0.5,
         use_world_wind: false,
         wind_strength: 0.0,
+        clump_scale: 0.0,
+        clump_strength: 0.0,
+        terrain_root_blend: 0.0,
         root_color: Color::rgb(0.06, 0.25, 0.06),
         tip_color: Color::rgb(0.10, 0.32, 0.08),
         dry_tip_color: Color::rgb(0.10, 0.32, 0.08),
@@ -1402,6 +1423,7 @@ fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
             min_elevation: -2.0,
             use_world_wind: false,
             wind_strength: 0.0,
+            terrain_root_blend: 0.0,
             trail_enabled,
             trail_extent_m: 32.0,
             trail_recovery_seconds: recovery_seconds,
@@ -2295,5 +2317,142 @@ mod gpu_native {
             let error = mean_abs_diff_region(&reference[0], &split[0], EDGE, x, x + 8, 32, 224);
             assert!(error < 2., "seam at x={x}, mean RGB delta {error}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn accumulation_ping_pong_zero_steady_allocs_and_spatial_snow_shelter_contrast() {
+        use nara_core::Vec4;
+        use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d};
+        use nara_world_3d::{SurfaceAccumulation3d, SurfaceAccumulationShelter3d};
+
+        let mut capture = Capture::new(256, 192);
+        let mut world = base_world(false);
+        let camera = spawn_camera(&mut world, MsaaSamples::Off);
+        let hf = Arc::new(Heightfield3dAsset::flat(33, 33, Vec2::splat(24.0), 0.0).unwrap());
+
+        let mut terrain = Terrain3d::new(Arc::clone(&hf));
+        terrain.settings.layers[0] = TerrainLayer3d {
+            base_color: Color::rgb(0.08, 0.24, 0.05),
+            uv_scale: 0.0,
+            ..Default::default()
+        };
+        let terrain_entity = world
+            .spawn((
+                terrain,
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+
+        let grass_settings = FoliageSettings3d {
+            spacing: 0.14,
+            blade_width: 0.095,
+            blade_height_min: 0.45,
+            blade_height_max: 0.72,
+            min_elevation: -1.0,
+            use_world_wind: false,
+            wind_strength: 0.0,
+            terrain_root_blend: 0.65,
+            root_color: Color::rgb(0.03, 0.12, 0.02),
+            tip_color: Color::rgb(0.10, 0.36, 0.05),
+            dry_tip_color: Color::rgb(0.14, 0.34, 0.06),
+            ..Default::default()
+        };
+        world.spawn((
+            FoliageField3d::new(hf)
+                .with_terrain(terrain_entity)
+                .with_settings(grass_settings),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+
+        world.spawn((
+            SurfaceAccumulation3d {
+                cascade_extents_m: [24.0, 48.0, 0.0],
+                accumulation_seconds: Vec4::ZERO,
+                melt_dry_seconds: Vec4::splat(30.0),
+                altitude_snowline_m: -20.0,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+        ));
+        // Shelter the left half (x in [-10, -1]) while leaving the right half (x in [+1, +10]) exposed.
+        world.spawn((
+            SurfaceAccumulationShelter3d {
+                half_extents: Vec3::new(4.5, 0.25, 8.0),
+                feather: 0.25,
+                ..Default::default()
+            },
+            GlobalTransform::from_transform(Transform::from_xyz(-5.5, 2.5, 0.0)),
+        ));
+        let winter = EnvironmentFrame3d {
+            temperature_c: -8.0,
+            moisture: 0.9,
+            precipitation: 1.0,
+            surface_targets: SurfaceAccumulationTargets3d {
+                snow: 1.0,
+                wetness: 0.0,
+                litter: 0.0,
+                frost: 0.8,
+            },
+            ..Default::default()
+        };
+        world.insert_resource(EnvironmentHistory3d::new(winter));
+
+        let image = capture.image();
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let view = make_view_with_id(
+            view_id,
+            image,
+            camera,
+            Vec3::new(0.0, 5.5, 10.0),
+            Vec3::new(0.0, 0.2, 0.0),
+            Color::BLACK,
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+
+        // Warm up both ping-pong accumulation pages and settle 2-page cull bind-group cache.
+        for step in 0..4u64 {
+            extract_interactors(
+                &mut world,
+                Duration::from_millis((step + 1) * 100),
+                Duration::from_millis(100),
+            );
+            capture.draw(&world, &[image], &[view]);
+        }
+
+        // Steady-state ping-pong frames must create ZERO buffers, textures, or bind groups!
+        let mut final_pixels = Vec::new();
+        for step in 4..8u64 {
+            extract_interactors(
+                &mut world,
+                Duration::from_millis((step + 1) * 100),
+                Duration::from_millis(100),
+            );
+            let (mut frames, report) = capture.draw(&world, &[image], &[view]);
+            let work = report.work;
+            assert_eq!(
+                (
+                    work.created_buffer_calls,
+                    work.created_texture_calls,
+                    work.total_bind_group_calls()
+                ),
+                (0, 0, 0),
+                "steady ping-pong frame {step} must perform 0 GPU allocations and 0 bind-group creations"
+            );
+            final_pixels = frames.pop().unwrap();
+        }
+
+        let sheltered = mean_rgb_region(&final_pixels, 256, 28, 100, 72, 168);
+        let exposed = mean_rgb_region(&final_pixels, 256, 156, 228, 72, 168);
+        let sheltered_luma = 0.2126 * sheltered[0] + 0.7152 * sheltered[1] + 0.0722 * sheltered[2];
+        let exposed_luma = 0.2126 * exposed[0] + 0.7152 * exposed[1] + 0.0722 * exposed[2];
+        assert!(
+            exposed_luma > sheltered_luma + 35.0
+                && exposed[0] > sheltered[0] + 35.0
+                && exposed[2] > sheltered[2] + 45.0,
+            "exposed snow meadow must be visibly whiter/brighter than sheltered green meadow: sheltered={sheltered:?}, exposed={exposed:?}"
+        );
     }
 }

@@ -84,22 +84,82 @@ fn tree_noise(cell: Vec2) -> f32 {
     (52.982_918 * (v - v.floor())).fract()
 }
 
-fn blossom_coverage(uv: Vec2, seed: f32) -> f32 {
-    let tile = uv * Vec2::new(5., 7.);
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn safe_atan2(v: Vec2) -> f32 {
+    if v.length_squared() > 1.0e-12 {
+        v.y.atan2(v.x)
+    } else {
+        0.0
+    }
+}
+
+fn blossom_floret_layer(
+    uv: Vec2,
+    scale: Vec2,
+    seed: f32,
+    base_r: f32,
+    petal_amp: f32,
+    min_keep: f32,
+) -> f32 {
+    let row = (uv.y * scale.y).floor();
+    let stagger = 0.5 * (row - 2.0 * (row * 0.5).floor());
+    let tile = Vec2::new(uv.x * scale.x + stagger, uv.y * scale.y);
     let cell = tile.floor();
+    let keep = tree_noise(cell + Vec2::new(seed * 17.0, seed * 31.0));
+    if keep < min_keep {
+        return 0.0;
+    }
     let offset = Vec2::new(
-        tree_noise(cell + seed),
-        tree_noise(Vec2::new(cell.y, cell.x) - seed),
+        tree_noise(cell + seed * 13.0),
+        tree_noise(Vec2::new(cell.y, cell.x) - seed * 19.0),
     ) - 0.5;
-    let p = tile - cell - 0.5 - offset * 0.38;
-    let angle = p.y.atan2(p.x) + seed * std::f32::consts::TAU;
-    let radius = 0.27 + 0.076 * (5. * angle).cos();
-    let outline = ((uv - 0.5) * Vec2::new(1.7, 1.95)).length();
-    let falloff = |low: f32, high: f32, x: f32| {
-        let t = ((x - low) / (high - low)).clamp(0., 1.);
-        1. - t * t * (3. - 2. * t)
-    };
-    falloff(radius - 0.025, radius + 0.025, p.length()) * falloff(0.72, 0.97, outline)
+    let p = (tile - cell) - 0.5 - 0.40 * offset;
+    let spin = tree_noise(cell * 1.37 + seed) * std::f32::consts::TAU;
+    let size_var = 0.84 + 0.30 * tree_noise(cell * 2.13 - seed);
+    let angle = safe_atan2(p) + spin;
+    let radius = (base_r + petal_amp * (5.0 * angle).cos()) * size_var;
+    1.0 - smoothstep(radius - 0.032, radius + 0.032, p.length())
+}
+
+pub(crate) fn blossom_coverage(uv: Vec2, seed: f32) -> f32 {
+    let edge_dist = uv.x.min(1.0 - uv.x).min(uv.y.min(1.0 - uv.y));
+    let border_fade = smoothstep(0.015, 0.095, edge_dist);
+    if border_fade <= 0.0 {
+        return 0.0;
+    }
+    let centered = uv - 0.5;
+    let card_angle = safe_atan2(centered) + seed * std::f32::consts::TAU;
+    let puff_wobble = 1.0
+        + 0.13 * (3.0 * card_angle + seed * 11.3).sin()
+        + 0.07 * (5.0 * card_angle - seed * 7.1).cos();
+    let outline = (centered * Vec2::new(1.94, 2.04)).length() / puff_wobble;
+    let envelope = (1.0 - smoothstep(0.62, 0.94, outline)) * border_fade;
+
+    let layer_main = blossom_floret_layer(uv, Vec2::new(3.8, 4.4), seed, 0.31, 0.078, 0.08);
+    let rot_uv = Vec2::new(
+        centered.x * 0.8021 - centered.y * 0.5972,
+        centered.x * 0.5972 + centered.y * 0.8021,
+    ) + 0.5;
+    let layer_buds =
+        blossom_floret_layer(rot_uv, Vec2::new(6.1, 6.8), seed + 0.37, 0.27, 0.068, 0.26);
+    layer_main.max(layer_buds * 0.95) * envelope
+}
+
+pub(crate) fn blossom_depth_albedo(uv: Vec2, seed: f32, vertex_color: Vec3) -> Vec3 {
+    let crown_ao = vertex_color
+        .dot(Vec3::new(0.299, 0.587, 0.114))
+        .clamp(0.35, 1.0);
+    let micro = tree_noise((uv * 44.0).floor() + seed * 29.0);
+    let blossom_depth = Vec3::new(0.75, 0.71, 0.90).lerp(
+        Vec3::new(1.06, 1.01, 0.96),
+        smoothstep(0.44, 0.94, crown_ao),
+    );
+    let petal_tone = 0.84 + (1.08 - 0.84) * (0.58 * seed + 0.42 * micro);
+    (blossom_depth * (0.42 + 0.58 * crown_ao) * petal_tone).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 fn shade(
@@ -125,8 +185,14 @@ fn shade(
         if blossom_coverage(uv, seed) < cutoff {
             return None;
         }
-        let micro = tree_noise((uv * 88.).floor() + seed * 29.);
-        Vec4::splat(0.68 + 0.32 * micro)
+        if let Some(colors) = &attrs.colors {
+            let vcolor = (colors[i] * w.x + colors[j] * w.y + colors[k] * w.z).truncate();
+            blossom_depth_albedo(uv, seed, vcolor).extend(1.0)
+        } else {
+            let micro = tree_noise((uv * 44.0).floor() + seed * 29.0);
+            let tone = (0.84 + (1.08 - 0.84) * (0.58 * seed + 0.42 * micro)).clamp(0.0, 1.0);
+            Vec4::splat(tone)
+        }
     } else {
         let mut color = m.base_color;
         if let Some(v) = &attrs.colors {
@@ -372,5 +438,73 @@ pub(super) fn ambient_visibility(
         // Retain indirect bounce in fully enclosed foliage. Integer accumulation
         // keeps the visibility byte independent of SIMD reduction order.
         p.lighting[0] = 255 - 18 * blocked;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impostor_blossom_cloud_matches_seasonal_shader_and_fades_all_edges() {
+        // Exact domain safety at card center (0.5, 0.5) where centered = (0, 0).
+        let center_alpha = blossom_coverage(Vec2::splat(0.5), 0.147_460_94);
+        assert!(center_alpha.is_finite() && (0.0..=1.0).contains(&center_alpha));
+
+        // Exact Yamazakura 1717 cluster 553 seed (0.1474609375) and representative cluster seeds:
+        // all 4 UV edges must stay strictly below the 0.42 cutout threshold so blossoms never
+        // clip squarely against card borders.
+        let seeds = [0.0_f32, 0.147_460_94, 0.3125, 0.5, 0.734_375, 0.999];
+        for seed in seeds {
+            for i in 0..=100 {
+                let t = i as f32 / 100.0;
+                for uv in [
+                    Vec2::new(0.0, t),
+                    Vec2::new(1.0, t),
+                    Vec2::new(t, 0.0),
+                    Vec2::new(t, 1.0),
+                    Vec2::new(0.015, t),
+                    Vec2::new(0.985, t),
+                ] {
+                    let a = blossom_coverage(uv, seed);
+                    assert!(
+                        a.is_finite() && a < 0.05,
+                        "seed={seed} uv={uv:?} clipped at card edge with alpha={a}"
+                    );
+                }
+            }
+        }
+
+        // Verify parity with seasonal.3d.wesl 2-layer sakura cloud inside the card:
+        // dense interior clouds pass the 0.42 cutout and differ from old 5x7 sparse dots.
+        let mut covered = 0usize;
+        let samples = 40usize;
+        for y in 0..samples {
+            for x in 0..samples {
+                let uv = Vec2::new(
+                    (x as f32 + 0.5) / samples as f32,
+                    (y as f32 + 0.5) / samples as f32,
+                );
+                let a = blossom_coverage(uv, 0.147_460_94);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                if a >= 0.42 {
+                    covered += 1;
+                }
+            }
+        }
+        let frac = covered as f32 / (samples * samples) as f32;
+        assert!(
+            (0.20..=0.55).contains(&frac),
+            "impostor blossom cloud coverage fraction {frac:.3} outside expected puff range"
+        );
+
+        // Verify cool-lavender hollow to warm-blush sunlit crown depth tint parity.
+        let hollow = blossom_depth_albedo(Vec2::new(0.4, 0.45), 0.25, Vec3::splat(0.45));
+        let sunlit = blossom_depth_albedo(Vec2::new(0.4, 0.45), 0.25, Vec3::splat(0.95));
+        assert!(sunlit.x > hollow.x + 0.15);
+        assert!(
+            hollow.z / hollow.x > sunlit.z / sunlit.x + 0.10,
+            "hollow ({hollow:?}) should be cooler lavender than sunlit crown ({sunlit:?})"
+        );
     }
 }

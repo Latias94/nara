@@ -187,9 +187,15 @@ pub(crate) fn foliage_envelope(settings: &FoliageSettings3d) -> FoliageEnvelope 
         max_species_height = 1.0;
         max_species_width = if settings.pixel_card_mode { 1.8 } else { 1.0 };
     }
+    let width_comp = finite(settings.width_compensation, 0.85).clamp(0.0, 1.0);
+    let dist_width_mul = if settings.pixel_card_mode {
+        1.0
+    } else {
+        1.0 + 1.25 * width_comp
+    };
     FoliageEnvelope {
         max_height_mul: max_species_height * clump_height_mul,
-        max_width_mul: max_species_width,
+        max_width_mul: max_species_width * dist_width_mul,
         max_bend_mul,
         max_clump_lean,
         has_non_grass_species: has_non_grass_species && !settings.pixel_card_mode,
@@ -381,7 +387,7 @@ impl FoliageEnvelope {
         let minimum = finite(settings.blade_height_min, 0.38).clamp(0.01, 64.0);
         let height =
             finite(settings.blade_height_max, 0.85).clamp(minimum, 64.0) * self.max_height_mul;
-        let width = finite(settings.blade_width, 0.07).clamp(0.002, 16.0) * self.max_width_mul;
+        let width = finite(settings.blade_width, 0.085).clamp(0.002, 16.0) * self.max_width_mul;
         let bend =
             (finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31 + self.max_clump_lean)
                 * self.max_bend_mul;
@@ -433,13 +439,26 @@ mod tests {
     }
 
     #[test]
-    fn default_envelope_preserves_zero_overhead_grass_defaults() {
-        let env = foliage_envelope(&FoliageSettings3d::default());
-        assert_eq!(env.max_height_mul, 1.0);
-        assert_eq!(env.max_width_mul, 1.0);
+    fn default_envelope_preserves_early_z_grass_and_bounds_lush_defaults() {
+        let default = FoliageSettings3d::default();
+        let env = foliage_envelope(&default);
+        assert!((env.max_height_mul - clump_max_height_mul(0.45)).abs() < 1.0e-6);
+        assert!((env.max_width_mul - (1.0 + 1.25 * 0.85)).abs() < 1.0e-6);
         assert_eq!(env.max_bend_mul, 1.0);
-        assert_eq!(env.max_clump_lean, 0.0);
+        assert!((env.max_clump_lean - clump_max_lean(0.45, 0.55)).abs() < 1.0e-6);
         assert!(!env.has_non_grass_species);
+
+        let zero_overhead = foliage_envelope(&FoliageSettings3d {
+            clump_scale: 0.0,
+            clump_strength: 0.0,
+            width_compensation: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(zero_overhead.max_height_mul, 1.0);
+        assert_eq!(zero_overhead.max_width_mul, 1.0);
+        assert_eq!(zero_overhead.max_bend_mul, 1.0);
+        assert_eq!(zero_overhead.max_clump_lean, 0.0);
+        assert!(!zero_overhead.has_non_grass_species);
     }
 
     #[test]
@@ -471,5 +490,393 @@ mod tests {
         });
         assert_eq!(disabled.max_height_mul, 1.0);
         assert_eq!(disabled.max_clump_lean, 0.0);
+    }
+
+    fn cubic_bezier_points(
+        blade_up: Vec3,
+        horiz_vec: Vec3,
+        h: f32,
+        upright: f32,
+        arch: f32,
+        contact_w: f32,
+    ) -> [Vec3; 4] {
+        let p0 = Vec3::ZERO;
+        let p1_up = (0.33 + 0.15 * arch) * (0.35 + 0.65 * upright) * (1.0 - 0.85 * contact_w);
+        let p1_h = 0.06 * arch;
+        let p2_up = (0.67 + 0.21 * arch) * (0.25 + 0.75 * upright) * (1.0 - 0.85 * contact_w);
+        let p2_h = 0.33 + 0.23 * arch;
+        let p1 = blade_up * (h * p1_up) + horiz_vec * (h * p1_h);
+        let p2 = blade_up * (h * p2_up) + horiz_vec * (h * p2_h);
+        let p3 = blade_up * (h * upright) + horiz_vec * h;
+        [p0, p1, p2, p3]
+    }
+
+    fn bezier_pos(p: [Vec3; 4], t: f32) -> Vec3 {
+        let u = 1.0 - t;
+        p[0] * (u * u * u)
+            + p[1] * (3.0 * u * u * t)
+            + p[2] * (3.0 * u * t * t)
+            + p[3] * (t * t * t)
+    }
+
+    fn bezier_tan(p: [Vec3; 4], t: f32) -> Vec3 {
+        let u = 1.0 - t;
+        (p[1] - p[0]) * (3.0 * u * u)
+            + (p[2] - p[1]) * (6.0 * u * t)
+            + (p[3] - p[2]) * (3.0 * t * t)
+    }
+
+    #[test]
+    fn cubic_bezier_preserves_arc_length_analytic_tangent_and_convex_hull() {
+        let h = 0.75_f32;
+        let terrain_normals = [
+            Vec3::Y,
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(-0.5, 0.8, 0.331_662_5).normalize(),
+        ];
+        // Include all 5 species bend multipliers and Reed stiff-root shaping.
+        let species_cases = [(0u32, 1.0_f32), (1, 1.0), (2, 1.18), (3, 1.32), (4, 0.85)];
+        for terrain_normal in terrain_normals {
+            let blade_up = Vec3::Y.lerp(terrain_normal, 0.22).normalize();
+            for &(kind, bend_mul) in &species_cases {
+                for &arch in &[0.0_f32, 0.45, 0.68, 1.0] {
+                    // Test bidirectional wind (+/-X, +/-Z) so uphill and downhill slopes are both covered.
+                    for &bend_xz in &[
+                        nara_core::Vec2::ZERO,
+                        nara_core::Vec2::new(1.0, 0.0),
+                        nara_core::Vec2::new(-1.0, 0.0),
+                        nara_core::Vec2::new(0.0, 1.5),
+                        nara_core::Vec2::new(0.0, -1.5),
+                        nara_core::Vec2::new(2.0, -1.2),
+                    ] {
+                        let bend = bend_xz * bend_mul;
+                        let raw_breeze = Vec3::new(bend.x, 0.0, bend.y)
+                            - terrain_normal * Vec3::new(bend.x, 0.0, bend.y).dot(terrain_normal);
+                        let raw_len = raw_breeze.length();
+                        let ortho_breeze = raw_breeze - blade_up * raw_breeze.dot(blade_up);
+                        let bend_ortho = ortho_breeze.normalize_or(raw_breeze) * raw_len;
+                        let inv_norm = (1.0 + raw_len * raw_len).sqrt().recip();
+                        for &contact_w in &[0.0_f32, 0.5, 1.0] {
+                            let contact_dir = Vec3::X - terrain_normal * terrain_normal.x;
+                            let contact_dir = contact_dir.normalize_or(Vec3::X);
+                            let ortho_contact = (contact_dir
+                                - blade_up * contact_dir.dot(blade_up))
+                            .normalize_or(contact_dir);
+                            let upright = inv_norm * (1.0 - contact_w) + 0.09 * contact_w;
+                            let horiz_vec = (bend_ortho * inv_norm) * (1.0 - contact_w)
+                                + (ortho_contact * 0.97) * contact_w;
+                            let mut p1_up = (0.33 + 0.15 * arch)
+                                * (0.35 + 0.65 * upright)
+                                * (1.0 - 0.85 * contact_w);
+                            let mut p1_h = 0.06 * arch;
+                            let p2_up = (0.67 + 0.21 * arch)
+                                * (0.25 + 0.75 * upright)
+                                * (1.0 - 0.85 * contact_w);
+                            let mut p2_h = 0.33 + 0.23 * arch;
+                            if kind == 4 {
+                                p1_up = (p1_up * 1.15).min(0.52);
+                                p1_h *= 0.5;
+                                p2_h *= 0.82;
+                            }
+                            let p = [
+                                Vec3::ZERO,
+                                blade_up * (h * p1_up) + horiz_vec * (h * p1_h),
+                                blade_up * (h * p2_up) + horiz_vec * (h * p2_h),
+                                blade_up * (h * upright) + horiz_vec * h,
+                            ];
+
+                            // Convex hull bound strictly within 1.15 * h across slopes & species.
+                            for ctrl in p {
+                                assert!(
+                                    ctrl.length() <= 1.15 * h,
+                                    "n={terrain_normal:?} kind={kind} arch={arch} bend={bend_xz:?} contact={contact_w}: |ctrl|={} > {}",
+                                    ctrl.length(),
+                                    1.15 * h
+                                );
+                            }
+                            assert_eq!(bezier_pos(p, 0.0), Vec3::ZERO);
+                            assert!((bezier_pos(p, 1.0) - p[3]).length() < 1.0e-5);
+
+                            // Analytic tangent matches finite difference and stays nonzero.
+                            let eps = 1.0e-3_f32;
+                            for step in 1..10 {
+                                let t = step as f32 * 0.1;
+                                let fd =
+                                    (bezier_pos(p, t + eps) - bezier_pos(p, t - eps)) / (2.0 * eps);
+                                let analytic = bezier_tan(p, t);
+                                assert!(
+                                    (fd - analytic).length() < 1.0e-3 && analytic.length() > 1.0e-3,
+                                    "tangent mismatch at t={t}: fd={fd:?}, analytic={analytic:?}"
+                                );
+                            }
+
+                            // Uncrushed blades preserve arc length symmetrically across uphill/downhill slopes.
+                            if contact_w == 0.0 {
+                                let mut arc = 0.0_f32;
+                                let segs = 64;
+                                let mut prev = bezier_pos(p, 0.0);
+                                for s in 1..=segs {
+                                    let cur = bezier_pos(p, s as f32 / segs as f32);
+                                    arc += (cur - prev).length();
+                                    prev = cur;
+                                }
+                                assert!(
+                                    (0.95 * h..=1.18 * h).contains(&arc),
+                                    "n={terrain_normal:?} kind={kind} arch={arch} bend={bend_xz:?}: arc={arc} outside [0.95h, 1.18h]"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Keep helper referenced cleanly.
+        let _ = cubic_bezier_points(Vec3::Y, Vec3::ZERO, h, 1.0, 0.45, 0.0);
+    }
+
+    #[test]
+    fn view_space_tilt_is_shadow_invariant_and_continuous_across_ortho_offaxis_and_90_deg_flips() {
+        use nara_core::{Mat4, Vec2, Vec4, camera::rh::proj::directx};
+
+        let blade_up = Vec3::Y;
+        let blade_width = 0.085_f32;
+        let half_w = 0.5 * blade_width;
+
+        let eval_tilted = |across: Vec3, view_forward: Vec3, view_tilt: f32, is_shadow: bool| {
+            let raw = view_forward.cross(blade_up);
+            let len = raw.length();
+            let valid = ((len - 0.05) / 0.20).clamp(0.0, 1.0);
+            let valid = valid * valid * (3.0 - 2.0 * valid);
+            let cam_right = if len > 1.0e-4 { raw / len } else { across };
+            let d = across.dot(cam_right);
+            let sign = if d >= 0.0 { 1.0 } else { -1.0 };
+            let edge_on = (1.0 - d.abs().min(1.0)).powf(1.75) * valid;
+            let weight = if is_shadow { 0.0 } else { view_tilt * edge_on };
+            let tilted = across.lerp(cam_right * sign, weight).normalize_or(across);
+            (tilted, weight)
+        };
+
+        let screen_dir = |proj: Mat4, center_clip: Vec4, dir: Vec3| -> Vec2 {
+            let d = proj * dir.extend(0.0);
+            Vec2::new(
+                d.x * center_clip.w - center_clip.x * d.w,
+                d.y * center_clip.w - center_clip.y * d.w,
+            )
+        };
+
+        let side_flip_for = |proj_now: Mat4,
+                             proj_prev: Mat4,
+                             center_now: Vec3,
+                             center_prev: Vec3,
+                             tilted_now: Vec3,
+                             w_now: f32,
+                             tilted_prev: Vec3,
+                             w_prev: f32|
+         -> f32 {
+            if w_now <= 1.0e-4 && w_prev <= 1.0e-4 {
+                return 1.0;
+            }
+            let c_now = proj_now * center_now.extend(1.0);
+            let c_prev = proj_prev * center_prev.extend(1.0);
+            if c_now.w <= 0.0 || c_prev.w <= 0.0 {
+                return 1.0;
+            }
+            let e_now = screen_dir(proj_now, c_now, tilted_now);
+            let e_prev = screen_dir(proj_prev, c_prev, tilted_prev);
+            if e_now.length_squared() > 1.0e-12
+                && e_prev.length_squared() > 1.0e-12
+                && e_now.dot(e_prev) < 0.0
+            {
+                -1.0
+            } else {
+                1.0
+            }
+        };
+
+        // 1. Shadow invariance across full 360° camera yaw.
+        for deg in (0..360).step_by(15) {
+            let rad = (deg as f32).to_radians();
+            let fwd = Vec3::new(rad.sin(), -0.2, rad.cos()).normalize();
+            let (tilted, w) = eval_tilted(Vec3::Z, fwd, 0.75, true);
+            assert_eq!(w, 0.0);
+            assert!((tilted - Vec3::Z).length() < 1.0e-6);
+        }
+
+        // 2. Orthographic top-down crossing (forward.z: -0.01 -> +0.01): tilt_weight == 0 in
+        //    both frames so side_flip MUST remain +1.0 (zero false 16px edge-swap motion).
+        let look_view = |eye: Vec3, fwd: Vec3, up: Vec3| -> Mat4 {
+            Mat4::from(
+                Transform::from_translation(eye)
+                    .with_looking_to(fwd, up)
+                    .affine()
+                    .inverse(),
+            )
+        };
+        let fwd_td_prev = Vec3::new(0.0, -1.0, -0.01).normalize();
+        let fwd_td_now = Vec3::new(0.0, -1.0, 0.01).normalize();
+        let ortho_proj = directx::orthographic(-5.0, 5.0, -5.0, 5.0, 0.1, 50.0);
+        let view_td_prev = look_view(Vec3::new(0.0, 10.0, 0.0), fwd_td_prev, Vec3::NEG_Z);
+        let view_td_now = look_view(Vec3::new(0.0, 10.0, 0.0), fwd_td_now, Vec3::NEG_Z);
+        let (t_prev, w_prev) = eval_tilted(Vec3::X, fwd_td_prev, 0.65, false);
+        let (t_now, w_now) = eval_tilted(Vec3::X, fwd_td_now, 0.65, false);
+        assert_eq!(w_prev, 0.0);
+        assert_eq!(w_now, 0.0);
+        assert_eq!(
+            side_flip_for(
+                ortho_proj * view_td_now,
+                ortho_proj * view_td_prev,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                t_now,
+                w_now,
+                t_prev,
+                w_prev,
+            ),
+            1.0
+        );
+
+        // 3. Perspective 90° crossing on both centered and off-axis blades.
+        let persp = directx::perspective_infinite_reverse(1.0, 1.6, 0.1);
+        let fwd_prev = Vec3::new(
+            (-0.25_f32).to_radians().sin(),
+            0.0,
+            (-0.25_f32).to_radians().cos(),
+        )
+        .normalize();
+        let fwd_now = Vec3::new(
+            0.25_f32.to_radians().sin(),
+            0.0,
+            0.25_f32.to_radians().cos(),
+        )
+        .normalize();
+        let vp_prev = persp * look_view(Vec3::ZERO, fwd_prev, Vec3::Y);
+        let vp_now = persp * look_view(Vec3::ZERO, fwd_now, Vec3::Y);
+        let (tilted_prev, w_prev) = eval_tilted(Vec3::Z, fwd_prev, 0.55, false);
+        let (tilted_now, w_now) = eval_tilted(Vec3::Z, fwd_now, 0.55, false);
+        for center in [Vec3::new(0.0, 0.0, 6.0), Vec3::new(2.8, -0.5, 6.0)] {
+            let flip = side_flip_for(
+                vp_now,
+                vp_prev,
+                center,
+                center,
+                tilted_now,
+                w_now,
+                tilted_prev,
+                w_prev,
+            );
+            assert_eq!(flip, -1.0, "expected projected edge flip at {center:?}");
+            for &side in &[-1.0_f32, 1.0] {
+                let p_now = vp_now * (center + tilted_now * (side * half_w)).extend(1.0);
+                let p_prev = vp_prev * (center + tilted_prev * (side * flip * half_w)).extend(1.0);
+                let ndc_now = Vec2::new(p_now.x / p_now.w, p_now.y / p_now.w);
+                let ndc_prev = Vec2::new(p_prev.x / p_prev.w, p_prev.y / p_prev.w);
+                let c_now = vp_now * center.extend(1.0);
+                let c_prev = vp_prev * center.extend(1.0);
+                let c_delta = Vec2::new(
+                    c_now.x / c_now.w - c_prev.x / c_prev.w,
+                    c_now.y / c_now.w - c_prev.y / c_prev.w,
+                );
+                let edge_residual = ((ndc_now - ndc_prev) - c_delta).length();
+                assert!(
+                    edge_residual < 0.01,
+                    "off-axis/centered edge residual {edge_residual} too large at {center:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_width_compensation_ratio_and_fresnel_clamp_stay_exact_and_finite() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let dist_width_scale = |d: f32, comp: f32| -> f32 {
+            let thin = smoothstep(35.0, 85.0, d);
+            let thin_density = 1.0 - 0.84 * thin * (1.35 - 0.35 * thin);
+            let raw = thin_density.max(0.12).sqrt().recip().min(2.25);
+            1.0 + (raw - 1.0) * comp
+        };
+        // Radial translation 45m -> 70m: prior width ratio restores previous frame width exactly.
+        let base_w = 0.085_f32;
+        let curr_scale = dist_width_scale(70.0, 0.85);
+        let prev_scale = dist_width_scale(45.0, 0.85);
+        let curr_blade_width = base_w * curr_scale;
+        let recovered_prev_width = curr_blade_width * (prev_scale / curr_scale.max(1.0e-4));
+        assert!((recovered_prev_width - base_w * prev_scale).abs() < 1.0e-6);
+
+        // Near-parallel grazing rounding dot(n, v) = 1.000000119 must never produce NaN in Fresnel pow.
+        for &ndotv in &[-0.5_f32, 0.0, 0.5, 1.0, 1.000_000_1_f32, 1.000_000_2_f32] {
+            let fresnel = (1.0 - ndotv.clamp(0.0, 1.0)).powf(3.4);
+            assert!(
+                fresnel.is_finite() && (0.0..=1.0).contains(&fresnel),
+                "fresnel={fresnel} for ndotv={ndotv}"
+            );
+        }
+    }
+
+    #[test]
+    fn width_compensation_bounds_match_cpu_envelope() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let blade_thin_density = |lod: f32, view: f32, d: f32| -> f32 {
+            let thin = smoothstep(lod, view, d);
+            1.0 - 0.84 * thin * (1.35 - 0.35 * thin)
+        };
+        for &comp in &[0.0_f32, 0.45, 0.85, 1.0] {
+            let settings = FoliageSettings3d {
+                width_compensation: comp,
+                ..Default::default()
+            };
+            let env = foliage_envelope(&settings);
+            let mut max_seen = 1.0_f32;
+            for step in 0..=200 {
+                let d = step as f32 * 0.5;
+                let thin = blade_thin_density(35.0, 85.0, d);
+                let raw = thin.max(0.12).sqrt().recip().min(2.25);
+                let scale = 1.0 + (raw - 1.0) * comp;
+                assert!((1.0..=2.25 + 1.0e-6).contains(&scale));
+                assert!(scale <= env.max_width_mul + 1.0e-6);
+                max_seen = max_seen.max(scale);
+            }
+            if comp > 0.0 {
+                assert!(max_seen > 1.0 + 1.1 * comp);
+            } else {
+                assert_eq!(max_seen, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_ground_species_round_trips_albedo_species_and_5bit_snow_frost() {
+        let pack = |linear: Vec3, slot: u32, snow_frost: f32| -> u32 {
+            let s = linear.clamp(Vec3::ZERO, Vec3::ONE);
+            let r = (s.x.sqrt() * 255.0).round() as u32;
+            let g = (s.y.sqrt() * 255.0).round() as u32;
+            let b = (s.z.sqrt() * 255.0).round() as u32;
+            let enc = (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16);
+            let snow_q = (snow_frost.clamp(0.0, 1.0) * 31.0 + 0.5).floor().min(31.0) as u32;
+            enc | ((slot & 0x7) << 24) | (snow_q << 27)
+        };
+        let unpack_albedo = |packed: u32| -> Vec3 {
+            let ch = |shift: u32| ((packed >> shift) & 0xff) as f32 / 255.0;
+            let s = Vec3::new(ch(0), ch(8), ch(16));
+            s * s
+        };
+        let unpack_slot = |packed: u32| -> u32 { ((packed >> 24) & 0x7).min(4) };
+        let unpack_snow = |packed: u32| -> f32 { ((packed >> 27) & 0x1f) as f32 / 31.0 };
+
+        for slot in 0u32..=4 {
+            for snow_step in 0u32..=31 {
+                let snow = snow_step as f32 / 31.0;
+                let albedo = Vec3::new(0.18, 0.42, 0.09);
+                let packed = pack(albedo, slot, snow);
+                assert_eq!(unpack_slot(packed), slot);
+                assert!((unpack_snow(packed) - snow).abs() < 1.0e-6);
+                assert!((unpack_albedo(packed) - albedo).length() < 0.01);
+            }
+        }
     }
 }
