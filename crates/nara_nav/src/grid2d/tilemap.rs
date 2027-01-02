@@ -3,7 +3,7 @@ use nara_asset::tilemap::{
     SYNC_CHUNK_SIDE, TileRect, TilemapConsumer, TilemapMutationLog, TilemapSnapshot,
 };
 
-use super::{GlobalGridCell, GridNav2d, GridNavError};
+use super::{GridNav2d, GridNavError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SyncScope {
@@ -501,29 +501,12 @@ impl TilePatch {
     }
 
     pub(super) fn apply(&self, grid: &mut GridNav2d, bounds: TileRect) {
-        let (left, bottom) = self.output.min;
-        let width = (self.output.max.0 - left + 1) as usize;
-        // The iterator owns its read snapshot. Hodox drops it after grouping
-        // writes, before making the first edited page mutable.
-        let source = grid.grid.clone();
-        let manual = grid.manual_opacity.clone();
-        let stride = grid.layout.width as usize;
-        let edits = (0..area(self.output)).map(move |i| {
-            let x = left + (i % width) as i32;
-            let y = bottom + (i / width) as i32;
-            let cell = GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
-            let mut data = source.get_cell(cell).expect("resident patch");
-            data.blocked = self.blocked[self.index(x, y)];
-            if !manual
-                .get(cell.y as usize * stride + cell.x as usize)
-                .copied()
-                .unwrap_or(false)
-            {
-                data.opaque = self.opaque[i];
-            }
-            (cell, data)
-        });
-        grid.replace_cells(edits).expect("resident patch");
+        grid.apply_tilemap_patch(
+            bounds,
+            self.output,
+            |x, y| self.blocked[self.index(x, y)],
+            &self.opaque,
+        );
     }
 }
 
@@ -990,5 +973,70 @@ mod regressions {
         for y in -500..=500 {
             assert_eq!(sparse.blocked[sparse.index(0, y)], (-2..=2).contains(&y));
         }
+    }
+
+    #[test]
+    fn large_grid_single_tile_patch_preserves_manual_opacity_without_cloning_mask() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(1024, 1024, 1., Vec2::ZERO).unwrap();
+        // Establish cursor on the empty log in O(1).
+        assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 0);
+
+        let transparent_override = GridCell::new(500, 500);
+        let opaque_override = GridCell::new(501, 500);
+        let unoverridden = GridCell::new(502, 500);
+        let distant_override = GridCell::new(900, 900);
+        assert!(grid.set_opaque(transparent_override, false));
+        assert!(grid.set_opaque(opaque_override, true));
+        assert!(grid.set_opaque(distant_override, true));
+
+        let mask_ptr = std::sync::Arc::as_ptr(&grid.manual_opacity);
+        assert_eq!(std::sync::Arc::strong_count(&grid.manual_opacity), 1);
+
+        // Single-tile solid edit on a transparent-overridden cell blocks motion
+        // while keeping manual transparency.
+        log.record((500, 500), solid());
+        assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 1);
+        assert!(!grid.is_walkable(transparent_override, 1));
+        assert!(!grid.is_opaque(transparent_override));
+
+        // Single-tile solid edit on an unoverridden cell sets both blocked and opaque.
+        log.record((502, 500), solid());
+        assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 1);
+        assert!(!grid.is_walkable(unoverridden, 1));
+        assert!(grid.is_opaque(unoverridden));
+
+        // Single-tile clear edit on an opaque-overridden cell opens motion
+        // while keeping manual opacity.
+        log.record((501, 500), TileDefinition::default());
+        assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 1);
+        assert!(grid.is_walkable(opaque_override, 1));
+        assert!(grid.is_opaque(opaque_override));
+
+        // Clearing the unoverridden cell restores both walkability and transparency.
+        log.record((502, 500), TileDefinition::default());
+        assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 1);
+        assert!(grid.is_walkable(unoverridden, 1));
+        assert!(!grid.is_opaque(unoverridden));
+
+        assert!(grid.is_opaque(distant_override));
+        assert_eq!(std::sync::Arc::as_ptr(&grid.manual_opacity), mask_ptr);
+        assert_eq!(std::sync::Arc::strong_count(&grid.manual_opacity), 1);
+
+        // Verify incremental dilated patching matches a full rebuild cell-for-cell.
+        let mut inc = GridNav2d::new(32, 32, 1., Vec2::ZERO).unwrap();
+        let mut rebuilt = GridNav2d::new(32, 32, 1., Vec2::ZERO).unwrap();
+        let small_log = TilemapMutationLog::new(Vec2::ONE);
+        for g in [&mut inc, &mut rebuilt] {
+            g.set_opaque(GridCell::new(10, 10), false);
+            g.set_opaque(GridCell::new(11, 10), true);
+            g.rebuild_tilemap(&small_log, 1.).unwrap();
+        }
+        small_log.record((10, 10), solid());
+        assert_eq!(inc.update_tilemap_region(&small_log, 1.).unwrap(), 9);
+        assert_eq!(rebuilt.rebuild_tilemap(&small_log, 1.).unwrap(), 32 * 32);
+        assert_eq!(inc.digest(), rebuilt.digest());
+        assert!(!inc.is_opaque(GridCell::new(10, 10)));
+        assert!(inc.is_opaque(GridCell::new(11, 10)));
     }
 }

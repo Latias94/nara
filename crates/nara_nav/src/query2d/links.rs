@@ -121,14 +121,17 @@ impl NavMesh2dQuery {
         if self.footprints == *footprints {
             return self.continue_carve();
         }
-        self.set_carves(std::mem::take(footprints))
+        self.publish_carves(footprints);
+        true
     }
 
-    pub(crate) fn set_carves(&mut self, footprints: Vec<crate::runtime::Carve>) -> bool {
+    pub(crate) fn set_carves(&mut self, mut footprints: Vec<crate::runtime::Carve>) -> bool {
+        let view = self.view();
+        footprints.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
         if self.footprints == footprints {
             return self.continue_carve();
         }
-        self.publish_carves(footprints);
+        self.publish_carves(&footprints);
         true
     }
     fn continue_carve(&mut self) -> bool {
@@ -146,13 +149,11 @@ impl NavMesh2dQuery {
         false
     }
 
-    pub(super) fn publish_carves(&mut self, mut footprints: Vec<crate::runtime::Carve>) {
+    pub(super) fn publish_carves(&mut self, footprints: &[crate::runtime::Carve]) {
         let offset = self.origin_translation;
-        let view = self.view();
-        footprints.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
         let bounds = self.runtime.resolve_carves(
             &self.footprints,
-            &footprints,
+            footprints,
             glam::DVec3::new(offset.x, 0., offset.y),
         );
         if self.runtime.replace_obstacles(bounds.into_iter()).is_err() {
@@ -188,7 +189,8 @@ impl NavMesh2dQuery {
                 let _ = self.runtime.carve(32);
             }
         }
-        self.footprints = footprints;
+        self.footprints.clear();
+        self.footprints.extend_from_slice(footprints);
         self.carve_revision = Arc::new(());
         self.bump();
         self.reindex();

@@ -239,20 +239,16 @@ impl NavMesh3dQuery {
             |id| self.off_mesh_link_revision(id),
         )
     }
-    pub(crate) fn set_carves(&mut self, carves: Vec<Carve>) -> bool {
-        self.update_carves(carves.into_iter(), &mut Vec::new())
+    pub(crate) fn set_carves(&mut self, mut carves: Vec<Carve>) -> bool {
+        let view = self.view();
+        carves.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
+        self.update_carves(&carves, &mut Vec::new())
     }
-    pub(crate) fn update_carves(
-        &mut self,
-        carves: impl Iterator<Item = Carve> + Clone,
-        masked: &mut Vec<bool>,
-    ) -> bool {
+    pub(crate) fn update_carves(&mut self, carves: &[Carve], masked: &mut Vec<bool>) -> bool {
         let Some(surface) = &self.surface else {
             return false;
         };
-        let view = self.view();
-        let carves = carves.filter(|c| c.island.0 == 0 || view.island(c.island).is_some());
-        let unchanged = carves.clone().eq(surface.carves.iter().copied());
+        let unchanged = surface.carves.as_slice() == carves;
         let published = if unchanged {
             self.runtime.world.next_dirty_tile().is_some()
                 && self
@@ -260,17 +256,16 @@ impl NavMesh3dQuery {
                     .is_ok_and(|report| !report.publications.is_empty())
         } else {
             let previous_count = surface.carves.len();
-            let next = carves.collect::<Vec<_>>();
             let resolved = self
                 .runtime
-                .resolve_carves(&surface.carves, &next, DVec3::ZERO);
+                .resolve_carves(&surface.carves, carves, DVec3::ZERO);
             let Ok(published) = self.publish_surface(|runtime| {
                 let changed = runtime.replace_obstacles(resolved.into_iter())?;
                 // Preserve the existing safety-mask tick for static round obstacles.
                 // Rotated solids and deck attachments need the exact cut immediately.
                 if !changed
-                    || next.len() < previous_count
-                    || next.iter().any(|c| c.yaw.is_some() || c.island.0 != 0)
+                    || carves.len() < previous_count
+                    || carves.iter().any(|c| c.yaw.is_some() || c.island.0 != 0)
                 {
                     return Ok(!runtime.carve(32)?.publications.is_empty());
                 }
@@ -280,7 +275,7 @@ impl NavMesh3dQuery {
             };
             let surface = self.surface.as_mut().unwrap();
             surface.carves.clear();
-            surface.carves.extend(next);
+            surface.carves.extend_from_slice(carves);
             published
         };
         if unchanged && !published {

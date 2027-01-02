@@ -34,19 +34,44 @@ impl Platform {
         platform_local_velocity(self.linear, self.angular, self.arm, self.yaw, narrow(world))
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CarryOutcome {
+    pub position: glam::Vec3,
+    pub platform: Option<Platform>,
+    delta: Option<(IslandPose3d, IslandPose3d, DVec3)>,
+}
+
+impl CarryOutcome {
+    pub(super) fn unchanged(position: glam::Vec3) -> Self {
+        Self {
+            position,
+            platform: None,
+            delta: None,
+        }
+    }
+
+    pub(super) fn carry_point(self, world: DVec3) -> DVec3 {
+        let Some((old, pose, source_to_local)) = self.delta else {
+            return world;
+        };
+        from_h(pose.local_to_world(old.world_to_local(to_h(world - source_to_local))))
+            + source_to_local
+    }
+}
+
 impl NavAgent3d {
     pub(super) fn carry(
         &mut self,
         nav: &NavMesh3dQuery,
         position: glam::Vec3,
         dt: f64,
-    ) -> (glam::Vec3, Option<Platform>) {
+    ) -> CarryOutcome {
         let Some(key) = self
             .current_face
             .filter(|k| k.island.0 != 0 && self.resumed.is_none())
         else {
             self.passenger = None;
-            return (position, None);
+            return CarryOutcome::unchanged(position);
         };
         let view = nav.view();
         let Some(record) = view
@@ -54,7 +79,7 @@ impl NavAgent3d {
             .filter(|r| r.incarnation == key.incarnation)
         else {
             self.passenger = None;
-            return (position, None);
+            return CarryOutcome::unchanged(position);
         };
         let pose = record.pose;
         let previous = self
@@ -81,8 +106,13 @@ impl NavAgent3d {
             pose,
             local_velocity: previous.map_or(Vec3::ZERO, |s| s.local_velocity),
         });
+        let delta = (pose != old).then_some((old, pose, nav.source_to_local()));
         if pose == old || self.motion_mode != crate::MotionMode::Transform {
-            return (position, Some(platform));
+            return CarryOutcome {
+                position,
+                platform: Some(platform),
+                delta,
+            };
         }
         if self.has_path()
             && let Some(path) = self.path.as_ref()
@@ -94,6 +124,10 @@ impl NavAgent3d {
         let exact = from_h(carried) + nav.source_to_local();
         let published = exact.as_vec3();
         self.motion_remainder = Some((published, exact - published.as_dvec3()));
-        (published, Some(platform))
+        CarryOutcome {
+            position: published,
+            platform: Some(platform),
+            delta,
+        }
     }
 }

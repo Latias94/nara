@@ -334,6 +334,7 @@ impl fmt::Debug for BakeSource {
 #[derive(Default, Resource)]
 struct BakeState {
     active_obstacles: Vec<SourceObstacle>,
+    obstacle_order: Vec<Entity>,
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
 }
@@ -448,20 +449,36 @@ fn dispatch_bakes<const FIXED: bool>(
         let config = grid.source_config;
         grid.dirty.requeue_running(config);
     }
-    state.poses.clear();
-    let source_to_local = grid.source_to_local;
-    let obstacles = obstacles.iter().filter_map(|(entity, obstacle, island)| {
-        if island.is_some_and(crate::NavObstacleIsland::is_moving) {
-            return None;
-        }
-        let pose = state.poses.resolve(entity, &poses)?;
-        SourceObstacle::new(
+    let BakeState {
+        obstacle_order,
+        poses: pose_cache,
+        ..
+    } = &mut *state;
+    pose_cache.clear();
+    obstacle_order.clear();
+    obstacle_order.extend(obstacles.iter().map(|(entity, _, _)| entity));
+    obstacle_order.sort_unstable_by_key(|&entity| {
+        (
+            EntityOrderKey::new(entity, identities.get(entity).ok()),
             entity,
-            *obstacle,
-            pose.affine,
-            origins.source_position(pose, source_to_local),
         )
     });
+    let source_to_local = grid.source_to_local;
+    let obstacles = obstacles
+        .iter_many(obstacle_order.iter().copied())
+        .flatten()
+        .filter_map(|(entity, obstacle, island)| {
+            if island.is_some_and(crate::NavObstacleIsland::is_moving) {
+                return None;
+            }
+            let pose = pose_cache.resolve(entity, &poses)?;
+            SourceObstacle::new(
+                entity,
+                *obstacle,
+                pose.affine,
+                origins.source_position(pose, source_to_local),
+            )
+        });
     grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
     if FIXED && !settings.deterministic {
         state.retire_stale(&grid, &mut stats);

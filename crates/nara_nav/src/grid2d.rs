@@ -312,17 +312,72 @@ impl GridNav2d {
         Ok(())
     }
 
-    fn replace_cells(
-        &mut self,
+    fn apply_cell_edits(
+        cardinal: &mut std::sync::OnceLock<ChunkedGrid>,
+        grid: &mut ChunkedGrid,
+        revision: &mut u64,
         edits: impl ExactSizeIterator<Item = (GlobalGridCell, CellData)>,
     ) -> Result<(), hodox_grid::GridError> {
         let count = edits.len();
         if count != 0 {
-            self.cardinal.take();
-            self.grid.edit_batch(edits)?;
-            self.advance_revision(count as u64);
+            cardinal.take();
+            grid.edit_batch(edits)?;
+            *revision = revision.wrapping_add(count as u64);
         }
         Ok(())
+    }
+
+    fn replace_cells(
+        &mut self,
+        edits: impl ExactSizeIterator<Item = (GlobalGridCell, CellData)>,
+    ) -> Result<(), hodox_grid::GridError> {
+        Self::apply_cell_edits(
+            &mut self.cardinal,
+            &mut self.grid,
+            &mut self.revision,
+            edits,
+        )
+    }
+
+    pub(super) fn apply_tilemap_patch(
+        &mut self,
+        bounds: nara_asset::tilemap::TileRect,
+        output: nara_asset::tilemap::TileRect,
+        blocked: impl Fn(i32, i32) -> bool,
+        opaque: &[bool],
+    ) {
+        let (left, bottom) = output.min;
+        let width = (output.max.0 - left + 1) as usize;
+        let count = tilemap::area(output);
+        let Self {
+            manual_opacity,
+            cardinal,
+            layout,
+            grid,
+            revision,
+            ..
+        } = self;
+        // The iterator owns its read snapshot. Hodox drops it after grouping
+        // writes, before making the first edited page mutable.
+        let source = grid.clone();
+        let manual = manual_opacity.as_slice();
+        let stride = layout.width as usize;
+        let edits = (0..count).map(move |i| {
+            let x = left + (i % width) as i32;
+            let y = bottom + (i / width) as i32;
+            let cell = GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
+            let mut data = source.get_cell(cell).expect("resident patch");
+            data.blocked = blocked(x, y);
+            if !manual
+                .get(cell.y as usize * stride + cell.x as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                data.opaque = opaque[i];
+            }
+            (cell, data)
+        });
+        Self::apply_cell_edits(cardinal, grid, revision, edits).expect("resident patch");
     }
 
     fn edit(
