@@ -218,13 +218,3 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
         v.position.xyz, v.relative, v.softness, vec4f(vfx_view.region.active_rect), vfx_view.clip_to_relative, vfx_view.depth_axis.xyz);
     return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
 }
-
-// The mask is single-sampled even when its source color pass uses MSAA.
-@if(MSAA) @fragment fn fs_vfx_mask_msaa(v: VfxFragment) -> @location(0) f32 {
-    var coverage = 0.;
-    for (var i = 0; i < 4; i++) {
-        coverage = max(coverage, vfx_depth_coverage(textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), i),
-            v.position.xyz, v.relative, v.softness, vec4f(vfx_view.region.active_rect), vfx_view.clip_to_relative, vfx_view.depth_axis.xyz));
-    }
-    return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
-}

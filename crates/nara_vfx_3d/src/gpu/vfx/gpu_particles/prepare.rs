@@ -25,6 +25,7 @@ impl GpuParticles {
             .is_some_and(|gpu| gpu.device_state.stale(device, Some(epoch)))
         {
             self.device.gpu = None;
+            self.device.resolved_meshes.clear();
         }
         let limits = device.limits();
         let lit_layout = context.scene_lighting_layout().cloned();
@@ -119,15 +120,16 @@ impl GpuParticles {
         let camera = ParticleCamera::new(view);
         let global_origin = view.temporal.world_origin_offset;
 
-        // A family shares a single event pair. A later sibling can restart,
-        // so detect that reset before the first sibling consumes or emits events.
+        // A family shares a single event pair across views and targets. Detect any sibling
+        // reset or rewind across all active emitters before the first sibling consumes or emits.
         gpu.resetting.clear();
         for emitter in &self.emitters {
             if let Some(family) = emitter.options.family
-                && layers.sees(emitter.entity, emitter.layers)
                 && let Some(state) = gpu.emitters.get(&emitter.entity)
                 && (state.capacity != emitter.settings.capacity()
-                    || !Arc::ptr_eq(&state.identity, &emitter.identity))
+                    || !Arc::ptr_eq(&state.identity, &emitter.identity)
+                    || state.pending_reset.is_some()
+                    || state.needs_rewind_reset(&emitter.clock))
             {
                 gpu.resetting.insert(family.stream);
             }
@@ -152,7 +154,7 @@ impl GpuParticles {
             let stream_id = emitter.options.stream(emitter.entity);
             let capacity_events = plan.events;
             if gpu.events.get(&stream_id).is_some_and(|queue| {
-                queue.capacity != capacity_events && !queue.writable_by(view.temporal.target)
+                queue.capacity != capacity_events && !queue.resizable_by(view.temporal.target)
             }) {
                 self.degraded.insert(emitter.entity);
                 continue;
@@ -198,27 +200,30 @@ impl GpuParticles {
                 &gpu.budget,
                 self.capture,
             )?;
-            let writable = gpu
-                .events
-                .get(&stream_id)
-                .is_none_or(|queue| queue.writable_by(view.temporal.target));
-            // Only the first eligible reader can claim a step. The depth producer
-            // may record later, and its history becomes available after submission.
+            // Only the first eligible reader can claim a step per emitter. Sibling emitters in
+            // the same family on another target may still step and append into the shared queue.
             let sim_dt = state.clock.stage(
                 &emitter.clock,
                 self.time.frame as u32,
                 view.temporal.target,
-                emitter.playing && writable,
+                emitter.playing,
                 state.pending_reset.is_some(),
             );
             let simulate = sim_dt > 0.0;
             if simulate {
                 state.pending_total = emitter.clock.total;
             }
-            let baseline = if state.previous_indirect.is_none() && state.clock.committed.is_none() {
-                self.world.map_or(0, |id| {
+            let baseline = if state.rewind_reset {
+                emitter.clock.total.saturating_sub(emitter.clock.current)
+            } else if state.previous_indirect.is_none() && state.clock.committed.is_none() {
+                let stored = self.world.map_or(0, |id| {
                     self.cursors.baseline(id, emitter.entity, &emitter.identity)
-                })
+                });
+                if stored > emitter.clock.total {
+                    emitter.clock.total.saturating_sub(emitter.clock.current)
+                } else {
+                    stored
+                }
             } else {
                 0
             };
@@ -538,38 +543,48 @@ impl GpuParticles {
             let mut key = plan.key;
             let draw_mesh = match &emitter.geometry {
                 ParticleGeometry::Mesh(Some(mesh)) => {
-                    let selected = mesh
-                        .draw_index_ranges()
-                        .map(|range| range.len())
-                        .sum::<usize>();
-                    if selected == 0 {
-                        continue;
-                    }
-                    let prepared = if self.mesh_fallback.contains(&emitter.entity) {
-                        None
-                    } else {
-                        DrawMesh::prepare(
-                            context,
-                            mesh,
-                            selected,
-                            &mut gpu.compact_indices,
-                            &gpu.budget,
-                            self.capture,
-                            required,
-                        )?
-                    };
-                    // All views share the primitive count. Keep a degraded mesh on
-                    // the billboard path for the rest of this extraction.
-                    if prepared.is_none() {
-                        self.degraded.insert(emitter.entity);
-                        self.mesh_fallback.insert(emitter.entity);
-                        key.geometry = DrawGeometry::Billboard;
-                        key.admit(context.gpu_context().into())?;
-                        if reactive {
-                            key.mask_key().admit(context.gpu_context().into())?;
+                    // Resolve mesh/compact-index admission and billboard fallback once per
+                    // submission so every view shares the exact geometry path and indirect[0].
+                    let resolved = match self.device.resolved_meshes.get(&emitter.entity) {
+                        Some(resolved) => {
+                            if let ResolvedMesh::Mesh {
+                                compact_key: Some(compact_key),
+                                ..
+                            } = resolved
+                                && let Some(copy) = gpu.compact_indices.get(compact_key)
+                            {
+                                context.uploads().retain_charge(&copy.allocation);
+                            }
+                            resolved.clone()
                         }
+                        None => {
+                            let resolved = DrawMesh::resolve(
+                                context,
+                                mesh,
+                                &mut gpu.compact_indices,
+                                &gpu.budget,
+                                self.capture,
+                                required,
+                            )?;
+                            self.device
+                                .resolved_meshes
+                                .insert(emitter.entity, resolved.clone());
+                            resolved
+                        }
+                    };
+                    match resolved {
+                        ResolvedMesh::Empty => continue,
+                        ResolvedMesh::Billboard => {
+                            self.degraded.insert(emitter.entity);
+                            key.geometry = DrawGeometry::Billboard;
+                            key.admit(context.gpu_context().into())?;
+                            if reactive {
+                                key.mask_key().admit(context.gpu_context().into())?;
+                            }
+                            None
+                        }
+                        ResolvedMesh::Mesh { draw, .. } => Some(draw),
                     }
-                    prepared
                 }
                 ParticleGeometry::Mesh(None) | ParticleGeometry::Atlas(None) => continue,
                 ParticleGeometry::Atlas(Some(_)) | ParticleGeometry::Billboard => None,

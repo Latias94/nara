@@ -230,7 +230,7 @@ type GroupKey = [(wgpu::TextureView, Option<GpuAllocationId>); 7];
 struct Groups(nara_render_core::gpu::ResidencyBindGroupCache<GroupKey>);
 impl Default for Groups {
     fn default() -> Self {
-        Self(nara_render_core::gpu::ResidencyBindGroupCache::new(8, 3))
+        Self(nara_render_core::gpu::ResidencyBindGroupCache::rotating(12))
     }
 }
 impl Groups {

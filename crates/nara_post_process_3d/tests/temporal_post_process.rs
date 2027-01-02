@@ -2692,6 +2692,9 @@ fn metal_taa_dejitters_first_frame_and_cuts() {
     use std::sync::{Arc, Mutex};
     struct Observe(Arc<Mutex<Vec<bool>>>);
     impl PostProcessPass for Observe {
+        fn render_domain(&self) -> Option<nara_render_core::gpu::RenderDomain> {
+            Some(nara_render_core::gpu::RenderDomain::Display)
+        }
         fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
             PostProcessViewScope::Views(frame.views().iter().map(|v| v.id).collect())
         }

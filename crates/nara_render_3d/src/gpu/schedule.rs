@@ -264,8 +264,7 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth =
         temporal || graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
-    let publish_normal =
-        temporal || graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+    let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
     let reflectance = graph.format() == reflectance::FORMAT
         && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.produces_ssr(admitted.sample_count))

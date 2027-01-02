@@ -62,6 +62,7 @@ impl GpuParticles {
             .is_some_and(|g| g.device_state.stale(ctx.device, None))
         {
             self.device.gpu = None;
+            self.device.resolved_meshes.clear();
         }
         if self.device.gpu.is_none() && !ctx.allow_dispatch {
             return Result::Pending;

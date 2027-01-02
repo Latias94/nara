@@ -749,3 +749,265 @@ fn unprepared_cursor_draws_nothing() {
     });
     assert_eq!(super::GpuVfx::default().draw_before(&mut pass, 0.), 0);
 }
+
+#[test]
+fn reactive_replay_persists_buffers_and_resets_across_worlds() {
+    use nara_render_3d::RenderFeature3d;
+    let extent = Extent2d::new(64, 64).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut replay = super::ReactiveReplay::default();
+    for index in 0..2u64 {
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        world.spawn((
+            Billboard3d::default(),
+            Transform::from_translation(-Vec3::Z),
+            crate::VfxLighting3d {
+                lit: false,
+                reactive: true,
+            },
+        ));
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: RenderLayers::DEFAULT.mask(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: camera,
+            target: RenderTarget::Image(image.image()),
+            viewport,
+            mapping: CameraProjection::Orthographic {
+                zoom: 1.,
+                height: 2.,
+                near: 0.1,
+                far: 10.,
+            }
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_image_render_frame_packet(generation, index, &views, image)
+            .unwrap()
+            .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        replay.extract(app.world(), &[&packet]);
+        assert!(replay.is_active_for_view(&packet.views()[0]));
+        assert!(replay.scene.items.is_empty() && replay.scene.styles.is_empty());
+        assert!(replay.scene.items.capacity() > 0 && replay.scene.styles.capacity() > 0);
+    }
+}
+
+#[test]
+fn msaa_cpu_reactive_mask_binds_declared_single_sample_depth_only() {
+    use nara_render_3d::{FeatureSurfaceOutputs, Gpu3dPass, RenderFeature3d};
+    use nara_render_core::{
+        ViewPipelineId,
+        gpu::{
+            GpuAllocationId, GpuDeviceRequirements, GpuShaderContract, GraphPass, PostProcessPass,
+            PostProcessStage, RenderPassContext, WgpuRenderError,
+        },
+        graph::PassId,
+    };
+    use std::sync::{Arc, Mutex};
+
+    assert!(!crate::shader::builtin::VFX().contains("fs_vfx_mask_msaa"));
+
+    struct ConsumeReactiveMask;
+    impl PostProcessPass for ConsumeReactiveMask {
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[nara_render_3d::Render3dShared::REACTIVE_MASK_LABEL]
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            graph: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let mask = graph.read(1)?;
+            assert_eq!(mask.target.format, wgpu::TextureFormat::R8Unorm);
+            assert_eq!(mask.texture.unwrap().sample_count(), 1);
+            Ok(())
+        }
+    }
+
+    type ObservedDepth = (u32, Option<GpuAllocationId>);
+
+    struct ReactiveDepthProbe {
+        inner: super::ReactiveReplay,
+        observed: Arc<Mutex<Vec<ObservedDepth>>>,
+    }
+    impl RenderFeature3d for ReactiveDepthProbe {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            self.inner.descriptor()
+        }
+        fn extract(&mut self, world: &World, frames: &[&nara_render_core::RenderFramePacket]) {
+            self.inner.extract(world, frames);
+        }
+        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+            self.inner.is_active_for_view(view)
+        }
+        fn prepare_surface_output(
+            &mut self,
+            output: FeatureSurfaceOutputs,
+            context: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+            view: &nara_render_3d::RenderFeature3dView<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            if output == FeatureSurfaceOutputs::ReactiveMask {
+                let depth = view.raster_depth.expect("1x resolved depth");
+                self.observed
+                    .lock()
+                    .unwrap()
+                    .push((depth.texture().sample_count(), view.raster_depth_residency));
+            }
+            self.inner.prepare_surface_output(output, context, view)
+        }
+        fn draw_surface_output(
+            &mut self,
+            output: FeatureSurfaceOutputs,
+            pass: &mut wgpu::RenderPass<'_>,
+            view: &nara_render_3d::RenderFeature3dView<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.inner.draw_surface_output(output, pass, view)
+        }
+        fn clear_caches(&mut self) {
+            self.inner.clear_caches();
+        }
+    }
+
+    let mut instance = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance.backends = wgpu::Backends::NOOP;
+    instance.backend_options.noop = wgpu::NoopBackendOptions {
+        enable: true,
+        limits: Some(wgpu::Limits::default()),
+        features: Some(wgpu::Features::empty()),
+        ..Default::default()
+    };
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(instance),
+        None,
+        GpuDeviceRequirements {
+            contract: GpuShaderContract::Restricted,
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    vfx::install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .spawn((
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    },
+                ),
+                ..Camera::pbr_3d()
+            },
+            HdrSettings::linear(),
+            nara_render_data_3d::TaaSettings::default(),
+        ))
+        .id();
+    let mut emitter = ParticleEmitter3d::new(ParticleSettings3d {
+        rate: 0.0,
+        velocity_spread: Vec3::ZERO,
+        size: LifetimeCurve::constant(0.5),
+        color: LifetimeCurve::constant(Color::rgb(1.0, 0.2, 0.2)),
+        ..Default::default()
+    });
+    emitter.burst(1);
+    world.spawn((
+        emitter,
+        Transform::from_translation(-Vec3::Z * 2.0),
+        crate::VfxLighting3d {
+            lit: false,
+            reactive: true,
+        },
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let effects = crate::gpu::Effects::default();
+    let replay = effects.transparency.reactive.clone();
+    let mask_groups = replay.device.mask_groups.clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(effects.transparency.atmosphere.clone());
+    pass.register_feature(ReactiveDepthProbe {
+        inner: replay,
+        observed: observed.clone(),
+    });
+    pass.set_effects(effects);
+
+    let mut renderer = Renderer::new(gpu);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, pass)
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_pipeline_post_process(
+            ViewPipelineId::RENDER_3D,
+            PassId("test.consume_reactive_mask"),
+            PostProcessStage::AfterView,
+            ConsumeReactiveMask,
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(64, 64).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        viewport,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.,
+            near: 0.1,
+            far: 10.,
+        }
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap()
+        .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let input = RenderInput::capture(app.world(), packet);
+    renderer.render_to_image(app.world(), &input).unwrap();
+
+    let seen = observed.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, 1, "3d.reactive_mask must provide 1x depth");
+    let depth_id = seen[0].1.expect("declared 1x depth residency token");
+    let guard = mask_groups.lock();
+    let cache = &guard
+        .as_ref()
+        .expect("reactive mask bind group cache")
+        .value;
+    assert_eq!(cache.len(), 1);
+    assert!(
+        cache.binds(depth_id),
+        "reactive mask group must bind only 3d.reactive_mask's declared 1x depth"
+    );
+}
