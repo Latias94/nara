@@ -16,12 +16,16 @@ pub(super) fn blade_capacity_tier(count: u32, limit: u32) -> u32 {
         .min(limit)
 }
 
+pub(super) type CullCacheKey = ([HeightfieldKey; 2], TerrainSplatKey);
+pub(super) type CullPage = (CullCacheKey, Option<GpuAllocationId>, wgpu::BindGroup);
+
 pub(super) struct Slot {
     pub(super) parameters: wgpu::Buffer,
     pub(super) blades: MeteredAllocation<wgpu::Buffer>,
     pub(super) indirect: wgpu::Buffer,
     pub(super) render: wgpu::BindGroup,
-    pub(super) cull: Option<(([HeightfieldKey; 2], TerrainSplatKey), wgpu::BindGroup)>,
+    pub(super) cull: [Option<CullPage>; 2],
+    pub(super) cull_next: usize,
     pub(super) motion: Option<(MotionGroupKey, usize, wgpu::BindGroup)>,
     pub(super) needs_coverage: bool,
     pub(super) last_used: LastUse,
@@ -63,7 +67,8 @@ impl Slot {
             blades,
             indirect,
             render,
-            cull: None,
+            cull: [None, None],
+            cull_next: 0,
             motion: None,
             needs_coverage: false,
             last_used: Default::default(),
@@ -77,7 +82,7 @@ impl Slot {
             if now.is_none() {
                 self.blades = blades;
                 self.render = render;
-                self.cull = None;
+                self.cull = [None, None];
             } else {
                 self.lower_demand = Default::default();
             }
@@ -118,7 +123,7 @@ impl Slot {
             if replacement < resident {
                 self.before_shrink = Some(old);
             }
-            self.cull = None;
+            self.cull = [None, None];
         }
         Ok(())
     }

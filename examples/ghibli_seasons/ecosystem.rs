@@ -245,61 +245,195 @@ fn meadows(world: &mut World) -> DemoResult<[Entity; 3]> {
         .ok_or("missing valley terrain")?
         .heightfield
         .clone();
+    let budget = |base: u32| ((base as f32) * density_scale).round().max(1024.0) as u32;
+
+    // Field 0 (260k): Main valley carpet — pure Grass to preserve Early-Z depth prepass.
+    let carpet_settings = FoliageSettings3d {
+        enabled: !quality.skip_grass,
+        max_blades: budget(260_000),
+        seed: 219,
+        spacing: 0.185 * spacing_scale,
+        blade_width: 0.064,
+        splat_channel: Some(0),
+        splat_threshold: 0.42,
+        view_distance: 68.0 * dist_scale,
+        lod_distance: 29.0 * dist_scale,
+        min_elevation: -0.08,
+        max_slope_cos: 0.69,
+        wind_strength: 0.34,
+        clump_scale: 1.6,
+        clump_strength: 0.64,
+        clump_lean_coherence: 0.76,
+        terrain_root_blend: 0.65,
+        terrain_normal_blend: 0.48,
+        blade_arch: 0.76,
+        view_tilt: 0.55,
+        width_compensation: 0.90,
+        wind_wave_sheen: 0.78,
+        species_mix: FoliageSpeciesMix3d::default(),
+        ..FoliageSettings3d::ghibli_meadow_preset()
+    };
+
+    // Field 1 (42k): Sunlit wildflower & clover clearings with clustered Voronoi patches.
+    let clearing_settings = FoliageSettings3d {
+        enabled: !quality.skip_grass,
+        max_blades: budget(42_000),
+        seed: 220,
+        spacing: 0.28 * spacing_scale,
+        blade_width: 0.066,
+        splat_channel: Some(1),
+        splat_threshold: 0.22,
+        view_distance: 68.0 * dist_scale,
+        lod_distance: 29.0 * dist_scale,
+        min_elevation: -0.08,
+        max_slope_cos: 0.69,
+        wind_strength: 0.32,
+        clump_scale: 1.9,
+        clump_strength: 0.72,
+        clump_lean_coherence: 0.64,
+        terrain_root_blend: 0.60,
+        terrain_normal_blend: 0.44,
+        blade_arch: 0.62,
+        view_tilt: 0.50,
+        width_compensation: 0.85,
+        wind_wave_sheen: 0.55,
+        species_mix: FoliageSpeciesMix3d {
+            grass: FoliageSpeciesWeight3d {
+                weight: 0.42,
+                ..FoliageSpeciesMix3d::default_grass()
+            },
+            wildflower: FoliageSpeciesWeight3d {
+                weight: 0.38,
+                height_scale: 0.96,
+                width_scale: 1.12,
+                accent_color: Color::rgb(0.98, 0.74, 0.78),
+                ..FoliageSpeciesMix3d::default_wildflower()
+            },
+            clover: FoliageSpeciesWeight3d {
+                weight: 0.20,
+                height_scale: 0.50,
+                width_scale: 1.65,
+                accent_color: Color::rgb(0.14, 0.38, 0.10),
+                ..FoliageSpeciesMix3d::default_clover()
+            },
+            ..FoliageSpeciesMix3d::default()
+        },
+        ..FoliageSettings3d::meadow_preset()
+    };
+
+    // Field 2 (59k): Creekside reeds, sedges, and woodland ferns.
+    let creekside_settings = FoliageSettings3d {
+        enabled: !quality.skip_grass,
+        max_blades: budget(59_000),
+        seed: 221,
+        spacing: 0.165 * spacing_scale,
+        blade_width: 0.068,
+        splat_channel: Some(2),
+        splat_threshold: 0.24,
+        view_distance: 68.0 * dist_scale,
+        lod_distance: 29.0 * dist_scale,
+        min_elevation: -0.08,
+        max_slope_cos: 0.69,
+        wind_strength: 0.31,
+        clump_scale: 1.7,
+        clump_strength: 0.68,
+        clump_lean_coherence: 0.62,
+        terrain_root_blend: 0.55,
+        terrain_normal_blend: 0.40,
+        blade_arch: 0.62,
+        view_tilt: 0.48,
+        width_compensation: 0.85,
+        wind_wave_sheen: 0.52,
+        species_mix: FoliageSpeciesMix3d {
+            grass: FoliageSpeciesWeight3d {
+                weight: 0.42,
+                ..FoliageSpeciesMix3d::default_grass()
+            },
+            fern: FoliageSpeciesWeight3d {
+                weight: 0.22,
+                height_scale: 0.82,
+                width_scale: 1.85,
+                accent_color: Color::rgb(0.12, 0.38, 0.10),
+                ..FoliageSpeciesMix3d::default_fern()
+            },
+            reed: FoliageSpeciesWeight3d {
+                weight: 0.36,
+                height_scale: 1.25,
+                width_scale: 0.90,
+                accent_color: Color::rgb(0.50, 0.36, 0.18),
+                ..FoliageSpeciesMix3d::default_reed()
+            },
+            ..FoliageSpeciesMix3d::default()
+        },
+        ..FoliageSettings3d::default()
+    };
+
     let mut ids = [Entity::PLACEHOLDER; 3];
-    for (i, (spacing, width)) in [(0.185, 0.047), (0.31, 0.072), (0.159, 0.062)]
+    for (i, settings) in [carpet_settings, clearing_settings, creekside_settings]
         .into_iter()
         .enumerate()
     {
-        let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);
-        let max_blades = (([260_000, 36_000, 59_000][i] as f32) * density_scale).round() as u32;
-        grass.settings = FoliageSettings3d {
-            enabled: !quality.skip_grass,
-            max_blades: max_blades.max(1024),
-            seed: 219 + i as u32,
-            spacing: spacing * spacing_scale,
-            blade_width: width,
-            splat_channel: Some(i as u8),
-            splat_threshold: [0.42, 0.22, 0.24][i],
-            view_distance: 68.0 * dist_scale,
-            lod_distance: 29.0 * dist_scale,
-            min_elevation: -0.08,
-            max_slope_cos: 0.69,
-            wind_strength: 0.31,
-            ..Default::default()
-        };
+        let grass = FoliageField3d::new(field.clone())
+            .with_terrain(terrain)
+            .with_settings(settings);
         ids[i] = world.spawn((grass, crate::MEADOW_LAYER)).id();
     }
     Ok(ids)
 }
 
 fn meadow_climate(world: &mut World, ids: [Entity; 3], c: &SeasonClimate) {
-    let [_, summer, autumn, _] = c.weights;
+    let [spring, summer, autumn, winter] = c.weights;
     let snow = c.surface_targets.snow;
     let dry = Vec3::new(0.54, 0.29, 0.058);
     let rime = Vec3::new(0.82, 0.86, 0.89);
+    // Keep global winter whitening partial so spatial GPU accumulation drives shelter vs exposed contrast.
     let tint = |base: Vec3| {
-        let rgb = base.lerp(dry, 0.78 * autumn).lerp(rime, snow);
+        let rgb = base.lerp(dry, 0.76 * autumn).lerp(rime, snow * 0.45);
         Color::rgb(rgb.x, rgb.y, rgb.z)
     };
+    let blossom_rgb = Vec3::new(0.98, 0.74, 0.78) * spring
+        + Vec3::new(0.98, 0.82, 0.24) * summer
+        + Vec3::new(0.88, 0.44, 0.26) * autumn
+        + Vec3::new(0.76, 0.78, 0.80) * winter;
+    let blossom = blossom_rgb.lerp(rime, snow * 0.55);
+    let clover_rgb = Vec3::new(0.16, 0.42, 0.12)
+        .lerp(Vec3::new(0.36, 0.24, 0.08), 0.72 * autumn)
+        .lerp(rime, snow * 0.45);
+    let fern_rgb = Vec3::new(0.12, 0.38, 0.10)
+        .lerp(Vec3::new(0.46, 0.24, 0.07), 0.78 * autumn)
+        .lerp(rime, snow * 0.45);
+    let reed_head_rgb = Vec3::new(0.50, 0.36, 0.18)
+        .lerp(Vec3::new(0.58, 0.34, 0.14), 0.65 * autumn)
+        .lerp(rime, snow * 0.55);
+
     for (index, id) in ids.into_iter().enumerate() {
         let Some(mut field) = world.get_mut::<FoliageField3d>(id) else {
             continue;
         };
         let mut next = field.settings;
         let height =
-            [0.35, 0.47, 0.91][index] * (1.0 + summer * 0.24 - snow * [0.96, 0.98, 0.56][index]);
-        next.blade_height_min = height * 0.38;
+            [0.42, 0.50, 0.94][index] * (1.0 + summer * 0.22 - snow * [0.88, 0.90, 0.52][index]);
+        next.blade_height_min = height * 0.40;
         next.blade_height_max = height;
-        next.root_color = tint(Vec3::new(0.032, 0.079, 0.026));
+        next.root_color = tint(Vec3::new(0.022, 0.068, 0.018));
         next.tip_color = tint(
             [
-                Vec3::new(0.21, 0.43, 0.062),
-                Vec3::new(1.0, 0.65, 0.25),
-                Vec3::new(0.29, 0.48, 0.11),
+                Vec3::new(0.145, 0.375, 0.048),
+                Vec3::new(0.16, 0.39, 0.054),
+                Vec3::new(0.15, 0.355, 0.062),
             ][index],
         );
-        next.dry_tip_color = tint(Vec3::new(0.41, 0.42, 0.092));
-        next.subsurface_color = tint(Vec3::new(0.14, 0.23, 0.045));
+        next.dry_tip_color = tint(Vec3::new(0.38, 0.37, 0.075));
+        next.subsurface_color = tint(Vec3::new(0.22, 0.35, 0.048));
+        if index == 1 {
+            next.species_mix.wildflower.accent_color = Color::rgb(blossom.x, blossom.y, blossom.z);
+            next.species_mix.clover.accent_color =
+                Color::rgb(clover_rgb.x, clover_rgb.y, clover_rgb.z);
+        } else if index == 2 {
+            next.species_mix.fern.accent_color = Color::rgb(fern_rgb.x, fern_rgb.y, fern_rgb.z);
+            next.species_mix.reed.accent_color =
+                Color::rgb(reed_head_rgb.x, reed_head_rgb.y, reed_head_rgb.z);
+        }
         if field.settings != next {
             field.settings = next;
         }

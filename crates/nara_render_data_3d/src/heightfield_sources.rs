@@ -701,16 +701,16 @@ pub struct FoliageSettings3d {
     #[schema(default)]
     pub sway_quantize_steps: f32,
     /// Voronoi macro-clump world cell size in meters (`0.0` disables clumping).
-    #[schema(default)]
+    #[schema(default = 1.8)]
     pub clump_scale: f32,
     /// Modulation strength of Voronoi clump height and tint variation (`0.0..=1.0`).
-    #[schema(default)]
+    #[schema(default = 0.45)]
     pub clump_strength: f32,
     /// Coherence of blade lean direction within each Voronoi clump (`0.0..=1.0`).
     #[schema(default = 0.55)]
     pub clump_lean_coherence: f32,
     /// Blends blade root albedo toward the underlying terrain surface color (`0.0..=1.0`).
-    #[schema(default)]
+    #[schema(default = 0.55)]
     pub terrain_root_blend: f32,
     /// Weight blending terrain normal into the blade root normal (`0.0..=1.0`).
     #[schema(default = 0.36)]
@@ -727,6 +727,18 @@ pub struct FoliageSettings3d {
     /// Five-slot procedural ground-cover species mix (`Grass`, `Wildflower`, `Clover`, `Fern`, `Reed`).
     #[schema(default)]
     pub species_mix: FoliageSpeciesMix3d,
+    /// Cubic Bézier blade arch curvature (`0.0` = quadratic, `1.0` = lush sweeping arch).
+    #[schema(default = 0.45)]
+    pub blade_arch: f32,
+    /// Edge-on view-space blade tilt strength (`0.0..=1.0`, disabled in shadow passes).
+    #[schema(default = 0.45)]
+    pub view_tilt: f32,
+    /// Distance-thinned blade width compensation (`0.0..=1.0`, up to `2.25x` in far field).
+    #[schema(default = 0.85)]
+    pub width_compensation: f32,
+    /// Phase-locked macro wind-wave upper-tip warmth and sheen strength (`0.0..=1.0`).
+    #[schema(default = 0.40)]
+    pub wind_wave_sheen: f32,
 }
 
 impl Default for FoliageSettings3d {
@@ -740,7 +752,7 @@ impl Default for FoliageSettings3d {
             reflection_distance_scale: 0.45,
             lod_distance: 35.0,
             spacing: 0.30,
-            blade_width: 0.07,
+            blade_width: 0.085,
             blade_height_min: 0.38,
             blade_height_max: 0.85,
             min_elevation: 0.35,
@@ -761,15 +773,19 @@ impl Default for FoliageSettings3d {
             pixel_card_mode: false,
             lighting_bands: 0,
             sway_quantize_steps: 0.0,
-            clump_scale: 0.0,
-            clump_strength: 0.0,
+            clump_scale: 1.8,
+            clump_strength: 0.45,
             clump_lean_coherence: 0.55,
-            terrain_root_blend: 0.0,
+            terrain_root_blend: 0.55,
             terrain_normal_blend: 0.36,
             trail_enabled: false,
             trail_extent_m: 48.0,
             trail_recovery_seconds: 4.5,
             species_mix: FoliageSpeciesMix3d::default(),
+            blade_arch: 0.45,
+            view_tilt: 0.45,
+            width_compensation: 0.85,
+            wind_wave_sheen: 0.40,
         }
     }
 }
@@ -788,6 +804,102 @@ impl FoliageSettings3d {
             pixel_card_mode: true,
             lighting_bands: 3,
             sway_quantize_steps: 6.0,
+            clump_scale: 0.0,
+            clump_strength: 0.0,
+            terrain_root_blend: 0.0,
+            blade_arch: 0.0,
+            view_tilt: 0.0,
+            width_compensation: 0.0,
+            wind_wave_sheen: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a sunlit mixed meadow preset with clustered wildflowers and clover.
+    #[must_use]
+    pub fn meadow_preset() -> Self {
+        Self {
+            spacing: 0.24,
+            blade_width: 0.088,
+            blade_height_min: 0.34,
+            blade_height_max: 0.78,
+            clump_scale: 1.8,
+            clump_strength: 0.55,
+            clump_lean_coherence: 0.62,
+            terrain_root_blend: 0.60,
+            terrain_normal_blend: 0.42,
+            blade_arch: 0.55,
+            view_tilt: 0.50,
+            width_compensation: 0.88,
+            wind_wave_sheen: 0.52,
+            species_mix: FoliageSpeciesMix3d {
+                grass: FoliageSpeciesWeight3d {
+                    weight: 0.74,
+                    ..FoliageSpeciesMix3d::default_grass()
+                },
+                wildflower: FoliageSpeciesWeight3d {
+                    weight: 0.14,
+                    ..FoliageSpeciesMix3d::default_wildflower()
+                },
+                clover: FoliageSpeciesWeight3d {
+                    weight: 0.12,
+                    ..FoliageSpeciesMix3d::default_clover()
+                },
+                ..FoliageSpeciesMix3d::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Returns a lush painterly Ghibli-style valley carpet preset (pure `Grass` for Early-Z).
+    #[must_use]
+    pub fn ghibli_meadow_preset() -> Self {
+        Self {
+            spacing: 0.20,
+            blade_width: 0.072,
+            blade_height_min: 0.28,
+            blade_height_max: 0.62,
+            root_color: Color::rgb(0.032, 0.088, 0.024),
+            tip_color: Color::rgb(0.20, 0.44, 0.068),
+            dry_tip_color: Color::rgb(0.46, 0.44, 0.11),
+            subsurface_color: Color::rgb(0.26, 0.39, 0.065),
+            clump_scale: 1.6,
+            clump_strength: 0.62,
+            clump_lean_coherence: 0.68,
+            terrain_root_blend: 0.65,
+            terrain_normal_blend: 0.46,
+            blade_arch: 0.68,
+            view_tilt: 0.55,
+            width_compensation: 0.90,
+            wind_wave_sheen: 0.78,
+            species_mix: FoliageSpeciesMix3d::default(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns a wind-swept golden steppe preset with tall arching dry blades.
+    #[must_use]
+    pub fn dry_steppe_preset() -> Self {
+        Self {
+            spacing: 0.28,
+            blade_width: 0.068,
+            blade_height_min: 0.32,
+            blade_height_max: 0.88,
+            root_color: Color::rgb(0.11, 0.095, 0.035),
+            tip_color: Color::rgb(0.44, 0.37, 0.12),
+            dry_tip_color: Color::rgb(0.62, 0.49, 0.18),
+            subsurface_color: Color::rgb(0.48, 0.38, 0.11),
+            wind_strength: 0.42,
+            clump_scale: 2.4,
+            clump_strength: 0.70,
+            clump_lean_coherence: 0.75,
+            terrain_root_blend: 0.62,
+            terrain_normal_blend: 0.38,
+            blade_arch: 0.72,
+            view_tilt: 0.48,
+            width_compensation: 0.85,
+            wind_wave_sheen: 0.62,
+            species_mix: FoliageSpeciesMix3d::default(),
             ..Self::default()
         }
     }
@@ -819,6 +931,10 @@ fn foliage_settings_decode_scenes_without_shadow_or_reflection_controls() {
         "trail_extent_m",
         "trail_recovery_seconds",
         "species_mix",
+        "blade_arch",
+        "view_tilt",
+        "width_compensation",
+        "wind_wave_sheen",
     ] {
         assert!(settings.remove(name).is_some());
     }

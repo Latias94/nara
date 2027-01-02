@@ -262,3 +262,225 @@ fn e14_cloud_coverage_contributes_to_reactive_and_disabling_restores_zero() {
         buffer.unmap();
     }
 }
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let sign_f = if sign != 0 { -1.0_f32 } else { 1.0_f32 };
+            sign_f * (mant as f32) * 2.0_f32.powi(-24)
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn foliage_velocity_under_wind_and_view_tilt_yaw_crossing_has_no_spikes() {
+    let (mut capture, buffer) = probe_capture();
+    let mut world = base_world(false);
+    let camera = spawn_camera(&mut world, MsaaSamples::Off);
+    world.entity_mut(camera).insert((
+        MotionVectors3d { enabled: true },
+        nara_render_3d::TemporalJitter3d::default(),
+    ));
+    world.spawn(nara_scene::WorldWind3d {
+        speed: 4.5,
+        turbulence: 0.7,
+        noise_scale: 1.8,
+        ..Default::default()
+    });
+    let field = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(10.0), 0.0).unwrap());
+    world.spawn((
+        FoliageField3d::new(field).with_settings(FoliageSettings3d {
+            spacing: 0.14,
+            blade_width: 0.09,
+            min_elevation: -1.0,
+            use_world_wind: true,
+            wind_strength: 0.55,
+            blade_arch: 0.68,
+            view_tilt: 0.65,
+            width_compensation: 0.90,
+            wind_wave_sheen: 0.70,
+            ..Default::default()
+        }),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let image = capture.image();
+    let view_id = RenderViewId::try_acquire().unwrap();
+    // Orbit slightly across multiple tiny yaw steps so edge-on blades straddle the 90° sign flip.
+    for step in 0..4u64 {
+        let yaw = (step as f32 - 1.5) * 0.012;
+        let eye = Vec3::new(yaw.sin() * 6.0, 2.0, yaw.cos() * 6.0);
+        let view = make_view_with_id(
+            view_id,
+            image,
+            camera,
+            eye,
+            Vec3::new(0.0, 0.3, 0.0),
+            Color::BLACK,
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+        extract_interactors(
+            &mut world,
+            Duration::from_millis((step + 1) * 33),
+            Duration::from_millis(33),
+        );
+        capture.draw(&world, &[image], &[view]);
+        if step >= 1 {
+            let bytes = probe_bytes(&capture, &buffer);
+            let (velocity, _) = bytes.split_at(PIXELS * 8);
+            let mut moving = 0usize;
+            for (i, row) in velocity.as_chunks::<8>().0.iter().enumerate() {
+                let u = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
+                let v = f16_to_f32(u16::from_le_bytes([row[2], row[3]]));
+                assert!(
+                    u.is_finite() && v.is_finite(),
+                    "non-finite foliage velocity at step={step} pixel={i}: ({u}, {v})"
+                );
+                let mag = u.hypot(v);
+                assert!(
+                    mag < 0.20,
+                    "view-tilt velocity spike at step={step} pixel={i}: mag={mag} ({u}, {v})"
+                );
+                if mag > 1.0e-3 {
+                    moving += 1;
+                }
+            }
+            assert!(
+                moving > 400,
+                "expected active foliage motion vectors at step={step}, got {moving}"
+            );
+            drop(bytes);
+            buffer.unmap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn foliage_ortho_topdown_crossing_and_radial_translation_velocity_stay_bounded() {
+    let (mut capture, buffer) = probe_capture();
+    let mut world = base_world(false);
+    let camera = spawn_camera(&mut world, MsaaSamples::Off);
+    world
+        .entity_mut(camera)
+        .insert(MotionVectors3d { enabled: true });
+    let field = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(20.0), 0.0).unwrap());
+    let grass_entity = world
+        .spawn((
+            FoliageField3d::new(field).with_settings(FoliageSettings3d {
+                spacing: 0.16,
+                blade_width: 0.085,
+                min_elevation: -1.0,
+                use_world_wind: false,
+                wind_strength: 0.0,
+                view_tilt: 0.65,
+                width_compensation: 0.90,
+                ..Default::default()
+            }),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+
+    let image = capture.image();
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let ortho_view_id = RenderViewId::try_acquire().unwrap();
+    let ortho_proj =
+        nara_core::camera::rh::proj::directx::orthographic(-5.0, 5.0, -2.5, 2.5, 0.1, 40.0);
+    // 1. Orthographic top-down crossing: forward.z crosses from -0.01 to +0.01 with zero wind.
+    //    `tilt_weight == 0` in both frames so no edge-swap motion spike may appear!
+    for (step, fz) in [-0.01_f32, 0.01_f32].into_iter().enumerate() {
+        let pose = Transform::from_translation(Vec3::new(0.0, 10.0, 0.0))
+            .with_looking_to(Vec3::new(0.0, -1.0, fz).normalize(), Vec3::NEG_Z);
+        let view_mat = nara_core::Mat4::from(pose.affine().inverse());
+        let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
+            id: ortho_view_id,
+            camera_entity: camera,
+            target: RenderTarget::Image(image.image()),
+            order: 0,
+            viewport,
+            mapping: nara_core::ViewMapping3d::new(ortho_proj * view_mat)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        extract_interactors(
+            &mut world,
+            Duration::from_millis((step as u64 + 1) * 16),
+            Duration::from_millis(16),
+        );
+        capture.draw(&world, &[image], &[view]);
+        if step == 1 {
+            let bytes = probe_bytes(&capture, &buffer);
+            let (velocity, _) = bytes.split_at(PIXELS * 8);
+            let mut max_mag = 0.0_f32;
+            for row in velocity.as_chunks::<8>().0 {
+                let u = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
+                let v = f16_to_f32(u16::from_le_bytes([row[2], row[3]]));
+                assert!(u.is_finite() && v.is_finite());
+                max_mag = max_mag.max(u.hypot(v));
+            }
+            // Genuine 0.02-radian top-down tilt at y=10m shifts ~0.2m = 0.02 NDC (<0.05 UV);
+            // a bogus edge swap would add a sharp lateral spike across blades.
+            assert!(
+                max_mag < 0.06,
+                "orthographic top-down crossing produced false edge-swap motion: max_mag={max_mag}"
+            );
+            drop(bytes);
+            buffer.unmap();
+        }
+    }
+
+    // 2. Radial camera translation through the LOD width-compensation band (45m -> 47m).
+    world
+        .get_mut::<FoliageField3d>(grass_entity)
+        .unwrap()
+        .settings
+        .lod_distance = 30.0;
+    let rad_view_id = RenderViewId::try_acquire().unwrap();
+    for (step, z) in [45.0_f32, 47.0_f32].into_iter().enumerate() {
+        let view = make_view_with_id(
+            rad_view_id,
+            image,
+            camera,
+            Vec3::new(0.0, 6.0, z),
+            Vec3::new(0.0, 0.2, 0.0),
+            Color::BLACK,
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+        extract_interactors(
+            &mut world,
+            Duration::from_millis((step as u64 + 1) * 16),
+            Duration::from_millis(16),
+        );
+        capture.draw(&world, &[image], &[view]);
+        if step == 1 {
+            let bytes = probe_bytes(&capture, &buffer);
+            let (velocity, _) = bytes.split_at(PIXELS * 8);
+            let mut max_mag = 0.0_f32;
+            for row in velocity.as_chunks::<8>().0 {
+                let u = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
+                let v = f16_to_f32(u16::from_le_bytes([row[2], row[3]]));
+                assert!(u.is_finite() && v.is_finite());
+                max_mag = max_mag.max(u.hypot(v));
+            }
+            assert!(
+                max_mag < 0.08,
+                "radial translation velocity spike: max_mag={max_mag}"
+            );
+            drop(bytes);
+            buffer.unmap();
+        }
+    }
+}
