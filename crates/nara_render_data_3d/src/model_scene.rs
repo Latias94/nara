@@ -582,7 +582,10 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::PostUpdate,
         (
-            auto_spring::sync_channels.before(nara_animation::PosePostProcessSet::SecondaryMotion),
+            auto_spring::sync_channels
+                .in_set(nara_scene::spatial::SpatialSet::PosePostProcess)
+                .before(nara_animation::PosePostProcessSet::Prepare)
+                .before(nara_animation::PosePostProcessSet::SecondaryMotion),
             sync_render_properties
                 .in_set(nara_scene::spatial::SpatialConsumerSet::SyncRenderProperties),
         ),
