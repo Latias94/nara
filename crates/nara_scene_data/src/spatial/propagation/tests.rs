@@ -464,3 +464,225 @@ fn parallel_and_sequential_propagation_are_bit_identical_at_scale() {
         "propagation_parity(11.5k): cold seq={seq_cold:?} par={par_cold:?}; dyn_move seq={seq_dyn_elapsed:?} par={par_dyn_elapsed:?}"
     );
 }
+
+#[test]
+fn dangling_parent_marks_subtree_invalid_preserves_globals_and_recovers() {
+    use nara_ecs::bevy_ecs::relationship::RelationshipHookMode;
+
+    let mut world = World::new();
+    register_spatial(&mut world);
+
+    let valid_parent = world.spawn(Transform::from_xyz(10.0, 0.0, 0.0)).id();
+    let new_parent = world.spawn(Transform::from_xyz(100.0, 0.0, 0.0)).id();
+    let child = world
+        .spawn((ChildOf(valid_parent), Transform::from_xyz(2.0, 3.0, 0.0)))
+        .id();
+    let grandchild = world
+        .spawn((ChildOf(child), Transform::from_xyz(0.0, 4.0, 5.0)))
+        .id();
+    let leaf = world
+        .spawn((ChildOf(valid_parent), Transform::from_xyz(1.0, 2.0, 3.0)))
+        .id();
+    let dead_parent = world.spawn_empty().id();
+    world.despawn(dead_parent);
+
+    let mut schedule = nara_ecs::Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+
+    let assert_invariant = |world: &World, entities: &[Entity]| {
+        let mut buf = Vec::new();
+        for &entity in entities {
+            assert_eq!(
+                has_valid_spatial_ancestry(world, entity),
+                hierarchy_into(world, entity, &mut buf),
+                "has_valid_spatial_ancestry diverged from hierarchy_into for {entity:?}"
+            );
+        }
+    };
+
+    let all = [
+        valid_parent,
+        new_parent,
+        child,
+        grandchild,
+        leaf,
+        dead_parent,
+    ];
+    assert_invariant(&world, &all);
+    assert!(has_valid_spatial_ancestry(&world, child));
+    assert!(has_valid_spatial_ancestry(&world, grandchild));
+    assert!(has_valid_spatial_ancestry(&world, leaf));
+    assert_eq!(
+        world.get::<GlobalTransform>(child).unwrap().translation(),
+        Vec3::new(12.0, 3.0, 0.0)
+    );
+    assert_eq!(
+        world
+            .get::<GlobalTransform>(grandchild)
+            .unwrap()
+            .translation(),
+        Vec3::new(12.0, 7.0, 5.0)
+    );
+    assert_eq!(
+        world.get::<GlobalTransform>(leaf).unwrap().translation(),
+        Vec3::new(11.0, 2.0, 3.0)
+    );
+
+    // Point both child (with grandchild) and leaf at the despawned parent (bypassing Bevy's
+    // relationship cleanup hook as happens on deserialized/rollback edges) and edit their locals.
+    world.entity_mut(child).remove::<ChildOf>();
+    world
+        .entity_mut(child)
+        .insert_with_relationship_hook_mode(ChildOf(dead_parent), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(child).map(ChildOf::parent),
+        Some(dead_parent)
+    );
+    world.get_mut::<Transform>(child).unwrap().translation = Vec3::new(99.0, 99.0, 99.0);
+    world.entity_mut(leaf).remove::<ChildOf>();
+    world
+        .entity_mut(leaf)
+        .insert_with_relationship_hook_mode(ChildOf(dead_parent), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(leaf).map(ChildOf::parent),
+        Some(dead_parent)
+    );
+    world.get_mut::<Transform>(leaf).unwrap().translation = Vec3::new(50.0, 60.0, 70.0);
+
+    schedule.run(&mut world);
+    assert_invariant(&world, &all);
+    assert!(!has_valid_spatial_ancestry(&world, child));
+    assert!(!has_valid_spatial_ancestry(&world, grandchild));
+    assert!(!has_valid_spatial_ancestry(&world, leaf));
+    assert!(has_valid_spatial_ancestry(&world, valid_parent));
+    // Subtree keeps prior GlobalTransforms instead of teleporting to origin.
+    assert_eq!(
+        world.get::<GlobalTransform>(child).unwrap().translation(),
+        Vec3::new(12.0, 3.0, 0.0)
+    );
+    assert_eq!(
+        world
+            .get::<GlobalTransform>(grandchild)
+            .unwrap()
+            .translation(),
+        Vec3::new(12.0, 7.0, 5.0)
+    );
+    assert_eq!(
+        world.get::<GlobalTransform>(leaf).unwrap().translation(),
+        Vec3::new(11.0, 2.0, 3.0)
+    );
+
+    // Reparenting child to a valid parent restores validity and propagates the subtree.
+    world.entity_mut(child).insert(ChildOf(new_parent));
+    // Detaching leaf (now a flat root) restores validity and propagates as a root.
+    world.entity_mut(leaf).remove::<ChildOf>();
+
+    schedule.run(&mut world);
+    assert_invariant(&world, &all);
+    assert!(has_valid_spatial_ancestry(&world, child));
+    assert!(has_valid_spatial_ancestry(&world, grandchild));
+    assert!(has_valid_spatial_ancestry(&world, leaf));
+    assert_eq!(
+        world.get::<GlobalTransform>(child).unwrap().translation(),
+        Vec3::new(199.0, 99.0, 99.0)
+    );
+    assert_eq!(
+        world
+            .get::<GlobalTransform>(grandchild)
+            .unwrap()
+            .translation(),
+        Vec3::new(199.0, 103.0, 104.0)
+    );
+    assert_eq!(
+        world.get::<GlobalTransform>(leaf).unwrap().translation(),
+        Vec3::new(50.0, 60.0, 70.0)
+    );
+
+    // Break child again, then recover by removing ChildOf instead of reparenting.
+    world.entity_mut(child).remove::<ChildOf>();
+    world
+        .entity_mut(child)
+        .insert_with_relationship_hook_mode(ChildOf(dead_parent), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(child).map(ChildOf::parent),
+        Some(dead_parent)
+    );
+    schedule.run(&mut world);
+    assert_invariant(&world, &all);
+    assert!(!has_valid_spatial_ancestry(&world, child));
+    assert!(!has_valid_spatial_ancestry(&world, grandchild));
+    assert_eq!(
+        world.get::<GlobalTransform>(child).unwrap().translation(),
+        Vec3::new(199.0, 99.0, 99.0)
+    );
+
+    world.entity_mut(child).remove::<ChildOf>();
+    schedule.run(&mut world);
+    assert_invariant(&world, &all);
+    assert!(has_valid_spatial_ancestry(&world, child));
+    assert!(has_valid_spatial_ancestry(&world, grandchild));
+    assert_eq!(
+        world.get::<GlobalTransform>(child).unwrap().translation(),
+        Vec3::new(99.0, 99.0, 99.0)
+    );
+    assert_eq!(
+        world
+            .get::<GlobalTransform>(grandchild)
+            .unwrap()
+            .translation(),
+        Vec3::new(99.0, 103.0, 104.0)
+    );
+}
+
+#[test]
+fn active_render_orders_saturates_on_zero_remove_and_rebuilds_on_restore() {
+    use nara_ecs::Disabled;
+
+    let mut world = World::new();
+    register_spatial(&mut world);
+
+    let active = world
+        .spawn(RenderOrder2d {
+            layer: 2,
+            sub_order: 4.0,
+            ..Default::default()
+        })
+        .id();
+    let child = world.spawn(ChildOf(active)).id();
+    let disabled = world
+        .spawn((
+            Disabled,
+            RenderOrder2d {
+                layer: 3,
+                sub_order: 7.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let removable = world.spawn(RenderOrder2d::default()).id();
+    assert_eq!(world.resource::<ActiveRenderOrders>().0, 3);
+
+    // Manually zeroing the counter before removal must saturate at 0 instead of underflowing.
+    world.resource_mut::<ActiveRenderOrders>().0 = 0;
+    world.entity_mut(removable).remove::<RenderOrder2d>();
+    assert_eq!(world.resource::<ActiveRenderOrders>().0, 0);
+
+    // Modify a live RenderOrder2d while ActiveRenderOrders is out of sync, then restore.
+    world.get_mut::<RenderOrder2d>(active).unwrap().sub_order = 12.5;
+    restore_spatial(&mut world).unwrap();
+    assert_eq!(world.resource::<ActiveRenderOrders>().0, 2);
+    assert_eq!(effective_sub_order_2d(&world, child), 12.5);
+    assert_eq!(
+        world
+            .get::<GlobalRenderOrder2d>(disabled)
+            .unwrap()
+            .sub_order,
+        7.0
+    );
+
+    // Overshot counter must also be rebuilt down to the exact count on restore.
+    world.resource_mut::<ActiveRenderOrders>().0 = 99;
+    restore_spatial(&mut world).unwrap();
+    assert_eq!(world.resource::<ActiveRenderOrders>().0, 2);
+}

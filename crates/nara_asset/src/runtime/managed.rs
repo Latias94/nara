@@ -4,7 +4,10 @@ use crate::{
     LoadState, is_runtime_asset_resident,
 };
 use nara_ecs::{Resource, World};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use AssetRequestStatus::*;
 
@@ -125,6 +128,7 @@ struct Subscriber {
 pub struct AssetRequests {
     next: u64,
     active: Vec<Subscriber>,
+    live_products: HashSet<AssetProductRef>,
 }
 
 impl AssetRequests {
@@ -300,39 +304,63 @@ pub(super) fn advance(world: &mut World) {
 }
 
 pub(super) fn prune(world: &mut World) {
-    let (Some(requests), Some(server), Some(states)) = (
-        world.get_resource::<AssetRequests>(),
-        world.get_resource::<AssetServer>(),
-        world.get_resource::<AssetStates>(),
-    ) else {
+    if world
+        .get_resource::<AssetServer>()
+        .is_none_or(|server| server.runtime.managed_only.is_empty())
+        || !world.contains_resource::<AssetRequests>()
+        || !world.contains_resource::<AssetStates>()
+    {
         return;
+    }
+    {
+        let mut requests = world.resource_mut::<AssetRequests>();
+        let AssetRequests {
+            active,
+            live_products,
+            ..
+        } = &mut *requests;
+        live_products.clear();
+        for subscriber in active.iter() {
+            if !live_products.contains(&subscriber.product) && (subscriber.pending)() {
+                live_products.insert(subscriber.product);
+            }
+        }
+    }
+    let finished = {
+        let requests = world.resource::<AssetRequests>();
+        let server = world.resource::<AssetServer>();
+        let states = world.resource::<AssetStates>();
+        server
+            .runtime
+            .managed_only
+            .iter()
+            .filter_map(|(&id, &product)| {
+                let live = requests.live_products.contains(&product);
+                let state = states.state(id).map(|s| s.load_state());
+                // managed_only spans both the waiting queue and PendingLoads. Revoking
+                // the Loading state invalidates publication and restart together.
+                let pending = server.runtime.requests.contains_key(&id)
+                    || matches!(
+                        state,
+                        Some(LoadState::Loading | LoadState::NotResident { .. })
+                    );
+                if !live && (pending || state.is_none()) {
+                    return Some((id, !is_runtime_asset_resident(world, id)));
+                }
+                if pending {
+                    return None;
+                }
+                Some((id, false))
+            })
+            .collect::<Vec<_>>()
     };
-    let finished = server
-        .runtime
-        .managed_only
-        .iter()
-        .filter_map(|(&id, &product)| {
-            let live = requests
-                .active
-                .iter()
-                .any(|s| s.product == product && (s.pending)());
-            let state = states.state(id).map(|s| s.load_state());
-            // managed_only spans both the waiting queue and PendingLoads. Revoking
-            // the Loading state invalidates publication and restart together.
-            let pending = server.runtime.requests.contains_key(&id)
-                || matches!(
-                    state,
-                    Some(LoadState::Loading | LoadState::NotResident { .. })
-                );
-            if !live && (pending || state.is_none()) {
-                return Some((id, !is_runtime_asset_resident(world, id)));
-            }
-            if pending {
-                return None;
-            }
-            Some((id, false))
-        })
-        .collect::<Vec<_>>();
+    {
+        let live_products = &mut world.resource_mut::<AssetRequests>().live_products;
+        live_products.clear();
+        if live_products.capacity() > 256 {
+            live_products.shrink_to_fit();
+        }
+    }
     for (id, abandon) in finished {
         let mut server = world.resource_mut::<AssetServer>();
         server.runtime.managed_only.remove(&id);
@@ -343,5 +371,143 @@ pub(super) fn prune(world: &mut World) {
         if abandon {
             world.resource_mut::<AssetStates>().abandon_unpublished(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn prune_scans_active_subscribers_linearly_and_skips_when_managed_only_is_empty() {
+        const COUNT: usize = 256;
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::AssetPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+
+        let mut counters = Vec::with_capacity(COUNT);
+        let mut handles = Vec::with_capacity(COUNT);
+        for index in 1..=COUNT {
+            let id: AssetId = format!("0193a100-1111-7000-8000-{index:012x}")
+                .parse()
+                .unwrap();
+            let product = AssetProductRef::primary(id);
+            let handle = world
+                .resource_mut::<AssetServer>()
+                .reserve_product::<Vec<u8>>(product)
+                .unwrap();
+            world
+                .resource_mut::<AssetServer>()
+                .runtime
+                .managed_only
+                .insert(handle.id(), product);
+            world
+                .resource_mut::<AssetStates>()
+                .set_loading(handle.id(), false);
+
+            let counter = Arc::new(AtomicUsize::new(0));
+            let is_live = index % 2 == 0;
+            let count_ref = Arc::clone(&counter);
+            world
+                .resource_mut::<AssetRequests>()
+                .active
+                .push(Subscriber {
+                    product,
+                    pending: Box::new(move || {
+                        count_ref.fetch_add(1, Ordering::Relaxed);
+                        is_live
+                    }),
+                    advance: Box::new(|_| true),
+                });
+            counters.push(counter);
+            handles.push((handle.id(), is_live));
+        }
+
+        prune(world);
+
+        let mut total_calls = 0usize;
+        for counter in &counters {
+            let calls = counter.swap(0, Ordering::Relaxed);
+            assert!(
+                calls <= 1,
+                "subscriber pending predicate called {calls} times in one prune"
+            );
+            total_calls += calls;
+        }
+        assert_eq!(total_calls, COUNT);
+
+        let server = world.resource::<AssetServer>();
+        let states = world.resource::<AssetStates>();
+        for (handle, is_live) in handles {
+            assert_eq!(server.runtime.managed_only.contains_key(&handle), is_live);
+            if is_live {
+                assert_eq!(
+                    states.state(handle).unwrap().load_state(),
+                    &LoadState::Loading
+                );
+            } else {
+                assert!(states.state(handle).is_none());
+            }
+        }
+
+        // Fast path: when managed_only is empty, prune must not touch any subscriber predicates.
+        world
+            .resource_mut::<AssetServer>()
+            .runtime
+            .managed_only
+            .clear();
+        prune(world);
+        assert!(
+            counters
+                .iter()
+                .all(|counter| counter.load(Ordering::Relaxed) == 0),
+            "prune must skip active subscriber scan when managed_only is empty"
+        );
+    }
+
+    #[test]
+    fn prune_clears_and_shrinks_live_products_after_spike() {
+        const SPIKE: usize = 300;
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::AssetPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+
+        for index in 1..=SPIKE {
+            let id: AssetId = format!("0193a100-1111-7000-8000-{index:012x}")
+                .parse()
+                .unwrap();
+            let product = AssetProductRef::primary(id);
+            let handle = world
+                .resource_mut::<AssetServer>()
+                .reserve_product::<Vec<u8>>(product)
+                .unwrap();
+            world
+                .resource_mut::<AssetServer>()
+                .runtime
+                .managed_only
+                .insert(handle.id(), product);
+            world
+                .resource_mut::<AssetStates>()
+                .set_loading(handle.id(), false);
+            world
+                .resource_mut::<AssetRequests>()
+                .active
+                .push(Subscriber {
+                    product,
+                    pending: Box::new(|| true),
+                    advance: Box::new(|_| true),
+                });
+        }
+
+        prune(world);
+
+        let live_products = &world.resource::<AssetRequests>().live_products;
+        assert!(live_products.is_empty());
+        assert!(
+            live_products.capacity() <= 256,
+            "live_products retained spike capacity {}",
+            live_products.capacity()
+        );
     }
 }

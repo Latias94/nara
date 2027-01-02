@@ -3080,4 +3080,179 @@ mod gpu_native {
             "toward-camera reflection must not tunnel through the foreground thin wall (missed x={tunneled:?})"
         );
     }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn dual_view_painterly_and_ink_crease_steady_zero_churn() {
+        use nara_post_process_3d::{InkCreaseSettings3d, PainterlySettings3d};
+
+        let mut builder = fixture();
+        let primary = builder.primary_image();
+        let world = builder.app_mut().world_mut().unwrap();
+        let secondary = image(world, EXTENT);
+        let cam_a = world
+            .spawn((
+                HdrSettings::linear(),
+                camera(primary, PERSPECTIVE),
+                Transform::from_translation(Vec3::new(0.0, 1.2, 4.5))
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap(),
+                PainterlySettings3d {
+                    enabled: true,
+                    strength: 0.85,
+                    brush_radius: 4.0,
+                    ..Default::default()
+                },
+                InkCreaseSettings3d {
+                    enabled: true,
+                    thickness: 1.5,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let cam_b = world
+            .spawn((
+                HdrSettings::linear(),
+                camera(secondary, PERSPECTIVE),
+                Transform::from_translation(Vec3::new(3.5, 1.5, 3.5))
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap(),
+                PainterlySettings3d {
+                    enabled: true,
+                    strength: 0.65,
+                    brush_radius: 3.0,
+                    ..Default::default()
+                },
+                InkCreaseSettings3d {
+                    enabled: true,
+                    thickness: 1.25,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        world.spawn(AmbientLight {
+            intensity: 0.8,
+            ..Default::default()
+        });
+        world.spawn(cuboid(
+            Vec3::splat(1.6),
+            Vec3::ZERO,
+            StandardMaterial::matte(Color::rgb(0.8, 0.45, 0.2), 0.7),
+        ));
+        let mut runner = builder.start().unwrap();
+        for i in 0..8 {
+            change(&mut runner, |world| {
+                world
+                    .get_mut::<PainterlySettings3d>(cam_a)
+                    .unwrap()
+                    .strength = 0.75 + 0.02 * (i as f32);
+                world.get_mut::<InkCreaseSettings3d>(cam_b).unwrap().opacity =
+                    0.8 + 0.02 * (i as f32);
+            });
+            let output = frame(&mut runner);
+            for target in [
+                RenderFrameTarget::Image(primary),
+                RenderFrameTarget::Image(secondary),
+            ] {
+                let passes = output.report.pass_ids(target);
+                assert!(passes.contains(&PassId("nara.3d.painterly")), "{passes:?}");
+                assert!(passes.contains(&PassId("nara.3d.ink_crease")), "{passes:?}");
+            }
+            if i >= 3 {
+                assert_steady(&output);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn separable_motion_blur_odd_inset_max_radius_matches_origin_zero_and_is_steady() {
+        let attachment_extent = Extent2d {
+            width: 200,
+            height: 140,
+        };
+        let odd_extent = Extent2d {
+            width: 137,
+            height: 89,
+        };
+        let inset = ViewportRect::new(37, 29, odd_extent.width, odd_extent.height).unwrap();
+        let motion = MotionBlurSettings {
+            shutter_scale: 1.0,
+            max_blur_px: 64.0,
+            sample_count: 24,
+            ..Default::default()
+        };
+        let mut builder = fixture();
+        let world = builder.app_mut().world_mut().unwrap();
+        let inset_target = image(world, attachment_extent);
+        let full_target = image(world, odd_extent);
+        let pose = Transform {
+            rotation: Quat::from_rotation_x(-0.2),
+            ..Default::default()
+        };
+        world.spawn((
+            HdrSettings::linear(),
+            Camera {
+                viewport: Some(inset),
+                ..camera(inset_target, ORTHOGRAPHIC)
+            },
+            motion,
+            pose,
+        ));
+        world.spawn((
+            HdrSettings::linear(),
+            camera(full_target, ORTHOGRAPHIC),
+            motion,
+            pose,
+        ));
+        let cube = world
+            .spawn(cuboid(
+                Vec3::splat(0.6),
+                Vec3::new(-0.9, -0.4, -4.0),
+                StandardMaterial::unlit(Color::rgb(1.0, 0.02, 0.01)),
+            ))
+            .id();
+        world.spawn((
+            Mesh3d::from_mesh(geometry::plane(Vec2::new(12.0, 12.0)).unwrap()),
+            Transform::from_translation(Vec3::new(0.0, -1.1, -5.0)),
+            StandardMaterial::unlit(Color::rgb(0.04, 0.1, 0.2)),
+        ));
+        let mut runner = builder.start().unwrap();
+        let mut last = None;
+        for i in 0..8 {
+            change(&mut runner, |world| {
+                world.get_mut::<Transform>(cube).unwrap().translation.x = -0.9 + 0.22 * (i as f32);
+            });
+            let output = frame(&mut runner);
+            if i >= 4 {
+                assert_steady(&output);
+            }
+            last = Some(output);
+        }
+        let output = last.unwrap();
+        let inset_pixels = Pixels::read(&runner, &output, inset_target);
+        let full_pixels = Pixels::read(&runner, &output, full_target);
+        let mut max_diff = 0_u8;
+        let mut red_pixels = 0_usize;
+        for y in 0..odd_extent.height {
+            for x in 0..odd_extent.width {
+                let a = inset_pixels.at(inset.physical_x + x, inset.physical_y + y);
+                let b = full_pixels.at(x, y);
+                if b[0] > b[2].saturating_add(40) {
+                    red_pixels += 1;
+                }
+                for (ca, cb) in a.into_iter().zip(b) {
+                    max_diff = max_diff.max(ca.abs_diff(cb));
+                }
+            }
+        }
+        assert!(
+            red_pixels > 40,
+            "moving cube must be visible ({red_pixels})"
+        );
+        assert!(
+            max_diff <= 2,
+            "odd inset motion blur must match origin-(0,0) reference within dither tolerance (max_diff={max_diff})"
+        );
+    }
 }

@@ -76,7 +76,6 @@ impl CameraEffect<TaaSettings> for CameraPostAdapter<TaaSettings, 0> {
         );
         self.kernel.upload(context, &uniform)?.draw(
             context,
-            false,
             (
                 graph.write(0)?.target.view,
                 uniform.scissor(),

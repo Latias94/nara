@@ -301,8 +301,7 @@ pub struct SpatialRoots<'w, 's> {
 
 impl SpatialRoots<'_, '_> {
     pub fn contains(&mut self, entity: Entity) -> bool {
-        self.visited.clear();
-        Self::is_root(entity, &mut self.visited, |node| {
+        Self::is_root(entity, |node| {
             let (parent, transform, exempt) = self.hierarchy.get(node).ok()?;
             Some((parent.map(ChildOf::parent), transform, exempt))
         })
@@ -310,7 +309,7 @@ impl SpatialRoots<'_, '_> {
 
     /// Checks the live hierarchy at an exclusive world boundary, including disabled relays.
     pub fn contains_in(world: &World, entity: Entity) -> bool {
-        Self::is_root(entity, &mut EntityHashSet::default(), |node| {
+        Self::is_root(entity, |node| {
             let node = world.get_entity(node).ok()?;
             Some((
                 node.get::<ChildOf>().map(ChildOf::parent),
@@ -322,25 +321,38 @@ impl SpatialRoots<'_, '_> {
 
     fn is_root(
         entity: Entity,
-        visited: &mut EntityHashSet,
         lookup: impl Fn(Entity) -> Option<(Option<Entity>, bool, bool)>,
     ) -> bool {
-        let mut cursor = Some(entity);
+        let Some((parent, transform, exempt)) = lookup(entity) else {
+            return false;
+        };
+        if exempt || !transform {
+            return false;
+        }
+        let Some(first_parent) = parent else {
+            return true;
+        };
+        let parent_of = |node| lookup(node).and_then(|(parent, _, _)| parent);
+        let mut cursor = Some(first_parent);
+        let mut ahead = Some(first_parent);
         while let Some(node) = cursor {
+            if node == entity {
+                return false;
+            }
             let Some((parent, transform, exempt)) = lookup(node) else {
                 return false;
             };
-            if exempt || (transform != (node == entity)) {
-                return false;
-            }
-            // Most checkpointed transforms have no parent. They need no cycle set.
-            if parent.is_none() {
-                return true;
-            }
-            if !visited.insert(node) {
+            if exempt || transform {
                 return false;
             }
             cursor = parent;
+            if cursor.is_none() {
+                return true;
+            }
+            ahead = ahead.and_then(parent_of).and_then(parent_of);
+            if cursor == ahead {
+                return false;
+            }
         }
         true
     }
@@ -632,4 +644,162 @@ fn rollback_replays_rounding_and_respects_already_restored_roots() {
         assert_eq!(app.world().get::<Transform>(root), Some(&original));
         assert_eq!(app.world().get::<SpatialAffineOverride>(root), Some(&exact));
     }
+}
+
+#[test]
+fn spatial_roots_contains_in_handles_relays_exemptions_cycles_and_dangling_parents() {
+    use nara_ecs::bevy_ecs::{relationship::RelationshipHookMode, system::SystemState};
+
+    let mut world = World::new();
+
+    // Plain roots with and without Transform.
+    let root = world.spawn(Transform::IDENTITY).id();
+    let transformless_root = world.spawn_empty().id();
+
+    // Nested child under a Transform parent.
+    let nested_child = world.spawn((ChildOf(root), Transform::IDENTITY)).id();
+    let relay_below_root = world.spawn(ChildOf(root)).id();
+    let nested_under_relay = world
+        .spawn((ChildOf(relay_below_root), Transform::IDENTITY))
+        .id();
+
+    // Transform below one or more transformless relays (including a disabled relay).
+    let relay_top = world.spawn_empty().id();
+    let relay_mid = world.spawn((ChildOf(relay_top), Disabled)).id();
+    let root_under_relays = world.spawn((ChildOf(relay_mid), Transform::IDENTITY)).id();
+
+    // OriginExempt on entity itself and on an ancestor relay.
+    let exempt_root = world.spawn((Transform::IDENTITY, OriginExempt)).id();
+    let exempt_relay = world.spawn(OriginExempt).id();
+    let under_exempt_relay = world
+        .spawn((ChildOf(exempt_relay), Transform::IDENTITY))
+        .id();
+
+    // Self-cycle on entity and lasso onto a relay self-cycle.
+    let self_cycle = world.spawn(Transform::IDENTITY).id();
+    world
+        .entity_mut(self_cycle)
+        .insert_with_relationship_hook_mode(ChildOf(self_cycle), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(self_cycle).map(ChildOf::parent),
+        Some(self_cycle)
+    );
+    let relay_self_cycle = world.spawn_empty().id();
+    world
+        .entity_mut(relay_self_cycle)
+        .insert_with_relationship_hook_mode(ChildOf(relay_self_cycle), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(relay_self_cycle).map(ChildOf::parent),
+        Some(relay_self_cycle)
+    );
+    let under_relay_self_cycle = world
+        .spawn((ChildOf(relay_self_cycle), Transform::IDENTITY))
+        .id();
+
+    // 2-cycle containing entity and lasso onto a 2-cycle of relays.
+    let two_a = world.spawn(Transform::IDENTITY).id();
+    let two_b = world.spawn(ChildOf(two_a)).id();
+    world.entity_mut(two_a).insert(ChildOf(two_b));
+    let relay_two_a = world.spawn_empty().id();
+    let relay_two_b = world.spawn(ChildOf(relay_two_a)).id();
+    world.entity_mut(relay_two_a).insert(ChildOf(relay_two_b));
+    let under_relay_two_cycle = world
+        .spawn((ChildOf(relay_two_a), Transform::IDENTITY))
+        .id();
+
+    // 3-cycle containing entity and lasso onto a 3-cycle of relays.
+    let three_a = world.spawn(Transform::IDENTITY).id();
+    let three_b = world.spawn(ChildOf(three_a)).id();
+    let three_c = world.spawn(ChildOf(three_b)).id();
+    world.entity_mut(three_a).insert(ChildOf(three_c));
+    let relay_three_a = world.spawn_empty().id();
+    let relay_three_b = world.spawn(ChildOf(relay_three_a)).id();
+    let relay_three_c = world.spawn(ChildOf(relay_three_b)).id();
+    world
+        .entity_mut(relay_three_a)
+        .insert(ChildOf(relay_three_c));
+    let under_relay_three_cycle = world
+        .spawn((ChildOf(relay_three_a), Transform::IDENTITY))
+        .id();
+
+    // Dangling ChildOf directly and through a relay.
+    let dead_parent = world.spawn_empty().id();
+    world.despawn(dead_parent);
+    let dangling_direct = world.spawn(Transform::IDENTITY).id();
+    world
+        .entity_mut(dangling_direct)
+        .insert_with_relationship_hook_mode(ChildOf(dead_parent), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(dangling_direct).map(ChildOf::parent),
+        Some(dead_parent)
+    );
+    let dangling_relay = world.spawn_empty().id();
+    world
+        .entity_mut(dangling_relay)
+        .insert_with_relationship_hook_mode(ChildOf(dead_parent), RelationshipHookMode::Skip);
+    assert_eq!(
+        world.get::<ChildOf>(dangling_relay).map(ChildOf::parent),
+        Some(dead_parent)
+    );
+    let dangling_via_relay = world
+        .spawn((ChildOf(dangling_relay), Transform::IDENTITY))
+        .id();
+
+    let cases = [
+        ("root", root, true),
+        ("transformless_root", transformless_root, false),
+        ("nested_child", nested_child, false),
+        ("nested_under_relay", nested_under_relay, false),
+        ("relay_top", relay_top, false),
+        ("relay_mid", relay_mid, false),
+        ("root_under_relays", root_under_relays, true),
+        ("exempt_root", exempt_root, false),
+        ("under_exempt_relay", under_exempt_relay, false),
+        ("self_cycle", self_cycle, false),
+        ("under_relay_self_cycle", under_relay_self_cycle, false),
+        ("two_cycle", two_a, false),
+        ("under_relay_two_cycle", under_relay_two_cycle, false),
+        ("three_cycle", three_a, false),
+        ("under_relay_three_cycle", under_relay_three_cycle, false),
+        ("dead_parent", dead_parent, false),
+        ("dangling_direct", dangling_direct, false),
+        ("dangling_via_relay", dangling_via_relay, false),
+    ];
+
+    let mut state: SystemState<SpatialRoots> = SystemState::new(&mut world);
+    for (label, entity, expected) in cases {
+        assert_eq!(
+            SpatialRoots::contains_in(&world, entity),
+            expected,
+            "contains_in mismatch for {label}"
+        );
+        let mut roots = state.get_mut(&mut world).unwrap();
+        assert_eq!(
+            roots.contains(entity),
+            expected,
+            "contains mismatch for {label}"
+        );
+    }
+}
+
+#[test]
+fn spatial_roots_is_root_skips_extra_lookup_when_cursor_reaches_none() {
+    let mut world = World::new();
+    let relay_top = world.spawn_empty().id();
+    let child_root = world.spawn((ChildOf(relay_top), Transform::IDENTITY)).id();
+
+    let lookups = std::cell::Cell::new(0usize);
+    let is_root = SpatialRoots::is_root(child_root, |node| {
+        lookups.set(lookups.get() + 1);
+        let entity = world.get_entity(node).ok()?;
+        Some((
+            entity.get::<ChildOf>().map(ChildOf::parent),
+            entity.contains::<Transform>(),
+            entity.contains::<OriginExempt>(),
+        ))
+    });
+    assert!(is_root);
+    // One lookup for `child_root` and one for `relay_top`; no redundant `ahead` probe after
+    // `cursor` becomes `None`.
+    assert_eq!(lookups.get(), 2);
 }

@@ -44,7 +44,7 @@ pub use prefetch::AssetPrefetches;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 mod project_reload;
 
-use loader::{LoadOutcome, RegisteredLoader};
+use loader::{LoadOutcome, RegisteredLoader, TransientLoadError};
 pub use loader::{prepare_asset, prepare_asset_product};
 use pending::{already_settled, load_sync};
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -158,9 +158,10 @@ pub struct AssetLoadContext<'a> {
     mode: RuntimeAssetMode,
     source: &'a RuntimeAssetSource,
     permit: Option<&'a mut io_scheduler::Permit>,
+    estimated_bytes: u64,
     dependencies: Vec<AssetDependencyEdge>,
     active_decodes: Vec<AssetProductRef>,
-    not_resident: Option<AssetProductRef>,
+    last_transient_error: Option<TransientLoadError>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     staged_imports: Option<&'a mut BTreeMap<AssetId, Arc<ProjectImport>>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -234,6 +235,8 @@ pub struct PreparedAsset<T> {
     dependencies: Vec<AssetProductRef>,
     dependency_edges: Vec<AssetDependencyEdge>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    estimated_bytes: u64,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     project: Option<ProjectLoad>,
 }
 
@@ -244,6 +247,7 @@ impl<T: Asset> PreparedAsset<T> {
             value: map(self.value),
             dependencies: self.dependencies,
             dependency_edges: self.dependency_edges,
+            estimated_bytes: self.estimated_bytes,
             project: self.project,
         }
     }
@@ -254,6 +258,8 @@ impl<T: Asset> PreparedAsset<T> {
             value,
             dependencies: Vec::new(),
             dependency_edges: Vec::new(),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            estimated_bytes: 0,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project: None,
         }
@@ -424,6 +430,7 @@ struct Request {
     order: io_scheduler::Order,
     source_generation: u64,
     mode: RequestMode,
+    min_admit_bytes: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -538,6 +545,7 @@ pub fn set_runtime_asset_source(
     server.io.remount(generation);
     for request in server.runtime.requests.values_mut() {
         request.source_generation = generation;
+        request.min_admit_bytes = 0;
     }
     server.runtime.rejected_links.clear();
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -575,6 +583,7 @@ pub fn set_runtime_asset_source(
                         order,
                         source_generation: generation,
                         mode: RequestMode::Refresh,
+                        min_admit_bytes: 0,
                     },
                 );
             }
@@ -882,8 +891,14 @@ fn publish_loads(world: &mut World) {
             continue;
         }
         let admission = catch_asset_load(request.reference, || {
-            let bytes = io_scheduler::charge(&source, request.reference);
-            scheduler.admit(request.reference, bytes, Some(request.order))
+            let root_bytes = io_scheduler::charge(&source, request.reference);
+            let admit_bytes = root_bytes.max(request.min_admit_bytes);
+            scheduler.admit_with_headroom(
+                request.reference,
+                root_bytes,
+                admit_bytes,
+                Some(request.order),
+            )
         });
         let admission = match admission.transpose() {
             Some(result) => result,
@@ -944,6 +959,7 @@ fn finish_async(world: &mut World, request: Request, outcome: LoadOutcome<Decode
         && !matches!(
             error,
             AssetLoadError::NotResident { .. }
+                | AssetLoadError::IoBusy { .. }
                 | AssetLoadError::Publish(AssetStateError::StaleCommit { .. })
         )
     {
@@ -955,12 +971,19 @@ fn finish_async(world: &mut World, request: Request, outcome: LoadOutcome<Decode
 
 fn finish(
     world: &mut World,
-    request: Request,
+    mut request: Request,
     outcome: LoadOutcome<DecodedAsset>,
 ) -> Result<(), AssetLoadError> {
     let handle = request.handle;
     if !request.current_or_requeue(world) {
         return Err(AssetStateError::StaleCommit { id: handle }.into());
+    }
+    if let Err(AssetLoadError::IoBusy { reference }) = outcome.result {
+        if let Some(required) = outcome.required_bytes {
+            request.min_admit_bytes = request.min_admit_bytes.max(required);
+        }
+        pending::requeue(world, request);
+        return Err(AssetLoadError::IoBusy { reference });
     }
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let result = match &outcome.project {

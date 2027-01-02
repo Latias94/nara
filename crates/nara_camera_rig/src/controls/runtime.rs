@@ -165,6 +165,7 @@ fn prepare_overrides(
     )>,
     mut overrides: ResMut<CameraShotOverrides>,
 ) {
+    eyes.prune_confiners();
     for (entity, camera, global, binding, visible) in &cameras {
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visible), false) {
             continue;
@@ -398,6 +399,9 @@ fn rig_is_active(rig: &RigCameraItem<'_, '_>) -> bool {
 }
 
 fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
+    frame
+        .constraints
+        .prune(|e| frame.cameras.get(e).is_ok_and(|rig| rig.confiner.is_some()));
     let primary = frame.primary.as_ref().map(|primary| primary.0);
     frame.writes.0.clear();
     if !resample {
@@ -613,7 +617,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
         {
             spring.target_exempt = frame.constraints.roots.is_exempt(target);
         }
-        if active && let Some(bounds) = bounds.as_ref() {
+        if active && let Some(bounds) = bounds.as_deref() {
             if let Some((_, mut spring)) = arm {
                 if let Some((eye, conflict)) = spring.confine(bounds) {
                     next.translation = eye;
@@ -671,7 +675,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
     });
 }
 
-const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;
+pub(super) const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;
 
 pub(super) fn clamp_pitch(pitch: f32, limit: f32) -> f32 {
     let limit = limit.clamp(0.0, MAX_PITCH);
@@ -697,4 +701,108 @@ fn damped_resamples_freeze_and_large_steps_converge() {
     }
     assert_eq!(damping_weight(f32::MAX, f32::MAX), 1.);
     assert_eq!(damping_weight(0., 0.), 1.);
+}
+
+#[test]
+fn removing_confiner_from_live_fly_or_inactive_rig_evicts_cache_entry() {
+    use crate::{CameraBounds, confiner::take_hull_builds};
+    use nara_core::Vec2;
+    use nara_ecs::bevy_ecs::system::SystemState;
+    use nara_scene::WorldOriginOffset3d;
+
+    let confiner = || CameraConfiner {
+        bounds: CameraBounds::Convex {
+            vertices: (0..16)
+                .map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.0) * 8.0)
+                .collect(),
+        },
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_input::InputPlugin,
+        nara_scene::spatial::SpatialPlugin,
+        #[cfg(all(feature = "2d", not(feature = "3d")))]
+        nara_render_2d::FlatViewPlugin,
+        CameraRigPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<WorldOriginOffset3d>();
+
+    let fly = world
+        .spawn((
+            Camera::pbr_3d(),
+            Transform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            FlyCamera3d::default(),
+            confiner(),
+        ))
+        .id();
+    let orbit = world
+        .spawn((
+            Camera::pbr_3d(),
+            Transform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            OrbitCamera3d::default(),
+            OrbitCameraState3d::default(),
+            confiner(),
+        ))
+        .id();
+
+    // 1. advance_rigs: removing CameraConfiner from a live fly or inactive rig evicts immediately
+    // even on resample frames that continue before calling constraints.local().
+    let mut rig_state = SystemState::<RigFrame>::new(world);
+    {
+        let frame = rig_state.get_mut(world).unwrap();
+        advance_rigs(frame, 1.0 / 60.0, false);
+        assert_eq!(rig_state.get_mut(world).unwrap().constraints.cache_len(), 2);
+    }
+    world.entity_mut(fly).remove::<CameraConfiner>();
+    world.get_mut::<Camera>(orbit).unwrap().enabled = false;
+    world.entity_mut(orbit).remove::<CameraConfiner>();
+    {
+        let frame = rig_state.get_mut(world).unwrap();
+        advance_rigs(frame, 0.0, true);
+        assert_eq!(rig_state.get_mut(world).unwrap().constraints.cache_len(), 0);
+    }
+
+    // 2. refresh_rig_eyes: removing CameraConfiner from a live inactive or fly rig evicts its
+    // cached PreparedBounds immediately so re-attaching identical bounds rebuilds the hull.
+    world.get_mut::<Camera>(orbit).unwrap().enabled = true;
+    world.entity_mut(orbit).insert(confiner());
+    let _ = take_hull_builds();
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+    assert_eq!(take_hull_builds(), 1, "initial refresh builds orbit hull");
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+    assert_eq!(take_hull_builds(), 0, "repeat refresh hits cache");
+
+    // Disable orbit and remove CameraConfiner -> refresh_rig_eyes skips body via continue,
+    // so only prune can evict the entry.
+    world.get_mut::<Camera>(orbit).unwrap().enabled = false;
+    world.entity_mut(orbit).remove::<CameraConfiner>();
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+
+    world.get_mut::<Camera>(orbit).unwrap().enabled = true;
+    world.entity_mut(orbit).insert(confiner());
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+    assert_eq!(
+        take_hull_builds(),
+        1,
+        "evicted inactive rig must rebuild hull when identical confiner is re-added"
+    );
+
+    // Same for a rig that becomes a FlyCamera3d and loses CameraConfiner.
+    world.entity_mut(orbit).insert(FlyCamera3d::default());
+    world.entity_mut(orbit).remove::<CameraConfiner>();
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+
+    world.entity_mut(orbit).remove::<FlyCamera3d>();
+    world.entity_mut(orbit).insert(confiner());
+    world.run_system_cached(refresh_rig_eyes).unwrap();
+    assert_eq!(
+        take_hull_builds(),
+        1,
+        "evicted fly rig must rebuild hull when identical confiner is re-added"
+    );
 }
