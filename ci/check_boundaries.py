@@ -2924,9 +2924,9 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# Audited external identities include Hodox 0.4, Krisix 0.3, Dopesheet 0.6, wgpu/naga 31.0.1, Fret f9eb5aa54e, offline nara_cook skera/write-fonts, and allocation-counter for host tests.
+# Audited external identities include Hodox 0.4, Krisix 0.3, Dopesheet 0.6, Beluga-core 0.1, wgpu/naga 31.0.1, Fret f9eb5aa54e, offline nara_cook skera/write-fonts, and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (829, "ef32c46433f427f30aeeb2cec437cdfefed3326445af2a3bdbc74d73b7fb0c09"),
+    "Cargo.lock": (830, "e83545336bc5dcfd084dd5d2bcddd72d20e1a575d5ef5a5d93cec6038f38840c"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
     "reference-game/Cargo.lock": (541, "4e87e3909ecac0cfa8c9966113ebe6c9e723f8e0f15a0f33ac8899c06b204ddc"),
     "reference-game-3d/Cargo.lock": (560, "22101d57b1bb05f7ad6823fcf6ffb993082d3bcf3da03649f221de8dcd6be08f"),
