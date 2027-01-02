@@ -1,5 +1,7 @@
 use crate::{
-    blackboard::{NarrativeBlackboard, NarrativeCommand, NarrativeValue},
+    blackboard::{
+        EmptyContext, NarrativeBlackboard, NarrativeCommand, NarrativeContextView, NarrativeValue,
+    },
     dialogue::{
         DialogueGraphAsset, DialogueSession, DialogueStepOutcome, DialogueWaitState,
         NarrativeStepError,
@@ -99,7 +101,7 @@ impl NarrativeState {
         let mut undo = Vec::new();
         let result = self
             .blackboard
-            .apply_batch_recording_undo(mutations, &mut undo)
+            .apply_batch_recording_undo(mutations, &mut undo, &EmptyContext)
             .map_err(QuestError::from)
             .and_then(|()| self.admit_growth(0));
         if result.is_err() {
@@ -178,6 +180,18 @@ impl NarrativeState {
         effects: &mut NarrativeConfirmedEffects,
         command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        self.step_dialogue_with_context(tick, graph, effects, command_events, &EmptyContext)
+    }
+
+    /// Advance using local state over the supplied host view, preserving effect sequencing.
+    pub fn step_dialogue_with_context(
+        &mut self,
+        tick: u64,
+        graph: &DialogueGraphAsset,
+        effects: &mut NarrativeConfirmedEffects,
+        command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
+        external: &dyn NarrativeContextView,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
         let sequence_floor = self.committed_effect_sequence;
         let Some(session) = &mut self.active_dialogue else {
             return Err(NarrativeStepError::SessionFinished);
@@ -186,6 +200,7 @@ impl NarrativeState {
         let outcome = session.step_with_sequence_floor(
             graph,
             &mut self.blackboard,
+            external,
             sequence_floor,
             self.quests
                 .elements()
@@ -231,6 +246,20 @@ impl NarrativeState {
             return Err(NarrativeStepError::NotAwaitingChoice);
         };
         session.select_choice(graph, choice_id)
+    }
+
+    /// Recheck a displayed choice against local and live host state before committing it.
+    pub fn select_dialogue_choice_with_context(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        choice_id: &str,
+        external: &dyn NarrativeContextView,
+    ) -> Result<(), NarrativeStepError> {
+        let session = self
+            .active_dialogue
+            .as_mut()
+            .ok_or(NarrativeStepError::NotAwaitingChoice)?;
+        session.select_choice_with_context(graph, choice_id, &self.blackboard, external)
     }
 
     /// Acknowledges a pending command on the active dialogue session.
@@ -318,11 +347,27 @@ impl NarrativeState {
         quest_id: &str,
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.start_quest_with_context(catalog_ref, catalog, quest_id, quest_events, &EmptyContext)
+    }
+
+    /// Start with a fallback host view for conditions and mutations.
+    pub fn start_quest_with_context(
+        &mut self,
+        catalog_ref: AssetProductRef,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        quest_events: Option<&mut MessageWriter<QuestEvent>>,
+        external: &dyn NarrativeContextView,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
         let bind = self.needs_binding(Some(catalog_ref), catalog)?;
         let other = self.catalog_and_dialogue_elements() + usize::from(bind);
-        let events =
-            self.quests
-                .start_quest_within(catalog, quest_id, &mut self.blackboard, other)?;
+        let events = self.quests.start_quest_within(
+            catalog,
+            quest_id,
+            &mut self.blackboard,
+            external,
+            other,
+        )?;
         if bind {
             self.bind_catalog(catalog_ref, catalog);
         }
@@ -363,8 +408,28 @@ impl NarrativeState {
         catalog_ref: AssetProductRef,
         catalog: &QuestCatalogAsset,
         effects: &mut NarrativeConfirmedEffects,
+        command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
+        quest_events: Option<&mut MessageWriter<QuestEvent>>,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.evaluate_quests_with_context(
+            tick,
+            (catalog_ref, catalog),
+            effects,
+            command_events,
+            quest_events,
+            &EmptyContext,
+        )
+    }
+
+    /// Evaluate using local state over the host and route rewards through confirmed effects.
+    pub fn evaluate_quests_with_context(
+        &mut self,
+        tick: u64,
+        (catalog_ref, catalog): (AssetProductRef, &QuestCatalogAsset),
+        effects: &mut NarrativeConfirmedEffects,
         mut command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
+        external: &dyn NarrativeContextView,
     ) -> Result<Vec<QuestEvent>, QuestError> {
         let bind = self.needs_binding(Some(catalog_ref), catalog)?;
         let other = self.catalog_and_dialogue_elements() + usize::from(bind);
@@ -376,6 +441,7 @@ impl NarrativeState {
             self.quests.evaluate_with_limits(
                 catalog,
                 &mut self.blackboard,
+                external,
                 DEFAULT_MAX_QUEST_CASCADE_OPS,
                 other,
             )?
@@ -385,6 +451,7 @@ impl NarrativeState {
             let events = quests.evaluate_with_limits(
                 catalog,
                 &mut blackboard,
+                external,
                 DEFAULT_MAX_QUEST_CASCADE_OPS,
                 other,
             )?;
@@ -467,10 +534,28 @@ impl NarrativeState {
         quest_catalogs: &[&QuestCatalogAsset],
         policy: ContentMismatchPolicy,
     ) -> Result<(), NarrativeRestoreError> {
+        self.restore_snapshot_with_context(
+            snapshot,
+            dialogue_graph,
+            quest_catalogs,
+            policy,
+            &EmptyContext,
+        )
+    }
+
+    /// Reconcile against restored host state without persisting the external view.
+    pub fn restore_snapshot_with_context(
+        &mut self,
+        snapshot: &NarrativeSnapshot,
+        dialogue_graph: Option<&DialogueGraphAsset>,
+        quest_catalogs: &[&QuestCatalogAsset],
+        policy: ContentMismatchPolicy,
+        external: &dyn NarrativeContextView,
+    ) -> Result<(), NarrativeRestoreError> {
         snapshot.validate()?;
         let active_dialogue = match (&snapshot.active_dialogue, dialogue_graph) {
             (Some(_), Some(graph)) => snapshot
-                .restore_dialogue(graph, policy)?
+                .restore_dialogue_with_context(graph, policy, external)?
                 .map(|(session, _)| session),
             (Some(saved), None) => {
                 return Err(NarrativeRestoreError::MissingResumeNode {
