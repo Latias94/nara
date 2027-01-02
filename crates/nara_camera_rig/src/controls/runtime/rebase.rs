@@ -89,14 +89,14 @@ pub(super) fn refresh_rebased_rigs(world: &mut World) -> nara_ecs::SystemResult 
     propagate_rig_poses(world)
 }
 
-fn refresh_rig_eyes(
+pub(super) fn refresh_rig_eyes(
     mut cameras: Query<RigCamera, HasRig>,
     mut writes: ResMut<RigPoseWrites>,
     mut constraints: Constraints,
     #[cfg(feature = "physics-3d")] mut physics: crate::controls::spring_arm::SpringArmPhysics,
 ) {
     writes.0.clear();
-    constraints.prune(|e| cameras.contains(e));
+    constraints.prune(|e| cameras.get(e).is_ok_and(|rig| rig.confiner.is_some()));
     for rig in &mut cameras {
         if !rig_is_active(&rig) || rig.fly.is_some() {
             continue;

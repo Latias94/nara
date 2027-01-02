@@ -17,6 +17,10 @@ impl Constraints<'_, '_> {
     pub fn prune(&mut self, live: impl Fn(Entity) -> bool) {
         self.cache.retain(|&e, _| live(e));
     }
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
     fn resolve(
         &mut self,
         e: Entity,
@@ -142,6 +146,10 @@ impl Plane {
 #[cfg(test)]
 thread_local! {
     static HULL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn take_hull_builds() -> usize {
+    HULL_BUILDS.with(|count| count.replace(0))
 }
 #[derive(Clone)]
 struct Hull {

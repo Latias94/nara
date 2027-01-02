@@ -304,6 +304,9 @@ impl RoutedInput {
                     | InputWindowEvent::ScaleFactorChanged { .. }
                     | InputWindowEvent::ViewportMetricsChanged { .. },
                 ) => {
+                    if matches!(target, CameraInputTarget::Viewport { .. }) {
+                        self.held = 0;
+                    }
                     self.cancel_pointer(&mut controls);
                     raw_look = Vec2::ZERO;
                     raw_pan = Vec2::ZERO;

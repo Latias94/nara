@@ -329,6 +329,9 @@ impl MultiPassEffect {
             self.clear_caches();
         }
         let device = context.device;
+        if self.uniform_size > device.limits().max_uniform_buffer_binding_size {
+            return Err(WgpuRenderError::Capacity("multi-pass uniform binding size"));
+        }
         let label = self.label;
         for (i, layout) in self.stages.iter().enumerate() {
             let format = graph
@@ -503,4 +506,138 @@ impl EffectGpu {
                 .collect(),
         }
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn record_rejects_uniform_size_exceeding_device_binding_limit() {
+    use nara_render_core::{
+        Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderLayerMask, RenderTarget, ViewMapping3d, ViewPipelineId,
+        ViewportRect, build_image_render_frame_packet,
+        gpu::{
+            PostProcessPass, PostProcessStage, RenderInput, RenderViewPass, Renderer, ViewGraph,
+            ViewPassResources, ViewStepId,
+        },
+        graph::PassId,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const STAGES: &[MultiPassStage] = &[MultiPassStage {
+        fragment_entry: "fs_main",
+        inputs: &[MultiPassInput::GraphRead(
+            0,
+            TextureSampleType::Float { filterable: true },
+        )],
+        output: None,
+    }];
+
+    struct NoopViewPass;
+
+    impl RenderViewPass for NoopViewPass {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(PassId("test.view"), ViewStepId::new("view"), &[], &[color]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct OversizedPass {
+        effect: MultiPassEffect,
+        result: Rc<RefCell<Option<Result<(), WgpuRenderError>>>>,
+    }
+
+    impl PostProcessPass for OversizedPass {
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            graph: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let uniform = vec![0u8; self.effect.uniform_size as usize];
+            let res = self.effect.record(context, graph, &uniform);
+            assert!(
+                self.effect.gpu.is_none(),
+                "EffectGpu must not be created when uniform_size exceeds device binding limit"
+            );
+            *self.result.borrow_mut() = Some(res);
+            Ok(())
+        }
+    }
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    desc.backend_options.noop.limits = Some(wgpu::Limits {
+        max_uniform_buffer_binding_size: 16_384,
+        ..wgpu::Limits::downlevel_defaults()
+    });
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    assert_eq!(
+        gpu.device().limits().max_uniform_buffer_binding_size,
+        16_384
+    );
+
+    let effect = MultiPassEffect::new("oversized", "", 32_768, &[], STAGES).unwrap();
+    let result = Rc::new(RefCell::new(None));
+    let mut renderer = Renderer::new(gpu);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, NoopViewPass)
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_pipeline_post_process(
+            ViewPipelineId::RENDER_3D,
+            PassId("test.oversized_multipass"),
+            PostProcessStage::AfterView,
+            OversizedPass {
+                effect,
+                result: Rc::clone(&result),
+            },
+        )
+        .unwrap();
+
+    let mut world = nara_ecs::World::new();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView::from_camera(
+        nara_render_core::RenderViewId::try_acquire().unwrap(),
+        world.spawn_empty().id(),
+        RenderLayerMask::ALL,
+        RenderTarget::Image(image.image()),
+        ViewportRect::from_extent(extent).unwrap(),
+        ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let packet = build_image_render_frame_packet(source, 1, &views, image)
+        .unwrap()
+        .unwrap();
+    let input = RenderInput::capture(&world, packet);
+    renderer.render_to_image(&world, &input).unwrap();
+
+    assert!(matches!(
+        result.borrow().as_ref(),
+        Some(Err(WgpuRenderError::Capacity(
+            "multi-pass uniform binding size"
+        )))
+    ));
 }
