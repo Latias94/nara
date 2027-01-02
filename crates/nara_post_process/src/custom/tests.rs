@@ -187,7 +187,7 @@ fn incompatible_uniform_only_prepares_an_exact_size_fallback() {
         .last_uniform = Some(vec![3; 16]);
     pass.prepare_view(&world, &frame, invocation());
     assert_eq!(
-        pass.prepared[&(frame.logical_target(), view.id, 0)].1,
+        pass.prepared[&(frame.logical_target(), view.id, 0)].bytes,
         [3; 16]
     );
 }
@@ -437,4 +437,399 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn blend_classification_handles_skip_fast_path_and_blended_modes() {
+    use blend::{BlendPlan, classify_blend, scratch_descriptors};
+    use nara_render_core::Extent2d;
+
+    for invalid_or_zero in [0.0, -0.0, -0.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for mode in [
+            PostBlendMode::Replace,
+            PostBlendMode::Alpha,
+            PostBlendMode::Add,
+            PostBlendMode::Screen,
+            PostBlendMode::Multiply,
+            PostBlendMode::Overlay,
+            PostBlendMode::SoftLight,
+        ] {
+            assert_eq!(
+                classify_blend(mode, invalid_or_zero),
+                BlendPlan::Skip,
+                "mode={mode:?}, opacity={invalid_or_zero:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        classify_blend(PostBlendMode::Replace, 1.0),
+        BlendPlan::Direct
+    );
+    assert_eq!(
+        classify_blend(PostBlendMode::Replace, 2.5),
+        BlendPlan::Direct
+    );
+    assert_eq!(
+        classify_blend(PostBlendMode::Replace, 0.5),
+        BlendPlan::Blended {
+            mode: PostBlendMode::Replace,
+            opacity: 0.5
+        }
+    );
+
+    for mode in [
+        PostBlendMode::Alpha,
+        PostBlendMode::Add,
+        PostBlendMode::Screen,
+        PostBlendMode::Multiply,
+        PostBlendMode::Overlay,
+        PostBlendMode::SoftLight,
+    ] {
+        assert_eq!(
+            classify_blend(mode, 1.0),
+            BlendPlan::Blended { mode, opacity: 1.0 }
+        );
+        assert_eq!(
+            classify_blend(mode, 1.75),
+            BlendPlan::Blended { mode, opacity: 1.0 }
+        );
+    }
+
+    let output = PooledTextureDescriptor::target(
+        Extent2d::new(16, 8).unwrap(),
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    assert!(scratch_descriptors(output, BlendPlan::Skip).is_empty());
+    assert!(scratch_descriptors(output, BlendPlan::Direct).is_empty());
+    let scratch = scratch_descriptors(
+        output,
+        BlendPlan::Blended {
+            mode: PostBlendMode::Add,
+            opacity: 0.5,
+        },
+    );
+    assert_eq!(scratch.len(), 1);
+    assert_eq!(scratch[0].size, output.size);
+    assert_eq!(scratch[0].format, wgpu::TextureFormat::Rgba16Float);
+    assert!(
+        scratch[0].usage.contains(
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        )
+    );
+    assert!(!scratch[0].usage.contains(wgpu::TextureUsages::COPY_DST));
+}
+
+#[test]
+fn custom_post_process_and_fullscreen_material_defaults_and_builders() {
+    let shader: Handle<PostProcessShaderAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let image0: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let image1: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+
+    let mut effect = CustomPostProcess::new(shader, PostProcessStage::AfterToneMapping);
+    assert_eq!(effect.opacity, 1.0);
+    assert_eq!(effect.blend_mode, PostBlendMode::Replace);
+    assert!(effect.texture(0).is_none());
+    assert!(effect.texture(1).is_none());
+    assert!(effect.texture(2).is_none());
+
+    effect = effect
+        .with_opacity(0.6)
+        .with_blend_mode(PostBlendMode::Screen)
+        .with_texture(0, image0)
+        .with_texture(1, image1);
+    assert_eq!(effect.opacity, 0.6);
+    assert_eq!(effect.blend_mode, PostBlendMode::Screen);
+    assert_eq!(
+        effect.texture(0).and_then(AssetSlot::handle_ref),
+        Some(image0)
+    );
+    assert_eq!(
+        effect.texture(1).and_then(AssetSlot::handle_ref),
+        Some(image1)
+    );
+    effect.clear_texture(0);
+    assert!(effect.texture(0).is_none());
+    assert_eq!(
+        effect.texture(1).and_then(AssetSlot::handle_ref),
+        Some(image1)
+    );
+    effect.clear_texture(99);
+
+    #[cfg(feature = "shader-reflect")]
+    {
+        let material = Material([1.0; 4]);
+        assert!(material.texture(0).is_none());
+        assert!(material.texture(1).is_none());
+        assert_eq!(material.opacity(), 1.0);
+        assert_eq!(material.blend_mode(), PostBlendMode::Replace);
+    }
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn custom_post_process_rejects_out_of_bounds_texture_slot() {
+    let shader: Handle<PostProcessShaderAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let image: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let _ = CustomPostProcess::new(shader, PostProcessStage::AfterView).with_texture(2, image);
+}
+
+#[test]
+fn two_dimensional_views_allow_user_textures_and_reject_3d_scene_textures() {
+    let user_only = PostProcessSceneInputs {
+        textures: [false; 3],
+        view_uniform: true,
+        user_textures: [true, true],
+    };
+    assert!(compatible(ViewDimension::TwoD, user_only));
+    assert!(compatible(ViewDimension::ThreeD, user_only));
+    assert!(scene::labels(user_only).is_empty());
+
+    let with_depth = PostProcessSceneInputs {
+        textures: [true, false, false],
+        view_uniform: false,
+        user_textures: [true, false],
+    };
+    assert!(!compatible(ViewDimension::TwoD, with_depth));
+    assert!(compatible(ViewDimension::ThreeD, with_depth));
+}
+
+#[test]
+fn zero_or_non_finite_opacity_skips_source_and_view_scope_on_cpu() {
+    let mut world = World::new();
+    let shader: Handle<PostProcessShaderAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let camera = world
+        .spawn(CustomPostProcess::new(shader, PostProcessStage::AfterView).with_opacity(0.0))
+        .id();
+    let pass = MaterialPass::custom(PostProcessStage::AfterView);
+    assert!(pass.source(&world, camera, 0).is_none());
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = f32::NAN;
+    assert!(pass.source(&world, camera, 0).is_none());
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = -0.5;
+    assert!(pass.source(&world, camera, 0).is_none());
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = f32::INFINITY;
+    assert!(pass.source(&world, camera, 0).is_none());
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = 1.0;
+    let direct = pass.source(&world, camera, 0).unwrap();
+    assert_eq!(direct.blend, BlendPlan::Direct);
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = 0.5;
+    let blended = pass.source(&world, camera, 0).unwrap();
+    assert_eq!(
+        blended.blend,
+        BlendPlan::Blended {
+            mode: PostBlendMode::Replace,
+            opacity: 0.5
+        }
+    );
+
+    world
+        .get_mut::<CustomPostProcess>(camera)
+        .unwrap()
+        .blend_mode = PostBlendMode::Multiply;
+    world.get_mut::<CustomPostProcess>(camera).unwrap().opacity = 1.0;
+    let multiply = pass.source(&world, camera, 0).unwrap();
+    assert_eq!(
+        multiply.blend,
+        BlendPlan::Blended {
+            mode: PostBlendMode::Multiply,
+            opacity: 1.0
+        }
+    );
+}
+
+#[test]
+fn resolve_user_textures_handles_handles_inline_missing_and_unused_slots() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+
+    let mut world = World::new();
+    let h0: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let missing: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let red = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255, 0, 0, 255],
+    )
+    .unwrap();
+    let green = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0, 255, 0, 255],
+    )
+    .unwrap();
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(h0, red.clone());
+
+    let both = PostProcessSceneInputs {
+        textures: [false; 3],
+        view_uniform: false,
+        user_textures: [true, true],
+    };
+    let resolved = pass::resolve_user_textures(
+        &world,
+        [
+            Some(AssetSlot::from(h0)),
+            Some(AssetSlot::inline(green.clone())),
+        ],
+        both,
+    );
+    assert_eq!(
+        resolved[0].as_ref().map(ImageAsset::content_hash),
+        Some(red.content_hash())
+    );
+    assert_eq!(
+        resolved[1].as_ref().map(ImageAsset::content_hash),
+        Some(green.content_hash())
+    );
+
+    let with_missing =
+        pass::resolve_user_textures(&world, [Some(AssetSlot::from(missing)), None], both);
+    assert!(with_missing[0].is_none());
+    assert!(with_missing[1].is_none());
+
+    let unused = pass::resolve_user_textures(
+        &world,
+        [Some(AssetSlot::from(h0)), Some(AssetSlot::inline(green))],
+        PostProcessSceneInputs::default(),
+    );
+    assert!(unused[0].is_none());
+    assert!(unused[1].is_none());
+
+    let white = scene::fallback_white_image();
+    assert_eq!(white.extent(), ImageExtent::new(1, 1));
+    assert_eq!(white.try_resident_base_pixels(), Some(&[255u8; 4][..]));
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+fn blend_shader_wgsl_parses_and_validates_with_naga() {
+    let module = nara_render_core::shader::wgsl::parse_wgsl(blend::BLEND_WGSL).unwrap();
+    nara_render_core::shader::wgsl::validate_authored(&module, blend::BLEND_WGSL, |_| None)
+        .unwrap();
+}
+
+#[test]
+fn blend_layout_uses_dynamic_uniform_offset_and_pages_reset_cleanly() {
+    let entries = blend::layout_entries();
+    assert_eq!(entries[2].binding, 2);
+    assert!(matches!(
+        entries[2].ty,
+        wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: Some(size),
+        } if size.get() == 16
+    ));
+
+    let mut pages = blend::BlendUniformPages::<u32>::default();
+    assert_eq!(pages.offset(), 0);
+    assert!(pages.current().is_none());
+    assert_eq!(pages.earlier_len(), 0);
+
+    pages.grow(10);
+    pages.set_offset_for_test(256);
+    pages.grow(20);
+    pages.set_offset_for_test(512);
+    assert_eq!(pages.current(), Some(&20));
+    assert_eq!(pages.earlier_len(), 1);
+    assert_eq!(pages.offset(), 512);
+
+    pages.reset();
+    assert_eq!(pages.current(), Some(&20));
+    assert_eq!(pages.earlier_len(), 0);
+    assert_eq!(pages.offset(), 0);
+}
+
+#[test]
+fn material_pass_abort_frame_clears_prepared_bytes_and_blend_cursor() {
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let target = RenderTarget::Window(nara_window::WindowId::PRIMARY);
+    let view = RenderViewId::try_acquire().unwrap();
+    let shader: Handle<PostProcessShaderAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    pass.prepared.insert(
+        (target, view, 0),
+        PreparedInvocation {
+            key: ProgramKey {
+                shader: ShaderSource::Asset(shader),
+                camera: Some(view),
+                invocation: 0,
+            },
+            bytes: vec![1, 2, 3, 4],
+            textures: [None, None],
+            blend: BlendPlan::Direct,
+        },
+    );
+    pass.bytes.extend_from_slice(&[5, 6, 7, 8]);
+    pass.blend.uniforms.set_offset_for_test(512);
+
+    pass.abort_frame();
+
+    assert!(pass.prepared.is_empty());
+    assert!(pass.bytes.is_empty());
+    assert_eq!(pass.blend.uniforms.offset(), 0);
+}
+
+#[test]
+fn sparse_user_texture_slot_1_without_slot_0_reflects_layout_and_resolves_cleanly() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+
+    let sparse_wgsl = r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @group(0) @binding(8) var user_tex_1: texture_2d<f32>;
+        @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let uv = pixel.xy / vec2f(textureDimensions(source));
+            return textureLoad(source, vec2i(pixel.xy), 0) * textureSample(user_tex_1, linear_sampler, uv);
+        }
+    ";
+    let shader = PostProcessShaderAsset::from_wgsl(sparse_wgsl).unwrap();
+    let inputs = shader.scene_inputs();
+    assert_eq!(inputs.user_textures, [false, true]);
+    assert!(compatible(ViewDimension::TwoD, inputs));
+    assert!(compatible(ViewDimension::ThreeD, inputs));
+
+    let mut entries = Vec::new();
+    scene::append_layout(&mut entries, inputs);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].binding, 8);
+
+    let mut world = World::new();
+    let h0: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let h1: Handle<ImageAsset> = nara_asset::allocate_anonymous_handle().unwrap();
+    let red = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255, 0, 0, 255],
+    )
+    .unwrap();
+    let blue = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0, 0, 255, 255],
+    )
+    .unwrap();
+    {
+        let mut images = world.get_resource_or_init::<Assets<ImageAsset>>();
+        images.insert(h0, red);
+        images.insert(h1, blue.clone());
+    }
+    let resolved = pass::resolve_user_textures(
+        &world,
+        [Some(AssetSlot::from(h0)), Some(AssetSlot::from(h1))],
+        inputs,
+    );
+    assert!(resolved[0].is_none());
+    assert_eq!(
+        resolved[1].as_ref().map(ImageAsset::content_hash),
+        Some(blue.content_hash())
+    );
 }
