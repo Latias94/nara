@@ -849,6 +849,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
 
 [[package]]
+name = "beluga-core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam 0.34.3",
+ "verim",
+]
+
+[[package]]
 name = "bevy_ecs"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4152,6 +4161,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "nara_beluga"
+version = "0.1.0"
+dependencies = [
+ "beluga-core",
+ "bytemuck",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_data",
+ "nara_scene_data",
  "thiserror 2.0.24",
 ]
 

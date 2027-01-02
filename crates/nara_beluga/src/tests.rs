@@ -1,0 +1,840 @@
+use crate::*;
+use beluga_core::{
+    Affine2d, AlphaEncoding, AtlasPageData, AttachmentData, BlendMode, BoneData, ClipData, Curve1D,
+    CurveInterp, EventKey, InheritMode, Keyframe, LoadLimits, LocalBonePose, MixBlend, ParamData,
+    RigData, SkinData, SkinEntry, SlotData, SocketPose2d, SpringChainData, TrackData, encode_blg1,
+};
+use nara_app::{App, FixedEventLog, FixedTime};
+use nara_asset::{
+    AssetSlot, TextureRef,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+};
+use nara_render_data::{AlphaEncoding2d, DynamicBlend2d, DynamicMesh2d, RenderImage2d};
+use nara_scene_data::spatial::{GlobalTransform, Transform};
+use std::{sync::Arc, time::Duration};
+
+fn make_image_texture() -> TextureRef {
+    TextureRef::Image(AssetSlot::inline(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![255, 255, 255, 255],
+        )
+        .unwrap(),
+    ))
+}
+
+fn make_render_target_texture() -> TextureRef {
+    TextureRef::render_target(RenderImage2d::allocate_handle().unwrap())
+}
+
+fn make_normal_slot() -> AssetSlot<ImageAsset> {
+    AssetSlot::inline(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![128, 128, 255, 255],
+        )
+        .unwrap(),
+    )
+}
+
+fn build_rich_rig() -> RigData {
+    RigData {
+        canvas_width: 256,
+        canvas_height: 256,
+        pixels_per_unit: 1.0,
+        origin_px: [0.0, 0.0],
+        bones: vec![
+            BoneData {
+                name: "root".into(),
+                parent: None,
+                rest: LocalBonePose::IDENTITY,
+                length: 10.0,
+                inherit: InheritMode::Normal,
+                parent_cage: None,
+            },
+            BoneData {
+                name: "arm".into(),
+                parent: Some(0),
+                rest: LocalBonePose::from_trs(10.0, 5.0, 0.0, 1.0, 1.0),
+                length: 20.0,
+                inherit: InheritMode::Normal,
+                parent_cage: None,
+            },
+            BoneData {
+                name: "cape_tip".into(),
+                parent: Some(0),
+                rest: LocalBonePose::from_trs(0.0, -10.0, 0.0, 1.0, 1.0),
+                length: 16.0,
+                inherit: InheritMode::Normal,
+                parent_cage: None,
+            },
+        ],
+        slots: vec![
+            // Slot 0: Normal + Straight + two_color + lit (normal_page = Some(0))
+            SlotData {
+                name: "body".into(),
+                bone: 0,
+                default_attachment: Some(0),
+                color: [1.0, 0.9, 0.8, 1.0],
+                dark_color: [0.25, 0.1, 0.05],
+                blend: BlendMode::Normal,
+            },
+            // Slot 1: Additive + Premultiplied
+            SlotData {
+                name: "glow".into(),
+                bone: 1,
+                default_attachment: Some(1),
+                color: [1.0, 1.0, 1.0, 0.75],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Additive,
+            },
+            // Slot 2: Multiply + Straight
+            SlotData {
+                name: "shadow".into(),
+                bone: 0,
+                default_attachment: Some(2),
+                color: [0.5, 0.5, 0.5, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Multiply,
+            },
+            // Slot 3: Screen + Premultiplied (mounted on spring bone cape_tip)
+            SlotData {
+                name: "cape".into(),
+                bone: 2,
+                default_attachment: Some(3),
+                color: [0.8, 0.9, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Screen,
+            },
+            // Slot 4: Point socket attachment on arm
+            SlotData {
+                name: "muzzle".into(),
+                bone: 1,
+                default_attachment: Some(4),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+            },
+            // Slot 5: BoundingBox attachment on root
+            SlotData {
+                name: "hitbox".into(),
+                bone: 0,
+                default_attachment: Some(5),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+            },
+        ],
+        atlas_pages: vec![
+            AtlasPageData {
+                width: 64,
+                height: 64,
+                alpha_encoding: AlphaEncoding::Straight,
+                has_normal: true,
+            },
+            AtlasPageData {
+                width: 64,
+                height: 64,
+                alpha_encoding: AlphaEncoding::Premultiplied,
+                has_normal: false,
+            },
+        ],
+        attachments: vec![
+            AttachmentData::Region {
+                name: "body_quad".into(),
+                atlas_page: 0,
+                normal_page: Some(0),
+                corners: [[-10.0, 10.0], [10.0, 10.0], [10.0, -10.0], [-10.0, -10.0]],
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            },
+            AttachmentData::Region {
+                name: "glow_quad".into(),
+                atlas_page: 1,
+                normal_page: None,
+                corners: [[0.0, 4.0], [8.0, 4.0], [8.0, -4.0], [0.0, -4.0]],
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            },
+            AttachmentData::Region {
+                name: "shadow_quad".into(),
+                atlas_page: 0,
+                normal_page: None,
+                corners: [[-6.0, 2.0], [6.0, 2.0], [6.0, -2.0], [-6.0, -2.0]],
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            },
+            AttachmentData::Region {
+                name: "cape_quad".into(),
+                atlas_page: 1,
+                normal_page: None,
+                corners: [[-4.0, 0.0], [4.0, 0.0], [4.0, -16.0], [-4.0, -16.0]],
+                uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            },
+            AttachmentData::Point {
+                name: "muzzle_point".into(),
+                position: [12.0, 3.0],
+                rotation_rad: 0.5,
+            },
+            AttachmentData::BoundingBox {
+                name: "body_box".into(),
+                vertices: vec![[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]],
+                bones: vec![[0, 0, 0, 0]; 4],
+                weights: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            },
+        ],
+        constraints: vec![],
+        clips: vec![
+            ClipData {
+                name: "walk".into(),
+                duration: 1.0,
+                tracks: vec![
+                    TrackData::BoneTranslateX {
+                        bone: 0,
+                        curve: Curve1D {
+                            keys: vec![
+                                Keyframe {
+                                    time: 0.0,
+                                    value: 0.0,
+                                    interp: CurveInterp::Linear,
+                                },
+                                Keyframe {
+                                    time: 1.0,
+                                    value: 40.0,
+                                    interp: CurveInterp::Linear,
+                                },
+                            ],
+                        },
+                    },
+                    TrackData::BoneRotate {
+                        bone: 1,
+                        curve: Curve1D {
+                            keys: vec![
+                                Keyframe {
+                                    time: 0.0,
+                                    value: 0.0,
+                                    interp: CurveInterp::Linear,
+                                },
+                                Keyframe {
+                                    time: 1.0,
+                                    value: 1.0,
+                                    interp: CurveInterp::Linear,
+                                },
+                            ],
+                        },
+                    },
+                ],
+                events: vec![EventKey {
+                    time: 0.25,
+                    name: "step".into(),
+                    int_val: 7,
+                    float_val: 0.5,
+                    string_val: None,
+                }],
+            },
+            ClipData {
+                name: "nudge_add".into(),
+                duration: 1.0,
+                tracks: vec![TrackData::BoneTranslateY {
+                    bone: 0,
+                    curve: Curve1D {
+                        keys: vec![
+                            Keyframe {
+                                time: 0.0,
+                                value: 5.0,
+                                interp: CurveInterp::Stepped,
+                            },
+                            Keyframe {
+                                time: 1.0,
+                                value: 5.0,
+                                interp: CurveInterp::Stepped,
+                            },
+                        ],
+                    },
+                }],
+                events: vec![],
+            },
+        ],
+        params: vec![ParamData {
+            name: "head_x".into(),
+            min: -1.0,
+            max: 1.0,
+            default: 0.0,
+        }],
+        warp_cages: vec![],
+        warp_drivers: vec![],
+        blend_shapes: vec![],
+        spring_chains: vec![SpringChainData {
+            name: "cape_spring".into(),
+            bones: vec![2],
+            stiffness: 18.0,
+            damping: 3.0,
+            inertia: 1.0,
+            reference_scale: 1.0,
+            limit: 1.2,
+            wind_weight: 1.0,
+            gravity_weight: 1.0,
+        }],
+        skins: vec![SkinData {
+            name: "alt".into(),
+            attachments: vec![SkinEntry {
+                slot: 0,
+                placeholder: "body".into(),
+                attachment: 2,
+            }],
+            required_bones: vec![],
+            required_constraints: vec![],
+        }],
+    }
+}
+
+fn build_simple_rig(quad_count: usize) -> BelugaAsset {
+    let mut bones = Vec::with_capacity(quad_count.max(1));
+    let mut slots = Vec::with_capacity(quad_count);
+    let mut attachments = Vec::with_capacity(quad_count);
+    for i in 0..quad_count.max(1) {
+        bones.push(BoneData {
+            name: format!("b{i}"),
+            parent: None,
+            rest: LocalBonePose::IDENTITY,
+            length: 10.0,
+            inherit: InheritMode::Normal,
+            parent_cage: None,
+        });
+    }
+    for i in 0..quad_count {
+        slots.push(SlotData {
+            name: format!("s{i}"),
+            bone: i as u16,
+            default_attachment: Some(i as u16),
+            color: [1.0, 1.0, 1.0, 1.0],
+            dark_color: [0.0, 0.0, 0.0],
+            blend: BlendMode::Normal,
+        });
+        attachments.push(AttachmentData::Region {
+            name: format!("q{i}"),
+            atlas_page: 0,
+            normal_page: None,
+            corners: [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        });
+    }
+    let rig = RigData {
+        canvas_width: 64,
+        canvas_height: 64,
+        pixels_per_unit: 1.0,
+        origin_px: [0.0, 0.0],
+        bones,
+        slots,
+        atlas_pages: vec![AtlasPageData {
+            width: 32,
+            height: 32,
+            alpha_encoding: AlphaEncoding::Straight,
+            has_normal: false,
+        }],
+        attachments,
+        ..RigData::default()
+    };
+    BelugaAsset::new(
+        Arc::new(rig),
+        vec![BelugaPageTextures::new(make_image_texture())],
+    )
+    .unwrap()
+}
+
+fn build_rich_asset() -> (BelugaAsset, AssetSlot<ImageAsset>) {
+    let normal = make_normal_slot();
+    let pages = vec![
+        BelugaPageTextures::new(make_image_texture()).with_normal(normal.clone()),
+        BelugaPageTextures::new(make_render_target_texture()),
+    ];
+    let asset = BelugaAsset::new(Arc::new(build_rich_rig()), pages).unwrap();
+    (asset, normal)
+}
+
+#[test]
+fn rollback_admission_and_fixed_timeline_roundtrip_with_queued_commands() {
+    let (asset, _) = build_rich_asset();
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(50))
+        .unwrap();
+
+    let report = app.rollback_compatibility_report();
+    assert!(report.is_rollback_ready(), "report:\n{report}");
+    assert!(report.checkpointable_plugins().eq([BELUGA_SIM_PLUGIN_ID]));
+    assert!(
+        report
+            .presentation_only_plugins()
+            .eq([BELUGA_PRESENTATION_PLUGIN_ID])
+    );
+
+    let admission = app.rollback_admission();
+    assert!(
+        admission.admitted,
+        "expected rollback admission: {admission:?}"
+    );
+    assert!(admission.uncovered_checkpointable_plugins.is_empty());
+
+    let mut sim = BelugaSim::new(asset);
+    sim.set_clip(0, 0, true, 0.0, MixBlend::Replace);
+    sim.set_param(0, 0.4);
+    let pres = BelugaPresentation::from_sim(&sim).with_wind([40.0, 0.0]);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    // Advance 2 fixed ticks (100ms), then queue a new command BEFORE capturing checkpoint.
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    {
+        let world = app.world_mut().unwrap();
+        let mut sim_mut = world.get_mut::<BelugaSim>(entity).unwrap();
+        sim_mut.set_param(0, -0.6);
+        sim_mut.set_clip(1, 1, true, 0.0, MixBlend::Add);
+    }
+
+    let snapshot = app.capture_fixed_timeline().unwrap();
+
+    // Advance 4 more fixed ticks (200ms -> crosses 0.25s step event at tick 5).
+    for _ in 0..4 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let expected_rig = app.world().get::<BelugaSim>(entity).unwrap().rig().clone();
+    let expected_anim = app.world().get::<BelugaSim>(entity).unwrap().anim().clone();
+    let expected_params = app
+        .world()
+        .get::<BelugaSim>(entity)
+        .unwrap()
+        .base_params()
+        .to_vec();
+    let expected_rev = app
+        .world()
+        .get::<BelugaSim>(entity)
+        .unwrap()
+        .pose_revision();
+
+    // Restore timeline and mutate Tier 2 wind wildly.
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaPresentation>(entity)
+        .unwrap()
+        .wind = [-300.0, 200.0];
+
+    // Replay the exact same 4 fixed ticks.
+    for _ in 0..4 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let replayed = app.world().get::<BelugaSim>(entity).unwrap();
+    assert_eq!(replayed.rig(), &expected_rig);
+    assert_eq!(replayed.anim(), &expected_anim);
+    assert_eq!(replayed.base_params(), expected_params.as_slice());
+    assert_eq!(replayed.pose_revision(), expected_rev);
+}
+
+#[test]
+fn base_pose_reset_prevents_add_accumulation_and_restores_empty_and_preserves_params() {
+    let (asset, _) = build_rich_asset();
+    let mut sim = BelugaSim::new(asset);
+
+    // Queue SetParam + MixBlend::Add (+5.0 on root.y).
+    sim.set_param(0, 0.8);
+    sim.set_clip(0, 1, true, 0.0, MixBlend::Add);
+
+    // Step 5 times: root.y must stay 5.0 (NOT 5 * 5 = 25.0), and param must stay 0.8.
+    for _ in 0..5 {
+        sim.step(0.05, |_| {}, |_| {}, |e| panic!("unexpected error: {e}"))
+            .unwrap();
+        assert!(
+            (sim.rig().local_bones[0].y - 5.0).abs() < 1e-4,
+            "MixBlend::Add accumulated: {}",
+            sim.rig().local_bones[0].y
+        );
+        assert!((sim.rig().params[0] - 0.8).abs() < 1e-5);
+    }
+
+    // SetEmpty with 0 mix should cleanly restore root.y back to rest (0.0) while keeping base_params.
+    sim.set_empty(0, 0.0);
+    sim.step(0.05, |_| {}, |_| {}, |e| panic!("unexpected error: {e}"))
+        .unwrap();
+    assert!(
+        sim.rig().local_bones[0].y.abs() < 1e-4,
+        "expected rest pose y=0.0 after SetEmpty, got {}",
+        sim.rig().local_bones[0].y
+    );
+    assert!((sim.rig().params[0] - 0.8).abs() < 1e-5);
+}
+
+#[test]
+fn asset_swap_to_smaller_and_larger_rig_rebuilds_presentation_without_panic() {
+    let (rich_asset, _) = build_rich_asset();
+    let small_asset = build_simple_rig(1);
+    let large_asset = build_simple_rig(6);
+
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+
+    let sim = BelugaSim::new(rich_asset);
+    let pres = BelugaPresentation::from_sim(&sim)
+        .with_wind([12.0, -3.0])
+        .with_gravity([0.0, -9.8]);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DynamicMesh2d>(entity)
+            .unwrap()
+            .vertices
+            .len(),
+        16
+    );
+
+    // Swap to smaller rig (1 quad = 4 vertices).
+    *app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaSim>(entity)
+        .unwrap() = BelugaSim::new(small_asset);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DynamicMesh2d>(entity)
+            .unwrap()
+            .vertices
+            .len(),
+        4
+    );
+    let pres_ref = app.world().get::<BelugaPresentation>(entity).unwrap();
+    assert_eq!(pres_ref.wind, [12.0, -3.0]);
+    assert_eq!(pres_ref.gravity, [0.0, -9.8]);
+
+    // Swap to larger rig (6 quads = 24 vertices).
+    *app.world_mut()
+        .unwrap()
+        .get_mut::<BelugaSim>(entity)
+        .unwrap() = BelugaSim::new(large_asset);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DynamicMesh2d>(entity)
+            .unwrap()
+            .vertices
+            .len(),
+        24
+    );
+}
+
+#[test]
+fn presentation_removal_restores_previous_mesh() {
+    let small_asset = build_simple_rig(2);
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+
+    let sim = BelugaSim::new(small_asset);
+    let pres = BelugaPresentation::from_sim(&sim);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DynamicMesh2d>(entity)
+            .unwrap()
+            .vertices
+            .len(),
+        8
+    );
+
+    // Removing BelugaPresentation must restore the previous (empty) mesh snapshot.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<BelugaPresentation>();
+    assert!(
+        app.world()
+            .get::<DynamicMesh2d>(entity)
+            .unwrap()
+            .vertices
+            .is_empty()
+    );
+}
+
+#[test]
+fn invalid_commands_emit_failures_without_aborting_fixed_step() {
+    let (asset, _) = build_rich_asset();
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(50))
+        .unwrap();
+
+    let mut sim = BelugaSim::new(asset);
+    sim.set_clip(0, 99, true, 0.0, MixBlend::Replace); // invalid clip
+    sim.set_param(99, 0.5); // invalid param
+    sim.set_param(0, f32::NAN); // non-finite value
+    sim.set_skin(Some(42)); // invalid skin
+    sim.combine_skins([0, 42]); // invalid skin in list
+    sim.set_clip(0, 0, true, 0.0, MixBlend::Replace); // valid clip MUST still apply!
+
+    let entity = app.world_mut().unwrap().spawn(sim).id();
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+
+    let tick = app.world().resource::<FixedTime>().tick();
+    let failures = app
+        .world()
+        .resource::<FixedEventLog<BelugaFailure>>()
+        .at(tick);
+    assert_eq!(failures.len(), 5);
+    assert!(matches!(failures[0].error, BelugaError::InvalidClip(99)));
+    assert!(matches!(failures[1].error, BelugaError::InvalidParam(99)));
+    assert!(matches!(
+        failures[2].error,
+        BelugaError::InvalidParamValue(_)
+    ));
+    assert!(matches!(failures[3].error, BelugaError::InvalidSkin(42)));
+    assert!(matches!(failures[4].error, BelugaError::InvalidSkin(42)));
+
+    // Valid clip still ran on the same tick (t = 0.05s => root.x = 2.0).
+    let sim_ref = app.world().get::<BelugaSim>(entity).unwrap();
+    assert!((sim_ref.rig().local_bones[0].x - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn blg1_roundtrip_page_and_render_target_alpha_validation() {
+    let rig = build_rich_rig();
+    let bytes = encode_blg1(&rig);
+
+    let bad_count = BelugaAsset::from_blg1(
+        &bytes,
+        LoadLimits::default(),
+        vec![BelugaPageTextures::new(make_image_texture())],
+    );
+    assert!(matches!(
+        bad_count,
+        Err(BelugaError::PageCountMismatch {
+            expected: 2,
+            provided: 1
+        })
+    ));
+
+    // Page 0 is Straight alpha; binding a premultiplied RenderTarget must be rejected.
+    let bad_rt = BelugaAsset::from_blg1(
+        &bytes,
+        LoadLimits::default(),
+        vec![
+            BelugaPageTextures::new(make_render_target_texture()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    );
+    assert!(matches!(
+        bad_rt,
+        Err(BelugaError::RenderTargetStraightAlpha { index: 0 })
+    ));
+
+    let ok = BelugaAsset::from_blg1(
+        &bytes,
+        LoadLimits::default(),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ok.data().bones.len(), 3);
+    assert_eq!(ok.find_bone_index("arm"), Some(1));
+    assert_eq!(ok.find_clip_index("walk"), Some(0));
+    assert_eq!(ok.find_param_index("head_x"), Some(0));
+    assert_eq!(ok.find_skin_index("alt"), Some(0));
+}
+
+#[test]
+fn inactive_bone_socket_returns_none_and_non_finite_guarded() {
+    let mut rig = build_rich_rig();
+    rig.skins[0].required_bones = vec![1];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    let mut sim = BelugaSim::new(asset);
+
+    // Bone 1 is skin-required and no skin is active -> socket must be None.
+    assert!(sim.socket_pose(1).is_none());
+
+    // Activating skin 0 activates bone 1 -> socket becomes Some.
+    sim.set_skin(Some(0));
+    sim.step(0.0, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert!(sim.socket_pose(1).is_some());
+
+    // Non-finite affine produces singular finite fallback.
+    let bad = SocketPose2d::from_affine(Affine2d {
+        a: f32::NAN,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    });
+    let socket = BelugaSocket2d::from_pose(bad);
+    assert!(socket.is_singular);
+    assert!(socket.world_affine.is_finite());
+}
+
+#[test]
+fn idle_frame_skips_redundant_mesh_publication_when_no_springs() {
+    let asset = build_simple_rig(1);
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(100))
+        .unwrap();
+
+    let sim = BelugaSim::new(asset);
+    let pres = BelugaPresentation::from_sim(&sim);
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    // First frame publishes initial pose (revision = 1).
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let rev1 = app.world().get::<DynamicMesh2d>(entity).unwrap().revision;
+    assert_eq!(rev1, 1);
+
+    // Second frame has no fixed tick and no spring chains -> must skip re-publish.
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let rev2 = app.world().get::<DynamicMesh2d>(entity).unwrap().revision;
+    assert_eq!(rev2, rev1);
+}
+
+#[test]
+fn end_to_end_app_mesh_blends_sockets_bounds_and_rollback_isolation() {
+    let (asset, normal) = build_rich_asset();
+
+    let mut app = App::new();
+    app.add_plugins(BelugaPlugins).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(50))
+        .unwrap();
+
+    let mut sim = BelugaSim::new(asset);
+    sim.set_clip(0, 0, true, 0.0, MixBlend::Replace);
+    sim.set_param(0, 0.75);
+    let pres = BelugaPresentation::from_sim(&sim)
+        .with_wind([80.0, 0.0])
+        .with_gravity([0.0, -30.0]);
+
+    let entity = app.world_mut().unwrap().spawn((sim, pres)).id();
+
+    // Advance 250ms -> 5 fixed steps of 50ms.
+    for _ in 0..5 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+
+    // Verify DynamicMesh2d was auto-required and populated in PostUpdate.
+    let mesh = app.world().get::<DynamicMesh2d>(entity).unwrap();
+    assert!(mesh.revision > 0);
+    assert_eq!(mesh.vertices.len(), 16); // 4 region quads * 4 verts
+    assert_eq!(mesh.indices.len(), 24); // 4 region quads * 6 indices
+    assert_eq!(mesh.draws.len(), 4);
+
+    // Draw 0: Normal + Straight + two_color + lit + normal_texture
+    let d0 = &mesh.draws[0];
+    assert_eq!(d0.blend, DynamicBlend2d::Normal);
+    assert_eq!(d0.alpha_encoding, AlphaEncoding2d::Straight);
+    assert!(d0.two_color);
+    assert!(d0.lit);
+    assert_eq!(d0.normal_texture.as_ref(), Some(&normal));
+
+    // Draw 1: Additive + Premultiplied + unlit
+    let d1 = &mesh.draws[1];
+    assert_eq!(d1.blend, DynamicBlend2d::Additive);
+    assert_eq!(d1.alpha_encoding, AlphaEncoding2d::Premultiplied);
+    assert!(!d1.two_color);
+    assert!(!d1.lit);
+    assert!(d1.normal_texture.is_none());
+
+    // Draw 2: Multiply + Straight
+    let d2 = &mesh.draws[2];
+    assert_eq!(d2.blend, DynamicBlend2d::Multiply);
+    assert_eq!(d2.alpha_encoding, AlphaEncoding2d::Straight);
+    assert!(!d2.lit);
+
+    // Draw 3: Screen + Premultiplied
+    let d3 = &mesh.draws[3];
+    assert_eq!(d3.blend, DynamicBlend2d::Screen);
+    assert_eq!(d3.alpha_encoding, AlphaEncoding2d::Premultiplied);
+    assert!(!d3.lit);
+
+    // Verify Tier 1 authoritative state moved along `walk` (t = 0.25s => root.x = 10.0)
+    // and parameter command applied.
+    let sim_ref = app.world().get::<BelugaSim>(entity).unwrap();
+    assert!((sim_ref.rig().params[0] - 0.75).abs() < 1e-5);
+    let root_socket = sim_ref.socket_pose(0).unwrap();
+    assert!((root_socket.translation.x - 10.0).abs() < 1e-3);
+    assert!(!root_socket.is_singular);
+
+    // Verify Point attachment socket pose & GlobalTransform world composition.
+    let muzzle_local = sim_ref.point_socket_pose(4).unwrap();
+    assert!(muzzle_local.translation.x > 20.0);
+    assert!(!muzzle_local.is_singular);
+    let global = GlobalTransform::from(Transform::from_xyz(100.0, 50.0, 0.0));
+    let muzzle_world = muzzle_local.in_world(&global);
+    assert!((muzzle_world.translation.x - (muzzle_local.translation.x + 100.0)).abs() < 1e-3);
+    assert!((muzzle_world.translation.y - (muzzle_local.translation.y + 50.0)).abs() < 1e-3);
+
+    // Verify RigBounds hit-testing moved with root.x = 10.0 (box [-10..10] -> [0..20]).
+    assert_eq!(sim_ref.bounds().contains_point(10.0, 0.0), Some(5));
+    assert_eq!(sim_ref.bounds().contains_point(-5.0, 0.0), None);
+    assert_eq!(
+        sim_ref.bounds().intersects_segment([-5.0, 0.0], [5.0, 0.0]),
+        Some(5)
+    );
+
+    // Verify Tier 2 spring deflection is strictly isolated from Tier 1 authoritative rig
+    // and visible via BelugaPresentation::socket_pose!
+    let pres_ref = app.world().get::<BelugaPresentation>(entity).unwrap();
+    let auth_cape_rot = sim_ref.rig().local_bones[2].rotation_rad;
+    let pres_cape_rot = pres_ref.pres_rig().local_bones[2].rotation_rad;
+    assert_eq!(auth_cape_rot, 0.0);
+    assert!(
+        pres_cape_rot.abs() > 1e-3,
+        "expected Tier 2 spring deflection on cape_tip, got {pres_cape_rot}"
+    );
+    let pres_cape_socket = pres_ref.socket_pose(2).unwrap();
+    assert!(pres_cape_socket.rotation_rad.abs() > 1e-3);
+
+    // Capture Tier 1 snapshot at tick 5.
+    let snap = sim_ref.capture_tier1();
+
+    // Advance 4 more ticks (200ms) with heavy wind/springs, recording expected state at tick 9.
+    for _ in 0..4 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let expected_rig = app.world().get::<BelugaSim>(entity).unwrap().rig().clone();
+    let expected_anim = app.world().get::<BelugaSim>(entity).unwrap().anim().clone();
+
+    // Roll back Tier 1 to tick 5 while mutating Tier 2 wind wildly to prove zero Tier 2 -> Tier 1 leakage.
+    {
+        let world = app.world_mut().unwrap();
+        let mut sim_mut = world.get_mut::<BelugaSim>(entity).unwrap();
+        assert!(sim_mut.restore_tier1(&snap));
+        let mut pres_mut = world.get_mut::<BelugaPresentation>(entity).unwrap();
+        pres_mut.wind = [-250.0, 120.0];
+        pres_mut.compensate_rollback_shift([-8.0, 0.0]);
+    }
+
+    // Re-simulate the exact same 4 fixed ticks.
+    for _ in 0..4 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let replayed_sim = app.world().get::<BelugaSim>(entity).unwrap();
+    assert_eq!(replayed_sim.rig(), &expected_rig);
+    assert_eq!(replayed_sim.anim(), &expected_anim);
+}

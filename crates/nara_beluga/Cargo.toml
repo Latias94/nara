@@ -1,0 +1,19 @@
+[package]
+name = "nara_beluga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional pure-Rust Beluga 2D/2.5D skeletal and parametric animation bridge for Nara."
+
+[dependencies]
+beluga-core.workspace = true
+bytemuck.workspace = true
+nara_app.workspace = true
+nara_asset = { workspace = true, features = ["runtime"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_render_data = { workspace = true, features = ["runtime"] }
+nara_scene_data.workspace = true
+thiserror.workspace = true
