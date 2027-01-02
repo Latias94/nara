@@ -1842,3 +1842,140 @@ fn textured_cliff_reflects_in_physically_lit_water() {
     render.capture("textured-cliff-water", &lit);
     assert!(cliff_delta > 8 && light_delta > 16);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn snell_n2_window_and_silhouette_safe_refraction() {
+    // Part A: Verify underwater Snell's window applies the n^2 = 1.7778 radiance boost.
+    let mut world = World::new();
+    let sky_color = Color::rgb(0.18, 0.24, 0.30);
+    let camera = world
+        .spawn((
+            Camera::pbr_3d(),
+            Skybox {
+                color: sky_color,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let up_pose = Transform::from_looking_to(Vec3::NEG_Y * 2.0, Vec3::Y, Vec3::Z).unwrap();
+    let wide_proj = CameraProjection::Perspective {
+        fov_y: 2.2,
+        near: 0.05,
+        far: Some(60.0),
+    };
+    let mut render = Offscreen::new(160, 160).without_post_processing();
+    let (raw_sky, _) = render.render(&world, camera, up_pose, wide_proj);
+    let raw_center = render.center_pixel(&raw_sky);
+
+    let water = world
+        .spawn((
+            Water3d {
+                size: Vec2::splat(60.0),
+                wave_amplitude: 0.0,
+                absorption: Vec3::ZERO,
+                deep_color: Color::rgb(0.01, 0.02, 0.04),
+                foam_depth: 0.0,
+                ssr_strength: 0.0,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    let (snell, _) = render.render(&world, camera, up_pose, wide_proj);
+    render.capture("water1b-snell-window", &snell);
+    let snell_center = render.center_pixel(&snell);
+    let snell_corner = snell[4 * 160 + 4];
+    let to_linear = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let ratio = to_linear(snell_center[2]) / to_linear(raw_center[2]).max(1e-4);
+    eprintln!(
+        "Snell n^2 check: raw={raw_center:?} snell={snell_center:?} tir={snell_corner:?} linear_ratio={ratio:.3}"
+    );
+    assert!(
+        ratio > 1.55 && snell_center[2] > snell_corner[2].saturating_add(80),
+        "Snell's window must apply n^2 boost ({ratio:.3}) above TIR ({snell_corner:?})"
+    );
+
+    // Part A2: Near-FP16-limit HDR sky (40,000) under Snell's n^2 gain must clamp finitely
+    // instead of overflowing RGBA16Float to +Inf / poisoning post-processing.
+    world.get_mut::<Skybox>(camera).unwrap().color = Color::rgb(40_000.0, 40_000.0, 40_000.0);
+    let mut hdr_render = Offscreen::new(64, 64);
+    let (hdr_snell, _) = hdr_render.render(&world, camera, up_pose, wide_proj);
+    let hdr_center = hdr_render.center_pixel(&hdr_snell);
+    assert!(
+        hdr_center[0] > 200 && hdr_center[1] > 200 && hdr_center[2] > 200,
+        "40,000 HDR Snell window overflowed/corrupted output: {hdr_center:?}"
+    );
+    world.get_mut::<Skybox>(camera).unwrap().color = sky_color;
+
+    // Part B: Silhouette-safe refraction hard-rejects emergent foreground objects even 5 mm
+    // above flat shallow water at bright HDR radiance (200.0) without bleeding into water.
+    world.despawn(water);
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(30.0)).unwrap()),
+        StandardMaterial::unlit(Color::rgb(0.08, 0.55, 0.65)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, -0.20, 0.0)),
+    ));
+    // Bright HDR crimson bar bottom at y = +0.005 m (5 mm above flat water plane).
+    let bar_pose = Transform::from_xyz(0.0, 0.505, 0.0);
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.2, 1.0, 1.2)).unwrap()),
+        bar_pose,
+        GlobalTransform::from_transform(bar_pose),
+        StandardMaterial::from_asset(std::sync::Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::Pbr,
+                base_color: Color::BLACK,
+                emissive: nara_core::LinearRgb::new(200.0, 0.0, 0.0),
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+    let water_pose = Transform::from_xyz(0.0, 5.5, 6.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let refr_proj = CameraProjection::Perspective {
+        fov_y: 0.75,
+        near: 0.1,
+        far: Some(60.0),
+    };
+    let (no_water, _) = render.render(&world, camera, water_pose, refr_proj);
+    world.spawn((
+        Water3d {
+            size: Vec2::splat(24.0),
+            subdivisions: 48,
+            wave_amplitude: 0.0,
+            refraction_strength: 0.08,
+            absorption: Vec3::splat(0.15),
+            foam_depth: 0.0,
+            ssr_strength: 0.0,
+            fresnel_f0: 0.02,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+    ));
+    let (refracted, _) = render.render(&world, camera, water_pose, refr_proj);
+    render.capture("water1b-silhouette-refraction", &refracted);
+
+    // Every pixel that was teal floor (not crimson bar) in the dry reference must not turn
+    // red via refracted foreground silhouette bleeding even at 5 mm clearance and HDR 200.
+    let bleed_pixels = no_water
+        .iter()
+        .zip(&refracted)
+        .filter(|(dry, wet)| {
+            dry[1] > dry[0].saturating_add(40) && wet[0] > wet[1].saturating_add(25)
+        })
+        .count();
+    assert_eq!(
+        bleed_pixels, 0,
+        "emergent 5 mm HDR foreground bar leaked crimson into {bleed_pixels} refracted water pixels"
+    );
+}

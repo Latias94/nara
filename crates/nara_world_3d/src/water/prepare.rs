@@ -141,6 +141,15 @@ impl WaterFeature3d {
             let patches = spectrum.map_or(Vec3::ZERO, |config| {
                 Vec3::from_array(config.bands().map(|[patch, _, _, _]| patch.recip()))
             });
+            let local_wind_dir = if let Some(config) = spectrum {
+                config.wind_direction
+            } else if let Some(wind) = wind {
+                OceanSpectrumConfig::default()
+                    .with_world_wind(wind, surface.local_from_world)
+                    .wind_direction
+            } else {
+                Vec2::ZERO
+            };
             let drift = if let Some(config) = spectrum {
                 config.wind_direction * config.wind_speed
             } else if let Some(wind) = wind {
@@ -150,6 +159,10 @@ impl WaterFeature3d {
             } else {
                 Vec2::ZERO
             } * 0.035;
+            let toward_sun_local = surface
+                .local_from_world
+                .transform_vector3(-view.lighting.sun_direction)
+                .normalize_or(Vec3::Y);
             // The authored water surface is the phase anchor in absolute world space.
             // Keep its eye-relative lattice in f64 until each periodic GPU phase is reduced.
             let [x, _, z] = surface.local_eye(origin);
@@ -164,9 +177,14 @@ impl WaterFeature3d {
                     [cycle(x), cycle(z), 0.0, 0.0]
                 })
             });
-            // Anchor the periodic caustic lattice when the ocean clipmap recenters.
+            // Anchor the periodic caustic lattice when the ocean clipmap recenters, and
+            // pack local wind and sun directions into the unused `.zw` slots (+0 B ABI).
             band_phase[0][2] = (x * 2.9).rem_euclid(256.0) as f32;
             band_phase[0][3] = (z * 2.9).rem_euclid(256.0) as f32;
+            band_phase[1][2] = local_wind_dir.x;
+            band_phase[1][3] = local_wind_dir.y;
+            band_phase[2][2] = toward_sun_local.x;
+            band_phase[2][3] = toward_sun_local.z;
             let step = CLIPMAP_DIAMETER / grid.resolution as f32;
             let reach = CLIPMAP_DIAMETER * 0.5 * (1 << (CLIPMAP_RINGS - 1)) as f32;
             let mut anchored = Mat4::from(surface.world_from_local).as_dmat4();
@@ -194,6 +212,14 @@ impl WaterFeature3d {
             let region = relative_region(absolute_foam_region, anchor);
             let threshold = spectrum.map_or(0.0, |config| config.foam_threshold);
             let fft = u32::from(spectrum.is_some());
+            let has_fft_waves = spectrum.is_some_and(|c| {
+                c.amplitude_scale > 0.0 && (c.wind_speed > 0.0 || c.swell_strength > 0.0)
+            });
+            let control_flags =
+                fft | (u32::from(has_fft_waves && water.wave_self_shadow && !is_river) << 1);
+            // World-stable 32 m periodic phase keeps procedural foam rings anchored during clipmap pans.
+            let foam_anchor_x = x.rem_euclid(32.0) as f32;
+            let foam_anchor_z = z.rem_euclid(32.0) as f32;
             let layer = self.device.pending.len() as u32;
             let size = if grid.clipmap {
                 Vec2::splat(CLIPMAP_DIAMETER)
@@ -257,13 +283,16 @@ impl WaterFeature3d {
                     periodic_phase(phase_at(4.6, 0.0)),
                     periodic_phase(4.0 * phase_at(0.62, -0.74)),
                     waves.phase[0],
-                    0.0,
+                    toward_sun_local.y,
                 ],
                 shallow: rgb(water.shallow_color)
                     .min(Vec3::ONE)
-                    .extend(0.0)
+                    .extend(foam_anchor_x)
                     .to_array(),
-                deep: rgb(water.deep_color).min(Vec3::ONE).extend(0.0).to_array(),
+                deep: rgb(water.deep_color)
+                    .min(Vec3::ONE)
+                    .extend(foam_anchor_z)
+                    .to_array(),
                 absorption: water
                     .absorption
                     .map(|value| finite(value, 0.0).max(0.0))
@@ -292,7 +321,7 @@ impl WaterFeature3d {
                 clipmap: [(eye[0] - x) as f32, (eye[1] - z) as f32, step, reach],
                 foam_region: region,
                 control: [
-                    fft,
+                    control_flags,
                     layer,
                     interactor_count,
                     if grid.clipmap { CLIPMAP_RINGS } else { 0 },
@@ -415,6 +444,38 @@ impl WaterFeature3d {
             &mut self.device.pending,
             view.temporal.reset_geometry,
         )?;
+        for draw in &mut self.device.pending {
+            let prev = if draw.foam.layers[1] != 0 {
+                self.device
+                    .foam_history_tracker
+                    .current((view.view.id, draw.entity))
+            } else {
+                foam::FoamChannelHistory::default()
+            };
+            let (cap_step, air_step, next_cap_accum, next_air_accum) =
+                prev.advance_decay(draw.foam.patch_inv[3], draw.foam.drift_time[2]);
+            draw.foam.band_phase[0][2] = draw.spectrum.map_or(0.0, |c| c.foam_strength);
+            draw.foam.band_phase[1][2] = cap_step;
+            draw.foam.band_phase[1][3] = air_step;
+            draw.foam.band_phase[2][2] = if prev.had_fft_crests { 1.0 } else { 0.0 };
+            let next_had_fft_crests = if let Some(cfg) = draw.spectrum {
+                let wrote_crests = cfg.foam_strength > 0.0
+                    && cfg.amplitude_scale > 0.0
+                    && (cfg.wind_speed > 0.0 || cfg.swell_strength > 0.0);
+                wrote_crests || (prev.had_fft_crests && draw.foam.layers[1] != 0)
+            } else {
+                false
+            };
+            self.device.foam_history_tracker.stage(
+                target_key,
+                (view.view.id, draw.entity),
+                foam::FoamChannelHistory {
+                    cap_decay_accum: next_cap_accum,
+                    air_decay_accum: next_air_accum,
+                    had_fft_crests: next_had_fft_crests,
+                },
+            );
+        }
         let limits = gpu.device().limits();
         let layout = WaterUploadLayout::new(&limits);
         let size = layout

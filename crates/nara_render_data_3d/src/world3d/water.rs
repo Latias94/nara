@@ -1,6 +1,6 @@
 use super::{
     GRAVITY, Gerstner, OceanSpectrumConfig, WaterWaveModel, WorldInteractorState3d, horizontal,
-    ocean::ocean_peak, surface_eval::xz_vector,
+    surface_eval::xz_vector,
 };
 use crate::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, sanitize::finite_or as finite};
 use nara_core::{Affine3A, Color, Vec2, Vec3};
@@ -198,6 +198,10 @@ pub struct Water3d {
     /// Zero preserves smooth GGX specular shading.
     #[schema(default)]
     pub specular_steps: u32,
+    /// Raymarches FFT ocean crests at the vertex stage to self-shadow troughs and compute
+    /// optical thickness for Beer-Lambert crest translucency.
+    #[schema(default = true)]
+    pub wave_self_shadow: bool,
     pub render_layers: RenderLayers,
 }
 
@@ -226,6 +230,7 @@ impl Default for Water3d {
             planar_reflection_flip_x: true,
             pixel_ripple_texels_per_meter: 0.0,
             specular_steps: 0,
+            wave_self_shadow: true,
             render_layers: RenderLayers::DEFAULT,
         }
     }
@@ -255,6 +260,7 @@ impl Water3d {
         with_roughness(roughness: f32),
         with_pixel_ripple_texels_per_meter(pixel_ripple_texels_per_meter: f32),
         with_specular_steps(specular_steps: u32),
+        with_wave_self_shadow(wave_self_shadow: bool),
         with_render_layers(render_layers: RenderLayers),
     );
 
@@ -271,6 +277,9 @@ impl Water3d {
         let scaled =
             (f64::from(base) * f64::from(tier.reflection_resolution_scale())).round() as u32;
         self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
+        if matches!(tier, RenderQualityTier::Low) {
+            self.wave_self_shadow = false;
+        }
         self
     }
 
@@ -344,19 +353,22 @@ impl Water3d {
                 (waves.amplitude, (steepness - 0.22).clamp(0.0, 2.0))
             }
             WaterWaveModel::FftSpectrum(config) => {
-                let config = config.sanitized();
-                let speed = if self.use_world_wind {
-                    air_speed
-                } else {
-                    config.wind_speed
-                };
-                let (peak, alpha) = ocean_peak(speed, TAU / config.patch_size);
-                let crest = if speed > 0.0 {
+                let mut config = config.sanitized();
+                if self.use_world_wind {
+                    config.wind_speed = air_speed;
+                }
+                let (peak, alpha) = config.peak_and_alpha();
+                let wind_crest = if config.wind_speed > 0.0 {
                     (alpha * 0.35).sqrt() * GRAVITY * config.amplitude_scale / peak.powi(2)
                 } else {
                     0.0
                 };
-                let steepness = crest * peak.powi(2) / GRAVITY * config.choppiness;
+                let swell_crest = 0.45 * config.swell_strength * config.amplitude_scale;
+                let crest = wind_crest + swell_crest;
+                let wind_steepness = wind_crest * peak.powi(2) / GRAVITY * config.choppiness;
+                let swell_steepness =
+                    swell_crest * (TAU / config.swell_wavelength) * config.choppiness;
+                let steepness = wind_steepness + swell_steepness;
                 (crest, (steepness * 7.0).min(2.0) * config.foam_strength)
             }
         };
