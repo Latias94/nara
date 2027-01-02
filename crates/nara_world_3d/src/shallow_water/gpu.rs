@@ -638,6 +638,7 @@ impl ShallowWaterDomainGpu {
             format: THETA_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let theta_view = theta_tex.create_view(&Default::default());
         let make_state = |gpu: &mut RenderFeature3dPrepare<'_, '_>, label: &str| {
