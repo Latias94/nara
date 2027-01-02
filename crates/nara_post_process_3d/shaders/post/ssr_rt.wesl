@@ -59,7 +59,7 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let normal = package::core::math::unit(surface.xyz, vec3f(0.0, 0.0, 1.0));
     let ray = reflect(incident, normal);
     let direction = package::core::math::unit(to_world(ray), vec3f(0.0));
-    let bias = min(camera.parameters.y * 0.15, 0.025);
+    let bias = max(min(camera.parameters.y * 0.15, 0.025), 0.002 * max(-eye_pos.z, 1.0));
     let start = eye_pos + normal * bias;
     let origin = camera.tilt.xyz + to_world(start);
     let origin_mag = max(abs(origin.x), max(abs(origin.y), abs(origin.z)));

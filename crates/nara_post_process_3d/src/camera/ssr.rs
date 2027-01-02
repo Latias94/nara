@@ -354,11 +354,15 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
         let surface = CameraTexture::from(graph.read(2)?);
         let material = CameraTexture::from(graph.read(3)?);
         let environment = CameraTexture::from(graph.read(4)?);
-        let depth = CameraTexture::from(graph.read(1)?);
+        let depth_read = graph.read(1)?;
+        let depth = CameraTexture::from(depth_read);
+        let hiz_allocation = scaled.map_or(extent, |p| p.resolution.render_allocation);
         let mut kernel = self.kernel.upload(context, &uniform)?;
         let hardware = kernel.dispatch_ssr(
             context,
-            extent,
+            id,
+            (view.viewport, hiz_allocation),
+            (depth_read.target.view, depth_read.allocation_id),
             rt.as_ref().ok(),
             [
                 scene,

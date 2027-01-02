@@ -34,6 +34,7 @@ fn gap(ray: RaySegment, t: f32) -> f32 {
 
 @group(0) @binding(7) var reflection_history: texture_2d<f32>;
 @group(0) @binding(8) var reflection_current: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(9) var hiz_depth: texture_2d<f32>;
 
 var<workgroup> has_reflector: atomic<u32>;
 
@@ -122,10 +123,191 @@ fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     return vec4f(reflection.rgb, signed_confidence(reflection.a, surface.w));
 }
 
+fn reflection_hit(hit_uv: vec2f, separation: f32, thickness: f32, surface_depth: f32) -> ReflectionHit {
+    let edges = min(hit_uv, 1.0 - hit_uv);
+    let edge_fade = smoothstep(0.0, 0.08, min(edges.x, edges.y));
+    let confidence = 1.0 - smoothstep(0.65 * thickness, thickness, separation);
+    let weight = edge_fade * confidence;
+    let hit_pixel = raster_pixel(hit_uv);
+    return ReflectionHit(vec4f(scene_sample(hit_pixel).rgb * weight, weight),
+        view_position(hit_uv, surface_depth));
+}
+
+fn hiz_cell(p: vec2f, positive: vec2<bool>, mip_dim: vec2i, cell_scale: f32) -> vec2i {
+    let raw = vec2i(select(ceil(p / cell_scale) - 1.0, floor(p / cell_scale), positive));
+    return clamp(raw, vec2i(0), mip_dim - 1);
+}
+
+fn trace_reflection_hiz(
+    start_ss: vec3f,
+    dir_ss: vec3f,
+    extent: vec2f,
+    max_steps: u32,
+    thickness: f32,
+) -> ReflectionHit {
+    let active_dim = max(vec2u(extent), vec2u(1u));
+    let active_max_mip = i32(firstLeadingBit(max(active_dim.x, active_dim.y)));
+    let max_mip = min(min(i32(textureNumLevels(hiz_depth)) - 1, active_max_mip), 6);
+    let moving = abs(dir_ss.xy) > vec2f(1e-8);
+    let positive = dir_ss.xy >= vec2f(0.0);
+    let inv_dir = select(vec2f(0.0), 1.0 / select(vec2f(1.0), dir_ss.xy, moving), moving);
+    let step_dir = select(vec2i(-1), vec2i(1), positive);
+    let clipped_length = max(abs(dir_ss.x), abs(dir_ss.y));
+    let t_eps = max(2e-6, 0.001 / max(clipped_length, 1.0));
+
+    var t = 0.0;
+    var level = 0;
+    var has_pending = false;
+    var pending_uv = vec2f(0.0);
+    var pending_sep = 1e8;
+    var pending_depth = 0.0;
+    for (var step = 0u; step < max_steps && t < 1.0; step++) {
+        let p_xy = start_ss.xy + dir_ss.xy * t;
+        // Derive mip dimensions from the active render viewport rather than the
+        // physical pyramid allocation so DRS sub-extents fold at the active edge.
+        let mip_dim = max(vec2i(active_dim >> vec2u(u32(level))), vec2i(1));
+        let cell_scale = f32(1u << u32(level));
+        var cell = hiz_cell(p_xy, positive, mip_dim, cell_scale);
+        var cell_min = vec2f(cell) * cell_scale;
+        var cell_max = select(vec2f(cell + 1) * cell_scale, extent, cell == mip_dim - 1);
+        var exit_edge = select(cell_min, cell_max, positive);
+        var t_axes = select(vec2f(1e8), (exit_edge - start_ss.xy) * inv_dir, moving);
+
+        let stalled = vec2<bool>(moving.x && t_axes.x <= t, moving.y && t_axes.y <= t);
+        if any(stalled) {
+            cell = clamp(cell + select(vec2i(0), step_dir, stalled), vec2i(0), mip_dim - 1);
+            cell_min = vec2f(cell) * cell_scale;
+            cell_max = select(vec2f(cell + 1) * cell_scale, extent, cell == mip_dim - 1);
+            exit_edge = select(cell_min, cell_max, positive);
+            t_axes = select(vec2f(1e8), (exit_edge - start_ss.xy) * inv_dir, moving);
+        }
+
+        let t_exit = max(t, min(1.0, min(t_axes.x, t_axes.y)));
+        let z_enter = start_ss.z + dir_ss.z * t;
+        let z_exit = start_ss.z + dir_ss.z * t_exit;
+        let cell_z = textureLoad(hiz_depth, cell, level).r;
+
+        if cell_z <= 0.0 {
+            if has_pending {
+                return reflection_hit(pending_uv, pending_sep, thickness, pending_depth);
+            }
+            t = t_exit + t_eps;
+            level = min(level + 1, max_mip);
+        } else if dir_ss.z <= 0.0 {
+            if z_exit > cell_z {
+                t = t_exit + t_eps;
+                level = min(level + 1, max_mip);
+            } else if level > 0 {
+                if z_enter > cell_z && abs(dir_ss.z) > 1e-7 {
+                    let t_plane = (cell_z - start_ss.z) / dir_ss.z;
+                    t = max(t, min(t_plane, t_exit) - t_eps);
+                }
+                level -= 1;
+            } else {
+                var t_hit = 0.5 * (t + t_exit);
+                var ray_z = z_enter;
+                if z_enter >= cell_z {
+                    if abs(dir_ss.z) > 1e-7 {
+                        t_hit = clamp((cell_z - start_ss.z) / dir_ss.z, t, t_exit);
+                    }
+                    ray_z = cell_z;
+                }
+                let sep = linear_depth(ray_z) - linear_depth(cell_z);
+                if sep >= 0.0 && sep <= thickness {
+                    let hit_uv = (start_ss.xy + dir_ss.xy * t_hit) / extent;
+                    return reflection_hit(hit_uv, sep, thickness, cell_z);
+                }
+                t = t_exit + t_eps;
+            }
+        } else {
+            if z_enter > cell_z {
+                if has_pending {
+                    return reflection_hit(pending_uv, pending_sep, thickness, pending_depth);
+                }
+                t = t_exit + t_eps;
+                level = min(level + 1, max_mip);
+            } else if level > 0 {
+                level -= 1;
+            } else {
+                if z_exit >= cell_z {
+                    var t_hit = 0.5 * (t + t_exit);
+                    if dir_ss.z > 1e-7 {
+                        t_hit = clamp((cell_z - start_ss.z) / dir_ss.z, t, t_exit);
+                    }
+                    let hit_uv = (start_ss.xy + dir_ss.xy * t_hit) / extent;
+                    return reflection_hit(hit_uv, 0.0, thickness, cell_z);
+                }
+                let sep = linear_depth(z_exit) - linear_depth(cell_z);
+                if sep >= 0.0 && sep <= thickness {
+                    if !has_pending || sep < pending_sep {
+                        has_pending = true;
+                        pending_uv = (start_ss.xy + dir_ss.xy * (0.5 * (t + t_exit))) / extent;
+                        pending_sep = sep;
+                        pending_depth = cell_z;
+                    }
+                } else if has_pending {
+                    return reflection_hit(pending_uv, pending_sep, thickness, pending_depth);
+                }
+                t = t_exit + t_eps;
+            }
+        }
+    }
+    if has_pending {
+        return reflection_hit(pending_uv, pending_sep, thickness, pending_depth);
+    }
+    return ReflectionHit(vec4f(0.0), vec3f(0.0));
+}
+
+fn trace_reflection_linear(
+    pixel: vec2f,
+    ray: RaySegment,
+    t_start: f32,
+    t_limit: f32,
+    pixel_length: f32,
+    max_steps: u32,
+    thickness: f32,
+) -> ReflectionHit {
+    let count = min(max_steps, u32(ceil(max(0.0, t_limit - t_start) * pixel_length)));
+    if count == 0u {
+        return ReflectionHit(vec4f(0.0), vec3f(0.0));
+    }
+
+    let stride = (t_limit - t_start) / f32(count);
+    let noise = interleaved_gradient_noise(pixel - camera.viewport.xy);
+    var before = t_start;
+    var previous_gap = gap(ray, before);
+    for (var step = 0u; step <= count; step++) {
+        let after = min(t_limit, t_start + (f32(step) + noise) * stride);
+        let after_gap = gap(ray, after);
+        if previous_gap < 0.0 && after_gap >= 0.0 {
+            var lo = before;
+            var hi = after;
+            for (var refine = 0u; refine < 5u; refine++) {
+                let mid = 0.5 * (lo + hi);
+                if gap(ray, mid) >= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let separation = gap(ray, hi);
+            if separation <= thickness {
+                let hit_uv = mix(ray.uv_start, ray.uv_end, hi);
+                let surface_depth = depth_at(vec2i(raster_pixel(hit_uv)));
+                return reflection_hit(hit_uv, separation, thickness, surface_depth);
+            }
+        }
+        before = after;
+        previous_gap = after_gap;
+    }
+    return ReflectionHit(vec4f(0.0), vec3f(0.0));
+}
+
 fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f) -> ReflectionHit {
     let direction = reflect(incident, normal);
     let thickness = camera.parameters.y;
-    let start = origin + normal * min(thickness * 0.15, 0.025);
+    let bias = max(min(thickness * 0.15, 0.025), 0.002 * max(-origin.z, 1.0));
+    let start = origin + normal * bias;
     var travel = camera.parameters.z;
     let near = linear_depth(1.0);
     let far = linear_depth(0.0);
@@ -145,62 +327,43 @@ fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f)
         return ReflectionHit(vec4f(0.0), vec3f(0.0));
     }
     let inverse_w = 1.0 / vec2f(a.w, b.w);
-    let ray = RaySegment(viewport_uv(a.xy * inverse_w.x), viewport_uv(b.xy * inverse_w.y),
-        -vec2f(start.z, end.z) * inverse_w, inverse_w);
-    let raster_delta = (ray.uv_end - ray.uv_start) * camera.viewport.zw;
-    let pixel_length = max(abs(raster_delta.x), abs(raster_delta.y));
+    let uv_start = viewport_uv(a.xy * inverse_w.x);
+    let uv_end = viewport_uv(b.xy * inverse_w.y);
+    let extent = camera.viewport.zw;
+    let start_ss = vec3f(uv_start * extent, a.z * inverse_w.x);
+    let end_ss = vec3f(uv_end * extent, b.z * inverse_w.y);
+    let dir_ss = end_ss - start_ss;
+    let pixel_length = max(abs(dir_ss.x), abs(dir_ss.y));
     if pixel_length <= 2.0 {
         return ReflectionHit(vec4f(0.0), vec3f(0.0));
     }
-    // Shorten the screen-space interval to the view before choosing a stride.
-    let uv_delta = ray.uv_end - ray.uv_start;
-    let edge = select(vec2f(0.0), vec2f(1.0), uv_delta >= vec2f(0.0));
-    let moving = abs(uv_delta) > vec2f(1e-8);
-    let boundary = select(vec2f(1e8), (edge - ray.uv_start) / select(vec2f(1.0), uv_delta, moving), moving);
-    let limit = min(1.0, min(boundary.x, boundary.y));
-    let start_t = 1.5 / pixel_length;
+    // Clip the screen-space interval to the active viewport before marching.
+    let moving = abs(dir_ss.xy) > vec2f(1e-8);
+    if (!moving.x && (start_ss.x < 0.0 || start_ss.x >= extent.x))
+        || (!moving.y && (start_ss.y < 0.0 || start_ss.y >= extent.y)) {
+        return ReflectionHit(vec4f(0.0), vec3f(0.0));
+    }
+    let inv_dir = select(vec2f(0.0), 1.0 / select(vec2f(1.0), dir_ss.xy, moving), moving);
+    let t0 = (vec2f(0.0) - start_ss.xy) * inv_dir;
+    let t1 = (extent - start_ss.xy) * inv_dir;
+    let t_min_axes = select(vec2f(0.0), min(t0, t1), moving);
+    let t_max_axes = select(vec2f(1.0), max(t0, t1), moving);
+    let t_start = max(1.5 / pixel_length, max(t_min_axes.x, t_min_axes.y));
+    let t_limit = min(1.0, min(t_max_axes.x, t_max_axes.y));
     // The low eight fractional bits carry the RT instance mask.
     let max_steps = u32(floor(camera.parameters.x));
-    let count = min(max_steps, u32(ceil(max(0.0, limit - start_t) * pixel_length)));
-    if count == 0u {
+    if !(t_start < t_limit) || max_steps == 0u {
         return ReflectionHit(vec4f(0.0), vec3f(0.0));
     }
 
-    let stride = (limit - start_t) / f32(count);
-    let noise = interleaved_gradient_noise(pixel - camera.viewport.xy);
-    var before = start_t;
-    var previous_gap = gap(ray, before);
-    for (var step = 0u; step <= count; step++) {
-        let after = min(limit, start_t + (f32(step) + noise) * stride);
-        let after_gap = gap(ray, after);
-        if previous_gap < 0.0 && after_gap >= 0.0 {
-            var lo = before;
-            var hi = after;
-            for (var refine = 0u; refine < 5u; refine++) {
-                let mid = 0.5 * (lo + hi);
-                if gap(ray, mid) >= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let separation = gap(ray, hi);
-            if separation <= thickness {
-                let hit_uv = mix(ray.uv_start, ray.uv_end, hi);
-                let edges = min(hit_uv, 1.0 - hit_uv);
-                let edge_fade = smoothstep(0.0, 0.08, min(edges.x, edges.y));
-                let confidence = 1.0 - smoothstep(0.65 * thickness, thickness, separation);
-                let weight = edge_fade * confidence;
-                let hit_pixel = raster_pixel(hit_uv);
-                let surface_depth = depth_at(vec2i(hit_pixel));
-                return ReflectionHit(vec4f(scene_sample(hit_pixel).rgb * weight, weight),
-                    view_position(hit_uv, surface_depth));
-            }
-        }
-        before = after;
-        previous_gap = after_gap;
+    if textureNumLevels(hiz_depth) > 1u {
+        let span = t_limit - t_start;
+        let clipped_start = start_ss + dir_ss * t_start;
+        let clipped_dir = dir_ss * span;
+        return trace_reflection_hiz(clipped_start, clipped_dir, extent, max_steps, thickness);
     }
-    return ReflectionHit(vec4f(0.0), vec3f(0.0));
+    let ray = RaySegment(uv_start, uv_end, -vec2f(start.z, end.z) * inverse_w, inverse_w);
+    return trace_reflection_linear(pixel, ray, t_start, t_limit, pixel_length, max_steps, thickness);
 }
 
 @compute @workgroup_size(8, 8)
