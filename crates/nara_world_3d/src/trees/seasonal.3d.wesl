@@ -70,16 +70,51 @@ fn tree_noise(cell: vec2f) -> f32 {
     return fract(52.9829189 * fract(dot(cell, vec2f(0.06711056, 0.00583715))));
 }
 
-fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
-    let tile = uv * vec2f(5.0, 7.0);
+fn safe_atan2(v: vec2f) -> f32 {
+    let safe_v = select(vec2f(1.0, 0.0), v, dot(v, v) > 1.0e-12);
+    return atan2(safe_v.y, safe_v.x);
+}
+
+fn blossom_floret_layer(uv: vec2f, scale: vec2f, seed: f32, base_r: f32, petal_amp: f32, min_keep: f32) -> f32 {
+    let row = floor(uv.y * scale.y);
+    let stagger = 0.5 * (row - 2.0 * floor(row * 0.5));
+    let tile = vec2f(uv.x * scale.x + stagger, uv.y * scale.y);
     let cell = floor(tile);
-    let offset = vec2f(tree_noise(cell + seed), tree_noise(cell.yx - seed)) - 0.5;
-    let p = fract(tile) - 0.5 - 0.38 * offset;
-    let angle = atan2(p.y, p.x) + seed * 6.283185307;
-    let radius = 0.27 + 0.076 * cos(5.0 * angle);
-    let outline = length((uv - 0.5) * vec2f(1.7, 1.95));
-    return (1.0 - smoothstep(radius - 0.025, radius + 0.025, length(p)))
-        * (1.0 - smoothstep(0.72, 0.97, outline));
+    let keep = tree_noise(cell + vec2f(seed * 17.0, seed * 31.0));
+    if keep < min_keep {
+        return 0.0;
+    }
+    let offset = vec2f(tree_noise(cell + seed * 13.0), tree_noise(cell.yx - seed * 19.0)) - 0.5;
+    let p = fract(tile) - 0.5 - 0.40 * offset;
+    let spin = tree_noise(cell * 1.37 + seed) * 6.283185307;
+    let size_var = 0.84 + 0.30 * tree_noise(cell * 2.13 - seed);
+    let angle = safe_atan2(p) + spin;
+    let radius = (base_r + petal_amp * cos(5.0 * angle)) * size_var;
+    return 1.0 - smoothstep(radius - 0.032, radius + 0.032, length(p));
+}
+
+fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
+    // 2-octave organic staggered petal-puff clouds (pure math, zero derivatives).
+    let edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let border_fade = smoothstep(0.015, 0.095, edge_dist);
+    if border_fade <= 0.0 {
+        return 0.0;
+    }
+    let centered = uv - 0.5;
+    let card_angle = safe_atan2(centered) + seed * 6.283185307;
+    let puff_wobble = 1.0
+        + 0.13 * sin(3.0 * card_angle + seed * 11.3)
+        + 0.07 * cos(5.0 * card_angle - seed * 7.1);
+    let outline = length(centered * vec2f(1.94, 2.04)) / puff_wobble;
+    let envelope = (1.0 - smoothstep(0.62, 0.94, outline)) * border_fade;
+
+    let layer_main = blossom_floret_layer(uv, vec2f(3.8, 4.4), seed, 0.31, 0.078, 0.08);
+    let rot_uv = vec2f(
+        centered.x * 0.8021 - centered.y * 0.5972,
+        centered.x * 0.5972 + centered.y * 0.8021,
+    ) + 0.5;
+    let layer_buds = blossom_floret_layer(rot_uv, vec2f(6.1, 6.8), seed + 0.37, 0.27, 0.068, 0.26);
+    return max(layer_main, layer_buds * 0.95) * envelope;
 }
 
 fn tree_screen_ign(rel: vec3f) -> f32 {
@@ -97,10 +132,13 @@ fn tree_foliage_alpha(shadow: bool, camera_relative: vec3f, uv0: vec2f, uv1: vec
     let leaves = tree_blend(p.leaf_spring, p.leaf_summer, p.leaf_autumn, p.leaf_winter);
     let blossoms = tree_blend(p.blossom_spring, p.blossom_summer, p.blossom_autumn, p.blossom_winter);
     let coverage = select(leaves.w, blossoms.w, flower);
-    let cluster = floor(uv1.x) / 4096.0;
-    let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
     if coverage <= 0.0 {
         return 0.0;
+    }
+    let cluster = floor(uv1.x) / 4096.0;
+    var shape_alpha = base_alpha;
+    if flower {
+        shape_alpha = blossom_coverage(uv0, cluster);
     }
     if coverage >= 1.0 {
         return shape_alpha;
@@ -132,7 +170,7 @@ fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
     if (part & 6u) == 0u {
         return input.base_color_alpha;
     }
-    return tree_foliage_alpha(true, input.camera_relative, input.uv0, input.uv1, input.base_color_alpha);
+    return tree_foliage_alpha(input.is_shadow_pass, input.camera_relative, input.uv0, input.uv1, input.base_color_alpha);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
@@ -143,14 +181,26 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let flower = (part & 4u) != 0u;
     var base = input.base_color;
     var normal = input.world_normal;
+    let crown_ao = clamp(dot(input.vertex_color.rgb, vec3f(0.299, 0.587, 0.114)), 0.35, 1.0);
     if foliage {
         let p = material_parameters;
         let leaves = tree_blend(p.leaf_spring, p.leaf_summer, p.leaf_autumn, p.leaf_winter);
         let blossoms = tree_blend(p.blossom_spring, p.blossom_summer, p.blossom_autumn, p.blossom_winter);
         let season = select(leaves, blossoms, flower);
         let cluster = floor(input.uv1.x) / 4096.0;
-        let micro = tree_noise(floor(input.uv0 * 88.0) + cluster * 29.0);
-        let color = select(base.rgb * season.rgb, season.rgb * (0.68 + 0.32 * micro), flower);
+        let micro = tree_noise(floor(input.uv0 * 44.0) + cluster * 29.0);
+        // Painterly per-cluster warm/cool dapple on foliage leaves.
+        let leaf_dapple = mix(vec3f(0.92, 0.97, 1.04), vec3f(1.07, 1.03, 0.92), cluster);
+        let leaf_color = base.rgb * season.rgb * leaf_dapple;
+        // Restore volumetric crown depth AO on blossoms: cool-lavender hollow to warm sunlit blush.
+        let blossom_depth = mix(
+            vec3f(0.75, 0.71, 0.90),
+            vec3f(1.06, 1.01, 0.96),
+            smoothstep(0.44, 0.94, crown_ao),
+        );
+        let petal_tone = mix(0.84, 1.08, 0.58 * cluster + 0.42 * micro);
+        let blossom_color = season.rgb * blossom_depth * (0.42 + 0.58 * crown_ao) * petal_tone;
+        let color = select(leaf_color, blossom_color, flower);
         let alpha = tree_foliage_alpha(false, input.camera_relative, input.uv0, input.uv1, base.a);
         base = vec4f(color, alpha);
         normal *= select(-1.0, 1.0, input.front_facing);
@@ -159,18 +209,45 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let receptive = clamp((fract(input.uv1.y) - 0.0625) / 0.75, 0.0, 1.0);
     let crystal = tree_noise(floor(input.uv0 * 61.0));
     let cap = smoothstep(0.13, 0.63, receptive * snow + 0.14 * crystal * snow);
-    base = vec4f(mix(base.rgb, vec3f(0.78, 0.88, 0.98), cap), base.a);
-    let roughness = min(1.0, sqrt(input.roughness * input.roughness + 0.5 * normal_footprint * normal_footprint));
-    return SurfaceOverrideOutput(base, normal, input.metallic, roughness, input.ao,
+    let snow_tint = mix(
+        vec3f(0.66, 0.79, 0.95),
+        vec3f(0.86, 0.92, 0.99),
+        smoothstep(0.45, 0.95, crown_ao),
+    );
+    base = vec4f(mix(base.rgb, snow_tint, cap), base.a);
+    let base_roughness = mix(input.roughness, 0.62, cap);
+    let roughness = min(1.0, sqrt(base_roughness * base_roughness + 0.5 * normal_footprint * normal_footprint));
+    let ao_factor = select(
+        mix(0.84, 1.0, smoothstep(0.45, 0.92, crown_ao)),
+        mix(0.54, 1.0, smoothstep(0.42, 0.94, crown_ao)),
+        foliage,
+    );
+    return SurfaceOverrideOutput(base, normal, input.metallic, roughness, input.ao * ao_factor,
         input.emissive, input.alpha_cutoff);
 }
 
 fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
     let canopy = (u32(max(input.uv1.y, 0.0)) & 6u) != 0u;
     let thickness = clamp((fract(input.uv1.x) - 0.25) * 2.0, 0.0, 1.0);
-    let back = max(-dot(input.world_normal, input.light_direction), 0.0);
-    let forward = pow(max(dot(-input.light_direction, input.view_direction), 0.0), 3.0);
-    let translucency = input.base_color * input.light_radiance
-        * (back * 0.38 + forward * 0.31) * (1.0 - thickness) * input.shadow_visibility;
-    return DirectLightingOutput(input.stock_diffuse + select(vec3f(0.0), translucency, canopy), input.stock_specular);
+    let thinness = 1.0 - thickness;
+    let ndotl = dot(input.world_normal, input.light_direction);
+    // Shadow-gated soft wrap diffuse fill softens the Lambert terminator on fluffy canopy domes.
+    let wrap = max((ndotl + 0.35) / 1.35, 0.0);
+    let wrap_fill = input.base_color * input.light_radiance
+        * (max(wrap - max(ndotl, 0.0), 0.0) * (0.28 / 3.14159265)) * input.shadow_visibility;
+    // Outer-shell phyto-chromatic backlit SSS (calibrated to LOD2<->LOD3 impostor backlit parity).
+    let back = max(-ndotl, 0.0);
+    let forward_cos = clamp(dot(-input.light_direction, input.view_direction), 0.0, 1.0);
+    let forward = forward_cos * forward_cos * forward_cos;
+    let sss_tint = mix(vec3f(1.0), vec3f(1.18, 1.08, 0.78), 0.35 * thinness);
+    let translucency = input.base_color * sss_tint * input.light_radiance
+        * (back * 0.36 + forward * 0.30) * thinness * input.shadow_visibility;
+    // Subtle Fresnel sun-rim catchlight along sunlit outer-shell foliage edges.
+    let ndotv = clamp(dot(input.world_normal, input.view_direction), 0.0, 1.0);
+    let om = 1.0 - ndotv;
+    let fresnel_rim = om * om * om;
+    let rim = mix(input.base_color, vec3f(1.0), 0.35) * input.light_radiance
+        * (fresnel_rim * (0.09 + 0.07 * forward) * thinness * input.shadow_visibility);
+    let extra = wrap_fill + translucency + rim;
+    return DirectLightingOutput(input.stock_diffuse + select(vec3f(0.0), extra, canopy), input.stock_specular);
 }
