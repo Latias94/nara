@@ -234,11 +234,13 @@ impl ViewDraws {
                     shadow_materials: Vec::new(),
                     outline_materials: HashMap::new(),
                     xray_materials: HashMap::new(),
+                    bloom_mask_materials: HashMap::new(),
                     viewport: view.viewport,
                     min_screen_pixels,
                     outlines: Vec::new(),
                     mtoon_outlines: Vec::new(),
                     xray_silhouettes: Vec::new(),
+                    bloom_masks: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
                     transparent_z_write: 0,
@@ -1051,6 +1053,77 @@ fn outline_batches(
                 }
                 outlines.try_reserve(1).map_err(|_| "3D outline batches")?;
                 outlines.push(DrawBatch {
+                    draw: run[0] as usize,
+                    instances: start..end,
+                    indirect: None,
+                    layer: batch.layer,
+                });
+            }
+            start = end;
+        }
+    }
+    Ok(())
+}
+
+fn bloom_mask_batches(
+    scene: &Scene,
+    cull: &RelativeViewCull,
+    batches: &[DrawBatch],
+    instances: &[u32],
+    bloom_masks: &mut Vec<DrawBatch>,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
+) -> Result<(), &'static str> {
+    let draw_exempt = |index: u32| {
+        let draw = &scene.instances.draws[index as usize];
+        scene
+            .instances
+            .draw_materials(draw)
+            .any(|(material, _)| material.bloom_contribution < 1.0)
+            && draw
+                .bounds
+                .is_none_or(|bounds| cull.intersects_aabb(bounds))
+    };
+    for batch in batches {
+        let mut start = batch.instances.start;
+        let indices = &instances[start as usize..batch.instances.end as usize];
+        if !draw_exempt(batch.draw as u32)
+            && scene
+                .instances
+                .dense_run(batch.draw as u32, indices)
+                .is_some_and(|run| run.len() == indices.len())
+        {
+            continue;
+        }
+        for run in indices.chunk_by(|&first, &second| draw_exempt(first) == draw_exempt(second)) {
+            let end = start + run.len() as u32;
+            if draw_exempt(run[0]) {
+                let entity = |index: u32| scene.instances.draws[index as usize].entity;
+                for host in run.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    let index = host[0] as usize;
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    let lod_custom = draw.multi.is_some()
+                        && scene.instances.multi_lods(draw.entity).any(|lod| {
+                            scene
+                                .instances
+                                .materials
+                                .get(lod.draw(draw).material)
+                                .custom
+                                .is_some()
+                        });
+                    if material.custom.is_some() || lod_custom {
+                        materials
+                            .try_reserve(1)
+                            .map_err(|_| "3D bloom mask materials")?;
+                        materials
+                            .entry((draw.entity, MeshPipeline::for_draw(draw, material.alpha)))
+                            .or_insert(index);
+                    }
+                }
+                bloom_masks
+                    .try_reserve(1)
+                    .map_err(|_| "3D bloom mask batches")?;
+                bloom_masks.push(DrawBatch {
                     draw: run[0] as usize,
                     instances: start..end,
                     indirect: None,

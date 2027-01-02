@@ -40,6 +40,7 @@ pub(in crate::gpu) mod texture {
         SSR_F0 => crate::Render3dShared::SSR_F0_LABEL,
         SSR_ENVIRONMENT => crate::Render3dShared::SSR_ENVIRONMENT_LABEL,
         OUTLINE => "3d.outline",
+        BLOOM_MASK => crate::Render3dShared::BLOOM_MASK_LABEL,
         TRANSMISSION_RESOLVE => "3d.transmission_resolve",
         SCENE_COLOR_MIPS => "3d.scene_color_mips",
         FEATURE_SCRATCH => "3d.feature_scratch",
@@ -71,6 +72,11 @@ pub(in crate::gpu) const DECALS: ViewStepId = ViewStepId::new("decals");
 pub(in crate::gpu) const OUTLINE_FIRST: ViewStepId = ViewStepId::new("outline_first");
 pub(in crate::gpu) const OUTLINE_NEXT: ViewStepId = ViewStepId::new("outline_next");
 pub(in crate::gpu) const OUTLINE_CLEAR: ViewStepId = ViewStepId::new("outline_clear");
+pub(in crate::gpu) const BLOOM_MASK_FIRST: ViewStepId = ViewStepId::new("bloom_mask_first");
+pub(in crate::gpu) const BLOOM_MASK_NEXT: ViewStepId = ViewStepId::new("bloom_mask_next");
+pub(in crate::gpu) const BLOOM_MASK_RESOLVE: ViewStepId = ViewStepId::new("bloom_mask_resolve");
+pub(in crate::gpu) const BLOOM_MASK_RESOLVE_LOAD: ViewStepId =
+    ViewStepId::new("bloom_mask_resolve_load");
 pub(in crate::gpu) const DEPTH_LOAD: ViewStepId = ViewStepId::new("depth_load");
 pub(in crate::gpu) const DEPTH_RESOLVE_LOAD: ViewStepId = ViewStepId::new("depth_resolve_load");
 pub(in crate::gpu) const NORMAL: ViewStepId = ViewStepId::new("normal");

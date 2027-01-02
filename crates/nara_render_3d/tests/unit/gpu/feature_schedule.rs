@@ -328,6 +328,7 @@ fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
         FeatureFlags::WRITE_SURFACE_NORMALS,
         FeatureFlags::WRITE_SURFACE_VELOCITY,
         FeatureFlags::WRITE_REACTIVE_MASK,
+        FeatureFlags::WRITE_BLOOM_MASK,
         FeatureFlags::SCENE_COLOR,
         FeatureFlags::OPAQUE_DEPTH,
         FeatureFlags::SCENE_LIGHTING,
@@ -890,7 +891,7 @@ fn reactive_only_skips_feature_normals_and_velocity() {
         ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
     }])
     .unwrap();
-    let passes: Vec<_> = super::super::surface_passes(plan.surface_writes, [true; 3])
+    let passes: Vec<_> = super::super::surface_passes(plan.surface_writes, [true; 4])
         .map(|(id, _)| id)
         .collect();
     assert_eq!(
@@ -898,5 +899,46 @@ fn reactive_only_skips_feature_normals_and_velocity() {
         [nara_render_core::graph::PassId(
             crate::Render3dShared::REACTIVE_MASK_LABEL
         )]
+    );
+}
+
+#[test]
+fn bloom_mask_feature_honors_per_view_opt_in_and_consumer_presence() {
+    struct DynamicBloomFeature(bool);
+    impl RenderFeature3d for DynamicBloomFeature {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                flags: FeatureFlags::WRITE_BLOOM_MASK,
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn writes_bloom_mask_for_view(&self, _view: &ExtractedView) -> bool {
+            self.0
+        }
+    }
+
+    let inactive: [Box<dyn RenderFeature3d>; 1] = [Box::new(DynamicBloomFeature(false))];
+    let inactive_plan = SharedPlan::new([&inactive, &[], &[], &[]], &view(), false).unwrap();
+    assert!(
+        super::super::surface_passes(inactive_plan.surface_writes, [true; 4])
+            .next()
+            .is_none(),
+        "dynamic feature returning false must not schedule 3d.bloom_mask"
+    );
+
+    let active: [Box<dyn RenderFeature3d>; 1] = [Box::new(DynamicBloomFeature(true))];
+    let active_plan = SharedPlan::new([&active, &[], &[], &[]], &view(), false).unwrap();
+    // Without a bloom consumer (4th bool = false), no pass is scheduled.
+    assert!(
+        super::super::surface_passes(active_plan.surface_writes, [true, true, true, false])
+            .next()
+            .is_none()
+    );
+    let passes: Vec<_> = super::super::surface_passes(active_plan.surface_writes, [true; 4])
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        passes,
+        [nara_render_core::graph::PassId("3d.feature_bloom_mask")]
     );
 }

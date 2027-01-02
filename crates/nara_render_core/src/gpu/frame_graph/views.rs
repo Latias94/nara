@@ -313,7 +313,10 @@ pub(super) fn declare_views(
                         })
                 },
                 viewport.extent(),
-                shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
+                (
+                    shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
+                    shared_resource(&shared_transients, BLOOM_MASK_LABEL, Some(index)),
+                ),
                 direct_output,
             );
             (color, last) = if replaces_raster {

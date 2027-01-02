@@ -202,6 +202,12 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
         ("fs_xray_lod", ShaderStage::Fragment),
         ("fs_xray_mask", ShaderStage::Fragment),
         ("fs_xray_mask_lod", ShaderStage::Fragment),
+        ("fs_bloom_mask", ShaderStage::Fragment),
+        ("fs_bloom_mask_lod", ShaderStage::Fragment),
+        ("fs_bloom_mask_mask", ShaderStage::Fragment),
+        ("fs_bloom_mask_mask_lod", ShaderStage::Fragment),
+        ("fs_bloom_mask_blend", ShaderStage::Fragment),
+        ("fs_bloom_mask_blend_lod", ShaderStage::Fragment),
     ];
     for source in [
         material.shader().source(),
@@ -232,6 +238,7 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                         | "fs_depth_mask"
                         | "fs_outline_mask"
                         | "fs_xray_mask"
+                        | "fs_bloom_mask_mask"
                 ) || entry.name.ends_with("_lod"),
                 "{}",
                 entry.name,
@@ -812,6 +819,67 @@ fn lit_hooks_keep_fragment_constants_in_transparent_replay() {
                 nara_pbr_shader::binding_budget::assert_webgpu_core("lit hooks", &source, true);
                 let (_, combined) = replay::append_source(&source, "nara_surface_", transparent);
                 assert_mesh_overrides(&combined, tier);
+            }
+        }
+    }
+}
+
+#[test]
+fn webgpu_core_bloom_mask_pipeline_layouts() {
+    use nara_asset::BlendMode;
+    use nara_render_core::gpu::device_capability_limits;
+    use wgpu::{DownlevelFlags, Features, Limits, PrimitiveTopology};
+
+    let core_limits = device_capability_limits(
+        &Limits::default(),
+        DownlevelFlags::VERTEX_STORAGE | DownlevelFlags::FRAGMENT_STORAGE,
+        Features::empty(),
+    );
+    let caps = |format: wgpu::TextureFormat| format.guaranteed_format_features(Features::empty());
+
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+        MaterialLayoutTier::MToon,
+    ] {
+        let material = MaterialPipelineKey {
+            tier,
+            bindless: false,
+            custom: None,
+            fallback: false,
+            transmission: false,
+        };
+        for alpha in [
+            PsoAlphaMode::Opaque,
+            PsoAlphaMode::Mask,
+            PsoAlphaMode::Blend(BlendMode::Straight),
+        ] {
+            for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+                let mesh = MeshPipeline {
+                    topology: PrimitiveTopology::TriangleList,
+                    alpha,
+                    dithered: false,
+                    double_sided: false,
+                    reflected: false,
+                    indirect: false,
+                    stream: crate::gpu::pipeline::VertexStream::Rest,
+                    has_aux: false,
+                };
+                let pass = PassPipeline::BloomMask(mesh, samples);
+                assert_eq!(pass.uses_material_group(), alpha != PsoAlphaMode::Opaque);
+                let (pass_samples, targets, count) = pass.targets();
+                assert_eq!(pass_samples, samples);
+                assert_eq!(count, 1);
+                let target = targets[0].as_ref().expect("R8Unorm bloom mask target");
+                assert_eq!(target.format, wgpu::TextureFormat::R8Unorm);
+                assert_eq!(target.write_mask, wgpu::ColorWrites::RED);
+                let req = pass
+                    .requirements(&material, None, caps)
+                    .expect("bloom mask requirements");
+                req.check(&core_limits).unwrap_or_else(|err| {
+                    panic!("BloomMask {tier:?}/{alpha:?}/{samples:?} exceeded WebGPU Core: {err:?}")
+                });
             }
         }
     }

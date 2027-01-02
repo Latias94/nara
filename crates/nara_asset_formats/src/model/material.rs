@@ -367,6 +367,9 @@ pub struct Material3dDescriptor {
     pub instance_custom_x_as_ao: bool,
     /// Uses sharp pixel-art bilinear filtering (`fwidth`-clamped texel transitions) on color maps.
     pub sharp_bilinear: bool,
+    /// Multiplier in `[0, 1]` applied during bloom highlight extraction (`0.0` exempts from bloom,
+    /// `1.0` uses full physical bloom).
+    pub bloom_contribution: f32,
     pub base_color_texture: Option<TextureBinding3d>,
     /// Roughness uses the green channel and metallic uses the blue channel.
     pub metallic_roughness_texture: Option<TextureBinding3d>,
@@ -433,6 +436,7 @@ impl Default for Material3dDescriptor {
             vertex_alpha_as_ao: false,
             instance_custom_x_as_ao: false,
             sharp_bilinear: false,
+            bloom_contribution: 1.0,
             base_color_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,
@@ -625,6 +629,10 @@ impl Material3dAsset {
             (
                 "height scale",
                 descriptor.height_scale.is_finite() && descriptor.height_scale >= 0.0,
+            ),
+            (
+                "bloom contribution",
+                in_unit_interval(descriptor.bloom_contribution),
             ),
         ] {
             if !valid {

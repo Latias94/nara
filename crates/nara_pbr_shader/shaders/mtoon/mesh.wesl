@@ -11,7 +11,7 @@ import package::mtoon::shading::{
     SurfaceOverrideOutput, mtoon_sample_surface_output, mtoon_shade, mtoon_shade_outline, mtoon_uv_animation,
 };
 import package::pbr::bindings::{
-    SURFACE_MASK, USES_SCENE_COLOR, Vertex, draws, instance_draws, shadow_camera, view,
+    SURFACE_MASK, USES_SCENE_COLOR, Vertex, draws, instance_draws, shadow_camera, surfaces, view,
 };
 import package::pbr::fragment::{MaterialGradients, material_gradients_with_bias};
 
@@ -437,4 +437,52 @@ fn fs_xray_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @loc
     clip_alpha(coverage_surface(input, front));
     clip_lod(input);
     return xray_silhouette_color(input, front);
+}
+
+@if(!MTOON_OUTLINE)
+fn bloom_mask_value(input: Varyings) -> f32 {
+    return saturate(surfaces[input.draw_surface.y & SURFACE_MASK].attenuation.w);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask(input: Varyings) -> @location(0) f32 {
+    return bloom_mask_value(input);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask_lod(input: Varyings) -> @location(0) f32 {
+    clip_lod(input);
+    return bloom_mask_value(input);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    clip_alpha(coverage_surface(input, front));
+    return bloom_mask_value(input);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    clip_alpha(coverage_surface(input, front));
+    clip_lod(input);
+    return bloom_mask_value(input);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let alpha = saturate(coverage_surface(input, front).base_color.a);
+    return mix(1.0, bloom_mask_value(input), alpha);
+}
+
+@if(!MTOON_OUTLINE)
+@fragment
+fn fs_bloom_mask_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let alpha = saturate(coverage_surface(input, front).base_color.a);
+    clip_lod(input);
+    return mix(1.0, bloom_mask_value(input), alpha);
 }

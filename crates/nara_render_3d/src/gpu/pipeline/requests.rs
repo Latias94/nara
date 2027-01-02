@@ -161,7 +161,7 @@ impl MaterialRequests {
         scene: &Scene,
         view: &ViewBatches,
         (format, samples, mrt): (wgpu::TextureFormat, crate::MsaaSamples, super::OpaqueMrt),
-        (outlines, cloud): (bool, bool),
+        (outlines, cloud, bloom_mask): (bool, bool, bool),
     ) {
         self.lit = view.effective_shading().is_lit();
         self.views.push((
@@ -190,6 +190,7 @@ impl MaterialRequests {
         let depth = DrawPass::Depth(samples, wireframe);
         let outline = DrawPass::Outline(samples);
         let xray = DrawPass::XRaySilhouette(format, samples);
+        let bloom_pass = DrawPass::BloomMask(samples);
         if self.concrete.is_some() {
             let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
             for batch in view.all() {
@@ -224,6 +225,11 @@ impl MaterialRequests {
             for batch in &view.xray_silhouettes {
                 self.add_stock(scene, batch, xray, plain);
             }
+            if bloom_mask {
+                for batch in &view.bloom_masks {
+                    self.add_stock(scene, batch, bloom_pass, plain);
+                }
+            }
         }
         for sample in &view.materials {
             let indirect = sample.mesh.indirect;
@@ -243,6 +249,11 @@ impl MaterialRequests {
         }
         for &index in view.xray_materials.values() {
             self.add(scene, index, xray, plain, false);
+        }
+        if bloom_mask {
+            for &index in view.bloom_mask_materials.values() {
+                self.add(scene, index, bloom_pass, plain, false);
+            }
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
             let shadow = (wireframe, false, false);

@@ -312,7 +312,12 @@ fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
             entry_info.may_kill,
             matches!(
                 entry.name.as_str(),
-                "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask" | "fs_xray_mask"
+                "fs_mask"
+                    | "fs_shadow_mask"
+                    | "fs_depth_mask"
+                    | "fs_outline_mask"
+                    | "fs_xray_mask"
+                    | "fs_bloom_mask_mask"
             ) || entry.name.ends_with("_lod"),
             "{}",
             entry.name,
